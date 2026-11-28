@@ -59,6 +59,17 @@ type Readback = {
   result: Snapshot | "unavailable";
 };
 
+function traceEnvelope(attempt: Attempt) {
+  return {
+    caseId: attempt.selected.id,
+    attemptId: attempt.id,
+    generation: attempt.generation,
+    complete: attempt.traceComplete,
+    held: attempt.held,
+    events: attempt.trace,
+  };
+}
+
 type Interrupted = {
   attempt: Attempt;
   result?: { snapshot?: Snapshot; uncertain: boolean };
@@ -94,6 +105,7 @@ function mountTerminal(
   const textarea = terminal.textarea!;
   const stopLayout = observeTerminalLayout(host, textarea, fit, publishLayout);
   let current: Attempt | null = null;
+  let interruptedAttempt: Attempt | undefined;
   let nextId = 0;
   let lifecycleEpoch = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -320,10 +332,11 @@ function mountTerminal(
     detach();
     const readback = recorder.interrupt();
     if (!attempt) return;
-    const frozen = { ...attempt, held: true };
+    const frozen = { ...attempt, held: true, trace: [...attempt.trace] };
+    interruptedAttempt = frozen;
     publishInterrupted({ attempt: frozen });
     void readback.then(result => {
-      if (!disposed) publishInterrupted({
+      if (!disposed && interruptedAttempt === frozen) publishInterrupted({
         attempt: frozen,
         result: result ?? { uncertain: true },
       });
@@ -663,7 +676,7 @@ function Fixture() {
         </p>}
         {Boolean(interrupted.attempt.trace.length) && <details>
           <summary>Interrupted attempt event trace</summary>
-          <pre>{JSON.stringify(interrupted.attempt.trace)}</pre>
+          <pre>{JSON.stringify(traceEnvelope(interrupted.attempt))}</pre>
         </details>}
       </section>}
       <section aria-label="Case instructions">
@@ -680,12 +693,9 @@ function Fixture() {
         </dl>
       </section>
       {error && <p role="alert">{error}</p>}
-      {Boolean(attempt?.trace.length) && <details>
+      {attempt && attempt.trace.length > 0 && <details>
         <summary>Attempt event trace</summary>
-        <pre id="composition-trace">{JSON.stringify({
-          caseId: attempt!.selected.id, attemptId: attempt!.id, generation: attempt!.generation,
-          complete: attempt!.traceComplete, events: attempt!.trace,
-        })}</pre>
+        <pre id="composition-trace">{JSON.stringify(traceEnvelope(attempt))}</pre>
       </details>}
       <details>
         <summary>Viewport and focus events</summary>
