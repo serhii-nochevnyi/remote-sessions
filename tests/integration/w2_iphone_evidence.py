@@ -1229,17 +1229,18 @@ class MeasuredCaptures:
                     conflict = capture.conflict(peer)
                     need(not conflict, conflict)
 
-    def admit(self, *claims):
+    def admit(self, *claims, reserve=True):
         self.check_claims(*claims)
-        for capture in claims:
-            self.recordings.setdefault(capture.ref, {})[capture] = True
+        if reserve:
+            for capture in claims:
+                self.recordings.setdefault(capture.ref, {})[capture] = True
 
-    def admit_recovery(self, measurement):
+    def admit_recovery(self, measurement, *, reserve):
         recovery = measurement.recovery
         if recovery.proof is None:
             return recovery
         try:
-            self.admit(*recovery.claims)
+            self.admit(*recovery.claims, reserve=reserve)
         except EvidenceError as error:
             return replace(recovery, disposition=RecoveryDisposition.CAPTURE_CONFLICT, proof=None, detail=str(error))
         return replace(recovery, disposition=RecoveryDisposition.ADMITTED)
@@ -1408,33 +1409,46 @@ def prepare_captures(prepared, captures):
 class CohortAdmission:
     holds: dict
     recoveries: dict
+    timing_issues: dict
 
 
 def admit_cohort(prepared, captures):
     identities = prepared.identities.copy()
     holds = chronology_holds(identities) | prepared.holds
     capture_holds, recoveries = {}, {}
+    recording_ends, timing_issues = {}, {}
     for attempt in prepared.attempts:
         attempt_id = attempt["id"]
         if attempt_id in holds:
             continue
         measurement = prepared.measurements[attempt_id]
+        observation = measurement.observation
+        recording = (measurement.retained.launch["id"], observation.ref)
+        timing_issue = observation.containment_issue(measurement.launch)
+        if not timing_issue and observation.window is not None:
+            previous_end = recording_ends.get(recording)
+            if previous_end is not None and observation.window[0] < previous_end:
+                timing_issue = "retained measurement recording order contradicts the ledger"
         try:
-            captures.admit(measurement.launch, measurement.observation)
+            captures.admit(measurement.launch, observation, reserve=not timing_issue)
         except EvidenceError as error:
             capture_holds[attempt_id] = Result("inconclusive", str(error))
         else:
-            recovery = captures.admit_recovery(measurement)
+            if timing_issue:
+                timing_issues[attempt_id] = timing_issue
+            elif observation.window is not None:
+                recording_ends[recording] = observation.window[1]
+            # Check recovery proof for grading and native identity even when timing bars reservation.
+            recovery = captures.admit_recovery(measurement, reserve=not timing_issue)
             recoveries[attempt_id] = recovery
             identities[attempt_id] = native_keys(measurement.retained, recovery.proof)
 
     holds = capture_holds | chronology_holds(identities) | prepared.holds
-    return CohortAdmission(holds, recoveries)
+    return CohortAdmission(holds, recoveries, timing_issues)
 
 
 def assess_cohort(cohort, prepared, cases, captures, admission):
     rows = {case_id: CaseRecord(tuple(PASTE_ACTIONS) if case_id in PASTE else (None,)) for case_id in cases}
-    recording_ends = {}
     for attempt in prepared.attempts:
         attempt_id, case_id = attempt["id"], attempt["case_id"]
         conditions = {}
@@ -1443,16 +1457,7 @@ def assess_cohort(cohort, prepared, cases, captures, admission):
             case, qualification = cases[case_id], prepared.recipes.get(case_id)
             measurement = prepared.measurements[attempt_id]
             retained = measurement.retained
-            observation = measurement.observation
-            timing_issue = observation.containment_issue(measurement.launch)
-            if not timing_issue and observation.window is not None:
-                recording = (retained.launch["id"], observation.ref)
-                start, end = observation.window
-                previous_end = recording_ends.get(recording)
-                if previous_end is not None and start < previous_end:
-                    timing_issue = "retained measurement recording order contradicts the ledger"
-                else:
-                    recording_ends[recording] = end
+            timing_issue = admission.timing_issues.get(attempt_id)
             paste_route = verified_paste_route(attempt, retained.record)
             recovery = captures.screen_partial_recovery(admission.recoveries[attempt_id])
             result = evaluate_attempt(attempt, case, cohort, qualification, retained.launch["id"], paste_route,
