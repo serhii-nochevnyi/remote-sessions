@@ -122,12 +122,19 @@ function bundledUrl(value: ts.Expression) {
       && base.expression.name.text === "meta") return path.text;
 }
 
+function assertNoEmbeddedHtml(name: string) {
+  if (name === "srcdoc" || name === "dangerouslysetinnerhtml") {
+    throw new Error(`Component props for embedded HTML are forbidden in the offline fixture: ${name}`);
+  }
+}
+
 function assertReactAssets(props: ts.Expression | undefined) {
   if (!props || props.kind === ts.SyntaxKind.NullKeyword) return;
   if (!ts.isObjectLiteralExpression(props)) {
     throw new Error("Opaque React props are forbidden in the offline fixture");
   }
   for (const { name, value } of inlineProperties(props, "React")) {
+    assertNoEmbeddedHtml(name);
     if (!assetAttributes.has(name)) continue;
     if (name === "style") {
       if (value.kind === ts.SyntaxKind.NullKeyword) continue;
@@ -201,6 +208,7 @@ function assertSourceAssets(source: string, id: string) {
         }
         if (!ts.isJsxAttribute(attribute)) continue;
         const name = attribute.name.getText(file).toLowerCase();
+        assertNoEmbeddedHtml(name);
         if (!assetAttributes.has(name) || attribute.initializer === undefined) continue;
 
         const value = attribute.initializer;

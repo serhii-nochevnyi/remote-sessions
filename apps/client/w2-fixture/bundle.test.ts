@@ -81,6 +81,33 @@ test("guarded bundle rejects desktop modules and external assets", async () => {
       const tag = "img";
       createRoot(document.body).render(${element});
     `;
+    const reactImport = 'import React from "react";';
+    write("entry.tsx", rendered(reactImport, "<div>rendered-jsx-children</div>"));
+    const jsxChildren = await bundle();
+    assert("output" in jsxChildren, "Vite emits the rendered JSX children control");
+    assert(jsxChildren.output.some(file => file.type === "chunk"
+      && file.code.includes("rendered-jsx-children")));
+
+    const embeddedHtmlDiagnostic = (prop: string) =>
+      new RegExp(`Component props for embedded HTML are forbidden in the offline fixture: ${prop}\\b`);
+    for (const [element, prop] of [
+      ['<iframe srcDoc="&lt;p&gt;Local fixture&lt;/p&gt;" />', "srcdoc"],
+      ['<div dangerouslySetInnerHTML={{ __html: "<p>Local fixture</p>" }} />', "dangerouslysetinnerhtml"],
+      ["<iframe srcDoc />", "srcdoc"],
+    ] as const) {
+      write("entry.tsx", rendered(reactImport, element));
+      await assert.rejects(bundle, embeddedHtmlDiagnostic(prop), element);
+    }
+
+    for (const [factoryImport, element, prop] of [
+      [reactImport, 'React.createElement("iframe", { srcDoc: "<p>Local fixture</p>" })', "srcdoc"],
+      ['import { createElement as element } from "react";',
+        'element(tag, { "dangerouslySetInnerHTML": { __html: "<p>Local fixture</p>" } })', "dangerouslysetinnerhtml"],
+    ] as const) {
+      write("entry.tsx", rendered(factoryImport, element));
+      await assert.rejects(bundle, embeddedHtmlDiagnostic(prop), element);
+    }
+
     write("react-marker.svg", '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>');
     for (const [tagExpression, attribute, marker, children] of [
       ['"img"', "src", "rendered-local", ""],
