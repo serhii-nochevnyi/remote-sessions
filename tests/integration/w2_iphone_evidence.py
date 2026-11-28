@@ -1099,18 +1099,18 @@ def bind_recovery_claim(proof, submitted, key, kind, observation):
     submitted = submitted or {}
     submitted_window = capture_segment(submitted, f"submitted {kind} capture segment")
     if capture is None:
-        return None
+        return None, submitted_window
     ref = capture.get("ref")
     if "ref" not in capture:
         capture_segment(capture, f"{label} segment")
-        return None
+        return None, submitted_window
     issue = f"retained {kind} capture reference differs from the submitted proof"
     need(string(ref) and ("ref" not in submitted or ref == submitted["ref"]), issue)
     claim = Capture.from_record(kind, capture, observation.pair, observation.owner)
     need(not claim.detail, claim.detail)
     need(submitted_window is None or claim.window is None or submitted_window == claim.window,
          f"retained {kind} capture segment differs from the submitted proof")
-    return claim if "ref" in submitted else None
+    return (claim if "ref" in submitted else None), submitted_window
 
 
 def bind_recovery(retained, attempt, case, cohort, launch, observation):
@@ -1138,11 +1138,17 @@ def bind_recovery(retained, attempt, case, cohort, launch, observation):
              and observed.get("started_fresh") is not True and identity == old_id
              and "observed" not in restart and "final" not in attempt,
              "unexpected retained begin failure for the restart outcome")
-    restart_claim = bind_recovery_claim(proof, restart, "restart", "restart", observation)
-    failure_claim = bind_recovery_claim(proof, restart.get("begin_failure"), "begin_failure", "begin failure", observation)
-    claims = tuple(claim for claim in (restart_claim, failure_claim) if claim is not None and bound)
-    for claim in claims:
-        issue = claim.containment_issue(launch) or claim.containment_issue(observation)
+    restart_claim, restart_window = bind_recovery_claim(proof, restart, "restart", "restart", observation)
+    failure_claim, failure_window = bind_recovery_claim(
+        proof, restart.get("begin_failure"), "begin_failure", "begin failure", observation,
+    )
+    attributable = tuple((claim, window) for claim, window in (
+        (restart_claim, restart_window), (failure_claim, failure_window),
+    ) if bound and claim is not None)
+    claims = tuple(claim for claim, _ in attributable)
+    for claim, submitted_window in attributable:
+        enclosure_check = replace(claim, window=claim.window or submitted_window)
+        issue = enclosure_check.containment_issue(launch) or enclosure_check.containment_issue(observation)
         if issue:
             return RecoveryEvidence(RecoveryDisposition.CAPTURE_CONFLICT, claims=claims, detail=issue)
     if outcome is None:

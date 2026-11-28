@@ -2436,6 +2436,7 @@ class EvidenceTest(unittest.TestCase):
         reason = "retained native bytes or events changed"
         for slot, peer_role in ((0, "baseline"), (0, "corrected"), (1, "corrected"), (2, "baseline")):
             for mode in ("distinct", "unsegmented", "overlapping", "adjacent", "disjoint", "outside enclosure",
+                         "submitted inside enclosure", "submitted outside enclosure", "submitted adjacent to peer",
                          "unbound", "missing binding", "missing submitted ref", "ineligible peer",
                          "incomparable candidate", "unknown overlapping"):
                 with self.subTest(slot=slot, peer=peer_role, mode=mode):
@@ -2459,6 +2460,12 @@ class EvidenceTest(unittest.TestCase):
                     peer_record = retained_record(other, peer)
                     if mode == "outside enclosure":
                         restart["ref"] = share_recording(record, claim, "overlapping")
+                    elif mode in ("submitted inside enclosure", "submitted outside enclosure"):
+                        restart["ref"] = share_recording(record, claim, "missing")
+                        restart["capture_segment"] = {"start_ms": 20, "end_ms": 120 if "outside" in mode else 80}
+                    elif mode == "submitted adjacent to peer":
+                        restart["ref"] = share_recording(peer_record, claim, "missing")
+                        restart["capture_segment"] = {"start_ms": 100, "end_ms": 200}
                     elif mode != "distinct":
                         window = "overlapping" if mode == "unknown overlapping" else mode
                         if mode in ("unbound", "missing binding", "missing submitted ref", "ineligible peer",
@@ -2476,8 +2483,8 @@ class EvidenceTest(unittest.TestCase):
                     if mode == "ineligible peer":
                         peer["measurement_position"] += 1
                         mark(peer, "inconclusive")
-                    if mode in ("distinct", "adjacent", "disjoint", "missing binding", "missing submitted ref",
-                                "ineligible peer"):
+                    if mode in ("distinct", "adjacent", "disjoint", "submitted inside enclosure", "missing binding",
+                                "missing submitted ref", "ineligible peer"):
                         self.assert_old_witness_comparison(report)
                     elif mode == "incomparable candidate":
                         self.validate(report, "failing")
