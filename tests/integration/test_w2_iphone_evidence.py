@@ -3,6 +3,7 @@
 import copy
 import json
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -165,7 +166,7 @@ def composition(attempt, identity, vector):
                      event("append acknowledgment", size, 1)])
     next_seq = 2 if vector else 1
     rows.append(event("final snapshot", size, next_seq))
-    attempt["trace"] = dict(identity, complete=True, events=events(*rows))
+    attempt["trace"] = dict(identity, complete=True, held=False, events=events(*rows))
     attempt["checkpoint"] = native(identity, "") | {
         "sequence": checkpoint_sequence, "active": True, "focused": True, "nextSequence": 1, "ref": "synthetic preedit",
     }
@@ -313,7 +314,7 @@ def set_old_recovery_snapshots(attempt, before_hex, retained_hex, *, capture_err
     restart = recovery["restart"]
     recovery.update(before=native(restart["previous"], before_hex),
                     retained=native(restart["previous"], retained_hex))
-    restart["action_completed"] = False
+    restart.pop("action_completed", None)
     attempt["capture_error"] = capture_error
     attempt["observations"]["prompt_visible"] = True
 
@@ -2336,6 +2337,160 @@ class EvidenceTest(unittest.TestCase):
             honest["decision"]["supporting_attempt_ids"] = [key for key in support if key != row["id"]]
             self.reject(honest, "disposition must reference the attempts that establish it")
 
+    def test_old_witness_requires_compatible_restart_assertions_in_each_slot(self):
+        cases = (
+            ("app-switch", "78", "79", "retained native bytes or events changed", ("78", "79", 1, 1, False)),
+            ("app-switch", "616263", "616263", "retained native bytes or events changed",
+             ("616263", "616263", 2, 2, False, (1, 2), (2, 1))),
+            ("lock-foreground", "78", "78", "initial bytes differ from the manifest", ("78",)),
+        )
+        for case_id, before, after, reason, facts in cases:
+            initial = self.old_recovery_correction(case_id, before, after)
+            if len(facts) == 7:
+                for row in self.old_witness_rows(initial):
+                    row["recovery"]["before"].update(acceptedEvents=2, eventLengths=[1, 2])
+                    row["recovery"]["retained"].update(acceptedEvents=2, eventLengths=[2, 1])
+            for slot in range(3):
+                for control in ("omitted", "submitted only", "retained only", "partial", "admitted", "unknown",
+                                "false", "false without ref",
+                                "numeric completion", "null outcome", "wrong previous", "wrong fresh counter",
+                                "wrong visible role", "wrong ref", "wrong signed binding", "null proof",
+                                "null restart", "bad window beside missing ref", "uncertain wrong role",
+                                "malformed retained identity", "false completion with missing fresh observation",
+                                "malformed submitted begin failure", "unexpected retained begin failure"):
+                    with self.subTest(case=case_id, facts=facts, slot=slot, control=control):
+                        report = copy.deepcopy(initial)
+                        row = self.old_witness_rows(report)[slot]
+                        role = "baseline" if slot < 2 else "corrected"
+                        cohort = report["cohorts"][role]
+                        record = retained_record(cohort, row)
+                        recovery = row["recovery"]
+                        restart, proof = recovery["restart"], record["recovery_capture"]
+                        if control == "omitted":
+                            del recovery["restart"], record["recovery_capture"]
+                        elif control == "submitted only":
+                            del record["recovery_capture"]
+                        elif control == "retained only":
+                            del recovery["restart"]
+                        elif control == "admitted":
+                            restart["action_completed"] = True
+                        elif control == "unknown":
+                            restart["outcome"] = "uncertain"
+                        elif control in ("false", "false without ref", "false completion with missing fresh observation"):
+                            restart["action_completed"] = False
+                            if control == "false without ref":
+                                del restart["ref"]
+                            if control == "false completion with missing fresh observation":
+                                del restart["observed"]
+                        elif control == "numeric completion":
+                            restart["action_completed"] = 1
+                        elif control == "null outcome":
+                            restart["outcome"] = None
+                        elif control == "wrong previous":
+                            restart["previous"] = restart["previous"].copy()
+                            del restart["previous"]["caseId"]
+                            restart["previous"]["generation"] += 1
+                        elif control == "wrong fresh counter":
+                            restart["observed"]["attemptId"] = True
+                            del restart["observed"]["generation"]
+                        elif control == "wrong visible role":
+                            restart["outcome"] = "same-generation"
+                        elif control == "wrong ref":
+                            proof["restart"]["ref"] = "different recording"
+                        elif control == "wrong signed binding":
+                            del proof["position"]
+                            proof["source_revision"] = "a" * 40
+                        elif control == "null proof":
+                            record["recovery_capture"] = None
+                        elif control == "null restart":
+                            recovery["restart"] = None
+                        elif control == "bad window beside missing ref":
+                            del proof["restart"]["ref"]
+                            proof["restart"]["capture_segment"] = {"start_ms": True, "end_ms": 200}
+                        elif control == "uncertain wrong role":
+                            restart["outcome"] = "uncertain"
+                            restart["begin_failure"] = restart["previous"] | {"ref": "wrong role"}
+                        elif control == "malformed retained identity":
+                            del proof["launch_ref"]
+                            proof["attemptId"] = True
+                        elif control == "malformed submitted begin failure":
+                            del record["recovery_capture"]
+                            restart["begin_failure"] = []
+                        elif control == "unexpected retained begin failure":
+                            del recovery["restart"]
+                            proof["begin_failure"] = {"ref": "unrelated failure"}
+
+                        prepared = evidence.prepare_cohort(cohort, role, self.cases, set())
+                        captures = evidence.MeasuredCaptures()
+                        evidence.prepare_captures({role: prepared}, captures)
+                        admission = evidence.admit_cohort(prepared, captures)
+                        measured = evidence.assess_cohort(cohort, prepared, self.cases, captures, admission)
+                        result, _ = measured.rows[case_id].open_attempts[row["id"]]
+                        self.assertEqual(result.failure_signature, ("failing", reason, facts))
+                        if control in ("omitted", "submitted only", "retained only", "partial", "admitted", "unknown"):
+                            self.assert_old_witness_comparison(report)
+                        else:
+                            self.assert_old_witness_withheld(report, slot, re.escape(reason))
+
+    def test_partial_restart_claims_screen_peers_without_taking_ownership(self):
+        reason = "retained native bytes or events changed"
+        for slot, peer_role in ((0, "baseline"), (0, "corrected"), (1, "corrected"), (2, "baseline")):
+            for mode in ("distinct", "unsegmented", "overlapping", "adjacent", "disjoint", "outside enclosure",
+                         "submitted inside enclosure", "submitted outside enclosure", "submitted adjacent to peer",
+                         "unbound", "missing binding", "missing submitted ref", "ineligible peer",
+                         "incomparable candidate", "unknown overlapping"):
+                with self.subTest(slot=slot, peer=peer_role, mode=mode):
+                    report = self.old_recovery_correction("app-switch", "78", "79")
+                    role = "baseline" if slot < 2 else "corrected"
+                    row = self.old_witness_rows(report)[slot]
+                    cohort = report["cohorts"][role]
+                    other = report["cohorts"][peer_role]
+                    record = retained_record(cohort, row)
+                    proof = record["recovery_capture"]
+                    claim = proof["restart"]
+                    restart = row["recovery"]["restart"]
+                    if mode == "incomparable candidate":
+                        support = report["decision"]["supporting_attempt_ids"].copy()
+                        other = native_cohort()
+                        self.add_comparison(report, other)
+                        payload = other["build"]["common_payload"]
+                        payload_inventory(payload, [{"path": "app.js", "sha256": "8" * 64}])
+                        report["decision"].update(disposition="comparison-eligible", supporting_attempt_ids=support)
+                    peer = add_attempt(other, self.cases["rotation"], "independent")
+                    peer_record = retained_record(other, peer)
+                    if mode == "outside enclosure":
+                        restart["ref"] = share_recording(record, claim, "overlapping")
+                    elif mode in ("submitted inside enclosure", "submitted outside enclosure"):
+                        restart["ref"] = share_recording(record, claim, "missing")
+                        restart["capture_segment"] = {"start_ms": 20, "end_ms": 120 if "outside" in mode else 80}
+                    elif mode == "submitted adjacent to peer":
+                        restart["ref"] = share_recording(peer_record, claim, "missing")
+                        restart["capture_segment"] = {"start_ms": 100, "end_ms": 200}
+                    elif mode != "distinct":
+                        window = "overlapping" if mode == "unknown overlapping" else mode
+                        if mode in ("unbound", "missing binding", "missing submitted ref", "ineligible peer",
+                                    "incomparable candidate"):
+                            window = "unsegmented"
+                        restart["ref"] = share_recording(peer_record, claim, window)
+                    if mode == "unbound":
+                        proof["launch_ref"] = "unrelated launch"
+                    if mode == "missing binding":
+                        del proof["launch_ref"]
+                    if mode == "missing submitted ref":
+                        del restart["ref"]
+                    if mode == "unknown overlapping":
+                        restart["outcome"] = "uncertain"
+                    if mode == "ineligible peer":
+                        peer["measurement_position"] += 1
+                        mark(peer, "inconclusive")
+                    if mode in ("distinct", "adjacent", "disjoint", "submitted inside enclosure", "missing binding",
+                                "missing submitted ref", "ineligible peer"):
+                        self.assert_old_witness_comparison(report)
+                    elif mode == "incomparable candidate":
+                        self.validate(report, "failing")
+                    else:
+                        self.assert_old_witness_withheld(report, slot, reason)
+
     def test_old_witness_must_precede_its_fresh_primary_for_comparison(self):
         for case_id, change, before, retained, reason in (
             ("app-switch", "bytes", "78", "79", "retained native bytes or events changed"),
@@ -2655,6 +2810,86 @@ class EvidenceTest(unittest.TestCase):
         report["decision"]["disposition"] = "review-comparison"
         report["decision"]["rationale"] = "Synthetic comparison restored the visible cursor in the affected layer."
         report["decision"]["supporting_attempt_ids"].extend(compared["decision"]["supporting_attempt_ids"])
+
+    def test_composition_requires_bound_nonheld_trace_on_both_shells(self):
+        for role in ("baseline", "comparison"):
+            if role == "baseline":
+                complete = self.complete(self.baseline)
+                tauri_support = []
+            else:
+                self.baseline = bound_cohort()
+                make_recipes(self.baseline, self.cases)
+                complete, _ = self.correction_fixture()
+                tauri_support = complete["decision"]["supporting_attempt_ids"].copy()
+                self.add_comparison(complete, native_cohort())
+            self.validate(complete, complete["status"])
+            for control, value in (("held", True), ("missing", None), ("null", None), ("zero", 0), ("one", 1),
+                                   ("string", "false"), ("wrong case", "composition-commit"),
+                                   ("wrong attempt", 999), ("wrong generation", 999)):
+                with self.subTest(role=role, control=control):
+                    report = copy.deepcopy(complete)
+                    cohort = report["cohorts"][role]
+                    row = next(row for row in cohort["attempts"] if row["case_id"] == "composition-cancel")
+                    trace = row["trace"]
+                    if control == "missing":
+                        del trace["held"]
+                    elif control.startswith("wrong"):
+                        key = {"wrong case": "caseId", "wrong attempt": "attemptId",
+                               "wrong generation": "generation"}[control]
+                        trace[key] = value
+                    else:
+                        trace["held"] = value
+                    self.assertEqual((row["checkpoint"]["hex"], row["final"]["hex"]), ("", ""))
+                    self.assertEqual((row["checkpoint"]["acceptedEvents"], row["final"]["acceptedEvents"]), (0, 0))
+                    self.assertEqual([event["event"] for event in trace["events"]],
+                                     ["start", "update", "active checkpoint", "end", "final snapshot"])
+                    reason = "different attempt or generation" if control.startswith("wrong") else "explicit non-held"
+                    self.reject(report, f"{row['id']}: expected inconclusive .*{reason}")
+                    mark(row, "inconclusive")
+                    if role == "baseline":
+                        honest = report_for(cohort, "inconclusive", "inconclusive", [])
+                    else:
+                        self.reject(report, "shell disposition must be comparison-eligible")
+                        honest = report
+                        honest["decision"].update(disposition="comparison-eligible", supporting_attempt_ids=tauri_support.copy())
+                    self.validate(honest, honest["status"])
+                    honest["decision"]["supporting_attempt_ids"].append(row["id"])
+                    self.reject(honest, "disposition must reference the attempts that establish it")
+
+    def test_held_composition_keeps_independent_failures_and_support(self):
+        for kind, reason in (("startup", "unexpected startup input"), ("replay", "replayed input"),
+                             ("native", "duplicate or unexpected composition append")):
+            with self.subTest(kind=kind):
+                cohort = bound_cohort()
+                make_recipes(cohort, self.cases)
+                row = add_attempt(cohort, self.cases["composition-cancel"], kind)
+                if kind == "startup":
+                    row["start_empty"] = False
+                elif kind == "replay":
+                    row["replayed"] = True
+                else:
+                    row["final"].update(hex="c3a9", acceptedEvents=1)
+                    composition(row, {key: row["final"][key] for key in ("caseId", "attemptId", "generation")}, "c3a9")
+                row["trace"]["held"] = True
+                report = report_for(cohort)
+                self.reject(report, f"{row['id']}: expected failing .*{reason}")
+                self.validate(report_for(cohort, "failing", "mandatory-failure", [mark(row, "failing")]), "failing")
+
+                self.baseline = bound_cohort()
+                make_recipes(self.baseline, self.cases)
+                report, corrected = self.correction_fixture("composition-cancel", None)
+                for witness in (*self.baseline["attempts"], *corrected["attempts"]):
+                    if kind == "replay":
+                        witness.update(start_empty=True, replayed=True)
+                    elif kind == "native":
+                        witness["start_empty"] = True
+                        witness["final"].update(hex="c3a9", acceptedEvents=1)
+                        identity = {key: witness["final"][key] for key in ("caseId", "attemptId", "generation")}
+                        composition(witness, identity, "c3a9")
+                    witness["trace"]["held"] = True
+                self.validate(report, "failing")
+                self.add_comparison(report, native_cohort())
+                self.validate(report, "failing")
 
     def test_comparison_uses_same_fixture_and_keeps_production_decisions_open(self):
         report, _ = self.correction_fixture()

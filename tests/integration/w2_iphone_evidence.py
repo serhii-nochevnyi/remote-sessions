@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from enum import Enum, auto
 import hashlib
 import json
 import math
@@ -690,36 +691,94 @@ def recovery_snapshots(attempt, identity, observed):
     return before, retained
 
 
-def check_restart_outcome(attempt, identity, retained, started_fresh, recovery_prefix):
+def optional_record(record, key, label):
+    return obj(record[key], label) if key in record else None
+
+
+def matching_assertions(record, expected, detail):
+    """Check every supplied field before deciding whether the binding is complete."""
+    need(all(type(record[key]) is type(value) and record[key] == value
+             for key, value in expected.items() if key in record), detail)
+    return expected.keys() <= record.keys()
+
+
+NATIVE_IDENTITY_FIELDS = ("caseId", "attemptId", "generation")
+RESTART_OUTCOMES = ("fresh", "same-generation", "no-new-generation")
+
+
+def check_restart_outcome(attempt, identity, retained, observed, recovery_prefix):
+    restart = optional_record(attempt["recovery"], "restart", "foreground restart observation")
+    started_fresh = observed.get("started_fresh")
+    visible_issue = "foreground restart conflicts with the visible fresh-start observation"
+    need("started_fresh" not in observed or type(started_fresh) is bool, visible_issue)
+    if restart is None:
+        return None, "foreground restart observation requires an object"
+
     old_id = attempt_identity(retained)
-    restart = obj(attempt["recovery"].get("restart"), "foreground restart observation")
-    previous = obj(restart.get("previous"), "restart's old attempt identity")
-    need(named(restart, "ref") and attempt_identity(previous) == old_id
-         and number(previous.get("attemptId"), 1) and number(previous.get("generation"), 1),
-         "foreground restart observation is not bound to the old attempt")
+    old_fields = dict(zip(NATIVE_IDENTITY_FIELDS, old_id))
+    old_issue = "foreground restart observation is not bound to the old attempt"
+    previous = optional_record(restart, "previous", "restart's old attempt identity")
+    previous_bound = previous is not None and matching_assertions(previous, old_fields, old_issue)
+    need("ref" not in restart or named(restart, "ref"), old_issue)
+
     outcome = restart.get("outcome")
-    need(outcome in ("fresh", "same-generation", "no-new-generation"), "foreground restart outcome is uncertain")
-    need(restart.get("action_completed") is True, "missing completed foreground restart action")
-    need(started_fresh is (outcome == "fresh"),
-         "foreground restart conflicts with the visible fresh-start observation")
-    if outcome == "no-new-generation":
-        failure = obj(restart.get("begin_failure"), "recorded begin failure")
-        need(identity == old_id and attempt_identity(failure) == old_id and named(failure, "ref")
-             and number(failure.get("attemptId"), 1) and number(failure.get("generation"), 1)
-             and "observed" not in restart and "final" not in attempt,
-             "begin failure belongs to a different attempt or conflicts with a new generation")
-    elif outcome == "same-generation":
-        observed = snapshot(restart.get("observed"), old_id)
-        need(identity == old_id and "final" not in attempt and same_native_input(observed, retained)
-             and "begin_failure" not in restart, "unchanged generation does not match the retained native snapshot")
-    else:
-        observed = obj(restart.get("observed"), "restart's fresh attempt identity")
-        need(attempt_identity(observed) == identity and number(observed.get("attemptId"), 1)
-             and number(observed.get("generation"), 1)
-             and old_id[1] < identity[1] and old_id[2] < identity[2] and "begin_failure" not in restart,
-             "foreground restart did not identify a fresh attempt and generation")
+    need("outcome" not in restart or outcome in (*RESTART_OUTCOMES, "uncertain"),
+         "foreground restart outcome is uncertain or invalid")
+    completed = restart.get("action_completed")
+    completion_issue = "missing completed foreground restart action"
+    need("action_completed" not in restart or type(completed) is bool, completion_issue)
+    need(completed is not False or recovery_prefix or started_fresh is not True, completion_issue)
+    unknown = outcome not in RESTART_OUTCOMES
+    if not unknown and started_fresh is not None:
+        need(started_fresh is (outcome == "fresh"), visible_issue)
+    if unknown and started_fresh is False:
+        need(identity == old_id and "final" not in attempt, visible_issue)
+
+    fresh = outcome == "fresh" or started_fresh is True
+    returned = optional_record(restart, "observed", "restart's native observation")
+    returned_bound = False
+    if fresh or (unknown and returned is not None and identity != old_id and started_fresh is None):
+        fresh_issue = "foreground restart did not identify a fresh attempt and generation"
+        need(old_id[1] < identity[1] and old_id[2] < identity[2], fresh_issue)
         need(not recovery_prefix, "fresh foreground restart requires all prescribed actions")
-    return outcome
+        if returned is not None:
+            returned_bound = matching_assertions(returned, dict(zip(NATIVE_IDENTITY_FIELDS, identity)), fresh_issue)
+    elif outcome == "same-generation" or returned is not None:
+        same_issue = "unchanged generation does not match the retained native snapshot"
+        need(identity == old_id and "final" not in attempt and outcome != "no-new-generation", same_issue)
+        if returned is not None:
+            identity_bound = matching_assertions(returned, old_fields,
+                                                 "native snapshot belongs to a different attempt or generation")
+            native_fields = {key: retained[key] for key in ("hex", "acceptedEvents")}
+            need("eventLengths" not in returned or isinstance(returned["eventLengths"], list), same_issue)
+            sample = snapshot(old_fields | native_fields | returned, old_id)
+            need(same_native_input(sample, retained), same_issue)
+            returned_bound = identity_bound and native_fields.keys() <= returned.keys()
+
+    failure = optional_record(restart, "begin_failure", "recorded begin failure")
+    failure_bound = False
+    if outcome == "no-new-generation" or failure is not None:
+        issue = "begin failure belongs to a different attempt or conflicts with a new generation"
+        need(not fresh and (unknown or outcome == "no-new-generation")
+             and identity == old_id and "observed" not in restart and "final" not in attempt, issue)
+        if failure is not None:
+            identity_bound = matching_assertions(failure, old_fields, issue)
+            need("ref" not in failure or named(failure, "ref"), issue)
+            failure_bound = identity_bound and "ref" in failure
+
+    required = (
+        ("ref" in restart and previous_bound, old_issue),
+        (not unknown, "foreground restart outcome is uncertain"),
+        (completed is True, completion_issue),
+        (started_fresh is not None, visible_issue),
+        (failure_bound if outcome == "no-new-generation" else returned_bound,
+         "recorded begin failure requires an object and old identity" if outcome == "no-new-generation"
+         else "restart's native observation requires an object and native identity"),
+    )
+    for present, detail in required:
+        if not present:
+            return None, detail
+    return outcome, ""
 
 
 def corroborate_restart(admitted, issue):
@@ -776,6 +835,7 @@ def check_capture(attempt, case, cohort, qualification, observed, identity, reco
     final = None
     if case_id in COMPOSITION:
         final = check_composition_gesture(attempt, cohort, qualification, observed, identity, expected)
+        need(attempt["trace"].get("held") is False, "composition trace requires explicit non-held evidence")
     need(attempt.get("capture_error") is False, "native capture reported an unresolved error")
     for action in TYPING_ACTIONS.get(case_id, ()):
         need(observed.get(action) is True, f"unconfirmed prescribed typing action: {action}")
@@ -818,7 +878,8 @@ def evaluate_attempt(attempt, case, cohort, qualification, retained_launch, past
         except EvidenceError as error:
             if recovery_prefix:
                 _, retained = recovery_snapshots(attempt, identity, observed)
-                check_restart_outcome(attempt, identity, retained, observed.get("started_fresh"), recovery_prefix)
+                outcome, issue = check_restart_outcome(attempt, identity, retained, observed, recovery_prefix)
+                need(outcome is not None, issue)
             capture_issue = error
         measured(attempt.get("start_empty") is not False, "unexpected startup input")
         measured(attempt.get("replayed") is not True, "replayed input")
@@ -965,7 +1026,22 @@ class RetainedMeasurement:
 class RecoveryProof:
     outcome: str
     old_identity: tuple
-    claims: tuple
+
+
+class RecoveryDisposition(Enum):
+    ABSENT = auto()
+    UNAVAILABLE = auto()
+    CONTRADICTORY = auto()
+    CAPTURE_CONFLICT = auto()
+    ADMITTED = auto()
+
+
+@dataclass(frozen=True)
+class RecoveryEvidence:
+    disposition: RecoveryDisposition
+    proof: RecoveryProof | None = None
+    claims: tuple[Capture, ...] = ()
+    detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -973,8 +1049,7 @@ class BoundMeasurement:
     retained: RetainedMeasurement
     launch: Capture
     observation: Capture
-    recovery: RecoveryProof | None
-    recovery_issue: str
+    recovery: RecoveryEvidence
 
 
 def retained_measurements(cohort):
@@ -1018,37 +1093,75 @@ def measurement_positions(attempts, records):
     return positions
 
 
+def bind_recovery_claim(proof, submitted, key, kind, observation):
+    label = f"retained {kind} capture"
+    capture = optional_record(proof, key, label)
+    submitted = submitted or {}
+    submitted_window = capture_segment(submitted, f"submitted {kind} capture segment")
+    if capture is None:
+        return None, submitted_window
+    ref = capture.get("ref")
+    if "ref" not in capture:
+        capture_segment(capture, f"{label} segment")
+        return None, submitted_window
+    issue = f"retained {kind} capture reference differs from the submitted proof"
+    need(string(ref) and ("ref" not in submitted or ref == submitted["ref"]), issue)
+    claim = Capture.from_record(kind, capture, observation.pair, observation.owner)
+    need(not claim.detail, claim.detail)
+    need(submitted_window is None or claim.window is None or submitted_window == claim.window,
+         f"retained {kind} capture segment differs from the submitted proof")
+    return (claim if "ref" in submitted else None), submitted_window
+
+
 def bind_recovery(retained, attempt, case, cohort, launch, observation):
-    observed, prefix = check_attempt_context(attempt, case, cohort)
     record = retained.record
+    recovery = optional_record(attempt, "recovery", "foreground recovery")
+    if "restart" not in (recovery or {}) and "recovery_capture" not in record:
+        return RecoveryEvidence(RecoveryDisposition.ABSENT, detail="missing foreground restart observation")
+    observed, prefix = check_attempt_context(attempt, case, cohort)
     identity = (case["id"], record["attemptId"], record["generation"])
     _, old = recovery_snapshots(attempt, identity, observed)
-    outcome = check_restart_outcome(attempt, identity, old, observed.get("started_fresh"), prefix)
+    outcome, restart_issue = check_restart_outcome(attempt, identity, old, observed, prefix)
 
-    proof = obj(record.get("recovery_capture"), "retained recovery capture")
+    proof = optional_record(record, "recovery_capture", "retained recovery capture")
+    restart = recovery.get("restart", {})
+    old_id = attempt_identity(old)
     expected = {key: record[key] for key in ("attempt_id", "position", "attemptId", "generation")} | {
         "case_id": case["id"], "launch_id": retained.launch["id"], "launch_ref": launch.ref,
         "source_revision": launch.pair[0], "bundle_sha256": launch.pair[1],
     }
-    need(all(proof.get(key) == value for key, value in expected.items())
-         and all(number(proof.get(key), 1) for key in ("position", "attemptId", "generation")),
-         "retained recovery capture differs from its case, measurement, native identity or signed launch")
-
-    restart = attempt["recovery"]["restart"]
-    submitted = [("restart", "restart", restart["ref"])]
-    if outcome == "no-new-generation":
-        submitted.append(("begin_failure", "begin failure", restart["begin_failure"]["ref"]))
+    binding_issue = "retained recovery capture differs from its case, measurement, native identity or signed launch"
+    bound = proof is not None and matching_assertions(proof, expected, binding_issue)
+    proof = proof or {}
+    if "begin_failure" in proof:
+        need(restart.get("outcome") in (None, "uncertain", "no-new-generation")
+             and observed.get("started_fresh") is not True and identity == old_id
+             and "observed" not in restart and "final" not in attempt,
+             "unexpected retained begin failure for the restart outcome")
+    restart_claim, restart_window = bind_recovery_claim(proof, restart, "restart", "restart", observation)
+    failure_claim, failure_window = bind_recovery_claim(
+        proof, restart.get("begin_failure"), "begin_failure", "begin failure", observation,
+    )
+    attributable = tuple((claim, window) for claim, window in (
+        (restart_claim, restart_window), (failure_claim, failure_window),
+    ) if bound and claim is not None)
+    claims = tuple(claim for claim, _ in attributable)
+    for claim, submitted_window in attributable:
+        enclosure_check = replace(claim, window=claim.window or submitted_window)
+        issue = enclosure_check.containment_issue(launch) or enclosure_check.containment_issue(observation)
+        if issue:
+            return RecoveryEvidence(RecoveryDisposition.CAPTURE_CONFLICT, claims=claims, detail=issue)
+    if outcome is None:
+        issue = restart_issue
+    elif not bound:
+        issue = binding_issue
+    elif restart_claim is None:
+        issue = "missing retained restart capture or matching reference"
+    elif outcome == "no-new-generation" and failure_claim is None:
+        issue = "missing retained begin failure capture or matching reference"
     else:
-        need("begin_failure" not in proof, "unexpected retained begin failure for the restart outcome")
-    claims = []
-    for key, kind, ref in submitted:
-        capture = obj(proof.get(key), f"retained {kind} capture")
-        need(capture.get("ref") == ref, f"retained {kind} capture reference differs from the submitted proof")
-        claim = Capture.from_record(kind, capture, launch.pair, observation.owner)
-        issue = claim.detail or claim.containment_issue(launch)
-        need(not issue, issue)
-        claims.append(claim)
-    return RecoveryProof(outcome, attempt_identity(old), tuple(claims))
+        return RecoveryEvidence(RecoveryDisposition.UNAVAILABLE, RecoveryProof(outcome, old_id), claims)
+    return RecoveryEvidence(RecoveryDisposition.UNAVAILABLE, claims=claims, detail=issue)
 
 
 def bind_measurement(retained, attempt, case, cohort, role, pair):
@@ -1062,13 +1175,13 @@ def bind_measurement(retained, attempt, case, cohort, role, pair):
          "retained measurement observation reference does not match the attempt")
     launch_capture = Capture.from_record("launch", launch, pair, (role, launch["id"]))
     observation = Capture.from_record("measurement", record, pair, (attempt["id"],))
-    recovery, issue = None, ""
+    recovery = RecoveryEvidence(RecoveryDisposition.ABSENT)
     if case["id"] in RECOVERY:
         try:
             recovery = bind_recovery(retained, attempt, case, cohort, launch_capture, observation)
         except EvidenceError as error:
-            issue = str(error)
-    return BoundMeasurement(retained, launch_capture, observation, recovery, issue)
+            recovery = RecoveryEvidence(RecoveryDisposition.CONTRADICTORY, detail=str(error))
+    return BoundMeasurement(retained, launch_capture, observation, recovery)
 
 
 def verified_paste_route(attempt, record):
@@ -1105,7 +1218,7 @@ class MeasuredCaptures:
     def issue(self, capture):
         return capture.detail or self.conflicts.get(capture, "")
 
-    def admit(self, *claims):
+    def check_claims(self, *claims):
         for capture in claims:
             issue = self.issue(capture)
             need(not issue, issue)
@@ -1114,18 +1227,29 @@ class MeasuredCaptures:
                 if active:
                     conflict = capture.conflict(peer)
                     need(not conflict, conflict)
+
+    def admit(self, *claims):
+        self.check_claims(*claims)
         for capture in claims:
             self.recordings.setdefault(capture.ref, {})[capture] = True
 
     def admit_recovery(self, measurement):
-        proof = measurement.recovery
-        if proof is None:
-            return None, measurement.recovery_issue
+        recovery = measurement.recovery
+        if recovery.proof is None:
+            return recovery
         try:
-            self.admit(*proof.claims)
+            self.admit(*recovery.claims)
         except EvidenceError as error:
-            return None, str(error)
-        return proof, ""
+            return replace(recovery, disposition=RecoveryDisposition.CAPTURE_CONFLICT, proof=None, detail=str(error))
+        return replace(recovery, disposition=RecoveryDisposition.ADMITTED)
+
+    def screen_partial_recovery(self, recovery):
+        if recovery.disposition is RecoveryDisposition.UNAVAILABLE:
+            try:
+                self.check_claims(*recovery.claims)
+            except EvidenceError as error:
+                return replace(recovery, disposition=RecoveryDisposition.CAPTURE_CONFLICT, detail=str(error))
+        return recovery
 
     @contextmanager
     def discard_claims(self):
@@ -1187,9 +1311,9 @@ def chronology_holds(identities):
 
 
 def old_witness_qualifies(attempt, measurement, recovery, old_observation, identities):
-    if attempt["observations"].get("started_fresh") is not True or (
-        recovery is not None and recovery.outcome != "fresh"
-    ):
+    if (recovery.disposition in (RecoveryDisposition.CONTRADICTORY, RecoveryDisposition.CAPTURE_CONFLICT)
+            or (recovery.proof is not None and recovery.proof.outcome != "fresh")
+            or attempt["observations"].get("started_fresh") is not True):
         return False
     primary, = native_keys(measurement.retained)
     launch, native_id, generation = primary
@@ -1279,7 +1403,13 @@ def prepare_captures(prepared, captures):
                 qualification.detail = qualification.detail or captures.issue(rehearsal)
 
 
-def assess_cohort(cohort, prepared, cases, captures):
+@dataclass
+class CohortAdmission:
+    holds: dict
+    recoveries: dict
+
+
+def admit_cohort(prepared, captures):
     identities = prepared.identities.copy()
     holds = chronology_holds(identities) | prepared.holds
     capture_holds, recoveries = {}, {}
@@ -1293,24 +1423,28 @@ def assess_cohort(cohort, prepared, cases, captures):
         except EvidenceError as error:
             capture_holds[attempt_id] = Result("inconclusive", str(error))
         else:
-            recovery, issue = captures.admit_recovery(measurement)
-            recoveries[attempt_id] = recovery, issue
-            identities[attempt_id] = native_keys(measurement.retained, recovery)
+            recovery = captures.admit_recovery(measurement)
+            recoveries[attempt_id] = recovery
+            identities[attempt_id] = native_keys(measurement.retained, recovery.proof)
 
     holds = capture_holds | chronology_holds(identities) | prepared.holds
+    return CohortAdmission(holds, recoveries)
+
+
+def assess_cohort(cohort, prepared, cases, captures, admission):
     rows = {case_id: CaseRecord(tuple(PASTE_ACTIONS) if case_id in PASTE else (None,)) for case_id in cases}
     for attempt in prepared.attempts:
         attempt_id, case_id = attempt["id"], attempt["case_id"]
         conditions = {}
-        result = holds.get(attempt_id)
+        result = admission.holds.get(attempt_id)
         if result is None:
             case, qualification = cases[case_id], prepared.recipes.get(case_id)
             measurement = prepared.measurements[attempt_id]
             retained = measurement.retained
             paste_route = verified_paste_route(attempt, retained.record)
-            recovery, issue = recoveries[attempt_id]
+            recovery = captures.screen_partial_recovery(admission.recoveries[attempt_id])
             result = evaluate_attempt(attempt, case, cohort, qualification, retained.launch["id"], paste_route,
-                                      recovery, issue)
+                                      recovery.proof, recovery.detail)
             if result.old_observation is not None:
                 eligible = old_witness_qualifies(attempt, measurement, recovery, result.old_observation,
                                                  prepared.identities)
@@ -1452,11 +1586,13 @@ def validate(report, cases):
     shared = prepared if candidate_comparable else {role: prepared[role] for role in ("baseline", "corrected")}
     captures = MeasuredCaptures()
     prepare_captures(shared, captures)
-    assessed = {role: assess_cohort(cohorts[role], shared[role], cases, captures) for role in shared}
+    admissions = {role: admit_cohort(evidence, captures) for role, evidence in shared.items()}
+    assessed = {role: assess_cohort(cohorts[role], shared[role], cases, captures, admissions[role]) for role in shared}
     if not candidate_comparable and "comparison" in entries:
         with captures.discard_claims():
             prepare_captures({"comparison": prepared["comparison"]}, captures)
-            assessed["comparison"] = assess_cohort(cohorts["comparison"], prepared["comparison"], cases, captures)
+            admission = admit_cohort(prepared["comparison"], captures)
+            assessed["comparison"] = assess_cohort(cohorts["comparison"], prepared["comparison"], cases, captures, admission)
     correction = obj(report.get("correction", {}), "correction")
     need(bool(correction) or "corrected" not in entries, "corrected evidence requires an attributed correction")
     eligible, supporting, corrected_reviewed = correction_result(correction, cohorts, assessed, prepared)

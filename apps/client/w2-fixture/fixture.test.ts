@@ -1078,6 +1078,7 @@ function trace(fixture: Mounted) {
     attemptId: number;
     generation: number;
     complete: boolean;
+    held: boolean;
     events: { event: string; sequence: number; bytes?: number; nativeSequence?: number }[];
   };
 }
@@ -1295,6 +1296,79 @@ async function compositionVector(
     }
   } finally {
     driver.clock.dispose();
+  }
+}
+
+async function checkHeldCancellation(executable: string) {
+  const caseId = "composition-cancel";
+  const native = connectNative(executable, "requests");
+  let readCount = 0;
+  const fixture = await mountFixture({
+    browserPaste: true,
+    invoke(command, args) {
+      if (command === "w2_read_attempt" && ++readCount === 2) {
+        return Promise.reject(new Error("synthetic checkpoint rejection"));
+      }
+      return native.invoke(command, args);
+    },
+  });
+  try {
+    await startCase(fixture, caseId);
+    const driver = await compositionDriver(fixture);
+    let heldTrace: ReturnType<typeof trace>;
+    try {
+      await act(async () => {
+        driver.start();
+        driver.update("private preedit");
+        driver.clock.advance(250);
+      });
+      const checkpoint = field(fixture, "checkpoint");
+      await fixture.waitFor(() => checkpoint.textContent.includes("active and focused"), "focused empty checkpoint");
+      const first = checkpoint.textContent;
+      assert.match(first, /^composition-cancel · attempt 1 · generation 1 · event 3 · active and focused · 0 accepted events · 0 bytes · [(]empty[)]$/);
+      assert.equal(fixture.document.activeElement, driver.textarea);
+      await act(async () => { driver.clock.advance(250); });
+      const alert = () => fixture.container.find(node => node.getAttribute("role") === "alert")?.textContent;
+      await fixture.waitFor(() => alert() === "Held: Active checkpoint unavailable", "failed later checkpoint holds the attempt");
+      assert.equal(checkpoint.textContent, first);
+      await act(async () => {
+        driver.end("");
+        driver.clock.advance(0);
+      });
+      await finalRead(fixture);
+      assert.equal(field(fixture, "snapshot").textContent, "(empty)");
+      assert.equal(checkpoint.textContent, first);
+      assert.equal(alert(), "Held: Active checkpoint unavailable");
+      assert.deepEqual(appends(fixture), []);
+      assert.deepEqual(fixture.terminal.data, []);
+      assert.deepEqual(reads(fixture).map(call => call.args), Array.from({ length: 3 }, () => ({ generation: 1 })));
+      assert.deepEqual(native.snapshot(), {
+        caseId, generation: 1, nextSequence: 1, bytes: [], eventLengths: [], rejected: 0, invalid: false,
+      });
+      const events = assertTrace(fixture, caseId, 1, ["start", "update", "active checkpoint", "end", "final snapshot"]);
+      assert.deepEqual(events.filter(event => "bytes" in event).map(event => [event.bytes, event.nativeSequence]),
+        [[0, 1], [0, 1]]);
+      heldTrace = trace(fixture);
+    } finally {
+      driver.clock.dispose();
+    }
+
+    await startCase(fixture, caseId);
+    assert.equal(fixture.document.getElementById("composition-trace"), null);
+    await compositionVector(fixture, native, caseId, 2, { attemptId: 2 });
+    const freshTrace = trace(fixture);
+    await native.finish();
+    assert.equal(heldTrace.complete, true);
+    assert.deepEqual([heldTrace.held, freshTrace.held], [true, false],
+      "the complete held attempt and the healthy fresh cancel export their own hold states");
+    assert.deepEqual(Object.keys(heldTrace).sort(), ["attemptId", "caseId", "complete", "events", "generation", "held"]);
+    assert.doesNotMatch(JSON.stringify(heldTrace), /private preedit|synthetic checkpoint rejection|unavailable/);
+    assert.equal(freshTrace.complete, true);
+  } catch (error) {
+    await native.abort();
+    throw error;
+  } finally {
+    await fixture.dispose();
   }
 }
 
@@ -2307,9 +2381,20 @@ async function checkCompositionRetirement(
   executable: string,
   endBeforeHide: boolean,
   freshCase: "composition-commit" | "ukrainian-return" = "composition-commit",
+  checkEnvelope = false,
 ) {
   const native = connectNative(executable, "requests");
-  const fixture = await mountFixture({ browserPaste: true, invoke: native.invoke });
+  const retainedRead = deferred();
+  let readCount = 0;
+  const fixture = await mountFixture({
+    browserPaste: true,
+    async invoke(command, args) {
+      const delayRetained = checkEnvelope && command === "w2_read_attempt" && ++readCount === 2;
+      const result = await native.invoke(command, args);
+      if (delayRetained) await retainedRead.promise;
+      return result;
+    },
+  });
   await startCase(fixture, "composition-commit");
   const driver = await compositionDriver(fixture);
   const compositionView = field(fixture, "terminal").find(node => node.classList.contains("composition-view"));
@@ -2336,7 +2421,15 @@ async function checkCompositionRetirement(
       await fixture.click("Read");
       assert.equal(reads(fixture).length, 1, "early Read is still settling before hide");
     }
+    const beforeInterrupt = trace(fixture);
+    const interruptedTrace = () => fixture.container.find(node => node.localName === "summary"
+      && node.textContent === "Interrupted attempt event trace")?.parentNode?.find(node => node.localName === "pre")?.textContent;
     await visibility("hidden");
+    const frozen = interruptedTrace();
+    if (checkEnvelope) {
+      assert.equal(field(fixture, "retained-snapshot").textContent, "Reading…");
+      await act(async () => { retainedRead.resolve(); });
+    }
     await fixture.waitFor(() => field(fixture, "retained-snapshot").textContent === "(empty)", "retained interruption result");
     await visibility("visible");
     assert.equal(field(fixture, "snapshot").textContent, "—", "retired Read cannot publish");
@@ -2386,10 +2479,19 @@ async function checkCompositionRetirement(
     }
     assert.equal(field(fixture, "retained-snapshot").textContent, "(empty)");
     await native.finish();
+    if (checkEnvelope) {
+      assert(frozen, "interrupted trace is exported before its deferred native snapshot");
+      assert.equal(interruptedTrace(), frozen, "retired callbacks and fresh Start preserve the frozen trace");
+      assert.deepEqual(JSON.parse(frozen), { ...beforeInterrupt, held: true },
+        "the frozen trace has the originating case, attempt, generation and held state");
+      assert.doesNotMatch(frozen, /draft|abandoned|Composition interrupted/);
+      assert.equal(trace(fixture).held, false, "healthy fresh commit exports non-held evidence");
+    }
   } catch (error) {
     await native.abort();
     throw error;
   } finally {
+    retainedRead.resolve();
     await fixture.dispose();
     driver.clock.dispose();
   }
@@ -2974,6 +3076,12 @@ if (import.meta.main) {
   test("viewport updates keep one terminal and dispose listeners", viewportUpdates);
   test("mounted fixture wires layout without remounting its terminal", mountedLayout);
   test("mounted composition checkpoint reads native bytes before commit without moving focus", checkpointControls);
+  test("mounted cancellation exports a hold after a failed later poll and resets on Start",
+    () => withNativeExecutable(checkHeldCancellation));
+  for (const endBeforeHide of [false, true]) {
+    test(`interrupted trace stays bound to its attempt ${endBeforeHide ? "after" : "before"} composition end`,
+      () => withNativeExecutable(executable => checkCompositionRetirement(executable, endBeforeHide, "composition-commit", true)));
+  }
   test("mounted composition rejects matching ordinary input during settlement", () => checkUnattributedComposition("live"));
   test("mounted composition rejects matching ordinary input after settlement", () => checkUnattributedComposition("expired"));
   test("mounted composition rejects intervening ordinary input after a normal end", () => checkUnattributedComposition("normal end"));
