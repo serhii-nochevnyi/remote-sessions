@@ -734,7 +734,6 @@ def check_restart_outcome(attempt, identity, retained, observed, recovery_prefix
     if unknown and started_fresh is False:
         need(identity == old_id and "final" not in attempt, visible_issue)
 
-    # In partial proof, the visible role and the retained counters still constrain a supplied observation.
     fresh = outcome == "fresh" or started_fresh is True
     returned = optional_record(restart, "observed", "restart's native observation")
     returned_bound = False
@@ -1155,7 +1154,6 @@ def bind_recovery(retained, attempt, case, cohort, launch, observation):
     elif outcome == "no-new-generation" and failure_claim is None:
         issue = "missing retained begin failure capture or matching reference"
     else:
-        # Binding leaves ownership pending until the registry admits the whole proof.
         return RecoveryEvidence(RecoveryDisposition.UNAVAILABLE, RecoveryProof(outcome, old_id), claims)
     return RecoveryEvidence(RecoveryDisposition.UNAVAILABLE, claims=claims, detail=issue)
 
@@ -1582,7 +1580,6 @@ def validate(report, cases):
     shared = prepared if candidate_comparable else {role: prepared[role] for role in ("baseline", "corrected")}
     captures = MeasuredCaptures()
     prepare_captures(shared, captures)
-    # Establish recording ownership before screening partial recovery against later eligible primaries.
     admissions = {role: admit_cohort(evidence, captures) for role, evidence in shared.items()}
     assessed = {role: assess_cohort(cohorts[role], shared[role], cases, captures, admissions[role]) for role in shared}
     if not candidate_comparable and "comparison" in entries:
