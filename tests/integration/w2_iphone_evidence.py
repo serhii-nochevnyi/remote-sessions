@@ -84,6 +84,7 @@ class Result:
     observed: tuple = ()
     old_observation: tuple | None = None
     old_witness_eligible: bool = False
+    decision_eligible: bool = True
 
     @property
     def failure_signature(self):
@@ -994,7 +995,7 @@ class CaseRecord:
         for attempt_id, (value, established) in self.open_attempts.items():
             if any(observed is not None and conditions[key] != observed for key, observed in established.items()):
                 continue
-            if value.status == "inconclusive" or established != conditions:
+            if value.status == "inconclusive" or not value.decision_eligible or established != conditions:
                 latest = None
                 supporting.clear()
             else:
@@ -1433,6 +1434,7 @@ def admit_cohort(prepared, captures):
 
 def assess_cohort(cohort, prepared, cases, captures, admission):
     rows = {case_id: CaseRecord(tuple(PASTE_ACTIONS) if case_id in PASTE else (None,)) for case_id in cases}
+    recording_ends = {}
     for attempt in prepared.attempts:
         attempt_id, case_id = attempt["id"], attempt["case_id"]
         conditions = {}
@@ -1441,6 +1443,16 @@ def assess_cohort(cohort, prepared, cases, captures, admission):
             case, qualification = cases[case_id], prepared.recipes.get(case_id)
             measurement = prepared.measurements[attempt_id]
             retained = measurement.retained
+            observation = measurement.observation
+            timing_issue = observation.containment_issue(measurement.launch)
+            if not timing_issue and observation.window is not None:
+                recording = (retained.launch["id"], observation.ref)
+                start, end = observation.window
+                previous_end = recording_ends.get(recording)
+                if previous_end is not None and start < previous_end:
+                    timing_issue = "retained measurement recording order contradicts the ledger"
+                else:
+                    recording_ends[recording] = end
             paste_route = verified_paste_route(attempt, retained.record)
             recovery = captures.screen_partial_recovery(admission.recoveries[attempt_id])
             result = evaluate_attempt(attempt, case, cohort, qualification, retained.launch["id"], paste_route,
@@ -1450,6 +1462,11 @@ def assess_cohort(cohort, prepared, cases, captures, admission):
                                                  prepared.identities)
                 result = replace(result, old_witness_eligible=eligible)
             conditions = verified_conditions(attempt, case, cohort, qualification, result, paste_route)
+            if timing_issue:
+                if result.status == "pass":
+                    result = Result("inconclusive", timing_issue)
+                elif result.status == "failing":
+                    result = replace(result, decision_eligible=False)
             # Keep verified failures at their retained positions and disqualify moved passes.
             if result.status == "pass" and attempt_id in prepared.moved:
                 result = Result("inconclusive",
