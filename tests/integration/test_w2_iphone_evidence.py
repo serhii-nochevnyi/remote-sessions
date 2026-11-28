@@ -233,6 +233,12 @@ def share_recording(first, second, mode):
     return second["ref"]
 
 
+def record_window(cohort, attempt, ref, start, end):
+    record = retained_record(cohort, attempt)
+    attempt["ref"] = record["ref"] = ref
+    record["capture_segment"] = {"start_ms": start, "end_ms": end}
+
+
 def set_measurement_counters(cohort, attempt, **counters):
     attempt.update(counters)
     attempt["final"].update(counters)
@@ -878,6 +884,100 @@ class EvidenceTest(unittest.TestCase):
         support.extend(row["id"] for row in self.baseline["attempts"][-2:])
         self.validate(report_for(self.baseline, support=support), "pass")
 
+    def test_f2_own_launch_window_is_required(self):
+        original = self.complete(self.baseline)
+        launch = self.baseline["launches"][0]
+        launch["capture_segment"] = {"start_ms": 100, "end_ms": 300}
+        other = start_launch(self.baseline)
+        other["capture_segment"] = {"start_ms": 0, "end_ms": 500}
+        self.validate(original, "pass")
+
+        for label, start, end, same_recording, launch_window, passes in (
+            ("wholly outside", 300, 400, True, True, False),
+            ("partly outside", 50, 150, True, True, False),
+            ("left boundary", 100, 150, True, True, True),
+            ("right boundary", 250, 300, True, True, True),
+            ("independent recording", 300, 400, False, True, True),
+            ("no launch window", 300, 400, True, False, True),
+            ("no observation window", None, None, True, True, True),
+        ):
+            with self.subTest(window=label):
+                report = copy.deepcopy(original)
+                cohort = report["cohorts"]["baseline"]
+                row = cohort["attempts"][0]
+                own_launch = cohort["launches"][0]
+                if not launch_window:
+                    del own_launch["capture_segment"]
+                ref = own_launch["ref"] if same_recording else row["ref"]
+                if start is None:
+                    row["ref"] = retained_record(cohort, row)["ref"] = ref
+                else:
+                    record_window(cohort, row, ref, start, end)
+                if passes:
+                    self.validate(report, "pass")
+                    report["decision"]["supporting_attempt_ids"].remove(row["id"])
+                else:
+                    self.reject(report, f"{row['id']}: expected inconclusive .*outside the enclosing launch")
+                    mark(row, "inconclusive")
+                    report.update(status="inconclusive", reasons=["synthetic window outside own launch"])
+                    report["decision"]["disposition"] = "inconclusive"
+                    self.reject(report, "disposition must reference the attempts that establish it")
+                    report["decision"]["supporting_attempt_ids"] = []
+                    self.validate(report, "inconclusive")
+                    report["decision"]["supporting_attempt_ids"] = [row["id"]]
+                self.reject(report, "disposition must reference the attempts that establish it")
+
+    def test_f2_recording_chronology_matches_ledger(self):
+        cohort = self.baseline
+        for interleaved in (False, True):
+            with self.subTest(interleaved=interleaved):
+                self.baseline = copy.deepcopy(cohort)
+                self.check_f2_recording_chronology(interleaved)
+
+    def check_f2_recording_chronology(self, interleaved):
+        self.complete(self.baseline)
+        case = self.cases["english-return"]
+        support = [row["id"] for row in self.baseline["attempts"] if row["case_id"] != case["id"]]
+        launch = self.baseline["launches"][0]
+        launch["capture_segment"] = {"start_ms": 0, "end_ms": 500}
+        failure = add_attempt(self.baseline, case, "failure")
+        failure["observations"]["cursor_visible"] = False
+        failure_id = mark(failure, "failing")
+        record_window(self.baseline, failure, launch["ref"], 200, 300)
+        if interleaved:
+            independent = add_attempt(self.baseline, self.cases["ukrainian-return"], "independent")
+            record_window(self.baseline, independent, independent["ref"], 0, 100)
+            replaced = next(row["id"] for row in self.baseline["attempts"]
+                            if row["case_id"] == independent["case_id"])
+            support.remove(replaced)
+            support.append(independent["id"])
+        earlier = [add_attempt(self.baseline, case, f"earlier-{index}") for index in range(2)]
+        for index, row in enumerate(earlier):
+            record_window(self.baseline, row, launch["ref"], index * 100, (index + 1) * 100)
+        claimed = report_for(self.baseline, support=[*support, *(row["id"] for row in earlier)])
+        for row in earlier:
+            self.reject(claimed, f"{row['id']}: expected inconclusive .*recording order")
+            mark(row, "inconclusive")
+        self.reject(claimed, "report status must be failing")
+        honest = report_for(self.baseline, "failing", "mandatory-failure", [failure_id])
+        self.validate(honest, "failing")
+        honest["decision"]["supporting_attempt_ids"].append(earlier[-1]["id"])
+        self.reject(honest, "disposition must reference the attempts that establish it")
+
+        if interleaved:
+            outside = add_attempt(self.baseline, case, "outside")
+            record_window(self.baseline, outside, launch["ref"], 500, 600)
+            self.reject(honest, f"{outside['id']}: expected inconclusive .*outside the enclosing launch")
+            mark(outside, "inconclusive")
+            later = [add_attempt(self.baseline, case, f"later-{index}") for index in range(2)]
+            for index, row in enumerate(later):
+                record_window(self.baseline, row, launch["ref"], 300 + index * 100, 400 + index * 100)
+            fresh_support = [*support, *(row["id"] for row in later)]
+            fresh = report_for(self.baseline, support=fresh_support)
+            self.validate(fresh, "pass")
+            fresh["decision"]["supporting_attempt_ids"] = [*fresh_support[:-1], outside["id"]]
+            self.reject(fresh, "disposition must reference the attempts that establish it")
+
     def test_older_native_attempts_cannot_be_reordered_as_fresh_passes(self):
         report = self.complete(self.baseline)
         case = self.cases["english-return"]
@@ -1176,6 +1276,59 @@ class EvidenceTest(unittest.TestCase):
                                 "baseline_attempt_ids": baseline_ids}
         report["correction"]["reviewed_diff"] = reviewed_diff(self.baseline, corrected, report["correction"])
         return report, corrected
+
+    def test_f2_baseline_repeat_with_inverted_window_cannot_support_comparison(self):
+        report, _ = self.correction_fixture()
+        first, repeat = self.baseline["attempts"]
+        launch = self.baseline["launches"][0]
+        launch["capture_segment"] = {"start_ms": 0, "end_ms": 200}
+        record_window(self.baseline, first, launch["ref"], 0, 100)
+        record_window(self.baseline, repeat, launch["ref"], 100, 200)
+        self.validate(report, "failing")
+        record_window(self.baseline, first, launch["ref"], 100, 200)
+        record_window(self.baseline, repeat, launch["ref"], 0, 100)
+        self.reject(report, "same unresolved measured failure twice on the baseline")
+
+        honest = report_for(self.baseline, "failing", "mandatory-failure", [first["id"], repeat["id"]])
+        self.validate(honest, "failing")
+        honest["decision"]["supporting_attempt_ids"].remove(repeat["id"])
+        self.reject(honest, "disposition must reference the attempts that establish it")
+
+    def test_f2_corrected_failure_outside_launch_cannot_support_persistence(self):
+        report, corrected = self.correction_fixture()
+        row = corrected["attempts"][0]
+        launch = corrected["launches"][0]
+        launch["capture_segment"] = {"start_ms": 0, "end_ms": 100}
+        record_window(corrected, row, launch["ref"], 0, 100)
+        self.validate(report, "failing")
+        record_window(corrected, row, launch["ref"], 100, 200)
+
+        forged = copy.deepcopy(report)
+        self.add_comparison(forged, native_cohort())
+        self.reject(forged, "persistent corrected-build mandatory failure")
+        self.reject(report, "shell disposition must be mandatory-failure")
+        report["decision"]["disposition"] = "mandatory-failure"
+        self.validate(report, "failing")
+        report["decision"]["supporting_attempt_ids"].remove(row["id"])
+        self.reject(report, "disposition must reference the attempts that establish it")
+
+    def test_f2_candidate_chronology_across_cases_cannot_complete_clean_matrix(self):
+        report, _ = self.correction_fixture()
+        correction_support = report["decision"]["supporting_attempt_ids"].copy()
+        candidate = native_cohort()
+        self.add_comparison(report, candidate)
+        first = candidate["attempts"][0]
+        later = next(row for row in candidate["attempts"] if row["case_id"] != first["case_id"])
+        launch = candidate["launches"][0]
+        launch["capture_segment"] = {"start_ms": 0, "end_ms": 200}
+        record_window(candidate, first, launch["ref"], 0, 100)
+        record_window(candidate, later, launch["ref"], 100, 200)
+        self.validate(report, "failing")
+        record_window(candidate, first, launch["ref"], 100, 200)
+        record_window(candidate, later, launch["ref"], 0, 100)
+        self.reject(report, f"{later['id']}: expected inconclusive .*recording order")
+        mark(later, "inconclusive")
+        self.assert_comparison_uses_only_correction(report, correction_support)
 
     def test_candidate_without_common_payload_cannot_support_comparison_review(self):
         report, _ = self.correction_fixture()
