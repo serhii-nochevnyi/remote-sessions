@@ -369,6 +369,7 @@ pub(crate) struct ProductEnvelope<T> {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProductRequest {
+    CatalogReadiness {},
     RegisterWorkspace {
         locator: String,
     },
@@ -386,6 +387,52 @@ pub enum ProductRequest {
     CreateStatus {
         key: Uuid,
     },
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalFileIdentity {
+    pub device: u64,
+    pub inode: u64,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstalledAgentIdentity {
+    pub registration: Uuid,
+    pub instance: Uuid,
+    pub pid: u32,
+    pub birth: u64,
+    pub support: LocalFileIdentity,
+    pub run: LocalFileIdentity,
+    pub helper: LocalFileIdentity,
+    pub tmux: LocalFileIdentity,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum InstalledAgentRequest {
+    Identify {},
+    Restart { identity: InstalledAgentIdentity },
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
+pub enum InstalledAgentReply {
+    Identity { identity: InstalledAgentIdentity },
+    Restarting { identity: InstalledAgentIdentity },
+    Refused {},
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstalledAgentMessage<T> {
+    pub installed: T,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ComponentProps, KeyboardEvent } from "react";
-import { isTauri } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { TerminalView } from "./TerminalView";
 import { TerminalToolbar } from "./TerminalToolbar";
 import type { FullscreenExitFocus } from "./TerminalToolbar";
@@ -15,6 +15,42 @@ import type { ZoomAction } from "./presentation-preferences.ts";
 import { localClient, runtimeTitle, TerminalDelivery } from "./local-client";
 import type { CreateStatus, Inventory, LocalCreate, RuntimeInfo } from "./local-client";
 import "./App.css";
+
+const serviceIssues = {
+  bundle_unavailable: "Ресурси локальних служб недоступні. Відкрийте встановлений Remote Sessions і повторіть перевірку.",
+  tmux_required: "Потрібен tmux 3.8. Установіть його в стандартний каталог або ~/.local/bin і повторіть перевірку.",
+  state_unsafe: "Не вдалося підтвердити локальні файли служб. Перевірте доступ до папок Application Support і LaunchAgents та повторіть перевірку.",
+  setup_incomplete: "Налаштування локальних служб не завершено. Повторіть налаштування або перевірку.",
+  label_occupied: "Не вдалося підтвердити реєстрацію локальних служб. Перевірте стан служб і повторіть перевірку.",
+  catalog_blocked: "Сховище сесій недоступне. Перевірте доступ до локального сховища й повторіть перевірку.",
+  tmux_unavailable: "Виділений tmux не готовий. Повторіть перевірку його стану.",
+  agent_unavailable: "Агент недоступний. Повторіть перевірку або відновіть локальну службу; запис сесії та процеси tmux збережено.",
+  repair_unverified: "Не вдалося підтвердити відновлення агента. Повторіть перевірку стану локальних служб.",
+  action_busy: "Локальні служби вже налаштовуються. Дочекайтеся завершення й повторіть перевірку.",
+} as const;
+
+interface LocalServiceStatus {
+  readonly setup: "lab" | "required" | "incomplete" | "complete" | "blocked";
+  readonly agent_ready: boolean;
+  readonly tmux_binary_ready: boolean;
+  readonly tmux_server_version: string | null;
+  readonly catalog_ready: boolean;
+  readonly can_setup: boolean;
+  readonly can_repair: boolean;
+  readonly issue: keyof typeof serviceIssues | null;
+}
+
+const serviceCommands = {
+  check: "local_service_status",
+  setup: "local_setup_services",
+  repair: "local_repair_agent",
+} as const;
+type ServiceAction = keyof typeof serviceCommands;
+
+function serviceReady(status: LocalServiceStatus | null): boolean {
+  return status?.setup === "lab" || (status?.setup === "complete" && status.agent_ready &&
+    status.tmux_server_version !== null && status.catalog_ready && status.issue === null);
+}
 
 interface FullscreenFocusIntent {
   readonly button: HTMLButtonElement;
@@ -36,7 +72,48 @@ export default function App() {
   const createDialogActive = useRef(false);
   const dialogRevision = useRef(0);
   const selectionRevision = useRef(0);
-  const canCreate = isTauri() && navigator.userAgent.includes("Macintosh");
+  const localDesktop = isTauri() && navigator.userAgent.includes("Macintosh");
+  const [services, setServices] = useState<LocalServiceStatus | null>(null);
+  const [serviceAction, setServiceAction] = useState<ServiceAction | null>(null);
+  const [serviceFault, setServiceFault] = useState(false);
+  const [serviceResult, setServiceResult] = useState("");
+  const serviceRequest = useRef<{ readonly background: boolean } | null>(null);
+  const canCreate = localDesktop && serviceReady(services) && serviceAction !== "setup" && serviceAction !== "repair";
+  const inspectServices = useCallback(async (action: ServiceAction, background = false) => {
+    if (serviceRequest.current && (background || !serviceRequest.current.background)) return;
+    const request = { background };
+    serviceRequest.current = request;
+    if (!background) {
+      setServiceAction(action);
+      setServiceResult("");
+    }
+    try {
+      const status = await invoke<LocalServiceStatus>(serviceCommands[action]);
+      if (serviceRequest.current !== request) return;
+      setServices(status);
+      setServiceFault(false);
+      if (action !== "check" && serviceReady(status)) {
+        setServiceResult(action === "setup" ? "Локальні служби налаштовано." : "Агент відновлено.");
+      }
+    } catch {
+      if (serviceRequest.current !== request) return;
+      setServices(null);
+      setServiceFault(true);
+    } finally {
+      if (serviceRequest.current === request) {
+        serviceRequest.current = null;
+        if (!background) setServiceAction(null);
+      }
+    }
+  }, []);
+  useEffect(() => {
+    if (localDesktop) void inspectServices("check");
+  }, [localDesktop, inspectServices]);
+  useEffect(() => {
+    if (!canCreate || services?.setup !== "complete") return;
+    const timer = setInterval(() => void inspectServices("check", true), 5000);
+    return () => clearInterval(timer);
+  }, [canCreate, services?.setup, inspectServices]);
   const [store] = useState(() => new PresentationStore());
   const [preferences, setPreferences] = useState(store.current);
   const { views, fontSize, expanded } = preferences;
@@ -67,7 +144,8 @@ export default function App() {
   const panel = useRef<HTMLElement>(null);
   const liveScope = useRef<{ runtimeId: string; epoch: number } | null>(null);
   const fullscreenFocus = useRef<FullscreenFocusIntent | null>(null);
-  const [online, setOnline] = useState(false);
+  const [inventoryOnline, setOnline] = useState(false);
+  const online = canCreate && inventoryOnline;
   const [agentPid, setAgentPid] = useState(0);
   const [message, setMessage] = useState(isTauri() ? "Підключення до Mac…" : "Для живих сесій відкрийте десктопний застосунок.");
   const [notice, setNotice] = useState("Локальні сесії · процеси працюють незалежно від вкладок.");
@@ -135,7 +213,15 @@ export default function App() {
     return true;
   }, [store, currentAttachment, updateAttachment]);
   useEffect(() => {
-    if (!isTauri()) return;
+    if (!canCreate) {
+      inventoryRef.current = null;
+      for (const [id, record] of attachmentsRef.current) {
+        const next = refreshTerminalRecord(record, null);
+        if (next !== record) updateAttachment(id, next);
+      }
+      setOnline(false);
+      return;
+    }
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     async function refresh() {
@@ -165,7 +251,7 @@ export default function App() {
     }
     void refresh();
     return () => { disposed = true; clearTimeout(timer); };
-  }, [store, updateAttachment]);
+  }, [canCreate, store, updateAttachment]);
   const focusTerminal = useCallback(() => {
     cancelTerminalFocusRestore();
     (panel.current?.querySelector<HTMLTextAreaElement>(".xterm-helper-textarea") ?? panel.current)?.focus();
@@ -334,6 +420,7 @@ export default function App() {
   }, [canCreate, connection, store]);
   function changeDialog(open: boolean) {
     if (open) {
+      if (!canCreate) return;
       cancelTerminalFocusRestore();
       if (fullscreenFocus.current) fullscreenFocus.current.target = null;
     }
@@ -351,6 +438,7 @@ export default function App() {
     };
   }
   async function openCreated(operation: LocalCreate) {
+    if (!canCreate) return false;
     const selection = advanceSelection();
     const dialog = dialogRevision.current;
     const runtime = createdRuntime(operation);
@@ -369,6 +457,7 @@ export default function App() {
     return opened;
   }
   async function select(id: string) {
+    if (!canCreate) return;
     cancelTerminalFocusRestore();
     const selection = advanceSelection();
     const sampled = inventoryRef.current;
@@ -457,7 +546,21 @@ export default function App() {
     event.stopPropagation();
     zoom(action);
   }
-  return <div ref={app} className={`app${canCreate ? " desktop" : ""}${activeId ? " has-session" : ""}${expanded && activeId ? " expanded" : ""}`}
+  const installed = localDesktop && services?.setup !== "lab";
+  const showServicePanel = installed && (!canCreate || serviceAction !== null);
+  const serviceMessage = serviceAction === "setup" ? "Налаштовуємо локальні служби…"
+    : serviceAction === "repair" ? "Відновлюємо локальний агент…"
+    : serviceAction === "check" ? "Перевіряємо локальні служби…"
+    : serviceFault ? "Не вдалося перевірити локальні служби. Повторіть перевірку."
+    : services?.issue ? serviceIssues[services.issue]
+    : serviceResult;
+  const serviceControls = (setup: boolean) => <div className="terminal-controls" style={{ justifyContent: setup ? "center" : undefined }}>
+    {setup && services?.can_setup && <button style={{ background: "var(--active)", color: "var(--accent)", maxWidth: "100%", overflowWrap: "anywhere" }}
+      disabled={serviceAction !== null} onClick={() => void inspectServices("setup")}>Налаштувати локальні служби</button>}
+    <button disabled={serviceAction !== null} onClick={() => void inspectServices("check")}>Перевірити знову</button>
+    {services?.can_repair && <button disabled={serviceAction !== null || createOpen} onClick={() => void inspectServices("repair")}>Відновити агент</button>}
+  </div>;
+  return <div ref={app} className={`app${localDesktop ? " desktop" : ""}${activeId ? " has-session" : ""}${expanded && activeId && !showServicePanel ? " expanded" : ""}`}
     onPointerDownCapture={event => {
       const intent = fullscreenFocus.current;
       const target = event.nativeEvent.target;
@@ -475,13 +578,21 @@ export default function App() {
     <header className="titlebar"><strong>Remote Sessions</strong><span className="badge">Локальні сесії</span><span className="connection-badge">{online ? "● Підключено" : "○ Немає з’єднання"}</span></header>
     <div className="workspace">
       <aside className="sidebar" ref={sidebar} tabIndex={-1} aria-label="Сесії на Mac">
-        <div className="host-label"><strong>Цей Mac</strong><small>{online ? "Локальне керування" : "Очікуємо агента"}</small></div>
+        <div className="host-label" style={installed ? { overflowWrap: "anywhere" } : undefined}>
+          <strong>Цей Mac</strong>
+          {installed ? <>
+            <small>Агент · {services?.agent_ready ? "Працює" : services?.setup === "required" ? "Потрібне налаштування" : services ? "Недоступний" : "Перевіряємо"}</small>
+            <small>{services?.tmux_server_version ? `Готовий · tmux ${services.tmux_server_version}` : services?.tmux_binary_ready ? "Виділений tmux · Не готовий" : "tmux 3.8 · Не підтверджено"}</small>
+            {services?.agent_ready && <small>Сховище сесій · {services.catalog_ready ? "Готове" : "Недоступне"}</small>}
+            {!showServicePanel && serviceControls(false)}
+          </> : <small>{online ? "Локальне керування" : "Очікуємо агента"}</small>}
+        </div>
         <h1>Сесії</h1>
         {canCreate && <button className="session-row" ref={createButton} onClick={() => changeDialog(true)}>
-          Створити сесію…
+          {installed ? "Створити локальну сесію" : "Створити сесію…"}
         </button>}
         {runtimes.length === 0 && <p className="sidebar-note">{online ? "Поки немає запущених сесій." : "Список з’явиться після підключення."}</p>}
-        {runtimes.map(runtime => <button className="session-row" key={runtime.runtime_id} aria-current={views.active === runtime.runtime_id ? "true" : undefined} onClick={() => void select(runtime.runtime_id)}>
+        {runtimes.map(runtime => <button className="session-row" key={runtime.runtime_id} disabled={!online} aria-current={views.active === runtime.runtime_id ? "true" : undefined} onClick={() => void select(runtime.runtime_id)}>
           <span className="session-icon" aria-hidden="true">›_</span><span><strong>{runtimeTitle(runtime)}</strong><small>{runtime.exited ? "Завершена" : online ? "Працює" : "Стан невідомий"}</small></span>
         </button>)}
         <p className="sidebar-note">Закриття вкладки не зупиняє процес. Натисніть у терміналі, щоб вводити команди.</p>
@@ -504,8 +615,15 @@ export default function App() {
           requestAnimationFrame(focusSidebar);
         }}>← Усі сесії</button>
         <div className="session-content" onKeyDownCapture={handleZoomShortcut}>
+          {showServicePanel ? <section className="empty-state" aria-label="Локальні служби"
+            style={{ minHeight: 0, minWidth: 0, padding: "24px", overflowWrap: "anywhere" }}>
+            <h2>Локальні служби</h2>
+            {services?.setup === "required" && <p>Налаштування реєструє локальний агент і виділений tmux. Вони працюють незалежно, тому закриття застосунку не зупиняє сесії.</p>}
+            <p role="status">{serviceMessage || "Перевіряємо локальні служби…"}</p>
+            {serviceControls(true)}
+          </section> : <>
           <TerminalToolbar title={activeId ? title(activeId) : undefined} fontSize={fontSize} expanded={expanded}
-            nativeWindow={canCreate} onZoom={zoom} onExpand={() => {
+            nativeWindow={localDesktop} onZoom={zoom} onExpand={() => {
               updatePreferences(value => ({ ...value, expanded: !value.expanded }));
               focusTerminal();
             }} onReturnFocus={activeId ? focusTerminal : focusSidebar} onFullscreenExit={captureFullscreenFocus} />
@@ -524,8 +642,9 @@ export default function App() {
             </div>}
           </section>)}
           {!activeId && <div className="empty-state"><h2>Відкрий сесію зі списку</h2><p>{isTauri() ? "Наявні сесії можна переглядати у вкладках." : "Браузерний перегляд не має доступу до локальних процесів."}</p></div>}
+          </>}
         </div>
-        <footer><span>{message}</span></footer>
+        <footer><span>{serviceResult || (showServicePanel ? "Локальні служби" : message)}</span></footer>
       </main>
     </div><div className="notice" role="status">{closeFault?.message ?? notice}</div>
     {createOpen && <CreateSessionDialog onDismiss={() => changeDialog(false)} onOpen={openCreated}
