@@ -1686,7 +1686,8 @@ async function checkCompositionReceipt(
   let generation: unknown;
   let appendWaiting = false;
   let rawReturned = false;
-  let finalSnapshot: unknown;
+  let finalSnapshot: Snapshot | undefined;
+  let changeReadback = (snapshot: Snapshot) => snapshot;
   const fixture = await mountFixture({
     browserPaste: true,
     observeAppendOutcome: outcome => milestones.push(outcome),
@@ -1705,11 +1706,14 @@ async function checkCompositionReceipt(
         return reply;
       }
       assert.equal(command, "w2_read_attempt");
-      if (++nativeReads === 1) return native.invoke(command, args);
+      const readNumber = ++nativeReads;
+      if (readNumber === 1) return native.invoke(command, args);
       milestones.push("final Read");
-      finalSnapshot = await native.invoke(command, args);
+      const snapshot = await native.invoke(command, args) as Snapshot;
+      if (readNumber > 2) return changeReadback(snapshot);
+      finalSnapshot = snapshot;
       await readGate.promise;
-      return finalSnapshot;
+      return snapshot;
     },
   });
   const driver = await compositionDriver(fixture);
@@ -1828,14 +1832,50 @@ async function checkCompositionReceipt(
     assert(final.events.length <= 96);
     if (prefix === 92) assert.equal(final.events.length, 96);
     assert.equal(field(fixture, "snapshot").textContent, refused ? "(empty)" : afterHex);
-    assertVisibleSnapshot(fixture, finalSnapshot as Snapshot, 1);
+    const firstSnapshot = finalSnapshot as Snapshot;
+    assertVisibleSnapshot(fixture, firstSnapshot, 1);
+
+    if (order === "on time") {
+      await finalRead(fixture);
+      assert.deepEqual(reads(fixture), [...readRequests, ...readRequests, ...readRequests],
+        "repeat Read independently invokes the same native generation");
+      assert.deepEqual(native.snapshot(), firstSnapshot, "repeat Read returns identical native identity and bytes");
+      assertVisibleSnapshot(fixture, firstSnapshot, 1);
+      const repeated = trace(fixture);
+      assert.equal(repeated.complete, true, "repeat Read keeps the trace complete");
+      assert.equal(repeated.events.filter(event => event.event === "final snapshot").length, 1,
+        "repeat Read keeps exactly one final snapshot marker");
+      assert.deepEqual(repeated, final, "repeat Read preserves the exported evidence");
+      assert.equal(repeated.held, false);
+      assert.equal(alert(), "");
+    }
+
     await fixture.act(async () => { driver.clock.advance(5000); });
     assert.deepEqual(trace(fixture), final);
     assert.deepEqual(registration.outcomes, outcomes);
-    assert.deepEqual(milestones, [...outcomes, "final Read"]);
+    assert.deepEqual(milestones, [...outcomes, "final Read", ...(order === "on time" ? ["final Read"] : [])]);
     assert.equal(driver.clock.invokeTimeouts, Number(order === "timeout first"));
     assert.equal(nativeAppends.length, refused ? 0 : 1);
     assert.equal(alert(), heldMessage);
+
+    if (order === "on time" && final.events.length < 96) {
+      const invalidReadbacks: [string, (snapshot: Snapshot) => Snapshot][] = [
+        ["wrong generation", snapshot => ({ ...snapshot, generation: snapshot.generation + 1 })],
+        ["wrong case", snapshot => ({ ...snapshot, caseId: "composition-replacement" })],
+        ["native read error", () => { throw new Error("Native Read failed"); }],
+      ];
+      for (const [reason, invalidReadback] of invalidReadbacks) {
+        changeReadback = invalidReadback;
+        const priorReads = reads(fixture);
+        await finalRead(fixture);
+        assert.deepEqual(reads(fixture), [...priorReads, ...readRequests]);
+        assert.equal(field(fixture, "snapshot").textContent, "Unavailable", reason);
+        assertSnapshotIdentity(fixture, caseId, 1, firstSnapshot.generation);
+        assert.equal(fixture.document.getElementById("snapshot-counts"), null);
+        assert.equal(alert(), "Held: Native snapshot unavailable");
+        assert.deepEqual(trace(fixture), { ...final, held: true });
+      }
+    }
     await native.finish();
   } catch (error) {
     await native.abort();
@@ -3092,6 +3132,8 @@ if (import.meta.main) {
     await checkCompositionReceipt(executable, 5, "elapsed first");
     await checkCompositionReceipt(executable, 5, "timeout first");
   }));
+  test("mounted composition preserves evidence across repeat Reads below trace capacity",
+    () => withNativeExecutable(executable => checkCompositionReceipt(executable, 5, "on time")));
   test("mounted composition reserves trace capacity before dispatch", () => withNativeExecutable(async executable => {
     await checkCompositionReceipt(executable, 92, "on time");
     await checkCompositionReceipt(executable, 92, "elapsed first");
