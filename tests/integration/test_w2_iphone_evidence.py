@@ -966,7 +966,7 @@ class EvidenceTest(unittest.TestCase):
 
         if interleaved:
             outside = add_attempt(self.baseline, case, "outside")
-            record_window(self.baseline, outside, launch["ref"], 500, 600)
+            record_window(self.baseline, outside, launch["ref"], 450, 600)
             self.reject(honest, f"{outside['id']}: expected inconclusive .*outside the enclosing launch")
             mark(outside, "inconclusive")
             later = [add_attempt(self.baseline, case, f"later-{index}") for index in range(2)]
@@ -975,6 +975,7 @@ class EvidenceTest(unittest.TestCase):
             fresh_support = [*support, *(row["id"] for row in later)]
             fresh = report_for(self.baseline, support=fresh_support)
             self.validate(fresh, "pass")
+            self.assertEqual(outside["measurement_position"], retained_record(self.baseline, outside)["position"])
             fresh["decision"]["supporting_attempt_ids"] = [*fresh_support[:-1], outside["id"]]
             self.reject(fresh, "disposition must reference the attempts that establish it")
 
