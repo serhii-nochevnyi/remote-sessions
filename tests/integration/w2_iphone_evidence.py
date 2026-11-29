@@ -702,14 +702,16 @@ def same_native_input(first, second):
 
 
 def check_unchanged_sequences(snapshots):
+    ordered_lengths = {tuple(record["eventLengths"]) for record in snapshots
+                       if record.get("eventLengths") is not None}
+    need(len(ordered_lengths) <= 1, "native eventLengths disagree across unchanged snapshots")
     sequences = {record["nextSequence"] for record in snapshots if "nextSequence" in record}
     need(len(sequences) <= 1, "native nextSequence counters disagree across unchanged snapshots")
-    if sequences:
+    if sequences and ordered_lengths:
         sequence, = sequences
-        for record in snapshots:
-            lengths = record.get("eventLengths")
-            if lengths is not None:
-                check_native_sequence(sequence, record["acceptedEvents"], len(record["hex"]) // 2, lengths)
+        lengths, = ordered_lengths
+        first = snapshots[0]
+        check_native_sequence(sequence, first["acceptedEvents"], len(first["hex"]) // 2, lengths)
 
 
 def recovery_snapshots(attempt, identity, observed):
@@ -1161,11 +1163,13 @@ def bind_recovery_claim(proof, submitted, key, kind, observation):
 def bind_recovery(retained, attempt, case, cohort, launch, observation):
     record = retained.record
     recovery = optional_record(attempt, "recovery", "foreground recovery")
-    if "restart" not in (recovery or {}) and "recovery_capture" not in record:
-        return RecoveryEvidence(RecoveryDisposition.ABSENT, detail="missing foreground restart observation")
     observed, prefix = check_attempt_context(attempt, case, cohort)
     identity = (case["id"], record["attemptId"], record["generation"])
     before, old = recovery_snapshots(attempt, identity, observed)
+    if same_native_input(before, old) and not recovery["old_generation_extra_event"]:
+        check_unchanged_sequences((before, old))
+    if "restart" not in recovery and "recovery_capture" not in record:
+        return RecoveryEvidence(RecoveryDisposition.ABSENT, detail="missing foreground restart observation")
     outcome, restart_issue = check_restart_outcome(attempt, identity, before, old, observed, prefix)
 
     proof = optional_record(record, "recovery_capture", "retained recovery capture")
