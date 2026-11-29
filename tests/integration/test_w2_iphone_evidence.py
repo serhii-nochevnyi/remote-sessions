@@ -426,6 +426,65 @@ class EvidenceTest(unittest.TestCase):
             with self.assertRaisesRegex(evidence.EvidenceError, "shipped matrix"):
                 evidence.load_manifest(manifest)
 
+    def test_ordinary_final_sequence_controls_both_clean_matrices(self):
+        for role in ("baseline", "comparison"):
+            with self.subTest(role=role):
+                if role == "baseline":
+                    report = self.complete(self.baseline)
+                    correction_support = []
+                    held_status, held_disposition = "inconclusive", "inconclusive"
+                else:
+                    self.setUp()
+                    report, _ = self.correction_fixture()
+                    correction_support = report["decision"]["supporting_attempt_ids"].copy()
+                    self.add_comparison(report, native_cohort())
+                    held_status, held_disposition = "failing", "comparison-eligible"
+                rows = [row for row in report["cohorts"][role]["attempts"]
+                        if row["case_id"] == "touch-selection-copy"]
+                first, legacy = rows
+                self.assertNotIn("nextSequence", legacy["final"])
+                first["final"]["nextSequence"] = 1
+                self.validate(report, report["status"])
+
+                first["final"]["nextSequence"] = 2
+                self.reject(report, "expected inconclusive.*nextSequence")
+                row_id = mark(first, "inconclusive")
+                report.update(status=held_status, reasons=["inconsistent native counter"])
+                self.reject(report, f"shell disposition must be {held_disposition}")
+                report["decision"]["disposition"] = held_disposition
+                self.reject(report, "disposition must reference")
+                report["decision"]["supporting_attempt_ids"] = correction_support
+                self.validate(report, held_status)
+                report["decision"]["supporting_attempt_ids"] = [*correction_support, row_id]
+                self.reject(report, "disposition must reference")
+
+    def test_snapshot_sequence_native_batch_limits(self):
+        identity = {"caseId": "app-switch", "attemptId": 1, "generation": 1}
+        for lengths, sequence, aggregate_ok, ordered_ok in (
+            ([], None, False, False), ([], True, False, False), ([], False, False, False),
+            ([], "1", False, False), ([], 1.5, False, False), ([], 0, False, False),
+            ([], -1, False, False), ([], 1, True, True), ([], 2, False, False),
+            ([1], 1, False, False), ([1], 2, True, True), ([1], 3, False, False),
+            ([1, 2, 3], 2, True, True), ([1, 2, 3], 3, True, True),
+            ([1, 2, 3], 4, True, True), ([1, 2, 3], 5, False, False),
+            ([1] * 16, 2, True, True), ([1] * 17, 2, False, False),
+            ([1] * 17, 3, True, True), ([1024] * 4, 2, True, True),
+            ([1024] * 4 + [1], 2, False, False), ([1024] * 4 + [1], 3, True, True),
+            ([900] * 9, 3, True, False), ([900] * 9, 4, True, True),
+        ):
+            for ordered, valid in ((False, aggregate_ok), (True, ordered_ok)):
+                with self.subTest(lengths=lengths, sequence=sequence, ordered=ordered):
+                    record = dict(identity, hex="61" * sum(lengths), acceptedEvents=len(lengths))
+                    if ordered:
+                        record["eventLengths"] = lengths
+                    self.assertIs(evidence.snapshot(record, evidence.attempt_identity(record)), record)
+                    record["nextSequence"] = sequence
+                    if valid:
+                        self.assertIs(evidence.snapshot(record, evidence.attempt_identity(record)), record)
+                    else:
+                        with self.assertRaisesRegex(evidence.EvidenceError, "nextSequence"):
+                            evidence.snapshot(record, evidence.attempt_identity(record))
+
     def test_touch_copy_uses_in_fixture_control_and_finishes_on_same_generation(self):
         case = self.cases["touch-selection-copy"]
         self.assertIn("Verify copied token", case["actions"][-1])
@@ -537,11 +596,15 @@ class EvidenceTest(unittest.TestCase):
         for key, value, message in (
             ("active", False, "active and focused"), ("focused", False, "active and focused"),
             ("sequence", 1, "completed trace sample"), ("generation", 999, "different attempt or generation"),
-            ("hex", "01", "accepted event count"), ("nextSequence", True, "counters do not match"),
+            ("hex", "01", "accepted event count"), ("nextSequence", True, "nextSequence"),
         ):
             with self.subTest(key=key):
                 row["checkpoint"] = checkpoint | {key: value}
                 self.reject(report, message)
+        row["checkpoint"] = checkpoint
+        last_sample = next(evt for evt in row["trace"]["events"] if evt["event"] == "active checkpoint")
+        last_sample["nativeSequence"] = 2
+        self.reject(report, "trace checkpoint counters do not match")
 
     def test_native_records_belong_to_same_measured_attempt(self):
         self.sample()
@@ -665,7 +728,13 @@ class EvidenceTest(unittest.TestCase):
         row["trace"]["events"] = events(*trace[:-1], event("admission", 2), event("append dispatch", 2, 2),
                                           event("append acknowledgment", 2, 2), event("final snapshot", 4, 3))
         row["final"].update(hex="c3a9c3a9", acceptedEvents=2, nextSequence=3)
-        self.reject(report_for(self.baseline), "duplicate or unexpected composition append")
+        report = report_for(self.baseline)
+        self.reject(report, "duplicate or unexpected composition append")
+        failure_id = mark(row, "failing")
+        report = report_for(self.baseline, "failing", "mandatory-failure", [failure_id])
+        self.validate(report, "failing")
+        row["final"]["nextSequence"] = row["trace"]["events"][-1]["nativeSequence"] = 2
+        self.reject(report, "expected inconclusive.*final native snapshot does not reconcile")
 
     def test_missing_callback_ack_or_text_in_trace_holds(self):
         row = self.sample()
@@ -709,6 +778,120 @@ class EvidenceTest(unittest.TestCase):
                     proof["generation"] -= 1
                     restart["previous"]["generation"] += 1
                     self.reject(report, "not bound to the old attempt")
+                remove_attempts(self.baseline, row)
+
+    def test_same_generation_restart_reconciles_sequences_across_omissions(self):
+        row = self.sample("app-switch")
+        restart_without_fresh_attempt(self.baseline, row, "same-generation")
+        row.update(action_order=[1, 2], capture_error=True)
+        recovery = row["recovery"]
+        records = (recovery["before"], recovery["retained"], recovery["restart"]["observed"])
+        for record in records:
+            record.update(hex="6162", acceptedEvents=2)
+        for counters, valid in (
+            ((2, 2, 2), True), ((None, None, None), True), ((3, None, 3), True),
+            ((2, 2, 4), False), ((2, 2, 3), False), ((2, None, 3), False),
+        ):
+            with self.subTest(counters=counters):
+                for record, counter in zip(records, counters):
+                    record.pop("nextSequence", None)
+                    if counter is not None:
+                        record["nextSequence"] = counter
+                self.check_restart_sequence_grade(row, valid)
+
+    def check_restart_sequence_grade(self, row, valid):
+        row_id = mark(row, "failing")
+        failure = report_for(self.baseline, "failing", "mandatory-failure", [row_id])
+        if valid:
+            self.validate(failure, "failing")
+            return
+        self.reject(failure, "expected inconclusive.*nextSequence")
+        mark(row, "inconclusive")
+        held = report_for(self.baseline, "inconclusive", "inconclusive", [])
+        self.validate(held, "inconclusive")
+        held["decision"]["supporting_attempt_ids"] = [row_id]
+        self.reject(held, "disposition must reference")
+
+    def test_same_generation_restart_uses_ordered_lengths_from_any_snapshot(self):
+        row = self.sample("app-switch")
+        restart_without_fresh_attempt(self.baseline, row, "same-generation")
+        row.update(action_order=[1, 2], capture_error=True)
+        recovery = row["recovery"]
+        before, retained, observed = recovery["before"], recovery["retained"], recovery["restart"]["observed"]
+        for record in (before, retained, observed):
+            record.update(hex="61" * 8100, acceptedEvents=9)
+        for ordered, sequenced in ((before, retained), (observed, before)):
+            ordered["eventLengths"] = [900] * 9
+            for sequence, valid in ((3, False), (4, True)):
+                with self.subTest(lengths_on_before=ordered is before, sequence=sequence):
+                    sequenced["nextSequence"] = sequence
+                    self.check_restart_sequence_grade(row, valid)
+            del sequenced["nextSequence"]
+            self.check_restart_sequence_grade(row, True)
+            del ordered["eventLengths"]
+            sequenced["nextSequence"] = 3
+            self.check_restart_sequence_grade(row, True)
+            del sequenced["nextSequence"]
+
+    def test_fresh_recovery_sequence_controls_comparison_credit(self):
+        report, _ = self.correction_fixture()
+        correction_support = report["decision"]["supporting_attempt_ids"].copy()
+        self.add_comparison(report, native_cohort())
+        row = next(row for row in report["cohorts"]["comparison"]["attempts"] if row["case_id"] == "app-switch")
+        before, retained = (row["recovery"][part] for part in ("before", "retained"))
+        for counters, two_events, diagnostic in (
+            ((2, 2, 2), False, ""), ((2, None, None), False, ""), ((None, 2, 2), False, ""),
+            ((3, 2, 2), False, "nextSequence"), ((2, 3, 2), False, "nextSequence"),
+            ((2, 2, 3), False, "nextSequence"), ((2, 3, 2), True, "nextSequence"),
+            ((3, 3, 2), True, "unresolved error"), ((3, None, 2), True, "unresolved error"),
+        ):
+            with self.subTest(counters=counters, two_events=two_events):
+                row["capture_error"] = two_events
+                for record in (before, retained):
+                    record.update(hex="6162" if two_events else "61", acceptedEvents=2 if two_events else 1)
+                for record, counter in zip((before, retained, row["final"]), counters):
+                    record.pop("nextSequence", None)
+                    if counter is not None:
+                        record["nextSequence"] = counter
+                row["status"] = "pass"
+                if not diagnostic:
+                    self.validate(report, "failing")
+                else:
+                    self.reject(report, f"expected inconclusive.*{diagnostic}")
+                    row_id = mark(row, "inconclusive")
+                    self.reject(report, "shell disposition must be comparison-eligible")
+                    held = report | {"decision": report["decision"] | {
+                        "disposition": "comparison-eligible", "supporting_attempt_ids": correction_support,
+                    }}
+                    self.validate(held, "failing")
+                    held["decision"]["supporting_attempt_ids"] = [*correction_support, row_id]
+                    self.reject(held, "disposition must reference")
+
+    def test_contradictory_restart_sequence_preserves_measured_retained_change(self):
+        row = self.sample("app-switch")
+        restart_without_fresh_attempt(self.baseline, row, "same-generation")
+        recovery = row["recovery"]
+        recovery["before"]["nextSequence"] = 2
+        recovery["retained"].update(hex="6162", acceptedEvents=2, nextSequence=3)
+        recovery["restart"]["observed"].update(hex="6162", acceptedEvents=2, nextSequence=2)
+        row["status"] = "pass"
+        self.reject(report_for(self.baseline), "expected failing.*retained native bytes or events changed")
+        row_id = mark(row, "failing")
+        self.validate(report_for(self.baseline, "failing", "mandatory-failure", [row_id]), "failing")
+
+    def test_invalid_ordinary_final_sequence_preserves_independent_failures(self):
+        for field, value, diagnostic in (
+            ("start_empty", False, "unexpected startup input"),
+            ("replayed", True, "replayed input"),
+            ("cursor_visible", False, "visible observation failed"),
+        ):
+            with self.subTest(field=field):
+                row = self.sample("english-return")
+                row["final"]["nextSequence"] = 3
+                (row["observations"] if field == "cursor_visible" else row)[field] = value
+                self.reject(report_for(self.baseline), f"expected failing.*{diagnostic}")
+                row_id = mark(row, "failing")
+                self.validate(report_for(self.baseline, "failing", "mandatory-failure", [row_id]), "failing")
                 remove_attempts(self.baseline, row)
 
     def test_completed_recovery_prefix_requires_proven_restart_failure(self):
