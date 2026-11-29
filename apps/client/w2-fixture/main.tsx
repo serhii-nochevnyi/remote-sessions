@@ -57,6 +57,7 @@ type Readback = {
   attemptId: number;
   generation: number;
   result: Snapshot | "unavailable";
+  isCurrent: () => boolean;
 };
 
 function traceEnvelope(attempt: Attempt) {
@@ -384,7 +385,10 @@ function mountTerminal(
           if (record(attempt, "admission", bytes.length, undefined, "admission") === undefined) return;
           attempt.admitted = true;
         }
-        if (!attempt.held) deliver(text);
+        if (!attempt.held) {
+          deliver(text);
+          publish(attempt);
+        }
       });
     },
   };
@@ -480,20 +484,20 @@ function mountTerminal(
       publish(attempt);
       return true;
     },
-    async read(): Promise<Readback | null> {
+    async read(publishReadback: (readback: Readback) => void) {
       const attempt = current;
-      if (!attempt || (attempt.composition && !attempt.held && attempt.phase !== "ended")) return null;
+      if (!attempt || (attempt.composition && !attempt.held && attempt.phase !== "ended")) return;
       const epoch = lifecycleEpoch;
       const isCurrent = () => lifecycleEpoch === epoch && current === attempt;
       const identity = { caseId: attempt.selected.id, attemptId: attempt.id, generation: attempt.generation };
       const checkpoint = checkpointRead;
       try {
         if (settling) await settling.done;
-        if (!isCurrent()) return null;
+        if (!isCurrent()) return;
         if (checkpoint) await checkpoint.catch(() => {});
-        if (!isCurrent()) return null;
-        const snapshot = await recorder.read(isCurrent);
-        if (!isCurrent()) return null;
+        if (!isCurrent()) return;
+        const { snapshot, isCurrent: isFresh } = await recorder.readFinal(isCurrent);
+        if (!isFresh()) return;
         if (snapshot.caseId !== identity.caseId || snapshot.generation !== identity.generation) {
           throw new Error("Native snapshot belongs to a different attempt");
         }
@@ -510,11 +514,11 @@ function mountTerminal(
             record(attempt, "final snapshot", snapshot.bytes.length, snapshot.nextSequence, reserved);
           }
         }
-        return { ...identity, result: snapshot };
+        if (isFresh()) publishReadback({ ...identity, result: snapshot, isCurrent: isFresh });
       } catch {
-        if (!isCurrent()) return null;
+        if (!isCurrent()) return;
         hold(attempt, "Native snapshot unavailable");
-        return { ...identity, result: "unavailable" };
+        publishReadback({ ...identity, result: "unavailable", isCurrent });
       }
     },
     dispose() {
@@ -619,14 +623,15 @@ function Fixture() {
     setBusy(true);
     setReadback(null);
     try {
-      const result = await mounted.read();
-      if (controls.current === mounted && result) setReadback(result);
+      await mounted.read(result => {
+        if (controls.current === mounted && result.isCurrent()) setReadback(result);
+      });
     } finally {
       if (controls.current === mounted) setBusy(false);
     }
   }
 
-  const snapshot = attempt && readback && readback.attemptId === attempt.id
+  const snapshot = attempt && readback?.isCurrent() && readback.attemptId === attempt.id
     && readback.caseId === attempt.selected.id && readback.generation === attempt.generation ? readback.result : null;
   const readout = snapshot === "unavailable" ? "Unavailable" : snapshot ? hex(snapshot.bytes) || emptyHex : "—";
   const checkpoint = attempt?.checkpoint;

@@ -800,7 +800,10 @@ function skipRegistration(source: string) {
   return replaceOnce(source, registration, `
     const recorder = {
       start: async () => 1,
-      read: async () => ({ bytes: [], eventLengths: [] }),
+      readFinal: async () => ({
+        snapshot: { caseId: "ukrainian-return", generation: 1, bytes: [], eventLengths: [] },
+        isCurrent: () => true,
+      }),
       dispose() {},
     };
   `);
@@ -823,9 +826,10 @@ function bypassRegistrationTransport(source: string) {
         generation = await invoke("w2_begin_attempt", { caseId: "ukrainian-return" });
         return generation;
       },
-      async read() {
+      async readFinal(isCurrent) {
         await pending;
-        return invoke("w2_read_attempt", { generation });
+        const snapshot = await invoke("w2_read_attempt", { generation });
+        return { snapshot, isCurrent };
       },
       dispose() { subscription.dispose(); unused.dispose(); },
     };
@@ -2611,6 +2615,81 @@ async function foregroundRecovery() {
   });
 }
 
+async function checkOvertakenRead(executable: string, order: "acknowledged" | "pending") {
+  const native = connectNative(executable, "requests");
+  const readGate = deferred();
+  const appendGate = deferred();
+  let laterAppendCaptured = false;
+  let readCount = 0;
+  let fixture: Mounted | undefined;
+  try {
+    const mounted = await mountFixture({
+      async invoke(command, args) {
+        const result = await native.invoke(command, args);
+        if (command === "w2_read_attempt" && ++readCount === 1) await readGate.promise;
+        if (command === "w2_append_input" && args && "sequence" in args && args.sequence === 3) {
+          assert.equal(result, null);
+          laterAppendCaptured = true;
+          if (order === "pending") await appendGate.promise;
+        }
+        return result;
+      },
+    });
+    fixture = mounted;
+    await startCase(mounted, "english-return");
+    await mounted.input("ok");
+    await mounted.input("\r");
+    await mounted.click("Read");
+    await mounted.waitFor(() => native.snapshot() !== undefined, "first native Read captured the original input");
+    const original: Snapshot = {
+      caseId: "english-return", generation: 1, nextSequence: 3, bytes: [111, 107, 13],
+      eventLengths: [2, 1], rejected: 0, invalid: false,
+    };
+    assert.deepEqual(native.snapshot(), original);
+    assert.equal(mounted.button("Read").disabled, true);
+
+    const outcomes = mounted.registrations[0]!.outcomes;
+    await mounted.input("!");
+    await mounted.waitFor(() => laterAppendCaptured, "native accepted later input");
+    if (order === "acknowledged") {
+      await mounted.waitFor(() => outcomes.length === 3, "later append acknowledged before Read is released");
+    }
+    const acknowledged = { generation: 1, sequence: 3, bytes: 1, status: "acknowledged" };
+    assert.deepEqual(outcomes[2], order === "acknowledged" ? acknowledged : undefined);
+    await mounted.act(async () => { readGate.resolve(); });
+    await mounted.waitFor(() => !mounted.button("Read").disabled, "overtaken Read settles");
+    assertSnapshotIdentity(mounted, "english-return", 1, 1);
+    assert.equal(field(mounted, "snapshot").textContent, "—", "overtaken Read must not publish final bytes");
+    assert.equal(mounted.document.getElementById("snapshot-counts"), null);
+    assert.equal(mounted.container.find(node => node.getAttribute("role") === "alert"), undefined);
+    assert.equal(readCount, 1, "discard does not retry Read");
+
+    if (order === "pending") {
+      assert.equal(outcomes.length, 2, "overtaken Read settles while the later acknowledgment is pending");
+      await mounted.act(async () => { appendGate.resolve(); });
+      await mounted.waitFor(() => outcomes.length === 3, "later append acknowledged after Read settles");
+      assert.deepEqual(outcomes[2], acknowledged);
+    }
+
+    const combined: Snapshot = { ...original, nextSequence: 4, bytes: [111, 107, 13, 33], eventLengths: [2, 1, 1] };
+    for (let count = 2; count <= 3; count++) {
+      await finalRead(mounted);
+      assert.deepEqual(native.snapshot(), combined);
+      assertVisibleSnapshot(mounted, combined, 1);
+      assert.equal(readCount, count);
+    }
+    assert.equal(appends(mounted).length, 3, "Read does not replay input");
+    await native.finish();
+  } catch (error) {
+    await native.abort();
+    throw error;
+  } finally {
+    readGate.resolve();
+    appendGate.resolve();
+    await fixture?.dispose();
+  }
+}
+
 async function checkCurrentReadback(executable: string) {
   const native = connectNative(executable, "requests");
   const gate = deferred();
@@ -3192,6 +3271,10 @@ if (import.meta.main) {
   test("mounted Restart serializes fresh input past an outstanding append", () => withNativeExecutable(async executable => {
     await checkRestartWithPendingAppend(executable, "acknowledgment");
     await checkRestartWithPendingAppend(executable, "deadline");
+  }));
+  test("mounted final Read rejects overtaken same-generation snapshots", () => withNativeExecutable(async executable => {
+    await checkOvertakenRead(executable, "acknowledged");
+    await checkOvertakenRead(executable, "pending");
   }));
   test("foreground restart preserves evidence without replay", foregroundRecovery);
   test("touch copy verifies the pasted token with an empty same-generation read", touchCopyVerification);

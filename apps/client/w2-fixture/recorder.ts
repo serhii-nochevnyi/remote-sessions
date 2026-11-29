@@ -35,6 +35,7 @@ type Attempt = {
   generation: number;
   nextSequence: number;
   lastSent: number;
+  admittedEvents: number;
   queue: number[][];
   queuedBytes: number;
   invalid: boolean;
@@ -176,6 +177,7 @@ export function registerRecorder(
       invalidate(attempt, "Pending input capacity exceeded");
       return;
     }
+    attempt.admittedEvents++;
     attempt.queue.push(Array.from(encoded));
     attempt.queuedBytes += encoded.length;
     flush();
@@ -197,6 +199,25 @@ export function registerRecorder(
     const snapshot = await withDeadline(lifetime.signal, () => invoke<unknown>("w2_read_attempt", { generation: attempt.generation }));
     if (!isSnapshot(snapshot, attempt, minSequence)) throw new Error("Invalid readback acknowledgment");
     return snapshot;
+  }
+
+  async function readAttempt(ownsRead: () => boolean, explicit: boolean) {
+    const attempt = active;
+    if (!attempt) throw new Error("Start the fixture case first");
+    while (active === attempt && appendSlot && (appendSlot.attempt === attempt || attempt.queue.length)) {
+      await appendSlot.done;
+    }
+    const ownsAttempt = () => active === attempt && ownsRead();
+    if (!ownsAttempt()) throw new Error("Attempt read expired");
+    const admittedEvents = attempt.admittedEvents;
+    const isCurrent = () => ownsAttempt() && (!explicit || admittedEvents === attempt.admittedEvents);
+    const snapshot = await readSnapshot(attempt);
+    if (!ownsAttempt()) throw new Error("Attempt read expired");
+    if (isCurrent()) {
+      attempt.snapshot = snapshot;
+      if (snapshot.invalid) invalidate(attempt, "Native recorder rejected input");
+    }
+    return { snapshot, isCurrent };
   }
 
   return {
@@ -225,23 +246,16 @@ export function registerRecorder(
       if (!isUnsigned(next) || next <= generation) throw new Error("Invalid attempt generation");
       generation = next;
       active = {
-        caseId, generation, nextSequence: 1, lastSent: 0, queue: [],
+        caseId, generation, nextSequence: 1, lastSent: 0, admittedEvents: 0, queue: [],
         queuedBytes: 0, invalid: false,
       };
       return generation;
     },
     async read(isCurrent: () => boolean = () => true) {
-      const attempt = active;
-      if (!attempt) throw new Error("Start the fixture case first");
-      while (active === attempt && appendSlot && (appendSlot.attempt === attempt || attempt.queue.length)) {
-        await appendSlot.done;
-      }
-      if (active !== attempt || !isCurrent()) throw new Error("Attempt read expired");
-      const snapshot = await readSnapshot(attempt);
-      if (active !== attempt || !isCurrent()) throw new Error("Attempt read expired");
-      attempt.snapshot = snapshot;
-      if (snapshot.invalid) invalidate(attempt, "Native recorder rejected input");
-      return snapshot;
+      return (await readAttempt(isCurrent, false)).snapshot;
+    },
+    readFinal(isCurrent: () => boolean) {
+      return readAttempt(isCurrent, true);
     },
     dispose() {
       lifetime.abort(new Error("Recorder is closed"));
