@@ -946,7 +946,7 @@ struct AgentConnection {
 }
 
 impl AgentConnection {
-    async fn restart(&mut self) -> Result<()> {
+    async fn restart(&mut self) -> Result<InstalledAgentReply> {
         let message = InstalledAgentMessage {
             installed: InstalledAgentRequest::Restart {
                 identity: self.identity,
@@ -957,11 +957,7 @@ impl AgentConnection {
             exchange_on_connection(&mut self.stream, &message),
         )
         .await??;
-        ensure!(
-            matches!(reply.installed, InstalledAgentReply::Restarting { identity } if identity == self.identity),
-            "Restart was not acknowledged for the verified instance"
-        );
-        Ok(())
+        Ok(reply.installed)
     }
 }
 
@@ -1619,27 +1615,24 @@ impl InstalledServices {
         .map_err(fault(ServiceIssue::RepairUnverified))?;
 
         let (previous, live) = if state.agent != Job::Absent {
-            let verified = prove_agent(machine, scope, intent)
-                .await
-                .map_err(fault(ServiceIssue::RepairUnverified))?;
-            let previous = verified.identity;
-            drop(verified);
-            catalog_ready(scope)
-                .await
-                .map_err(|issue| (ServiceIssue::CatalogBlocked, anyhow::anyhow!("{issue:?}")))?;
-            let live = managed_runtimes(machine, scope)
-                .await
-                .map_err(fault(ServiceIssue::RepairUnverified))?;
             let mut agent = prove_agent(machine, scope, intent)
                 .await
                 .map_err(fault(ServiceIssue::RepairUnverified))?;
-            require(
-                agent.identity == previous,
-                "The verified agent changed before repair",
-            )
-            .map_err(fault(ServiceIssue::RepairUnverified))?;
-            if let Err(error) = agent.restart().await {
-                eprintln!("Installed agent restart acknowledgement: {error:#}");
+            let previous = agent.identity;
+            let (catalog_result, runtimes) =
+                tokio::join!(catalog_ready(scope), managed_runtimes(machine, scope));
+            catalog_result
+                .map_err(|issue| (ServiceIssue::CatalogBlocked, anyhow::anyhow!("{issue:?}")))?;
+            let live = runtimes.map_err(fault(ServiceIssue::RepairUnverified))?;
+            match agent.restart().await {
+                Ok(InstalledAgentReply::Restarting { identity }) if identity == previous => {}
+                Ok(_) => {
+                    return Err((
+                        ServiceIssue::RepairUnverified,
+                        anyhow::anyhow!("Unexpected restart reply from the verified agent"),
+                    ));
+                }
+                Err(error) => eprintln!("Installed agent restart acknowledgement: {error:#}"),
             }
             (Some(previous), live)
         } else {
@@ -2148,21 +2141,25 @@ exec {} "${{args[@]}}"
                 tmux_wrapper,
                 lose_bootstrap_reply,
             };
-            let mut bridge = DesktopBridge::installed(Some(resources));
-            bridge.installed.as_mut().unwrap().fixture = Some(FixtureContext {
-                scope: Scope {
-                    uid: scope.uid,
-                    home: home.clone(),
-                    internal_device: device,
-                },
-                machine: machine.clone(),
-            });
             Self {
-                bridge,
+                bridge: Self::bridge_for(&scope, &machine),
                 machine,
                 scope,
                 _home: TempHome(home),
             }
+        }
+
+        fn bridge_for(scope: &Scope, machine: &RecordedMachine) -> DesktopBridge {
+            let mut bridge = DesktopBridge::installed(Some(scope.home.join("Resources")));
+            bridge.installed.as_mut().unwrap().fixture = Some(FixtureContext {
+                scope: Scope {
+                    uid: scope.uid,
+                    home: scope.home.clone(),
+                    internal_device: scope.internal_device,
+                },
+                machine: machine.clone(),
+            });
+            bridge
         }
 
         async fn setup(&self) -> Record {
@@ -2216,9 +2213,8 @@ exec {} "${{args[@]}}"
             live.into_iter().next().unwrap()
         }
 
-        async fn open(&self, runtime: &LiveRuntime) {
-            let attached = self
-                .bridge
+        async fn open(bridge: &DesktopBridge, runtime: &LiveRuntime) {
+            let attached = bridge
                 .attach_observer(&runtime.runtime.to_string())
                 .await
                 .unwrap();
@@ -2229,7 +2225,7 @@ exec {} "${{args[@]}}"
                 ),
                 (runtime.runtime, runtime.pid)
             );
-            self.bridge.detach(&attached.view_id);
+            bridge.detach(&attached.view_id);
         }
     }
 
@@ -2287,17 +2283,18 @@ exec {} "${{args[@]}}"
         assert_eq!(fixture.bridge.tmux_path().unwrap(), &record.intent.tmux);
 
         let runtime = fixture.create_managed().await;
-        fixture.open(&runtime).await;
+        Fixture::open(&fixture.bridge, &runtime).await;
         fixture.bridge.detach_all();
         assert_eq!(
             managed_runtimes(&fixture.machine, &fixture.scope)
                 .await
                 .unwrap(),
-            [runtime]
+            std::slice::from_ref(&runtime)
         );
         let commands = fixture.machine.entries().len();
         let before = fs::read(fixture.scope.record()).unwrap();
-        assert!(fixture.bridge.service_status().await.ready());
+        let relaunched = Fixture::bridge_for(&fixture.scope, &fixture.machine);
+        assert!(relaunched.service_status().await.ready());
         assert!(
             fixture.machine.entries()[commands..]
                 .iter()
@@ -2305,6 +2302,7 @@ exec {} "${{args[@]}}"
                     && (argv[1] == "-V" || argv[4] == "display-message"))
         );
         assert_eq!(fs::read(fixture.scope.record()).unwrap(), before);
+        Fixture::open(&relaunched, &runtime).await;
     }
 
     #[tokio::test]
@@ -2312,18 +2310,18 @@ exec {} "${{args[@]}}"
         let fixture = Fixture::new(true);
         let record = fixture.setup().await;
         let runtime = fixture.create_managed().await;
-        fixture.open(&runtime).await;
+        Fixture::open(&fixture.bridge, &runtime).await;
         let scope = &fixture.scope;
         let machine = &fixture.machine;
         let intent = &record.intent;
         let independent_socket = scope.home.join("independent.sock");
-        let _independent = machine
+        let independent = machine
             .start_tmux(
                 &independent_socket,
                 &config_path(scope, &intent.config.digest),
             )
             .unwrap();
-        wait_for(|| async {
+        let probe_independent = || async {
             let output = StdCommand::new(&machine.actual_tmux)
                 .args([
                     OsStr::new("-N"),
@@ -2331,14 +2329,13 @@ exec {} "${{args[@]}}"
                     independent_socket.as_os_str(),
                     OsStr::new("display-message"),
                     OsStr::new("-p"),
-                    OsStr::new("#{version}"),
+                    OsStr::new("#{pid}|#{version}"),
                 ])
                 .output()?;
-            output_text(&output)?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+            Ok(output_text(&output)?.trim_end().to_owned())
+        };
+        let independent_before = wait_for(probe_independent).await.unwrap();
+        assert_eq!(independent_before, format!("{}|3.8", independent.0.id()));
         let independent_identity = file_identity(&fs::metadata(&independent_socket).unwrap());
         let before_catalog = fs::read(scope.catalog().join("catalog.sqlite3")).unwrap();
         let before_tmux = tmux_server(machine, scope, intent).await.unwrap();
@@ -2362,16 +2359,18 @@ exec {} "${{args[@]}}"
             before_catalog
         );
         fixture.bridge.detach_all();
-        fixture.open(&runtime).await;
+        Fixture::open(&fixture.bridge, &runtime).await;
         assert_eq!(
             file_identity(&fs::metadata(&independent_socket).unwrap()),
             independent_identity
         );
+        assert_eq!(probe_independent().await.unwrap(), independent_before);
 
         let address = startup_socket(&scope.run(), intent.registration);
         fs::rename(&address, scope.run().join("retained-proof")).unwrap();
         let listener = UnixListener::bind(&address).unwrap();
         fs::set_permissions(&address, fs::Permissions::from_mode(0o600)).unwrap();
+        let commands_before_refusal = machine.entries().len();
         let impostor = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut line = String::new();
@@ -2397,7 +2396,15 @@ exec {} "${{args[@]}}"
         assert!(!status.can_repair && !status.can_setup);
         impostor.await.unwrap();
         assert_eq!(machine.observations.lock().unwrap().restarts, 1);
-        assert_eq!(machine.bootstrap_entries(), bootstraps);
+        assert!(
+            machine.entries()[commands_before_refusal..]
+                .iter()
+                .filter(|argv| argv[0] == LAUNCHCTL)
+                .all(|argv| matches!(
+                    argv[1].to_str(),
+                    Some("managername" | "manageruid" | "list" | "print")
+                ))
+        );
         assert_eq!(
             tmux_server(machine, scope, intent).await.unwrap(),
             before_tmux
