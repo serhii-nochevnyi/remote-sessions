@@ -1470,10 +1470,9 @@ def admit_cohort(prepared, captures):
             continue
         measurement = prepared.measurements[attempt_id]
         observation = measurement.observation
-        recording = (measurement.retained.launch["id"], observation.ref)
         timing_issue = observation.containment_issue(measurement.launch)
         if not timing_issue and observation.window is not None:
-            previous_end = recording_ends.get(recording)
+            previous_end = recording_ends.get(observation.ref)
             if previous_end is not None and observation.window[0] < previous_end:
                 timing_issue = "retained measurement recording order contradicts the ledger"
         try:
@@ -1487,7 +1486,7 @@ def admit_cohort(prepared, captures):
                 recovery = replace(recovery, proof=None, detail=recovery.detail or timing_issue)
             else:
                 if observation.window is not None:
-                    recording_ends[recording] = observation.window[1]
+                    recording_ends[observation.ref] = observation.window[1]
                 recovery = captures.admit_recovery(recovery)
                 if recovery.disposition is RecoveryDisposition.ADMITTED:
                     identities[attempt_id] = native_keys(measurement.retained, recovery.proof)

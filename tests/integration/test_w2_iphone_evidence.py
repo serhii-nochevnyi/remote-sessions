@@ -1,6 +1,8 @@
 """Synthetic controls for the W2 evidence gate. Device observations live in docs."""
 
+from contextlib import redirect_stdout
 import copy
+from io import StringIO
 import json
 from pathlib import Path
 import re
@@ -1228,6 +1230,74 @@ class EvidenceTest(unittest.TestCase):
             fresh["decision"]["supporting_attempt_ids"] = [*fresh_support[:-1], outside["id"]]
             self.reject(fresh, "disposition must reference the attempts that establish it")
 
+    def test_shared_cohort_recording_windows_are_forward_ordered_across_retained_launches(self):
+        cohort = self.baseline
+        self.complete(cohort)
+        case = self.cases["english-return"]
+        untouched = [row["id"] for row in cohort["attempts"] if row["case_id"] != case["id"]]
+        failure = add_attempt(cohort, case, "failure")
+        failure["observations"]["cursor_visible"] = False
+        failure_id = mark(failure, "failing")
+        shared = "synthetic observation recording across launches"
+        record_window(cohort, failure, shared, 200, 300)
+
+        launch = start_launch(cohort)
+        followups = [add_attempt(cohort, case, f"followup-{index}") for index in range(2)]
+        for index, row in enumerate(followups):
+            self.assertEqual(row["launch_id"], launch["id"])
+            self.assertLess(row["attemptId"], failure["attemptId"])
+            self.assertLess(row["generation"], failure["generation"])
+            record_window(cohort, row, shared, index * 100, (index + 1) * 100)
+        followup_ids = [row["id"] for row in followups]
+        support = [*untouched, *followup_ids]
+
+        claimed = report_for(cohort, support=support)
+        for row in followups:
+            self.reject(claimed, f"{row['id']}: expected inconclusive .*recording order")
+            mark(row, "inconclusive")
+        self.reject(claimed, "report status must be failing")
+        honest = report_for(cohort, "failing", "mandatory-failure", [failure_id])
+        self.validate(honest, "failing")
+        honest["decision"]["supporting_attempt_ids"].extend(followup_ids)
+        self.reject(honest, "disposition must reference the attempts that establish it")
+
+        for index, row in enumerate(followups):
+            start = 300 + index * 100
+            record_window(cohort, row, shared, start, start + 100)
+            row["status"] = "pass"
+            del row["reason"]
+        self.validate(claimed, "pass")
+        claimed["decision"]["supporting_attempt_ids"] = [*support, failure_id]
+        self.reject(claimed, "disposition must reference the attempts that establish it")
+
+    def test_invalid_own_launch_window_does_not_reserve_or_advance_following_observation(self):
+        cohort = self.baseline
+        self.complete(cohort)
+        case = self.cases["english-return"]
+        untouched = [row["id"] for row in cohort["attempts"] if row["case_id"] != case["id"]]
+        launch = start_launch(cohort)
+        launch["capture_segment"] = {"start_ms": 0, "end_ms": 500}
+
+        outside = add_attempt(cohort, case, "outside")
+        record_window(cohort, outside, launch["ref"], 450, 600)
+        first = add_attempt(cohort, case, "contained-0")
+        record_window(cohort, first, launch["ref"], 300, 400)
+        second = add_attempt(cohort, case, "contained-1")
+        record_window(cohort, second, launch["ref"], 400, 500)
+        support = [*untouched, first["id"], second["id"]]
+        report = report_for(cohort, support=support)
+
+        self.reject(report, f"{outside['id']}: expected inconclusive .*outside the enclosing launch")
+        mark(outside, "inconclusive")
+        self.validate(report, "pass")
+
+        outside["observations"]["cursor_visible"] = False
+        self.reject(report, f"{outside['id']}: expected failing .*cursor")
+        mark(outside, "failing")
+        self.validate(report, "pass")
+        report["decision"]["supporting_attempt_ids"] = [*support[:-1], outside["id"]]
+        self.reject(report, "disposition must reference the attempts that establish it")
+
     def test_older_native_attempts_cannot_be_reordered_as_fresh_passes(self):
         report = self.complete(self.baseline)
         case = self.cases["english-return"]
@@ -1494,8 +1564,10 @@ class EvidenceTest(unittest.TestCase):
             path = Path(tmp) / "report.json"
             path.write_text(json.dumps(hold), encoding="utf-8")
             argv = ["--manifest", str(MANIFEST), "--report", str(path)]
-            self.assertEqual(evidence.main([*argv, "--check-report"]), 0)
-            self.assertEqual(evidence.main([*argv, "--require-pass"]), 1)
+            for mode, exit_code in (("--check-report", 0), ("--require-pass", 1)):
+                with self.subTest(mode=mode), redirect_stdout(StringIO()) as output:
+                    self.assertEqual(evidence.main([*argv, mode]), exit_code)
+                    self.assertIn("W2 report valid: setup-hold", output.getvalue())
 
     def correction_fixture(self, case_id="english-return", failed_observation="cursor_visible", *, route=None):
         case = self.cases[case_id]
