@@ -202,9 +202,13 @@ function mountTerminal(
     return sequence;
   }
 
-  function eligible(attempt: Attempt) {
-    return current === attempt && attempt.phase === "active" && attempt.preedit && !attempt.held
+  function focusedActive(attempt: Attempt) {
+    return current === attempt && attempt.phase === "active" && !attempt.held
       && document.activeElement === textarea && document.visibilityState === "visible";
+  }
+
+  function eligible(attempt: Attempt) {
+    return attempt.preedit && focusedActive(attempt);
   }
 
   function poll(attempt: Attempt) {
@@ -314,7 +318,8 @@ function mountTerminal(
     if (!attempt?.composition) return;
     stopPolling();
     record(attempt, "end");
-    if (!eligible(attempt) || !attempt.checkpoint) hold(attempt, "Composition ended without a valid active checkpoint");
+    const canEnd = attempt.selected.id === "composition-cancel" ? focusedActive(attempt) : eligible(attempt);
+    if (!canEnd || !attempt.checkpoint) hold(attempt, "Composition ended without a valid active checkpoint");
     attempt.phase = "ended";
     attempt.preedit = false;
     publish(attempt);
