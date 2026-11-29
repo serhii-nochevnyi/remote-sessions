@@ -931,6 +931,75 @@ class EvidenceTest(unittest.TestCase):
                     self.reject(report, "disposition must reference")
                 remove_attempts(self.baseline, row)
 
+    def test_recovery_prefix_preserves_measured_retained_input_change_with_contradictory_restart(self):
+        for case_id in sorted(evidence.RECOVERY):
+            for change in ("bytes", "event count", "ordered lengths", "extra event"):
+                with self.subTest(case=case_id, change=change):
+                    self.baseline = bound_cohort()
+                    row = self.sample(case_id)
+                    row_id = restart_without_fresh_attempt(self.baseline, row, "same-generation")
+                    row.update(action_order=[1, 2], capture_error=True)
+                    recovery = row["recovery"]
+                    before, retained = recovery["before"], recovery["retained"]
+                    before.update(hex="616263", acceptedEvents=2)
+                    retained.update(hex="616263", acceptedEvents=2, eventLengths=[1, 2], nextSequence=3)
+                    if change == "bytes":
+                        before["hex"] = "616264"
+                    elif change == "event count":
+                        before["acceptedEvents"] = 1
+                    elif change == "ordered lengths":
+                        before["eventLengths"] = [2, 1]
+                    else:
+                        recovery["old_generation_extra_event"] = True
+                    recovery["restart"]["observed"].update(retained, nextSequence=2)
+
+                    failed = report_for(self.baseline, "failing", "mandatory-failure", [row_id])
+                    for grade in ("inconclusive", "pass"):
+                        mark(row, grade)
+                        self.reject(failed, "expected failing.*retained native bytes or events changed")
+                    mark(row, "failing")
+                    self.validate(failed, "failing")
+                    for support in ([], [row_id, "foreign-attempt"]):
+                        failed["decision"]["supporting_attempt_ids"] = support
+                        self.reject(failed, "disposition must reference")
+                    failed["decision"]["supporting_attempt_ids"] = [row_id]
+
+                    transition = evidence.OBSERVATIONS[case_id][0]
+                    for label, target, key, value, reason in (
+                        ("malformed old snapshot", retained, "hex", "invalid", "hex"),
+                        ("misbound old snapshot", retained, "generation", row["generation"] + 1,
+                         "different attempt or generation"),
+                        ("missing actions", row, "action_order", None, "missing or unordered prescribed actions"),
+                        ("invalid actions", row, "action_order", [2, 1], "missing or unordered prescribed actions"),
+                        ("unconfirmed transition", row["observations"], transition, False,
+                         "foreground transition was not established"),
+                        ("uncertain delivery", recovery, "delivery_uncertain", True, "delivery is uncertain"),
+                    ):
+                        with self.subTest(control=label):
+                            original = target.pop(key)
+                            if value is not None:
+                                target[key] = value
+                            self.reject(failed, f"expected inconclusive.*{reason}")
+                            mark(row, "inconclusive")
+                            self.validate(report_for(self.baseline, "inconclusive", "inconclusive", []),
+                                          "inconclusive")
+                            target[key] = original
+                            mark(row, "failing")
+
+                    before.update(retained)
+                    recovery["old_generation_extra_event"] = False
+                    self.reject(failed, "expected inconclusive.*nextSequence counters disagree")
+                    mark(row, "inconclusive")
+                    held = report_for(self.baseline, "inconclusive", "inconclusive", [])
+                    self.validate(held, "inconclusive")
+                    held["decision"]["supporting_attempt_ids"] = [row_id]
+                    self.reject(held, "disposition must reference")
+
+                    recovery["restart"]["observed"].update(retained)
+                    self.reject(held, "expected failing.*foreground restart kept the same generation")
+                    mark(row, "failing")
+                    self.validate(failed, "failing")
+
     def test_invalid_ordinary_final_sequence_preserves_independent_failures(self):
         for field, value, diagnostic in (
             ("start_empty", False, "unexpected startup input"),
@@ -2937,6 +3006,21 @@ class EvidenceTest(unittest.TestCase):
                                     [*support, "foreign-attempt"]):
                 honest["decision"]["supporting_attempt_ids"] = invalid_support
                 self.reject(honest, "disposition must reference the attempts that establish it")
+
+    def test_recovery_witness_prefix_without_restart_records_withholds_comparison_credit_in_each_slot(self):
+        for case_id in sorted(evidence.RECOVERY):
+            complete = self.old_recovery_correction(case_id, "616264", "616263")
+            for slot, row in enumerate(self.old_witness_rows(complete)):
+                role = "baseline" if slot < 2 else "corrected"
+                del row["recovery"]["restart"]
+                del retained_record(complete["cohorts"][role], row)["recovery_capture"]
+            self.assert_old_witness_comparison(complete)
+
+            for slot in range(3):
+                with self.subTest(case=case_id, slot=slot):
+                    report = copy.deepcopy(complete)
+                    self.old_witness_rows(report)[slot]["action_order"] = [1, 2]
+                    self.assert_old_witness_withheld(report, slot, "retained native bytes or events changed")
 
     def test_old_witness_reconciles_append_evidence_with_missing_restart(self):
         for count, vector, lengths, counters, compatible in (

@@ -834,20 +834,18 @@ def check_recovery(attempt, identity, expected, observed, recovery_prefix, admit
     before, retained = recovery_snapshots(attempt, identity, observed)
     extra_event = attempt["recovery"]["old_generation_extra_event"]
     unchanged = same_native_input(before, retained) and not extra_event
-    if not recovery_prefix:
-        before_hex, retained_hex = before["hex"], retained["hex"]
-        if not unchanged:
-            before_count, retained_count = before["acceptedEvents"], retained["acceptedEvents"]
-            observed_input = (before_hex, retained_hex, before_count, retained_count, extra_event)
-            if before_hex == retained_hex and before_count == retained_count and not extra_event:
-                observed_input += (tuple(before["eventLengths"]), tuple(retained["eventLengths"]))
-            raise MeasuredFailure("retained native bytes or events changed", observed_input,
-                                  old_identity=attempt_identity(retained))
-        if attempt.get("capture_error") is False and before_hex != expected:
-            raise MeasuredFailure("initial bytes differ from the manifest", (before_hex,),
-                                  old_identity=attempt_identity(retained))
-    if unchanged:
-        check_unchanged_sequences((before, retained))
+    before_hex, retained_hex = before["hex"], retained["hex"]
+    if not unchanged:
+        before_count, retained_count = before["acceptedEvents"], retained["acceptedEvents"]
+        observed_input = (before_hex, retained_hex, before_count, retained_count, extra_event)
+        if before_hex == retained_hex and before_count == retained_count and not extra_event:
+            observed_input += (tuple(before["eventLengths"]), tuple(retained["eventLengths"]))
+        raise MeasuredFailure("retained native bytes or events changed", observed_input,
+                              old_identity=attempt_identity(retained))
+    if not recovery_prefix and attempt.get("capture_error") is False and before_hex != expected:
+        raise MeasuredFailure("initial bytes differ from the manifest", (before_hex,),
+                              old_identity=attempt_identity(retained))
+    check_unchanged_sequences((before, retained))
     outcome = corroborate_restart(admitted, restart_issue)
     if outcome == "no-new-generation":
         raise MeasuredFailure("foreground restart produced no new generation", ())
@@ -1359,10 +1357,12 @@ def chronology_holds(identities):
     return holds
 
 
-def old_witness_qualifies(attempt, measurement, recovery, old_observation, identities):
-    if (recovery.disposition in (RecoveryDisposition.CONTRADICTORY, RecoveryDisposition.CAPTURE_CONFLICT)
+def old_witness_qualifies(attempt, case, measurement, recovery, old_observation, identities):
+    observed, recovery_prefix = check_attempt_procedure(attempt, case)
+    if (recovery_prefix
+            or recovery.disposition in (RecoveryDisposition.CONTRADICTORY, RecoveryDisposition.CAPTURE_CONFLICT)
             or (recovery.proof is not None and recovery.proof.outcome != "fresh")
-            or attempt["observations"].get("started_fresh") is not True):
+            or observed.get("started_fresh") is not True):
         return False
     primary, = native_keys(measurement.retained)
     launch, native_id, generation = primary
@@ -1512,7 +1512,7 @@ def assess_cohort(cohort, prepared, cases, captures, admission):
             result = evaluate_attempt(attempt, case, cohort, qualification, retained.launch["id"], paste_route,
                                       recovery.proof, recovery.detail)
             if result.old_observation is not None:
-                eligible = old_witness_qualifies(attempt, measurement, recovery, result.old_observation,
+                eligible = old_witness_qualifies(attempt, case, measurement, recovery, result.old_observation,
                                                  prepared.identities)
                 result = replace(result, old_witness_eligible=eligible)
             conditions = verified_conditions(attempt, case, cohort, qualification, result, paste_route)
