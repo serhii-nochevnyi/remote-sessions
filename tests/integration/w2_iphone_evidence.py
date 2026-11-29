@@ -1438,7 +1438,6 @@ def admit_cohort(prepared, captures):
                 timing_issues[attempt_id] = timing_issue
             elif observation.window is not None:
                 recording_ends[recording] = observation.window[1]
-            # Check recovery proof for grading and native identity even when timing bars reservation.
             recovery = captures.admit_recovery(measurement, reserve=not timing_issue)
             recoveries[attempt_id] = recovery
             identities[attempt_id] = native_keys(measurement.retained, recovery.proof)
