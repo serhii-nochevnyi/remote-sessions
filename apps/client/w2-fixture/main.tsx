@@ -500,8 +500,10 @@ function mountTerminal(
             || snapshot.eventLengths.length !== (expected ? 1 : 0)) {
             hold(attempt, "Composition result could not be confirmed");
           }
-          const reserved = attempt.traceReservation[0] === "final snapshot" ? "final snapshot" : undefined;
-          record(attempt, "final snapshot", snapshot.bytes.length, snapshot.nextSequence, reserved);
+          if (!attempt.trace.some(({ event }) => event === "final snapshot")) {
+            const reserved = attempt.traceReservation[0] === "final snapshot" ? "final snapshot" : undefined;
+            record(attempt, "final snapshot", snapshot.bytes.length, snapshot.nextSequence, reserved);
+          }
         }
         return { ...identity, result: snapshot };
       } catch {
