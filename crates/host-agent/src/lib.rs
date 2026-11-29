@@ -658,7 +658,6 @@ pub mod installed {
     pub fn publish_new_file(from: &Path, to: &Path) -> io::Result<()> {
         let from = CString::new(from.as_os_str().as_bytes())?;
         let to = CString::new(to.as_os_str().as_bytes())?;
-        // The C strings live through the atomic, non-replacing rename.
         if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -667,7 +666,6 @@ pub mod installed {
 
     pub fn digest(bytes: &[u8]) -> Result<String> {
         let mut output = [0u8; 32];
-        // CommonCrypto writes exactly CC_SHA256_DIGEST_LENGTH bytes into output.
         let result = unsafe {
             CC_SHA256(
                 bytes.as_ptr().cast(),
@@ -690,7 +688,6 @@ pub mod installed {
         let sample = || -> Result<u64> {
             let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
             let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-            // proc_pidinfo initializes the whole buffer only on an exact size match.
             let read = unsafe {
                 libc::proc_pidinfo(
                     native_pid,
@@ -711,8 +708,7 @@ pub mod installed {
             Ok(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
         };
         let birth = sample()?;
-        let mut path = [0u8; 4096]; // PROC_PIDPATHINFO_MAXSIZE
-        // The fixed buffer outlives the call and is initialized for bounded C string decoding.
+        let mut path = [0u8; 4096];
         let read =
             unsafe { libc::proc_pidpath(native_pid, path.as_mut_ptr().cast(), path.len() as u32) };
         ensure!(
@@ -729,7 +725,6 @@ pub mod installed {
     pub fn process_working_directory(pid: u32) -> Result<LocalFileIdentity> {
         let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::uninit();
         let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as i32;
-        // The exact-size result identifies the process's kernel-held CWD vnode.
         let read = unsafe {
             libc::proc_pidinfo(
                 i32::try_from(pid)?,
@@ -854,7 +849,6 @@ pub mod installed {
             let name = CString::new(startup_socket_name(registration))?;
             let mut fds = std::ptr::null_mut();
             let mut count = 0usize;
-            // A successful launchd check-in transfers the descriptors and heap-allocated array.
             let status = unsafe { launch_activate_socket(name.as_ptr(), &mut fds, &mut count) };
             if status != 0 {
                 return Err(io::Error::from_raw_os_error(status))

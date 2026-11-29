@@ -1,4 +1,3 @@
-//! Per-user installed macOS services. The renderer supplies no configuration.
 use anyhow::{Context, Result, bail, ensure};
 use remote_sessions_host::{
     decode_local_fixture as decode, encode_local_observation as encode,
@@ -222,7 +221,6 @@ impl Scope {
 
     fn path(&self) -> OsString {
         let local = self.home.join(".local/bin");
-        // Same finite, absolute search path for the service and its catalog preflight.
         std::env::join_paths([
             local.as_path(),
             Path::new("/opt/homebrew/bin"),
@@ -684,8 +682,6 @@ trait Machine: Sync {
     }
 
     fn launchd_listener(&self, stream: &UnixStream) -> Result<()> {
-        // Darwin snapshots the effective credentials when launchd listens on
-        // the socket. The PID can reflect the process now servicing the FD.
         ensure!(
             stream.peer_cred()?.uid() == 0,
             "Registration listener was not opened by launchd"
@@ -751,8 +747,6 @@ fn output_text(output: &Output) -> Result<&str> {
 }
 
 async fn jobs(machine: &impl Machine, scope: &Scope) -> Result<Jobs> {
-    // The legacy list is scoped to the caller. An Aqua manager for this account
-    // is required before absence in that list can authorize a gui/UID bootstrap.
     let launchctl = Path::new(LAUNCHCTL);
     let manager = machine
         .run(launchctl, &[OsStr::new("managername")], scope)
@@ -1111,7 +1105,6 @@ impl InstalledServices {
     }
 
     pub fn is_marked(resource_dir: &Path) -> bool {
-        // Even a damaged marker must suppress the development override.
         fs::symlink_metadata(resource_dir.join(APP_MARKER)).is_ok()
     }
 
@@ -1396,7 +1389,6 @@ impl InstalledServices {
         self.resources()
             .map_err(fault(ServiceIssue::BundleUnavailable))?;
         let existing = read_record(scope).map_err(fault(ServiceIssue::StateUnsafe))?;
-        // Before the fresh path makes even filesystem changes, require both fixed labels free.
         let candidate = if existing.is_none() {
             fresh_paths(scope).map_err(fault(ServiceIssue::StateUnsafe))?;
             require_vacant(
@@ -1442,8 +1434,6 @@ impl InstalledServices {
             .map_err(fault(ServiceIssue::StateUnsafe))?;
         let has_tmux = definition_exists(scope, TMUX, &record.intent.tmux_definition)
             .map_err(fault(ServiceIssue::StateUnsafe))?;
-        // Reconcile a failed bootstrap acknowledgement from live observations. A
-        // lookalike occupant blocks setup before any other job can be modified.
         if state.agent != Job::Absent {
             require(
                 has_agent && record.catalog.is_some(),
@@ -1485,7 +1475,6 @@ impl InstalledServices {
             .await
             .map_err(fault(ServiceIssue::CatalogBlocked))?;
         if record.complete {
-            // Once configured, agent recovery goes through the dedicated repair action.
             require(
                 state.agent != Job::Absent && state.tmux != Job::Absent,
                 "Explicit repair or Recheck required",
@@ -1580,8 +1569,6 @@ impl InstalledServices {
                 .await?;
             output_text(&output)?;
         }
-        // An interrupted init may leave durable files. Adopt only the existing
-        // provision identity and let the agent's catalog worker validate it.
         record.catalog = Some(CatalogIdentity::read(&path)?);
         save_record(scope, record, true)
     }
@@ -1651,7 +1638,6 @@ impl InstalledServices {
                 "The verified agent changed before repair",
             )
             .map_err(fault(ServiceIssue::RepairUnverified))?;
-            // An uncertain reply stays uncertain until a replacement is independently observed.
             if let Err(error) = agent.restart().await {
                 eprintln!("Installed agent restart acknowledgement: {error:#}");
             }
@@ -1925,7 +1911,6 @@ mod tests {
                     )
                     .await;
                     serving.unwrap();
-                    // Allow the catalog worker and its AgentLock to drain before the recorded relaunch.
                     sleep(Duration::from_millis(75)).await;
                     let Some(observations) = observations.upgrade() else {
                         break;
@@ -2119,8 +2104,6 @@ mod tests {
                     shell_word(&test_binary),
                 ),
             );
-            // The test binary uses libtest's argv. Change just the managed launcher in
-            // tmux's otherwise real command so the child reaches the same guarded entry point.
             write_executable(
                 &tmux_wrapper,
                 &format!(
@@ -2327,7 +2310,7 @@ exec {} "${{args[@]}}"
     #[tokio::test]
     async fn w3_installed_agent_repair() {
         let fixture = Fixture::new(true);
-        let record = fixture.setup().await; // The recorded agent bootstrap failed after loading.
+        let record = fixture.setup().await;
         let runtime = fixture.create_managed().await;
         fixture.open(&runtime).await;
         let scope = &fixture.scope;
@@ -2385,8 +2368,6 @@ exec {} "${{args[@]}}"
             independent_identity
         );
 
-        // The health peer and saved files still agree. Only the registration
-        // endpoint has a lookalike whose reported instance differs.
         let address = startup_socket(&scope.run(), intent.registration);
         fs::rename(&address, scope.run().join("retained-proof")).unwrap();
         let listener = UnixListener::bind(&address).unwrap();
