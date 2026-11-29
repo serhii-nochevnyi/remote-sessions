@@ -1057,7 +1057,7 @@ async function compositionDriver(fixture: Mounted) {
     },
     update(text: string) {
       composition("compositionupdate", text);
-      change(text, "insertCompositionText", true);
+      change(text, text ? "insertCompositionText" : "deleteCompositionText", true);
     },
     premature(text: string) {
       textarea.dispatchEvent(new FixtureInputEvent("insertText", text, true));
@@ -1195,7 +1195,7 @@ async function compositionVector(
   native: ReturnType<typeof connectNative>,
   id: CaseId,
   generation: number,
-  options: { hostile?: boolean; keepPreedit?: boolean; overlap?: () => void; repeat?: boolean; attemptId?: number; earlyRead?: () => void } = {},
+  options: { hostile?: boolean; keepPreedit?: boolean; overlap?: () => void; repeat?: boolean; attemptId?: number; earlyRead?: () => void; clearPreedit?: boolean } = {},
 ) {
   const vector = requiredVectors[id];
   const driver = await compositionDriver(fixture);
@@ -1226,7 +1226,8 @@ async function compositionVector(
       await fixture.waitFor(() => field(fixture, "checkpoint").textContent !== first, "a later tick refreshes the checkpoint");
     }
     const checkpoint = field(fixture, "checkpoint").textContent;
-    assert.match(checkpoint, new RegExp(`generation ${generation} .*active and focused .*· [(]empty[)]$`));
+    const identity = `${id} · attempt ${options.attemptId ?? 1} · generation ${generation}`;
+    assert.match(checkpoint, new RegExp(`^${identity} · event \\d+ · active and focused · 0 accepted events · 0 bytes · [(]empty[)]$`));
     assert.equal(fixture.document.activeElement, driver.textarea);
     assert.equal(driver.textarea.focusCount, initialFocuses, "checkpoint does not request focus");
     assert.equal(fixture.terminal.textarea, driver.textarea);
@@ -1236,6 +1237,15 @@ async function compositionVector(
     assert.equal(fixture.terminal.data.length, initialData);
     assert.equal(appends(fixture).length, initialAppends);
 
+    const checkpointReadCount = reads(fixture).length;
+    if (options.clearPreedit) {
+      await act(async () => {
+        driver.update("");
+        assert.equal(driver.textarea.value, "");
+        driver.clock.advance(250);
+      });
+      assert.equal(reads(fixture).length, checkpointReadCount, "cleared preedit stops checkpoint reads");
+    }
     await act(async () => {
       if (options.hostile) {
         driver.premature("unexpected");
@@ -1246,7 +1256,6 @@ async function compositionVector(
       assert.equal(fixture.terminal.data.length, initialData + Number(Boolean(options.hostile)));
       assert.equal(appends(fixture).length, initialAppends);
     });
-    const checkpointReadCount = reads(fixture).length;
     if (options.earlyRead) {
       assert.equal(fixture.button("Read").disabled, false);
       await fixture.click("Read");
@@ -1279,15 +1288,29 @@ async function compositionVector(
       eventLengths: accepted ? [bytes.length] : [], rejected: 0, invalid: false,
     });
     assert.equal(field(fixture, "snapshot").textContent, accepted ? vector.afterHex : "(empty)");
+    assert.equal(field(fixture, "snapshot-identity").textContent.trim(), identity);
+    assert.equal(field(fixture, "snapshot-counts").textContent.trim(), `· ${accepted ? 1 : 0} accepted events · ${bytes.length} bytes`);
     assert.equal(field(fixture, "checkpoint").textContent, checkpoint);
+    if (options.clearPreedit) {
+      const exported = trace(fixture);
+      assert.equal(exported.complete, true);
+      assert.equal(exported.held, false, "cleared preedit cancellation exports held false");
+    }
     const held = fixture.container.find(node => node.getAttribute("role") === "alert");
     assert.equal(Boolean(held?.textContent.startsWith("Held:")), Boolean(options.hostile), "unexpected input holds the attempt");
     const events = assertTrace(fixture, id, generation, [
       "start", "update", ...(id === "composition-replacement" ? ["update"] : []), "active checkpoint",
-      ...(options.repeat ? ["active checkpoint"] : []), ...(options.hostile ? ["rejection"] : []), "end",
+      ...(options.repeat ? ["active checkpoint"] : []), ...(options.hostile ? ["rejection"] : []),
+      ...(options.clearPreedit ? ["empty update"] : []), "end",
       ...(options.hostile ? ["rejection"] : accepted ? ["admission", "append dispatch", "append acknowledgment"] : []),
       "final snapshot",
     ], options.attemptId);
+    if (options.clearPreedit) {
+      for (const event of events.filter(({ event }) => event === "active checkpoint" || event === "final snapshot")) {
+        assert.equal(event.bytes, 0);
+        assert.equal(event.nativeSequence, 1);
+      }
+    }
     if (accepted) {
       for (const event of events.filter(entry => entry.event.startsWith("append"))) {
         assert.equal(event.bytes, bytes.length);
@@ -1332,6 +1355,9 @@ async function checkHeldCancellation(executable: string) {
       await fixture.waitFor(() => alert() === "Held: Active checkpoint unavailable", "failed later checkpoint holds the attempt");
       assert.equal(checkpoint.textContent, first);
       await act(async () => {
+        driver.update("");
+        driver.clock.advance(250);
+        assert.equal(reads(fixture).length, 2, "held cancellation stops checkpoint reads");
         driver.end("");
         driver.clock.advance(0);
       });
@@ -1355,7 +1381,7 @@ async function checkHeldCancellation(executable: string) {
 
     await startCase(fixture, caseId);
     assert.equal(fixture.document.getElementById("composition-trace"), null);
-    await compositionVector(fixture, native, caseId, 2, { attemptId: 2 });
+    await compositionVector(fixture, native, caseId, 2, { attemptId: 2, clearPreedit: true });
     const freshTrace = trace(fixture);
     await native.finish();
     assert.equal(heldTrace.complete, true);
@@ -1982,7 +2008,9 @@ async function checkCheckpoint(executable: string, transformEntry?: MountOptions
       earlyRead: appendGate.resolve,
     });
     await startCase(fixture, "composition-cancel");
-    await compositionVector(fixture, native, "composition-cancel", 2, { attemptId: 2, repeat: true, earlyRead() {} });
+    await compositionVector(fixture, native, "composition-cancel", 2, {
+      attemptId: 2, repeat: true, earlyRead() {}, clearPreedit: true,
+    });
     await startCase(fixture, "composition-commit");
     await compositionVector(fixture, native, "composition-commit", 3, { hostile: true, attemptId: 3 });
     await startCase(fixture, "composition-commit");
@@ -1998,7 +2026,8 @@ async function checkCheckpoint(executable: string, transformEntry?: MountOptions
   }
 }
 
-async function checkLateRead(executable: string, stop: "end" | "blur" | "hide" | "case" | "restart" | "unmount") {
+async function checkLateRead(executable: string, stop: "end" | "clear preedit" | "blur" | "hide" | "case" | "restart" | "unmount") {
+  const caseId = stop === "clear preedit" ? "composition-cancel" : "composition-commit";
   const native = connectNative(executable, "requests");
   const gate = deferred();
   const returned = deferred();
@@ -2019,7 +2048,7 @@ async function checkLateRead(executable: string, stop: "end" | "blur" | "hide" |
       return result;
     },
   });
-  await startCase(fixture, "composition-commit");
+  await startCase(fixture, caseId);
   const driver = await compositionDriver(fixture);
   try {
     await act(async () => {
@@ -2065,6 +2094,12 @@ async function checkLateRead(executable: string, stop: "end" | "blur" | "hide" |
       });
     } else await act(async () => {
       if (stop === "end") driver.end("é");
+      if (stop === "clear preedit") {
+        driver.update("");
+        driver.clock.advance(250);
+        assert.equal(reads(fixture).length, 1, "no new poll after the empty update");
+        driver.end("");
+      }
       if (stop === "blur") driver.textarea.blur();
       if (stop === "hide") {
         fixture.document.visibilityState = "hidden";
@@ -2083,6 +2118,16 @@ async function checkLateRead(executable: string, stop: "end" | "blur" | "hide" |
     await act(async () => { driver.clock.advance(1000); });
     assert.equal(reads(fixture).length, stop === "hide" ? 2 : 1, "stale read cannot schedule another poll");
     assert.equal(appends(fixture).length, 0);
+    if (stop === "clear preedit") {
+      assert.equal(field(fixture, "checkpoint").textContent, "Unavailable");
+      await finalRead(fixture);
+      assert.equal(field(fixture, "snapshot").textContent, "(empty)");
+      assert.deepEqual(reads(fixture).map(call => call.args), [{ generation: 1 }, { generation: 1 }]);
+      assert.deepEqual(fixture.terminal.data, []);
+      assert.deepEqual(appends(fixture), []);
+      assert.equal(trace(fixture).held, true, "late checkpoint cannot qualify the cancellation");
+      assertTrace(fixture, caseId, 1, ["start", "update", "empty update", "end", "final snapshot"]);
+    }
     if (stop === "hide") {
       await fixture.waitFor(() => field(fixture, "retained-snapshot").textContent === "(empty)", "retired native snapshot is visible");
       await act(async () => {
@@ -2209,10 +2254,14 @@ async function checkpointControls() {
     await assert.rejects(checkCheckpoint(executable, source => replaceOnce(source,
       'const sequence = record(attempt, "active checkpoint"', 'textarea.focus(); const sequence = record(attempt, "active checkpoint"')),
     /checkpoint does not request focus/);
+    await assert.rejects(checkCheckpoint(executable, source => replaceOnce(source,
+      'const canEnd = attempt.selected.id === "composition-cancel" ? focusedActive(attempt) : eligible(attempt);',
+      'const canEnd = eligible(attempt);')),
+    /cleared preedit cancellation exports held false/);
     await checkPrematureBeforePoll(executable);
     await checkUnexpectedCompositionWithAppend(executable);
     await checkCheckpoint(executable);
-    for (const stop of ["end", "blur", "hide", "case", "restart", "unmount"] as const) {
+    for (const stop of ["end", "clear preedit", "blur", "hide", "case", "restart", "unmount"] as const) {
       await checkLateRead(executable, stop);
     }
   });
