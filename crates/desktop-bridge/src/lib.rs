@@ -1,4 +1,6 @@
 //! Local desktop views with host-enforced exclusive input leases.
+#[cfg(target_os = "macos")]
+pub mod installed_services;
 mod pending_create;
 #[cfg(test)]
 mod w1_terminal_tests;
@@ -2035,6 +2037,8 @@ pub struct DesktopBridge {
     tmux: PathBuf,
     views: Arc<Mutex<Views>>,
     creates: tokio::sync::Mutex<()>,
+    #[cfg(target_os = "macos")]
+    installed: Option<installed_services::InstalledServices>,
     #[cfg(test)]
     startup_gate: Mutex<Option<w1_terminal_tests::ViewGate>>,
     #[cfg(test)]
@@ -2048,16 +2052,73 @@ impl DesktopBridge {
             tmux,
             views: Arc::new(Mutex::new(Views::default())),
             creates: tokio::sync::Mutex::new(()),
+            #[cfg(target_os = "macos")]
+            installed: None,
             #[cfg(test)]
             startup_gate: Mutex::new(None),
             #[cfg(test)]
             grid_completion_gate: Mutex::new(None),
         }
     }
+    #[cfg(target_os = "macos")]
+    pub fn installed(resources: Option<PathBuf>) -> Self {
+        let mut bridge = Self::new(None, PathBuf::new());
+        bridge.installed = Some(installed_services::InstalledServices::new(resources));
+        bridge
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn service_status(&self) -> installed_services::ServiceStatus {
+        match &self.installed {
+            Some(installed) => installed.status().await,
+            None => installed_services::ServiceStatus::lab(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn setup_services(&self) -> installed_services::ServiceStatus {
+        match &self.installed {
+            Some(installed) => installed.setup().await,
+            None => installed_services::ServiceStatus::lab(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn repair_agent(&self) -> installed_services::ServiceStatus {
+        let _create = self.creates.lock().await;
+        match &self.installed {
+            Some(installed) => installed.repair().await,
+            None => installed_services::ServiceStatus::lab(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn require_local_services(&self) -> Result<()> {
+        if let Some(installed) = &self.installed {
+            ensure!(
+                installed.status().await.ready(),
+                "Перевірте стан локальних служб і повторіть дію."
+            );
+        }
+        Ok(())
+    }
+
     fn directory(&self) -> Result<&PathBuf> {
+        #[cfg(target_os = "macos")]
+        if let Some(installed) = &self.installed {
+            return Ok(&installed.paths()?.run);
+        }
         self.directory
             .as_ref()
             .context("Локальний агент не налаштований. Запустіть desktop lab.")
+    }
+
+    fn tmux_path(&self) -> Result<&PathBuf> {
+        #[cfg(target_os = "macos")]
+        if let Some(installed) = &self.installed {
+            return Ok(&installed.paths()?.tmux);
+        }
+        Ok(&self.tmux)
     }
     pub async fn pick_workspace(&self, picked: Option<PathBuf>) -> Result<WorkspaceSelection> {
         let Some(path) = picked else {
@@ -2174,6 +2235,8 @@ impl DesktopBridge {
 
     async fn attach_view(&self, runtime_id: &str, mode: AttachmentMode) -> Result<Attachment> {
         let generation = self.generation.load(Ordering::SeqCst);
+        #[cfg(target_os = "macos")]
+        self.require_local_services().await?;
         let runtime_id = Uuid::parse_str(runtime_id)?;
         let directory = self.directory()?;
         let view_id = Uuid::new_v4();
@@ -2212,7 +2275,8 @@ impl DesktopBridge {
             .as_raw_fd()
             .context("Attachment PTY descriptor unavailable")?;
         set_local_pty_nonblocking(unsafe { BorrowedFd::borrow_raw(fd) })?;
-        let mut command = CommandBuilder::new(&self.tmux);
+        let tmux = self.tmux_path()?;
+        let mut command = CommandBuilder::new(tmux);
         command.args(["-N", "-S"]);
         command.arg(directory.join("tmux.sock"));
         command.args([
@@ -2234,7 +2298,7 @@ impl DesktopBridge {
         let mut view = View {
             terminal: status.terminal.clone(),
             directory: directory.clone(),
-            tmux: self.tmux.clone(),
+            tmux: tmux.clone(),
             client_pid,
             tty,
             control: Arc::new(tokio::sync::Mutex::new(Control { lease: None })),

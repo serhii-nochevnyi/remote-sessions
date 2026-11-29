@@ -329,6 +329,22 @@ pub fn initialize_catalog(dir: &Path) -> AnyResult<()> {
     provision(&dir).map_err(|issue| anyhow::anyhow!("catalog initialization blocked ({issue:?})"))
 }
 
+#[cfg(target_os = "macos")]
+pub fn installed_catalog_identity(
+    dir: &Path,
+) -> AnyResult<([crate::model::LocalFileIdentity; 3], Uuid)> {
+    let inspect = || -> CatalogResult<_> {
+        let directory = private_directory(dir)?;
+        let files = CatalogFiles::inspect(dir)?;
+        files.verify(dir)?;
+        let provision = files.provision_id(dir)?;
+        let identities = [directory, files.db, files.record]
+            .map(|(device, inode)| crate::model::LocalFileIdentity { device, inode });
+        Ok((identities, provision))
+    };
+    inspect().map_err(|issue| anyhow::anyhow!("catalog identity unavailable ({issue:?})"))
+}
+
 pub(crate) fn provision(dir: &Path) -> CatalogResult<()> {
     if absent(dir)? {
         DirBuilder::new()
@@ -1084,6 +1100,20 @@ impl Catalog {
         cancelled: impl Fn() -> bool,
     ) -> CatalogResult<ProductResponse> {
         match request {
+            ProductRequest::CatalogReadiness {} => {
+                let stored: String = self
+                    .connection
+                    .query_row(
+                        "SELECT provision FROM catalog_meta WHERE singleton = 1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(database_error)?;
+                if Uuid::try_parse(&stored).ok() != Some(self.provision_id) {
+                    return Err(ProductIssue::CatalogUnsafe);
+                }
+                Ok(ProductResponse::Ready {})
+            }
             ProductRequest::RegisterWorkspace { locator } => {
                 let identity = resolve_workspace(Path::new(&locator))?;
                 self.validate_files()?;
