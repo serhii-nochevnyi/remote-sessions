@@ -490,6 +490,28 @@ def attempt_identity(record):
     return (record.get("caseId"), record.get("attemptId"), record.get("generation"))
 
 
+APPEND_EVENTS = 16
+APPEND_BYTES = 4096
+
+
+def check_native_sequence(sequence, count, byte_count, lengths):
+    issue = "native nextSequence is inconsistent with accepted append batches"
+    need(number(sequence, 1), issue)
+    if lengths is None:
+        minimum = max((count + APPEND_EVENTS - 1) // APPEND_EVENTS,
+                      (byte_count + APPEND_BYTES - 1) // APPEND_BYTES)
+    else:
+        minimum = int(bool(lengths))
+        batch_events = batch_bytes = 0
+        for length in lengths:
+            if batch_events == APPEND_EVENTS or batch_bytes + length > APPEND_BYTES:
+                minimum += 1
+                batch_events = batch_bytes = 0
+            batch_events += 1
+            batch_bytes += length
+    need(minimum <= sequence - 1 <= count, issue)
+
+
 def snapshot(record, identity):
     record = obj(record, "native snapshot")
     need(attempt_identity(record) == identity and number(record.get("attemptId"), 1)
@@ -503,6 +525,8 @@ def snapshot(record, identity):
         need(isinstance(lengths, list) and all(number(n, 1) and n <= 1024 for n in lengths)
              and len(lengths) == count and sum(lengths) * 2 == len(value),
              "native event lengths do not match the snapshot")
+    if "nextSequence" in record:
+        check_native_sequence(record["nextSequence"], count, len(value) // 2, lengths)
     return record
 
 
@@ -677,6 +701,17 @@ def same_native_input(first, second):
                  or first["eventLengths"] == second["eventLengths"]))
 
 
+def check_unchanged_sequences(snapshots):
+    sequences = {record["nextSequence"] for record in snapshots if "nextSequence" in record}
+    need(len(sequences) <= 1, "native nextSequence counters disagree across unchanged snapshots")
+    if sequences:
+        sequence, = sequences
+        for record in snapshots:
+            lengths = record.get("eventLengths")
+            if lengths is not None:
+                check_native_sequence(sequence, record["acceptedEvents"], len(record["hex"]) // 2, lengths)
+
+
 def recovery_snapshots(attempt, identity, observed):
     transition = OBSERVATIONS[identity[0]][0]
     need(observed.get(transition) is True, "foreground transition was not established")
@@ -707,7 +742,10 @@ NATIVE_IDENTITY_FIELDS = ("caseId", "attemptId", "generation")
 RESTART_OUTCOMES = ("fresh", "same-generation", "no-new-generation")
 
 
-def check_restart_outcome(attempt, identity, retained, observed, recovery_prefix):
+def check_restart_outcome(attempt, identity, before, retained, observed, recovery_prefix):
+    unchanged = (retained,)
+    if same_native_input(before, retained) and not attempt["recovery"]["old_generation_extra_event"]:
+        unchanged = (before, retained)
     restart = optional_record(attempt["recovery"], "restart", "foreground restart observation")
     started_fresh = observed.get("started_fresh")
     visible_issue = "foreground restart conflicts with the visible fresh-start observation"
@@ -754,7 +792,10 @@ def check_restart_outcome(attempt, identity, retained, observed, recovery_prefix
             need("eventLengths" not in returned or isinstance(returned["eventLengths"], list), same_issue)
             sample = snapshot(old_fields | native_fields | returned, old_id)
             need(same_native_input(sample, retained), same_issue)
+            unchanged += (sample,)
             returned_bound = identity_bound and native_fields.keys() <= returned.keys()
+
+    check_unchanged_sequences(unchanged)
 
     failure = optional_record(restart, "begin_failure", "recorded begin failure")
     failure_bound = False
@@ -789,10 +830,11 @@ def corroborate_restart(admitted, issue):
 
 def check_recovery(attempt, identity, expected, observed, recovery_prefix, admitted, restart_issue):
     before, retained = recovery_snapshots(attempt, identity, observed)
+    extra_event = attempt["recovery"]["old_generation_extra_event"]
+    unchanged = same_native_input(before, retained) and not extra_event
     if not recovery_prefix:
-        extra_event = attempt["recovery"]["old_generation_extra_event"]
         before_hex, retained_hex = before["hex"], retained["hex"]
-        if not same_native_input(before, retained) or extra_event:
+        if not unchanged:
             before_count, retained_count = before["acceptedEvents"], retained["acceptedEvents"]
             observed_input = (before_hex, retained_hex, before_count, retained_count, extra_event)
             if before_hex == retained_hex and before_count == retained_count and not extra_event:
@@ -802,6 +844,8 @@ def check_recovery(attempt, identity, expected, observed, recovery_prefix, admit
         if attempt.get("capture_error") is False and before_hex != expected:
             raise MeasuredFailure("initial bytes differ from the manifest", (before_hex,),
                                   old_identity=attempt_identity(retained))
+    if unchanged:
+        check_unchanged_sequences((before, retained))
     outcome = corroborate_restart(admitted, restart_issue)
     if outcome == "no-new-generation":
         raise MeasuredFailure("foreground restart produced no new generation", ())
@@ -878,8 +922,8 @@ def evaluate_attempt(attempt, case, cohort, qualification, retained_launch, past
             raise
         except EvidenceError as error:
             if recovery_prefix:
-                _, retained = recovery_snapshots(attempt, identity, observed)
-                outcome, issue = check_restart_outcome(attempt, identity, retained, observed, recovery_prefix)
+                before, retained = recovery_snapshots(attempt, identity, observed)
+                outcome, issue = check_restart_outcome(attempt, identity, before, retained, observed, recovery_prefix)
                 need(outcome is not None, issue)
             capture_issue = error
         measured(attempt.get("start_empty") is not False, "unexpected startup input")
@@ -1121,8 +1165,8 @@ def bind_recovery(retained, attempt, case, cohort, launch, observation):
         return RecoveryEvidence(RecoveryDisposition.ABSENT, detail="missing foreground restart observation")
     observed, prefix = check_attempt_context(attempt, case, cohort)
     identity = (case["id"], record["attemptId"], record["generation"])
-    _, old = recovery_snapshots(attempt, identity, observed)
-    outcome, restart_issue = check_restart_outcome(attempt, identity, old, observed, prefix)
+    before, old = recovery_snapshots(attempt, identity, observed)
+    outcome, restart_issue = check_restart_outcome(attempt, identity, before, old, observed, prefix)
 
     proof = optional_record(record, "recovery_capture", "retained recovery capture")
     restart = recovery.get("restart", {})
