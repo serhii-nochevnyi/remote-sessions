@@ -331,6 +331,22 @@ def set_old_recovery_counters(attempt, native_id, generation):
         record.update(attemptId=native_id, generation=generation)
 
 
+INDEPENDENT_RECOVERY_FAILURES = (
+    ("startup", "unexpected startup input"),
+    ("replay", "replayed input"),
+    ("snapshot", "retained native bytes or events changed"),
+)
+
+
+def set_independent_recovery_failure(attempt, kind):
+    if kind == "startup":
+        attempt["start_empty"] = False
+    elif kind == "replay":
+        attempt["replayed"] = True
+    else:
+        attempt["recovery"]["retained"]["hex"] = "79"
+
+
 def mark(attempt, status):
     attempt.update(status=status, reason="synthetic negative control")
     return attempt["id"]
@@ -1703,6 +1719,130 @@ class EvidenceTest(unittest.TestCase):
         self.validate(report, "failing")
         mark(first, "inconclusive")
         self.reject(report, f"{first_id}: expected failing .*produced no new generation")
+
+    def recovery_collision_matrix(self):
+        first = self.sample("english-return")
+        recovery = self.sample("app-switch")
+        set_old_recovery_counters(recovery, 2, 2)
+        launch = self.baseline["launches"][0]
+        launch["capture_segment"] = {"start_ms": 0, "end_ms": 500}
+        record_window(self.baseline, recovery, launch["ref"], 450, 600)
+        self.complete(self.baseline)
+        duplicate = next(row for row in reversed(self.baseline["attempts"])
+                         if row["case_id"] == "english-return")
+        remove_attempts(self.baseline, duplicate)
+        later = [row for row in self.baseline["attempts"][2:] if row["case_id"] == "app-switch"]
+        for row, start in zip(later, (300, 400)):
+            record_window(self.baseline, row, launch["ref"], start, start + 100)
+        return first, recovery, later
+
+    def test_outside_recovery_cannot_publish_its_old_native_identity(self):
+        first, outside, later = self.recovery_collision_matrix()
+        support = [row["id"] for row in self.baseline["attempts"] if row is not outside]
+        report = report_for(self.baseline, support=support)
+        self.reject(report, f"{outside['id']}: expected inconclusive .*outside the enclosing launch")
+        mark(outside, "inconclusive")
+        self.validate(report, "pass")
+        self.assertEqual((first["attemptId"], first["generation"]), (2, 2))
+        self.assertEqual((outside["attemptId"], outside["generation"]), (4, 4))
+        self.assertEqual(outside["measurement_position"], retained_record(self.baseline, outside)["position"])
+        report["decision"]["supporting_attempt_ids"].remove(later[-1]["id"])
+        report["decision"]["supporting_attempt_ids"].append(outside["id"])
+        self.reject(report, "disposition must reference the attempts that establish it")
+
+    def test_contained_recovery_publishes_genuine_native_reuse(self):
+        first, recovery, _ = self.recovery_collision_matrix()
+        record_window(self.baseline, recovery, recovery["ref"], 100, 200)
+        report = report_for(self.baseline, "inconclusive", "inconclusive", [])
+        for row in (first, recovery):
+            self.reject(report, f"{row['id']}: expected inconclusive .*is reused")
+            mark(row, "inconclusive")
+            self.assertEqual(row["measurement_position"], retained_record(self.baseline, row)["position"])
+        self.validate(report, "inconclusive")
+        report["decision"]["supporting_attempt_ids"].append(recovery["id"])
+        self.reject(report, "disposition must reference the attempts that establish it")
+
+    def test_outside_restart_proof_yields_to_later_recording_owner(self):
+        for outcome, claim, role in (
+            ("same-generation", "restart", "restart"),
+            ("no-new-generation", "begin_failure", "begin failure"),
+        ):
+            with self.subTest(outcome=outcome):
+                self.setUp()
+                outside = self.sample("app-switch")
+                outside["action_order"] = [1, 2]
+                restart_without_fresh_attempt(self.baseline, outside, outcome)
+                launch = self.baseline["launches"][0]
+                launch["capture_segment"] = {"start_ms": 0, "end_ms": 500}
+                record_window(self.baseline, outside, launch["ref"], 450, 600)
+                owner = add_attempt(self.baseline, self.cases["app-switch"], "owner")
+                independent = self.sample("english-return")
+                nested = retained_record(self.baseline, outside)["recovery_capture"][claim]
+                owner["ref"] = share_recording(nested, retained_record(self.baseline, owner), "unsegmented")
+                submitted = outside["recovery"]["restart"]
+                if claim == "begin_failure":
+                    submitted = submitted[claim]
+                submitted["ref"] = nested["ref"]
+
+                held = report_for(self.baseline, "inconclusive", "inconclusive", [])
+                self.reject(held, f"{outside['id']}: expected inconclusive .*shared .*{role}.*recording")
+                mark(outside, "inconclusive")
+                self.validate(held, "inconclusive")
+                self.reject(report_for(self.baseline, "failing", "mandatory-failure", [outside["id"]]),
+                            "report status must be inconclusive")
+                held["decision"]["supporting_attempt_ids"].append(outside["id"])
+                self.reject(held, "disposition must reference the attempts that establish it")
+
+                self.complete(self.baseline)
+                for case_id in (owner["case_id"], independent["case_id"]):
+                    duplicate = next(row for row in reversed(self.baseline["attempts"])
+                                     if row["case_id"] == case_id)
+                    remove_attempts(self.baseline, duplicate)
+                support = [row["id"] for row in self.baseline["attempts"] if row is not outside]
+                report = report_for(self.baseline, support=support)
+                self.validate(report, "pass")
+                report["decision"]["supporting_attempt_ids"].remove(owner["id"])
+                report["decision"]["supporting_attempt_ids"].append(outside["id"])
+                self.reject(report, "disposition must reference the attempts that establish it")
+
+    def test_outside_recovery_preserves_independent_failure_grades(self):
+        _, _, later = self.recovery_collision_matrix()
+        for kind, reason in INDEPENDENT_RECOVERY_FAILURES:
+            with self.subTest(failure=kind):
+                baseline = copy.deepcopy(self.baseline)
+                row = baseline["attempts"][1]
+                self.assertEqual(row["measurement_position"], retained_record(baseline, row)["position"])
+                set_independent_recovery_failure(row, kind)
+                failure_id = mark(row, "failing")
+                support = [attempt["id"] for attempt in baseline["attempts"] if attempt is not row]
+                self.validate(report_for(baseline, support=support), "pass")
+
+                remove_attempts(baseline, later[-1])
+                report = report_for(baseline, "failing", "mandatory-failure", [failure_id])
+                mark(row, "inconclusive")
+                self.reject(report, f"{row['id']}: expected failing .*{reason}")
+                mark(row, "failing")
+                self.validate(report, "failing")
+                report["decision"]["supporting_attempt_ids"] = [later[0]["id"]]
+                self.reject(report, "disposition must reference the attempts that establish it")
+
+    def test_outside_independent_recovery_failures_cannot_support_comparison(self):
+        for kind, reason in INDEPENDENT_RECOVERY_FAILURES:
+            for slot in (1, 2):
+                with self.subTest(failure=kind, slot=slot):
+                    self.setUp()
+                    report, corrected = self.correction_fixture("app-switch", "prompt_visible")
+                    rows = self.old_witness_rows(report)
+                    for row in rows:
+                        row["observations"]["prompt_visible"] = True
+                        set_independent_recovery_failure(row, kind)
+                    cohort = self.baseline if slot == 1 else corrected
+                    launch = cohort["launches"][0]
+                    launch["capture_segment"] = {"start_ms": 0, "end_ms": 500}
+                    record_window(cohort, rows[slot], launch["ref"], 300, 400)
+                    self.assert_old_witness_comparison(report)
+                    record_window(cohort, rows[slot], launch["ref"], 450, 600)
+                    self.assert_old_witness_withheld(report, slot, reason)
 
     def test_rejected_fresh_pair_preserves_other_rows_and_independent_failure_witnesses(self):
         first = self.sample("english-return")

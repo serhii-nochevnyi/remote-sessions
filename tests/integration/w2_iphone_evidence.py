@@ -1235,12 +1235,11 @@ class MeasuredCaptures:
             for capture in claims:
                 self.recordings.setdefault(capture.ref, {})[capture] = True
 
-    def admit_recovery(self, measurement, *, reserve):
-        recovery = measurement.recovery
+    def admit_recovery(self, recovery):
         if recovery.proof is None:
             return recovery
         try:
-            self.admit(*recovery.claims, reserve=reserve)
+            self.admit(*recovery.claims)
         except EvidenceError as error:
             return replace(recovery, disposition=RecoveryDisposition.CAPTURE_CONFLICT, proof=None, detail=str(error))
         return replace(recovery, disposition=RecoveryDisposition.ADMITTED)
@@ -1434,13 +1433,17 @@ def admit_cohort(prepared, captures):
         except EvidenceError as error:
             capture_holds[attempt_id] = Result("inconclusive", str(error))
         else:
+            recovery = measurement.recovery
             if timing_issue:
                 timing_issues[attempt_id] = timing_issue
-            elif observation.window is not None:
-                recording_ends[recording] = observation.window[1]
-            recovery = captures.admit_recovery(measurement, reserve=not timing_issue)
+                recovery = replace(recovery, proof=None, detail=recovery.detail or timing_issue)
+            else:
+                if observation.window is not None:
+                    recording_ends[recording] = observation.window[1]
+                recovery = captures.admit_recovery(recovery)
+                if recovery.disposition is RecoveryDisposition.ADMITTED:
+                    identities[attempt_id] = native_keys(measurement.retained, recovery.proof)
             recoveries[attempt_id] = recovery
-            identities[attempt_id] = native_keys(measurement.retained, recovery.proof)
 
     holds = capture_holds | chronology_holds(identities) | prepared.holds
     return CohortAdmission(holds, recoveries, timing_issues)
