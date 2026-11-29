@@ -799,18 +799,51 @@ class EvidenceTest(unittest.TestCase):
                         record["nextSequence"] = counter
                 self.check_restart_sequence_grade(row, valid)
 
-    def check_restart_sequence_grade(self, row, valid):
+    def check_restart_sequence_grade(self, row, valid, diagnostic="nextSequence"):
         row_id = mark(row, "failing")
         failure = report_for(self.baseline, "failing", "mandatory-failure", [row_id])
         if valid:
+            mark(row, "inconclusive")
+            self.reject(failure, "expected failing.*foreground restart kept the same generation")
+            mark(row, "failing")
             self.validate(failure, "failing")
+            for support in ([], [row_id, "foreign-attempt"]):
+                failure["decision"]["supporting_attempt_ids"] = support
+                self.reject(failure, "disposition must reference")
             return
-        self.reject(failure, "expected inconclusive.*nextSequence")
+        self.reject(failure, f"expected inconclusive.*{diagnostic}")
         mark(row, "inconclusive")
+        self.reject(failure, "report status must be inconclusive")
+        failure["status"] = "inconclusive"
+        self.reject(failure, "shell disposition must be inconclusive")
         held = report_for(self.baseline, "inconclusive", "inconclusive", [])
         self.validate(held, "inconclusive")
         held["decision"]["supporting_attempt_ids"] = [row_id]
         self.reject(held, "disposition must reference")
+
+    def test_same_generation_restart_reconciles_outer_lengths_across_omitted_retained_list(self):
+        row = self.sample("app-switch")
+        restart_without_fresh_attempt(self.baseline, row, "same-generation")
+        row.update(action_order=[1, 2], capture_error=True)
+        recovery = row["recovery"]
+        before, retained, observed = recovery["before"], recovery["retained"], recovery["restart"]["observed"]
+        for record in (before, retained, observed):
+            record.update(hex="616263", acceptedEvents=2)
+            record.pop("eventLengths", None)
+            record.pop("nextSequence", None)
+        before["eventLengths"] = [1, 2]
+        for sequence in (2, None):
+            if sequence is None:
+                retained.pop("nextSequence")
+            else:
+                retained["nextSequence"] = sequence
+            for lengths in ([2, 1], [1, 2], None):
+                with self.subTest(sequence=sequence, lengths=lengths):
+                    if lengths is None:
+                        observed.pop("eventLengths")
+                    else:
+                        observed["eventLengths"] = lengths
+                    self.check_restart_sequence_grade(row, lengths != [2, 1], "eventLengths")
 
     def test_same_generation_restart_uses_ordered_lengths_from_any_snapshot(self):
         row = self.sample("app-switch")
@@ -868,16 +901,33 @@ class EvidenceTest(unittest.TestCase):
                     self.reject(held, "disposition must reference")
 
     def test_contradictory_restart_sequence_preserves_measured_retained_change(self):
-        row = self.sample("app-switch")
-        restart_without_fresh_attempt(self.baseline, row, "same-generation")
-        recovery = row["recovery"]
-        recovery["before"]["nextSequence"] = 2
-        recovery["retained"].update(hex="6162", acceptedEvents=2, nextSequence=3)
-        recovery["restart"]["observed"].update(hex="6162", acceptedEvents=2, nextSequence=2)
-        row["status"] = "pass"
-        self.reject(report_for(self.baseline), "expected failing.*retained native bytes or events changed")
-        row_id = mark(row, "failing")
-        self.validate(report_for(self.baseline, "failing", "mandatory-failure", [row_id]), "failing")
+        for change in ("bytes", "event count", "ordered lengths", "extra event"):
+            with self.subTest(change=change):
+                row = self.sample("app-switch")
+                restart_without_fresh_attempt(self.baseline, row, "same-generation")
+                recovery = row["recovery"]
+                before, retained = recovery["before"], recovery["retained"]
+                retained.update(hex="616263", acceptedEvents=2, eventLengths=[1, 2], nextSequence=3)
+                before.update(hex="616263", acceptedEvents=2)
+                if change == "bytes":
+                    before["hex"] = "616264"
+                elif change == "event count":
+                    before["acceptedEvents"] = 1
+                elif change == "ordered lengths":
+                    before["eventLengths"] = [2, 1]
+                else:
+                    recovery["old_generation_extra_event"] = True
+                recovery["restart"]["observed"].update(retained, nextSequence=2)
+
+                row["status"] = "pass"
+                self.reject(report_for(self.baseline), "expected failing.*retained native bytes or events changed")
+                row_id = mark(row, "failing")
+                report = report_for(self.baseline, "failing", "mandatory-failure", [row_id])
+                self.validate(report, "failing")
+                for support in ([], [row_id, "foreign-attempt"]):
+                    report["decision"]["supporting_attempt_ids"] = support
+                    self.reject(report, "disposition must reference")
+                remove_attempts(self.baseline, row)
 
     def test_invalid_ordinary_final_sequence_preserves_independent_failures(self):
         for field, value, diagnostic in (
@@ -2811,8 +2861,52 @@ class EvidenceTest(unittest.TestCase):
             self.reject(report, comparison_error)
             self.validate(honest, "failing")
             support = honest["decision"]["supporting_attempt_ids"]
-            honest["decision"]["supporting_attempt_ids"] = [key for key in support if key != row["id"]]
-            self.reject(honest, "disposition must reference the attempts that establish it")
+            for invalid_support in ([key for key in support if key != row["id"]],
+                                    [*support, "foreign-attempt"]):
+                honest["decision"]["supporting_attempt_ids"] = invalid_support
+                self.reject(honest, "disposition must reference the attempts that establish it")
+
+    def test_old_witness_reconciles_append_evidence_with_missing_restart(self):
+        for count, vector, lengths, counters, compatible in (
+            (2, "7878", None, (2, 3), False),
+            (2, "7878", None, (2, 2), True),
+            (2, "7878", None, (2, None), True),
+            (9, "78" * 8100, [900] * 9, (3, None), False),
+            (9, "78" * 8100, [900] * 9, (4, None), True),
+            (9, "78" * 8100, [900] * 9, (None, None), True),
+        ):
+            initial = self.old_recovery_correction("lock-foreground", vector, vector)
+            for witness in self.old_witness_rows(initial):
+                for part in ("before", "retained"):
+                    witness["recovery"][part]["acceptedEvents"] = count
+            for slot in range(3):
+                for retained_only in (False, True):
+                    with self.subTest(slot=slot, retained_only=retained_only, count=count, counters=counters):
+                        report = copy.deepcopy(initial)
+                        row = self.old_witness_rows(report)[slot]
+                        recovery = row["recovery"]
+                        del recovery["restart"]
+                        if not retained_only:
+                            role = "baseline" if slot < 2 else "corrected"
+                            del retained_record(report["cohorts"][role], row)["recovery_capture"]
+                        before, retained = recovery["before"], recovery["retained"]
+                        for record, counter in zip((before, retained), counters):
+                            if counter is not None:
+                                record["nextSequence"] = counter
+                        if lengths is not None:
+                            retained["eventLengths"] = lengths
+                        reason = "initial bytes differ from the manifest"
+                        if compatible:
+                            mark(row, "inconclusive")
+                            self.reject(report, rf"{row['id']}: expected failing \({reason}\)$")
+                            mark(row, "failing")
+                            self.assert_old_witness_comparison(report)
+                            support = report["decision"]["supporting_attempt_ids"]
+                            for invalid_support in (support[:2], [*support, "foreign-attempt"]):
+                                report["decision"]["supporting_attempt_ids"] = invalid_support
+                                self.reject(report, "disposition must reference")
+                        else:
+                            self.assert_old_witness_withheld(report, slot, reason)
 
     def test_old_witness_requires_compatible_restart_assertions_in_each_slot(self):
         cases = (
