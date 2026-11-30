@@ -5,7 +5,7 @@ import { Terminal } from "@xterm/xterm";
 import { bindTerminalPaste, bindTerminalProtocol } from "./terminal-protocol";
 import { localClient, TerminalViewScope } from "./local-client";
 import type { GeometryEvent, TerminalDelivery, TerminalSize, TerminalStatus, TerminalStreamFailure } from "./local-client";
-import { acceptMountedRenderer, adoptCurrentTerminal, confirmMountedWriter, desiredTerminalMode, explicitClosedReconnect,
+import { acceptMountedRenderer, acknowledgeRestoredGrid, adoptCurrentTerminal, confirmMountedWriter, desiredTerminalMode, explicitClosedReconnect,
   makeRefusedWriterReconnect, mountedTerminalEffect, mountedTerminalEntry, runMountedTerminalStream, TerminalAttachmentIdentityError, terminalProofOnly, terminalStreamAccess,
   updateMountedStream } from "./session-state";
 import type { ActiveTerminalEffect, BoundTerminal, MountedTerminal, TerminalBindingState } from "./session-state";
@@ -45,10 +45,12 @@ interface TerminalViewProps {
   readonly currentAttachment: (id: string, previous: BoundTerminal | null, attempt: number) => MountedTerminal;
   readonly onBinding: (binding: BoundTerminal, state: TerminalBindingState | "rendered", previous: BoundTerminal | null, attempt: number) => boolean;
   readonly onReconnectClosed: (id: string, binding: BoundTerminal, attempt: number) => void;
+  readonly onRequestControl: (observer: BoundTerminal, attempt: number) => boolean;
+  readonly onReleaseControl: (observer: BoundTerminal) => void;
 }
 
 export function TerminalView({ runtimeId, label, fontSize, mounted, previousBinding, attempt, delivery, detached, currentAttachment, onBinding,
-  onReconnectClosed }: TerminalViewProps) {
+  onReconnectClosed, onRequestControl, onReleaseControl }: TerminalViewProps) {
   const element = useRef<HTMLDivElement>(null);
   const font = useRef(fontSize);
   const updateFont = useRef<((size: number) => void) | null>(null);
@@ -59,9 +61,12 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
   const reconnectCurrent = useRef<(() => boolean) | null>(null);
   const retainedRenderer = useRef<{ binding: BoundTerminal; dispose: () => void } | null>(null);
   const [status, setStatus] = useState("Підключення…");
+  const [observerReady, setObserverReady] = useState(false);
   const [retry, setRetry] = useState(0);
   const [, refreshDelivery] = useState(0);
   const { intent, observation, outputOnly } = mounted;
+  const restoreSelection = intent?.restore?.selection;
+  const control = intent?.restore?.control;
   const { mode, agent } = mountedTerminalEffect(mounted, activeEffect.current, delivery.mayRestore);
   useLayoutEffect(() => () => { retainedRenderer.current?.dispose(); }, []);
   useLayoutEffect(() => {
@@ -89,6 +94,7 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
     const reopening = retainedAtEntry !== null || initial.reconnectFrom !== undefined;
     if (mountedTerminalEntry(initial, retainedAtEntry?.binding, delivery.mayRestore) !== mode) return;
     const attachmentMode = mode;
+    const restoredControl = attachmentMode === "ordinary" ? control : undefined;
     const effect: ActiveTerminalEffect = { mode: attachmentMode, agent };
     activeEffect.current = effect;
     const container = mountedElement;
@@ -104,6 +110,8 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
     let inputIssue: string | undefined;
     let finishWrite: (() => void) | undefined;
     let reconnect: ReturnType<typeof setTimeout> | undefined;
+    let controlTimeout: ReturnType<typeof setTimeout> | undefined;
+    let grantedOwner: string | undefined;
     let frame = 0;
     let binding: BoundTerminal | undefined;
     let identityChanged = false;
@@ -115,7 +123,11 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
     let stale = false;
     let clipboard: ReturnType<typeof bindTerminalPaste> | undefined;
     const detach = (view: string, failure?: TerminalStreamFailure) => localClient.detach(view, failure).catch(() => undefined);
-    const current = () => currentAttachment(runtimeId, binding ?? previous, attempt);
+    const current = (expected = binding ?? previous): MountedTerminal => {
+      const latest = currentAttachment(runtimeId, expected, attempt);
+      return latest.intent?.restore?.selection === restoreSelection &&
+        (!restoredControl || latest.intent?.restore?.control === restoredControl) ? latest : { mode: "missing" };
+    };
     const currentIntent = () => {
       const intent = current().intent;
       return !stale && intent?.identity.agentPid === agent ? intent : undefined;
@@ -141,8 +153,17 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
         setStatus(paste ? `${issue} · ${paste}` : issue);
         return;
       }
-      const control = !protocol.inputAvailable ? "ввід недоступний" : scope.canWrite ? "ви керуєте" : "режим перегляду";
-      setStatus(`Наживо · ${control} · ${geometryText(routing.status)}${resizeUnavailable ? " · зміна розміру недоступна" : ""}${paste ? ` · ${paste}` : ""}`);
+      const owner = scope.canWrite ? "Ви керуєте"
+        : (restoreSelection !== undefined && routing.status.epoch && routing.status.epoch.owner !== grantedOwner)
+          ? "Режим перегляду · керує інший переглядач" : "Режим перегляду";
+      const inputStatus = !protocol.inputAvailable ? " · ввід недоступний" : "";
+      setStatus(`Наживо · ${owner}${inputStatus} · ${geometryText(routing.status)}${resizeUnavailable ? " · зміна розміру недоступна" : ""}${paste ? ` · ${paste}` : ""}`);
+    }
+
+    function abandonControl() {
+      if (!restoredControl) return;
+      scope.setInputEligible(false);
+      scope.retire();
     }
 
     const resize = mountedResize({
@@ -198,7 +219,8 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
     let failure: TerminalStreamFailure | undefined;
     const scope = new TerminalViewScope({
       input: (viewId, data, incarnation) => localClient.input({ viewId, data, incarnation }),
-      inputEligible: () => rendererOpened && attachmentMode === "ordinary" && access() === "attached",
+      inputEligible: () => rendererOpened && attachmentMode === "ordinary" && access() === "attached" &&
+        (!restoredControl || (routing !== undefined && routing.applied === routing.status.committed.revision)),
       paste: {
         stage: localClient.pasteStage,
         commit: localClient.pasteCommit,
@@ -215,10 +237,14 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
       },
       grantRejected() {
         if (resize.grantRejected()) protocol.pauseInput();
+        if (grantedOwner) abandonControl();
         report();
       },
       retire(view) {
         confirmation?.stop();
+        clearTimeout(controlTimeout);
+        if (restoredControl) onReleaseControl(restoredControl);
+        if (attachmentMode === "observer" && restoreSelection !== undefined) setObserverReady(false);
         const draining = current().mode === "draining";
         if (!retained) {
           if (!proofOnly) {
@@ -318,8 +344,10 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
     async function stream() {
       try {
         setStatus("Підключення…");
+        setObserverReady(false);
+        if (restoredControl) controlTimeout = setTimeout(abandonControl, 10_000);
         const candidate = await adoptCurrentTerminal(runtimeId, previous, attachmentMode, expected => {
-          const mounted = currentAttachment(runtimeId, expected, attempt);
+          const mounted = current(expected);
           return stale || (mounted.intent && mounted.intent.identity.agentPid !== agent) ? { mode: "missing" } : mounted;
         }, () => delivery.mayRestore, scope, accepted => {
           proofOnly = terminalProofOnly(current(), attachmentMode, delivery.mayRestore);
@@ -329,10 +357,11 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
           return true;
         }, detached.current, localClient);
         if (!candidate) {
+          if (restoredControl) abandonControl();
           if (scope.active) scope.retire({ error: Error("Очікуємо підтвердження термінала") });
           return;
         }
-        const { attachment } = candidate;
+        const { attachment, binding: accepted } = candidate;
         if (proofOnly) {
           scope.retire();
           return;
@@ -340,25 +369,41 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
         if (!scope.owns(attachment.view_id) || updateMountedStream(streamEligibility) === "stale") return;
         const ordered = new OrderedGeometry(attachment.status);
         routing = ordered;
+        if (restoredControl) {
+          terminal.resize(attachment.cols, attachment.rows);
+          await acknowledgeRestoredGrid(attachment.status, { renderer_id: rendererId,
+            size: { cols: terminal.cols, rows: terminal.rows }, focused: terminal.textarea === document.activeElement,
+          });
+          if (updateMountedStream(streamEligibility) === "stale") return;
+        }
         confirmation = confirmMountedWriter(candidate, attachmentMode, current, () => delivery.mayRestore,
-          streamEligibility, report, localClient);
+          streamEligibility, report, localClient, onReleaseControl);
+        function acceptRenderer() {
+          if (rendererOpened) return true;
+          if (!acceptMountedRenderer(current(), accepted, attachmentMode, delivery.mayRestore,
+            retainedAtEntry?.binding, retainedRenderer.current?.binding,
+            () => onBinding(accepted, "rendered", accepted, attempt))) return false;
+          retainedAtEntry?.dispose();
+          retainedRenderer.current = null;
+          terminal.resize(attachment.cols, attachment.rows);
+          if (reopening || attachmentMode === "observer") openRenderer();
+          rendererOpened = true;
+          if (attachmentMode === "observer" && restoreSelection !== undefined) setObserverReady(true);
+          container.setAttribute("data-terminal-attached", "");
+          resize.scheduleLayout();
+          return true;
+        }
+        if (attachmentMode === "observer" && restoreSelection !== undefined) {
+          if (!acceptRenderer()) {
+            scope.retire();
+            return;
+          }
+          report();
+        }
         await runMountedTerminalStream({
           ...streamEligibility, binding: candidate.binding, routing: ordered, sink, confirmation,
           inventory: localClient.inventory,
-          acceptRenderer() {
-            if (rendererOpened) return true;
-            if (!acceptMountedRenderer(current(), candidate.binding, attachmentMode, delivery.mayRestore,
-              retainedAtEntry?.binding, retainedRenderer.current?.binding,
-              () => onBinding(candidate.binding, "rendered", candidate.binding, attempt))) return false;
-            retainedAtEntry?.dispose();
-            retainedRenderer.current = null;
-            terminal.resize(attachment.cols, attachment.rows);
-            if (reopening || attachmentMode === "observer") openRenderer();
-            rendererOpened = true;
-            container.setAttribute("data-terminal-attached", "");
-            resize.scheduleLayout();
-            return true;
-          },
+          acceptRenderer,
           read(view) {
             streamStage = "read_response";
             return localClient.read(view);
@@ -368,6 +413,16 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
             return protocol.consume(scope, view, chunk, render);
           },
           rendered(chunk) {
+            if (restoredControl) {
+              const owner = ordered.status.epoch?.owner;
+              if (scope.canWrite && owner) {
+                grantedOwner = owner;
+                clearTimeout(controlTimeout);
+              } else if (grantedOwner && owner !== grantedOwner) {
+                abandonControl();
+                return;
+              }
+            }
             if (access() === "attached" && resize.observe(chunk)) {
               resizeUnavailable = false;
             }
@@ -377,13 +432,19 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
             void resize.propose();
           },
           eof(state) {
-            retained = onBinding(candidate.binding, state, candidate.binding, attempt);
+            if (restoreSelection !== undefined) {
+              setStatus("Потік термінала закрито · режим перегляду");
+            } else retained = onBinding(candidate.binding, state, candidate.binding, attempt);
           },
           closed() { failure = "stream_closed"; },
         });
       } catch (error) {
         if (!scope.active) return;
         if (binding && updateMountedStream(streamEligibility) === "stale") return;
+        if (restoredControl) {
+          abandonControl();
+          return;
+        }
         if (error instanceof TerminalAttachmentIdentityError) identityChanged = error.replacement;
         failure = streamFailure(error, streamStage);
         scope.retire({ error });
@@ -392,16 +453,24 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
     void stream();
     return () => {
       clearTimeout(reconnect);
+      clearTimeout(controlTimeout);
       stale = true;
       scope.retire();
       if (!retained) disposeRenderer();
       activeEffect.current = undefined;
     };
-  }, [runtimeId, mode, agent, attempt, retry, currentAttachment, delivery, detached, onBinding, onReconnectClosed]);
+  }, [runtimeId, mode, agent, attempt, retry, restoreSelection, control, currentAttachment, delivery, detached,
+    onBinding, onReconnectClosed, onReleaseControl]);
   const displayStatus = mounted.mode === "completed" ? "Процес завершився · режим перегляду"
     : mounted.mode === "view-closed" && !intent ? "Потік термінала закрито · режим перегляду"
     : intent || (observation && mode) || outputOnly ? status : "Очікуємо підтвердження термінала…";
-  return <><div className="stream-status" role="status"><span>{displayStatus}</span><button type="button"
+  return <><div className="stream-status" role="status"><span>{displayStatus}</span>
+    {intent?.restore && !control && <button type="button" disabled={!observerReady || intent.mode !== "live" || !delivery.mayRestore}
+      onClick={() => {
+        const observer = activeEffect.current?.mode === "observer" ? activeEffect.current.binding : undefined;
+        if (observer && onRequestControl(observer, attempt)) element.current?.focus();
+      }}>Запросити керування</button>}
+    <button type="button"
     disabled={intent?.reconnect === true || (!intent && !explicitClosedReconnect(mounted))} onClick={() => {
     const current = currentAttachment(runtimeId, previousRef.current, attempt);
     const closedBinding = explicitClosedReconnect(current);
