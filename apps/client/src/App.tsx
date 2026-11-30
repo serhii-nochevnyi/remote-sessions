@@ -755,6 +755,7 @@ export default function App() {
     }
     const current = await localClient.inventory().catch(() => null);
     if (selection !== selectionRevision.current) return;
+    setInventoryFault(current === null);
     if (!current || !historyRuntime(row, current)) {
       inventoryRef.current = null;
       setOnline(false);
