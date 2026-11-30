@@ -17,8 +17,9 @@
   },
   "checks": {
     "installed_builder_self_test": {
-      "status": "PENDING_HOST",
-      "exit_status": null,
+      "status": "PASS",
+      "exit_status": 0,
+      "revision": "353cfa3270744189ca2cc2da5f36c6f21e5bdce4",
       "reviewer_report": {
         "status": "PASS",
         "revision": "3078949dfa6f9b2acfd7e8ad2c22b5ad6a3ee707",
