@@ -1037,17 +1037,26 @@ impl Catalog {
             .optional()
             .map_err(database_error)?
             .and_then(|locator| history_workspace(&locator));
-        let mut observation = HistoryObservation::Unavailable;
-        if let Some(text) = evidence {
-            let operation = operation.as_ref().ok_or(ProductIssue::CatalogUnavailable)?;
+        if let Some(text) = evidence.as_deref() {
             let expected = operation
-                .exit_evidence()
+                .as_ref()
+                .and_then(Operation::exit_evidence)
                 .ok_or(ProductIssue::CatalogUnavailable)?;
-            if serde_json::from_str::<ExitEvidence>(&text).ok().as_ref() != Some(&expected) {
+            if serde_json::from_str::<ExitEvidence>(text).ok().as_ref() != Some(&expected) {
                 return Err(ProductIssue::CatalogUnavailable);
             }
-            observation = HistoryObservation::ConfirmedExited;
         }
+        // @invariant: A settled launch outcome can already contain confirmed exit evidence.
+        let exited_at_launch = operation.as_ref().is_some_and(|operation| {
+            matches!(&operation.stage,
+                OperationStage::Finished(StoredOutcome::Launched { outcome, .. })
+                    if outcome.runtime.exited)
+        });
+        let observation = if evidence.is_some() || exited_at_launch {
+            HistoryObservation::ConfirmedExited
+        } else {
+            HistoryObservation::Unavailable
+        };
         Ok(HistoryRecord {
             row: HistoryRow {
                 session_id: id,
@@ -2132,8 +2141,13 @@ mod tests {
     }
 
     fn check_history_migration() {
-        let (temp, fresh_dir) = fixture();
-        let workspace = temp.path().canonicalize().unwrap();
+        let temp = tempfile::tempdir().expect("create migration fixture in the test temp directory");
+        let workspace = temp
+            .path()
+            .canonicalize()
+            .expect("canonicalize migration fixture");
+        let fresh_dir = workspace.join("fresh-catalog");
+        provision(&fresh_dir).expect("provision a fresh v4 catalog");
         let locator = workspace.to_str().unwrap().to_owned();
         let identity = resolve_workspace(&workspace).unwrap();
         for _ in 0..2 {
@@ -2280,6 +2294,39 @@ mod tests {
             })
             .is_err()
         );
+
+        let pane = PaneIdentity {
+            session: "$1".into(),
+            window: "@1".into(),
+            pane: "%1".into(),
+            pid: 20,
+        };
+        let outcome = StoredOutcome::Launched {
+            identity: pane.clone(),
+            outcome: Box::new(LaunchOutcome {
+                runtime: crate::model::Runtime {
+                    session_id,
+                    runtime_id,
+                    tmux_name: operation.target.clone(),
+                    pane_id: pane.pane,
+                    command: operation.profile.executable_name().into(),
+                    pane_pid: None,
+                    exited: true,
+                    width: 80,
+                    height: 24,
+                    origin: crate::model::RuntimeOrigin::Managed,
+                    workspace_id: Some(operation.workspace_id),
+                    operation_id: Some(operation.id),
+                },
+                setup_issue: None,
+            }),
+        };
+        assert!(db.finalize(operation.key, runtime_id, &outcome).unwrap());
+        drop(db);
+        let reopened = open_fixture(&dir).unwrap();
+        let record = reopened.managed_history(session_id).unwrap();
+        assert_eq!(record.row.runtime_id, Some(runtime_id));
+        assert_eq!(record.row.observation, HistoryObservation::ConfirmedExited);
     }
 
     #[test]
@@ -2303,7 +2350,7 @@ mod tests {
         validate_schema(&reopened.connection, 4).unwrap();
         assert_eq!(
             pragma::<i32>(&reopened.connection, "user_version").unwrap(),
-            3
+            SCHEMA_VERSION
         );
     }
 }

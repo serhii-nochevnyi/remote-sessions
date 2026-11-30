@@ -666,7 +666,7 @@ mod desktop {
             return bridge
                 .attach_history_observer(&runtime_id, target)
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(|_| "Не вдалося підтвердити початковий термінал W1.".into());
         }
         match (observer.unwrap_or(false), restoration) {
             (true, None) => bridge.attach_observer(&runtime_id).await,

@@ -3310,12 +3310,21 @@ mod tests {
             assert!(!bridge.read(&view.view_id).await.unwrap().writable);
             let view_id = view.status.terminal.view_id;
             bridge.detach(&view.view_id);
+            assert!(
+                bridge
+                    .views
+                    .lock()
+                    .unwrap()
+                    .readable_view(&view_id)
+                    .is_none()
+            );
             assert!(!bridge
                 .views
                 .lock()
                 .unwrap()
                 .history_routes
                 .contains_key(&view_id));
+            assert!(native.history_route().unwrap().is_none());
             views.push(view.view_id);
             views
         };
