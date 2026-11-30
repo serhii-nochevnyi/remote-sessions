@@ -1,7 +1,8 @@
 use crate::{
     model::{
-        LaunchOutcome, ProductIssue, ProductRequest, ProductResponse, ProviderProfile,
-        WorkspaceDisplay, tmux_name,
+        DesktopSessionRequest, HistoryObservation, HistoryOrigin, HistoryRow, LaunchOutcome,
+        ProductIssue, ProductRequest, ProductResponse, ProviderProfile, WorkspaceDisplay,
+        tmux_name,
     },
     product_launch::{PreparedLaunch, ServiceProfiles, WorkspaceIdentity, resolve_workspace},
 };
@@ -31,7 +32,8 @@ use std::{
 };
 
 const APPLICATION_ID: i32 = 0x5253_4341;
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
+pub(crate) const HISTORY_LIMIT: usize = 8;
 const BUSY_TIMEOUT_MS: u32 = 100;
 const PRODUCT_TIMEOUT: Duration = Duration::from_secs(2);
 const DB: &str = "catalog.sqlite3";
@@ -82,6 +84,26 @@ const DIAGNOSTIC_SCHEMA: &str = "CREATE TABLE diagnostic_creates (
     generation TEXT NOT NULL,
     pane TEXT
 ) STRICT";
+
+const LEGACY_HISTORY_SCHEMA: &str = "CREATE TABLE legacy_history (
+    session_id TEXT PRIMARY KEY NOT NULL,
+    runtime_id TEXT NOT NULL UNIQUE,
+    origin TEXT NOT NULL CHECK (origin IN ('legacy', 'enrolled_w1')),
+    profile TEXT,
+    workspace_id TEXT,
+    workspace_label TEXT,
+    display_name TEXT,
+    operation_id TEXT,
+    confirmed_exit TEXT,
+    identity_pin TEXT NOT NULL
+) STRICT";
+
+fn added_column(schema: &str, column: &str) -> String {
+    format!(
+        "{}, {column}) STRICT",
+        schema.strip_suffix(") STRICT").unwrap()
+    )
+}
 
 type CatalogResult<T> = Result<T, ProductIssue>;
 type Identity = (u64, u64);
@@ -324,6 +346,75 @@ pub fn product_catalog_directory(path: &Path) -> AnyResult<PathBuf> {
     Ok(path.to_owned())
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn w1_history_snapshot(
+    dir: &Path,
+    runtime_ids: &[Uuid],
+) -> AnyResult<(([crate::model::LocalFileIdentity; 3], Uuid), Vec<Operation>)> {
+    let read = || -> CatalogResult<_> {
+        let directory = private_directory(dir)?;
+        let files = CatalogFiles::inspect(dir)?;
+        files.verify(dir)?;
+        let provision = files.provision_id(dir)?;
+        let mut connection = Connection::open_with_flags(
+            dir.join(DB),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(database_error)?;
+        connection
+            .busy_timeout(Duration::from_millis(u64::from(BUSY_TIMEOUT_MS)))
+            .map_err(database_error)?;
+        connection
+            .pragma_update(None, "trusted_schema", false)
+            .map_err(database_error)?;
+        let snapshot = connection.transaction().map_err(database_error)?;
+        if pragma::<i32>(&snapshot, "application_id")? != APPLICATION_ID
+            || pragma::<i32>(&snapshot, "user_version")? != 3
+            || !pragma::<String>(&snapshot, "journal_mode")?.eq_ignore_ascii_case("delete")
+        {
+            return Err(ProductIssue::CatalogUnsupported);
+        }
+        validate_schema(&snapshot, 3)?;
+        let stored: String = snapshot
+            .query_row(
+                "SELECT provision FROM catalog_meta WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(database_error)?;
+        if Uuid::try_parse(&stored).ok() != Some(provision) {
+            return Err(ProductIssue::CatalogUnsafe);
+        }
+        let mut operations = Vec::new();
+        {
+            let mut query = snapshot
+                .prepare(&format!(
+                    "{OPERATION_QUERY} WHERE a.id = ?1 AND o.stage = 'finished'"
+                ))
+                .map_err(database_error)?;
+            for id in runtime_ids {
+                if let Some(operation) = query
+                    .query_row([id.to_string()], read_operation)
+                    .optional()
+                    .map_err(database_error)?
+                    && operation.exit_evidence().is_some()
+                {
+                    operations.push(operation);
+                }
+            }
+        }
+        snapshot.commit().map_err(database_error)?;
+        files.verify(dir)?;
+        if private_directory(dir)? != directory || files.provision_id(dir)? != provision {
+            return Err(ProductIssue::CatalogUnsafe);
+        }
+        let identities = [directory, files.db, files.record]
+            .map(|(device, inode)| crate::model::LocalFileIdentity { device, inode });
+        Ok(((identities, provision), operations))
+    };
+    read().map_err(|issue| anyhow::anyhow!("W1 catalog snapshot unavailable ({issue:?})"))
+}
+
 pub fn initialize_catalog(dir: &Path) -> AnyResult<()> {
     let dir = product_catalog_directory(dir)?;
     provision(&dir).map_err(|issue| anyhow::anyhow!("catalog initialization blocked ({issue:?})"))
@@ -345,7 +436,16 @@ pub fn installed_catalog_identity(
     inspect().map_err(|issue| anyhow::anyhow!("catalog identity unavailable ({issue:?})"))
 }
 
+#[cfg(all(target_os = "macos", debug_assertions))]
+pub(crate) fn provision_history_fixture(dir: &Path) -> CatalogResult<()> {
+    provision_version(dir, 3)
+}
+
 pub(crate) fn provision(dir: &Path) -> CatalogResult<()> {
+    provision_version(dir, SCHEMA_VERSION)
+}
+
+fn provision_version(dir: &Path, target_version: i32) -> CatalogResult<()> {
     if absent(dir)? {
         DirBuilder::new()
             .mode(0o700)
@@ -383,10 +483,8 @@ pub(crate) fn provision(dir: &Path) -> CatalogResult<()> {
             [provision_id.to_string()],
         )
         .map_err(database_error)?;
-    migrate_to_v1(&transaction)?;
-    migrate_to_v2(&transaction)?;
-    migrate_to_v3(&transaction)?;
-    validate_schema(&transaction, SCHEMA_VERSION)?;
+    migrate_schema(&transaction, 0, target_version)?;
+    validate_schema(&transaction, target_version)?;
     transaction.commit().map_err(database_error)?;
 
     let mut record = file_options()
@@ -465,12 +563,31 @@ fn validate_schema(connection: &Connection, version: i32) -> CatalogResult<()> {
     if version >= 1 {
         expected.push(("workspaces", WORKSPACE_SCHEMA));
     }
+    let attempts_v4 = added_column(ATTEMPT_SCHEMA, "confirmed_exit TEXT");
+    let sessions_v4 = added_column(SESSION_SCHEMA, "display_name TEXT");
     if version >= 2 {
         expected.extend([
             ("create_operations", OPERATION_SCHEMA),
-            ("runtime_attempts", ATTEMPT_SCHEMA),
-            ("sessions", SESSION_SCHEMA),
+            (
+                "runtime_attempts",
+                if version >= 4 {
+                    &attempts_v4
+                } else {
+                    ATTEMPT_SCHEMA
+                },
+            ),
+            (
+                "sessions",
+                if version >= 4 {
+                    &sessions_v4
+                } else {
+                    SESSION_SCHEMA
+                },
+            ),
         ]);
+    }
+    if version >= 4 {
+        expected.push(("legacy_history", LEGACY_HISTORY_SCHEMA));
     }
     if version >= 3 {
         expected.push(("diagnostic_creates", DIAGNOSTIC_SCHEMA));
@@ -511,6 +628,78 @@ fn migrate_to_v3(connection: &Connection) -> CatalogResult<()> {
     connection
         .pragma_update(None, "user_version", 3)
         .map_err(database_error)
+}
+
+fn migrate_to_v4(connection: &Connection) -> CatalogResult<()> {
+    connection
+        .execute_batch(
+            "ALTER TABLE sessions ADD COLUMN display_name TEXT;
+         ALTER TABLE runtime_attempts ADD COLUMN confirmed_exit TEXT;",
+        )
+        .map_err(database_error)?;
+    connection
+        .execute_batch(LEGACY_HISTORY_SCHEMA)
+        .map_err(database_error)?;
+    connection
+        .pragma_update(None, "user_version", 4)
+        .map_err(database_error)
+}
+
+fn migrate_schema(connection: &Connection, version: i32, target: i32) -> CatalogResult<()> {
+    let migrations = [
+        (1, migrate_to_v1 as fn(&Connection) -> CatalogResult<()>),
+        (2, migrate_to_v2),
+        (3, migrate_to_v3),
+        (4, migrate_to_v4),
+    ];
+    for (next, migrate) in migrations {
+        if version < next && next <= target {
+            migrate(connection)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ExitEvidence {
+    pub operation: Uuid,
+    pub generation: ServerGeneration,
+    pub nonce: Uuid,
+    pub pane: PaneIdentity,
+}
+
+pub(crate) struct HistoryRecord {
+    pub row: HistoryRow,
+    pub operation: Option<Operation>,
+    pub pin: Option<String>,
+}
+
+pub(crate) fn history_cursor(cursor: Option<String>) -> CatalogResult<Option<Uuid>> {
+    cursor
+        .map(|value| {
+            let id = value
+                .strip_prefix("h1:")
+                .filter(|text| text.len() == 36)
+                .and_then(|text| Uuid::parse_str(text).ok())
+                .filter(|id| !id.is_nil() && format!("h1:{id}") == value);
+            id.ok_or(ProductIssue::InvalidRequest)
+        })
+        .transpose()
+}
+
+pub(crate) fn history_text(text: Option<String>) -> Option<String> {
+    text.filter(|text| {
+        !text.trim().is_empty() && text.len() <= 256 && !text.chars().any(char::is_control)
+    })
+}
+
+pub(crate) fn history_workspace(locator: &str) -> Option<String> {
+    history_text(
+        Path::new(locator)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -568,6 +757,30 @@ pub(crate) struct Operation {
     pub locator: String,
     pub policy: PreparedLaunch,
     pub stage: OperationStage,
+}
+
+impl Operation {
+    pub(crate) fn exit_evidence(&self) -> Option<ExitEvidence> {
+        let OperationStage::Finished(StoredOutcome::Launched { identity, .. }) = &self.stage else {
+            return None;
+        };
+        Some(ExitEvidence {
+            operation: self.id,
+            generation: self.generation,
+            nonce: self.nonce,
+            pane: identity.clone(),
+        })
+    }
+}
+
+struct UuidText(Uuid);
+
+impl rusqlite::types::FromSql for UuidText {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        Uuid::parse_str(value.as_str()?)
+            .map(Self)
+            .map_err(|error| rusqlite::types::FromSqlError::Other(Box::new(error)))
+    }
 }
 
 const OPERATION_QUERY: &str = "SELECT o.key, o.id, s.workspace_id, o.profile, s.id, a.id,
@@ -696,6 +909,10 @@ impl Catalog {
     }
 
     fn open(dir: &Path) -> CatalogResult<Self> {
+        Self::open_version(dir, SCHEMA_VERSION)
+    }
+
+    pub(crate) fn open_version(dir: &Path, target_version: i32) -> CatalogResult<Self> {
         #[cfg(test)]
         OPEN_ATTEMPTS.with_borrow(|tap| {
             if let Some(tap) = tap
@@ -712,7 +929,7 @@ impl Catalog {
             return Err(ProductIssue::CatalogUnsupported);
         }
         let version = pragma::<i32>(&connection, "user_version")?;
-        if !(0..=SCHEMA_VERSION).contains(&version) {
+        if !(0..=target_version).contains(&version) {
             return Err(ProductIssue::CatalogUnsupported);
         }
         configure(&connection)?;
@@ -734,19 +951,13 @@ impl Catalog {
             return Err(ProductIssue::CatalogUnavailable);
         }
         files.verify(dir)?;
-        if version < SCHEMA_VERSION {
+        if version < target_version {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(database_error)?;
             validate_schema(&transaction, version)?;
-            if version == 0 {
-                migrate_to_v1(&transaction)?;
-            }
-            if version < 2 {
-                migrate_to_v2(&transaction)?;
-            }
-            migrate_to_v3(&transaction)?;
-            validate_schema(&transaction, SCHEMA_VERSION)?;
+            migrate_schema(&transaction, version, target_version)?;
+            validate_schema(&transaction, target_version)?;
             transaction.commit().map_err(database_error)?;
         }
         Ok(Self {
@@ -755,6 +966,249 @@ impl Catalog {
             files,
             provision_id,
         })
+    }
+
+    pub(crate) fn history(
+        &self,
+        request: DesktopSessionRequest,
+    ) -> CatalogResult<Vec<HistoryRecord>> {
+        let DesktopSessionRequest::History { cursor } = request;
+        let after = history_cursor(cursor)?.map_or_else(String::new, |id| id.to_string());
+        let mut query = self
+            .connection
+            .prepare(
+                "SELECT id, 0 FROM sessions WHERE id > ?1
+             UNION ALL SELECT session_id AS id, 1 FROM legacy_history WHERE session_id > ?1
+             ORDER BY id LIMIT ?2",
+            )
+            .map_err(database_error)?;
+        let ids = query
+            .query_map(params![after, HISTORY_LIMIT as i64 + 1], |row| {
+                Ok((uuid(row, 0)?, row.get::<_, bool>(1)?))
+            })
+            .map_err(database_error)?;
+        let mut history = Vec::new();
+        for id in ids {
+            let (id, legacy) = id.map_err(database_error)?;
+            if history
+                .last()
+                .is_some_and(|record: &HistoryRecord| record.row.session_id == id)
+            {
+                return Err(ProductIssue::CatalogUnavailable);
+            }
+            history.push(if legacy {
+                self.legacy_history(id)?
+                    .ok_or(ProductIssue::CatalogUnavailable)?
+            } else {
+                self.managed_history(id)?
+            });
+        }
+        Ok(history)
+    }
+
+    fn managed_history(&self, id: Uuid) -> CatalogResult<HistoryRecord> {
+        let (title, workspace, runtime_id, evidence) = self
+            .connection
+            .query_row(
+                "SELECT s.display_name, s.workspace_id, a.id, a.confirmed_exit
+             FROM sessions s LEFT JOIN runtime_attempts a ON a.session_id = s.id WHERE s.id = ?1",
+                [id.to_string()],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        uuid(row, 1)?,
+                        row.get::<_, Option<UuidText>>(2)?.map(|id| id.0),
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .map_err(database_error)?;
+        let operation = match runtime_id {
+            Some(runtime) => self.operation_for_target(runtime, id)?,
+            None => None,
+        };
+        let label = self
+            .connection
+            .query_row(
+                "SELECT locator FROM workspaces WHERE id = ?1",
+                [workspace.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(database_error)?
+            .and_then(|locator| history_workspace(&locator));
+        let mut observation = HistoryObservation::Unavailable;
+        if let Some(text) = evidence {
+            let operation = operation.as_ref().ok_or(ProductIssue::CatalogUnavailable)?;
+            let expected = operation
+                .exit_evidence()
+                .ok_or(ProductIssue::CatalogUnavailable)?;
+            if serde_json::from_str::<ExitEvidence>(&text).ok().as_ref() != Some(&expected) {
+                return Err(ProductIssue::CatalogUnavailable);
+            }
+            observation = HistoryObservation::ConfirmedExited;
+        }
+        Ok(HistoryRecord {
+            row: HistoryRow {
+                session_id: id,
+                runtime_id,
+                workspace_id: Some(workspace),
+                workspace_label: label,
+                display_name: history_text(title),
+                provider: operation.as_ref().map(|op| op.profile),
+                operation_id: operation.as_ref().map(|op| op.id),
+                origin: HistoryOrigin::Managed,
+                observation,
+                original_owner: None,
+            },
+            operation,
+            pin: None,
+        })
+    }
+
+    pub(crate) fn legacy_history(&self, id: Uuid) -> CatalogResult<Option<HistoryRecord>> {
+        self.connection.query_row(
+            "SELECT runtime_id, origin, profile, workspace_id, workspace_label, display_name,
+                    operation_id, confirmed_exit, identity_pin FROM legacy_history WHERE session_id = ?1",
+            [id.to_string()],
+            |row| {
+                let origin = match row.get::<_, String>(1)?.as_str() {
+                    "legacy" => HistoryOrigin::Legacy,
+                    "enrolled_w1" => HistoryOrigin::EnrolledW1,
+                    _ => return Err(invalid(1, io::Error::other("invalid history origin"))),
+                };
+                let pin: String = row.get(8)?;
+                let exit: Option<String> = row.get(7)?;
+                if exit.as_ref().is_some_and(|exit| exit != &pin) {
+                    return Err(invalid(7, io::Error::other("legacy exit identity changed")));
+                }
+                Ok(HistoryRecord {
+                    row: HistoryRow {
+                        session_id: id, runtime_id: Some(uuid(row, 0)?), origin,
+                        provider: row.get::<_, Option<String>>(2)?.map(|_| decode(row, 2)).transpose()?,
+                        workspace_id: row.get::<_, Option<UuidText>>(3)?.map(|id| id.0),
+                        workspace_label: history_text(row.get(4)?),
+                        display_name: history_text(row.get(5)?),
+                        operation_id: row.get::<_, Option<UuidText>>(6)?.map(|id| id.0),
+                        observation: if exit.is_some() { HistoryObservation::ConfirmedExited } else { HistoryObservation::Unavailable },
+                        original_owner: None,
+                    },
+                    operation: None,
+                    pin: Some(pin),
+                })
+            },
+        ).optional().map_err(database_error)
+    }
+
+    pub(crate) fn save_history_reference(
+        &mut self,
+        row: &HistoryRow,
+        pin: &str,
+    ) -> CatalogResult<bool> {
+        let runtime = row.runtime_id.ok_or(ProductIssue::InvalidRequest)?;
+        let origin = match row.origin {
+            HistoryOrigin::Legacy => "legacy",
+            HistoryOrigin::EnrolledW1 => "enrolled_w1",
+            HistoryOrigin::Managed => return Err(ProductIssue::InvalidRequest),
+        };
+        let profile = row.provider.as_ref().map(json).transpose()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(database_error)?;
+        let existing: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT session_id, runtime_id, identity_pin FROM legacy_history
+             WHERE session_id = ?1 OR runtime_id = ?2",
+                params![row.session_id.to_string(), runtime.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(database_error)?;
+        if let Some((session_id, runtime_id, previous)) = existing {
+            let same = session_id == row.session_id.to_string()
+                && runtime_id == runtime.to_string()
+                && previous == pin;
+            if same && row.observation == HistoryObservation::ConfirmedExited {
+                tx.execute(
+                    "UPDATE legacy_history SET confirmed_exit = identity_pin WHERE session_id = ?1",
+                    [session_id],
+                )
+                .map_err(database_error)?;
+                tx.commit().map_err(database_error)?;
+            }
+            return Ok(same);
+        }
+        let collision: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)
+                 OR EXISTS(SELECT 1 FROM runtime_attempts WHERE id = ?2)
+                 OR EXISTS(SELECT 1 FROM legacy_history WHERE origin = 'enrolled_w1' AND ?3 = 'enrolled_w1'
+                    AND json_extract(identity_pin, '$.source') IS NOT json_extract(?4, '$.source'))",
+            params![row.session_id.to_string(), runtime.to_string(), origin, pin], |row| row.get(0),
+        ).map_err(database_error)?;
+        if collision {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO legacy_history VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                row.session_id.to_string(),
+                runtime.to_string(),
+                origin,
+                profile,
+                row.workspace_id.map(|id| id.to_string()),
+                row.workspace_label,
+                row.display_name,
+                row.operation_id.map(|id| id.to_string()),
+                (row.observation == HistoryObservation::ConfirmedExited).then_some(pin),
+                pin
+            ],
+        )
+        .map_err(database_error)?;
+        tx.commit().map_err(database_error)?;
+        Ok(true)
+    }
+
+    pub(crate) fn confirm_history_exit(&mut self, expected: &Operation) -> CatalogResult<bool> {
+        let Some(evidence) = expected.exit_evidence() else {
+            return Ok(false);
+        };
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(database_error)?;
+        let operation = tx
+            .query_row(
+                &format!("{OPERATION_QUERY} WHERE o.key = ?1"),
+                [expected.key.to_string()],
+                read_operation,
+            )
+            .optional()
+            .map_err(database_error)?;
+        let Some(operation) = operation else {
+            return Ok(false);
+        };
+        if operation.runtime_id != expected.runtime_id
+            || operation.session_id != expected.session_id
+            || operation.target != expected.target
+            || operation.exit_evidence().as_ref() != Some(&evidence)
+        {
+            return Ok(false);
+        }
+        let evidence = json(&evidence)?;
+        let written = tx
+            .execute(
+                "UPDATE runtime_attempts SET confirmed_exit = ?1
+             WHERE id = ?2 AND session_id = ?3 AND (confirmed_exit IS NULL OR confirmed_exit = ?1)",
+                params![
+                    evidence,
+                    expected.runtime_id.to_string(),
+                    expected.session_id.to_string()
+                ],
+            )
+            .map_err(database_error)?;
+        tx.commit().map_err(database_error)?;
+        Ok(written == 1)
     }
 
     pub(crate) fn operation(&self, key: Uuid) -> CatalogResult<Option<Operation>> {
@@ -1028,7 +1482,7 @@ impl Catalog {
         Ok(changed == 1)
     }
 
-    fn register(
+    pub(crate) fn register(
         &mut self,
         locator: String,
         workspace: WorkspaceIdentity,
@@ -1130,9 +1584,9 @@ impl Catalog {
                 self.preflight(workspace_id, profile, profiles)?;
                 Ok(ProductResponse::Ready {})
             }
-            ProductRequest::CreateManaged { .. } | ProductRequest::CreateStatus { .. } => {
-                Err(ProductIssue::InvalidRequest)
-            }
+            ProductRequest::DesktopSession { .. }
+            | ProductRequest::CreateManaged { .. }
+            | ProductRequest::CreateStatus { .. } => Err(ProductIssue::InvalidRequest),
         }
     }
 }
@@ -1208,7 +1662,7 @@ impl CatalogLane {
         Ok(lane)
     }
 
-    fn start_with(
+    pub(crate) fn start_with(
         directory: impl FnOnce() -> AnyResult<PathBuf> + Send + 'static,
         profiles: ServiceProfiles,
         open: impl FnOnce(&Path) -> CatalogResult<Catalog> + Send + 'static,
@@ -1643,7 +2097,7 @@ mod tests {
         let mut reader = connect(&dir).unwrap();
         reader
             .execute_batch(
-                "DROP TABLE diagnostic_creates; DROP TABLE create_operations;
+                "DROP TABLE legacy_history; DROP TABLE diagnostic_creates; DROP TABLE create_operations;
                 DROP TABLE runtime_attempts; DROP TABLE sessions; PRAGMA user_version = 1;",
             )
             .unwrap();
@@ -1669,11 +2123,34 @@ mod tests {
 
     #[test]
     fn w1_create_v2_migration_rolls_back_and_preserves_populated_operations() {
-        let (temp, dir) = fixture();
+        check_history_migration();
+    }
+
+    #[test]
+    fn w3_history_migration() {
+        check_history_migration();
+    }
+
+    fn check_history_migration() {
+        let (temp, fresh_dir) = fixture();
         let workspace = temp.path().canonicalize().unwrap();
         let locator = workspace.to_str().unwrap().to_owned();
         let identity = resolve_workspace(&workspace).unwrap();
-        let mut opened = open_fixture(&dir).unwrap();
+        for _ in 0..2 {
+            let fresh = open_fixture(&fresh_dir).expect("open freshly provisioned v4");
+            assert_eq!(pragma::<i32>(&fresh.connection, "user_version").unwrap(), 4);
+            validate_schema(&fresh.connection, 4).unwrap();
+            assert!(
+                fresh
+                    .history(DesktopSessionRequest::History { cursor: None })
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let dir = workspace.join("populated-catalog");
+        provision_version(&dir, 3).expect("provision the original v3 schema");
+        let mut opened = Catalog::open_version(&dir, 3).expect("open the original v3 schema");
+        let provision = opened.provision_id;
         let saved = opened.register(locator.clone(), identity.clone()).unwrap();
         let runtime_id = Uuid::new_v4();
         let session_id = Uuid::new_v4();
@@ -1722,10 +2199,39 @@ mod tests {
         require_no_sidecars(&dir).unwrap();
         drop(reader);
 
+        // @invariant: A rolled-back v4 transaction leaves the populated v3 catalog unchanged.
+        let mut version_three = Catalog::open_version(&dir, 3).unwrap();
+        let v3_bytes = fs::read(dir.join(DB)).unwrap();
+        {
+            let transaction = version_three
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            migrate_to_v4(&transaction).unwrap();
+            validate_schema(&transaction, 4).unwrap();
+            transaction.rollback().unwrap();
+        }
+        assert_eq!(fs::read(dir.join(DB)).unwrap(), v3_bytes);
+        validate_schema(&version_three.connection, 3).unwrap();
+        assert_eq!(
+            pragma::<i32>(&version_three.connection, "user_version").unwrap(),
+            3
+        );
+        drop(version_three);
+
         for _ in 0..2 {
             let db = open_fixture(&dir).unwrap();
-            assert_eq!(pragma::<i32>(&db.connection, "user_version").unwrap(), 3);
-            validate_schema(&db.connection, 3).unwrap();
+            assert_eq!(pragma::<i32>(&db.connection, "user_version").unwrap(), 4);
+            validate_schema(&db.connection, 4).unwrap();
+            assert_eq!(db.provision_id, provision);
+            let rows = db
+                .history(DesktopSessionRequest::History { cursor: None })
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].row.session_id, session_id);
+            assert_eq!(rows[0].row.runtime_id, Some(runtime_id));
+            assert_eq!(rows[0].row.operation_id, Some(operation.id));
+            assert_eq!(rows[0].row.observation, HistoryObservation::Unavailable);
             assert_eq!(
                 db.workspace(saved.workspace_id).unwrap(),
                 (locator.clone(), identity.clone())
@@ -1740,6 +2246,40 @@ mod tests {
             );
             assert!(db.diagnostic(runtime_id, session_id).unwrap().is_none());
         }
+        let mut db = open_fixture(&dir).unwrap();
+        for _ in 0..HISTORY_LIMIT + 1 {
+            let row = HistoryRow {
+                session_id: Uuid::new_v4(),
+                runtime_id: Some(Uuid::new_v4()),
+                workspace_id: None,
+                workspace_label: None,
+                display_name: None,
+                provider: None,
+                origin: HistoryOrigin::Legacy,
+                observation: HistoryObservation::Unavailable,
+                operation_id: None,
+                original_owner: None,
+            };
+            assert!(db.save_history_reference(&row, "{}").unwrap());
+        }
+        let first = db
+            .history(DesktopSessionRequest::History { cursor: None })
+            .unwrap();
+        assert_eq!(first.len(), HISTORY_LIMIT + 1);
+        let last = first[HISTORY_LIMIT - 1].row.session_id;
+        let next = db
+            .history(DesktopSessionRequest::History {
+                cursor: Some(format!("h1:{last}")),
+            })
+            .unwrap();
+        assert_eq!(next.len(), 2);
+        assert!(next.iter().all(|record| record.row.session_id > last));
+        assert!(
+            db.history(DesktopSessionRequest::History {
+                cursor: Some("oversized".repeat(20))
+            })
+            .is_err()
+        );
     }
 
     #[test]
@@ -1751,7 +2291,7 @@ mod tests {
         let reader = connect(&dir).unwrap();
         reader
             .execute_batch(
-                "DROP TABLE diagnostic_creates; DROP TABLE create_operations;
+                "DROP TABLE legacy_history; DROP TABLE diagnostic_creates; DROP TABLE create_operations;
              DROP TABLE runtime_attempts; DROP TABLE sessions; DROP TABLE workspaces;
              PRAGMA user_version = 0;",
             )
@@ -1760,7 +2300,7 @@ mod tests {
         drop(reader);
         let reopened = open_fixture(&dir).unwrap();
         assert_eq!(reopened.provision_id, provision);
-        validate_schema(&reopened.connection, 3).unwrap();
+        validate_schema(&reopened.connection, 4).unwrap();
         assert_eq!(
             pragma::<i32>(&reopened.connection, "user_version").unwrap(),
             3

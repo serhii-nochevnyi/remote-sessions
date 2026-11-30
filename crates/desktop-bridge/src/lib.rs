@@ -12,7 +12,8 @@ pub use pending_create::{
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 pub use remote_sessions_host::encode_local_observation;
 pub use remote_sessions_host::model::{
-    PasteResult, ProductIssue, ProviderProfile, WorkspaceDisplay,
+    DesktopSessionReply, DesktopSessionRequest, PasteResult, ProductIssue, ProviderProfile,
+    WorkspaceDisplay,
 };
 pub use remote_sessions_host::model::{
     ResizeEpoch, ResizeResult, TerminalSize, TerminalStatus, TerminalView,
@@ -44,6 +45,13 @@ use uuid::Uuid;
 
 #[cfg(test)]
 use remote_sessions_host::model::ObservationState;
+
+#[cfg(target_os = "macos")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryTarget {
+    pub session_id: Uuid,
+}
 
 #[derive(Serialize)]
 pub struct Inventory {
@@ -2169,6 +2177,56 @@ impl DesktopBridge {
             _ => bail!("Unexpected readiness response"),
         }
     }
+    pub async fn local_session_product(
+        &self,
+        request: DesktopSessionRequest,
+    ) -> Result<DesktopSessionReply> {
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            product_request(
+                self.directory()?,
+                &ProductRequest::DesktopSession { request },
+            ),
+        )
+        .await??;
+        match reply {
+            ProductResponse::DesktopSession { reply } => Ok(reply),
+            ProductResponse::Blocked { issue } => Ok(DesktopSessionReply::Blocked { issue }),
+            _ => bail!("Unexpected session history response"),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn enroll_w1_history(&self, path: PathBuf) -> Result<usize> {
+        ensure!(self.installed.is_some(), "Installed services required");
+        let status = self.service_status().await;
+        ensure!(
+            status.setup == installed_services::SetupState::Complete
+                && status.agent_ready
+                && status.catalog_ready,
+            "Installed session catalog required"
+        );
+        remote_sessions_host::w1_history::enroll_source(self.directory()?, path).await
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn attach_history_observer(
+        &self,
+        runtime_id: &str,
+        target: HistoryTarget,
+    ) -> Result<Attachment> {
+        let generation = self.generation.load(Ordering::SeqCst);
+        let runtime = Uuid::parse_str(runtime_id)?;
+        let route = remote_sessions_host::w1_history::resolve_route(
+            self.directory()?,
+            target.session_id,
+            runtime,
+        )
+        .await?;
+        self.attach_view_on(generation, runtime, AttachmentMode::Observer, Some(route))
+            .await
+    }
+
     pub async fn inventory(&self) -> Result<Inventory> {
         inventory(&Arc::downgrade(&self.views), self.directory()?).await
     }
@@ -2237,22 +2295,57 @@ impl DesktopBridge {
         let generation = self.generation.load(Ordering::SeqCst);
         #[cfg(target_os = "macos")]
         self.require_local_services().await?;
-        let runtime_id = Uuid::parse_str(runtime_id)?;
-        let directory = self.directory()?;
+        self.attach_view_on(
+            generation,
+            Uuid::parse_str(runtime_id)?,
+            mode,
+            #[cfg(target_os = "macos")]
+            None,
+        )
+        .await
+    }
+
+    async fn attach_view_on(
+        &self,
+        generation: u64,
+        runtime_id: Uuid,
+        mode: AttachmentMode,
+        #[cfg(target_os = "macos")] route: Option<remote_sessions_host::w1_history::Route>,
+    ) -> Result<Attachment> {
+        #[cfg(target_os = "macos")]
+        let routed = route
+            .as_ref()
+            .map(|route| (route.directory(), route.tmux().to_path_buf()));
+        #[cfg(not(target_os = "macos"))]
+        let routed: Option<(PathBuf, PathBuf)> = None;
+        let (directory, tmux) = match routed {
+            Some(paths) => paths,
+            None => (self.directory()?.clone(), self.tmux_path()?.clone()),
+        };
         let view_id = Uuid::new_v4();
         let writer = mode.is_candidate().then_some((runtime_id, view_id));
         let allocation = self.reserve(generation, writer)?;
-        let Response::TerminalOpened { status } = request(
-            directory,
-            &Request::OpenTerminal {
-                runtime_id,
-                view_id,
-            },
-        )
-        .await?
-        else {
+        let open = Request::OpenTerminal {
+            runtime_id,
+            view_id,
+        };
+        #[cfg(target_os = "macos")]
+        let response = match &route {
+            Some(route) => route.open_terminal(view_id).await?,
+            None => request(&directory, &open).await?,
+        };
+        #[cfg(not(target_os = "macos"))]
+        let response = request(&directory, &open).await?;
+        let Response::TerminalOpened { status } = response else {
             bail!("Attachment not authorized");
         };
+        #[cfg(target_os = "macos")]
+        if let Some(route) = &route {
+            ensure!(
+                &status.terminal.target == route.target(),
+                "Original W1 terminal changed"
+            );
+        }
         ensure!(
             status.terminal.target.runtime_id == runtime_id
                 && status.terminal.view_id == view_id
@@ -2275,8 +2368,7 @@ impl DesktopBridge {
             .as_raw_fd()
             .context("Attachment PTY descriptor unavailable")?;
         set_local_pty_nonblocking(unsafe { BorrowedFd::borrow_raw(fd) })?;
-        let tmux = self.tmux_path()?;
-        let mut command = CommandBuilder::new(tmux);
+        let mut command = CommandBuilder::new(&tmux);
         command.args(["-N", "-S"]);
         command.arg(directory.join("tmux.sock"));
         command.args([
@@ -2325,6 +2417,10 @@ impl DesktopBridge {
             cleanup_confirmations: AtomicU64::new(0),
         };
         let status = prove_attachment(&view, &status).await?;
+        #[cfg(target_os = "macos")]
+        if let Some(route) = &route {
+            route.check_peer().await?;
+        }
         let binding = mode.prepare_control(&view, &status).await?;
         let output = view.output.get_mut();
         output.status = status.clone();
@@ -3057,6 +3153,153 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    #[tokio::test]
+    async fn w3_history_ipc() {
+        use remote_sessions_host::{
+            model::{HistoryObservation, HistoryOrigin, HistoryRow},
+            seed_history_fixture,
+            w1_history::{
+                enroll_source,
+                fixture::{self, Tmux},
+            },
+        };
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.t");
+        fs::create_dir_all(&parent).unwrap();
+        let parent = parent.canonicalize().unwrap();
+        let root = parent.join(format!(
+            "r-{}",
+            &Uuid::new_v4().simple().to_string()[..6]
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let _cleanup = Fixture(root.clone());
+        let w3 = Tmux::start(root.join("w3")).unwrap();
+        let current_catalog = root.join("catalog");
+        let mut current = Vec::new();
+        for provider in [ProviderProfile::ClaudeCode, ProviderProfile::Codex] {
+            current.push(
+                seed_history_fixture(&w3.directory, &w3.binary, &current_catalog, &root, provider)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let _agent = w3
+            .serve(current_catalog, Some(root.clone()), false)
+            .await
+            .unwrap();
+        let id = "abcdef012345";
+        let original = Tmux::start(root.join(format!("rs-w1-{id}"))).unwrap();
+        let original_catalog = root.join(format!("dev.remotesessions.w1.{id}"));
+        let (old, exact) = seed_history_fixture(
+            &original.directory,
+            &original.binary,
+            &original_catalog,
+            &root,
+            ProviderProfile::Codex,
+        )
+        .await
+        .unwrap();
+        let source = fixture::source(&original, &root, &original_catalog, id).unwrap();
+        let _original_agent = original.serve(original_catalog, None, true).await.unwrap();
+        assert_eq!(
+            enroll_source(&w3.directory, source.clone()).await.unwrap(),
+            1
+        );
+
+        async fn history(bridge: &DesktopBridge, runtime: &Runtime) -> HistoryRow {
+            let reply = bridge
+                .local_session_product(DesktopSessionRequest::History { cursor: None })
+                .await
+                .unwrap();
+            let DesktopSessionReply::History {
+                rows,
+                next_cursor: None,
+            } = reply
+            else {
+                panic!("unexpected history reply: {reply:?}");
+            };
+            let row = rows
+                .into_iter()
+                .find(|row| row.session_id == runtime.session_id)
+                .unwrap();
+            assert_eq!(row.runtime_id, Some(runtime.runtime_id));
+            assert_eq!(row.operation_id, runtime.operation_id);
+            row
+        }
+
+        let open = async |bridge: &DesktopBridge| {
+            let mut views = Vec::new();
+            for (runtime, target) in &current {
+                let row = history(bridge, runtime).await;
+                assert_eq!(row.origin, HistoryOrigin::Managed);
+                assert_eq!(row.observation, HistoryObservation::Running);
+                assert!(bridge.inventory().await.unwrap().runtimes.contains(runtime));
+                let view = bridge
+                    .prepare_attachment(&runtime.runtime_id.to_string())
+                    .await
+                    .unwrap();
+                assert_eq!(&view.status.terminal.target, target);
+                bridge.detach(&view.view_id);
+                views.push(view.view_id);
+            }
+            let row = history(bridge, &old).await;
+            assert_eq!(row.observation, HistoryObservation::Running);
+            assert_eq!(row.origin, HistoryOrigin::EnrolledW1);
+            assert!(row.original_owner.is_some());
+            let view = bridge
+                .attach_history_observer(
+                    &old.runtime_id.to_string(),
+                    HistoryTarget {
+                        session_id: old.session_id,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(view.status.terminal.target, exact);
+            let native = bridge
+                .views
+                .lock()
+                .unwrap()
+                .live
+                .get(&view.status.terminal.view_id)
+                .unwrap()
+                .clone();
+            assert_eq!(native.directory, original.directory);
+            assert!(bridge.views.lock().unwrap().writer_candidates.is_empty());
+            assert!(!bridge.read(&view.view_id).await.unwrap().writable);
+            bridge.detach(&view.view_id);
+            views.push(view.view_id);
+            views
+        };
+
+        let bridge = DesktopBridge::new(Some(w3.directory.clone()), w3.binary.clone());
+        let first = open(&bridge).await;
+        drop(bridge);
+        let restarted = DesktopBridge::new(Some(w3.directory.clone()), w3.binary.clone());
+        let second = open(&restarted).await;
+        assert!(
+            first
+                .iter()
+                .zip(&second)
+                .all(|(first, second)| first != second)
+        );
+        fs::remove_file(&source).unwrap();
+        let row = history(&restarted, &old).await;
+        assert_eq!(row.observation, HistoryObservation::Unavailable);
+        assert!(
+            restarted
+                .attach_history_observer(
+                    &old.runtime_id.to_string(),
+                    HistoryTarget {
+                        session_id: old.session_id
+                    }
+                )
+                .await
+                .is_err()
+        );
+        assert!(restarted.views.lock().unwrap().live.is_empty());
     }
 
     struct PasteIpc {

@@ -17,6 +17,21 @@ export interface RuntimeInfo {
   readonly operation_id?: string | null;
 }
 export interface Inventory { readonly agent_pid: number; readonly runtimes: readonly RuntimeInfo[] }
+export type HistoryObservation = "running" | "confirmed_exited" | "unavailable";
+export interface HistoryRow {
+  readonly session_id: string;
+  readonly runtime_id: string | null;
+  readonly provider: ProviderProfile | null;
+  readonly workspace_id: string | null;
+  readonly workspace_label: string | null;
+  readonly display_name: string | null;
+  readonly origin: "managed" | "legacy" | "enrolled_w1";
+  readonly observation: HistoryObservation;
+  readonly operation_id: string | null;
+  readonly original_owner: { readonly agent_pid: number; readonly runtime: RuntimeInfo } | null;
+}
+type HistoryPage = { readonly result: "history"; readonly rows: readonly HistoryRow[]; readonly next_cursor: string | null } | Blocked;
+
 export interface Attachment { readonly view_id: string; readonly cols: number; readonly rows: number }
 export interface TerminalSize { readonly cols: number; readonly rows: number }
 export interface ResizeEpoch { readonly agent: string; readonly owner: string }
@@ -46,7 +61,8 @@ export interface TerminalInventoryBinding {
   readonly operation_id: string | null;
   readonly workspace_id: string | null;
 }
-export type TerminalAttachOptions = { readonly observer: true } | { readonly restoration: TerminalRestoration };
+export type TerminalAttachOptions = { readonly observer: true; readonly history?: { readonly session_id: string } }
+  | { readonly restoration: TerminalRestoration };
 export interface CommittedGeometry {
   readonly size: TerminalSize;
   readonly revision: number;
@@ -237,6 +253,80 @@ function parseRuntime(value: unknown, inventory = false): RuntimeInfo {
   }
   throw Error("Некоректне походження сесії");
 }
+export function parseHistoryPage(value: unknown): HistoryPage {
+  const page = record(value);
+  if (page.result === "blocked") return parseWorkspaceIssue(page);
+  expectKeys(page, "result", "rows", "next_cursor");
+  if (page.result !== "history" || !Array.isArray(page.rows) || page.rows.length > 8) {
+    throw Error("Некоректна сторінка історії");
+  }
+  const optionalId = (value: unknown) => value === null ? null : scopeId(value);
+  const optionalText = (value: unknown) => {
+    if (value === null) return null;
+    if (typeof value !== "string" || !value.trim() || value.length > 256 || /[\u0000-\u001f\u007f-\u009f]/u.test(value)) {
+      throw Error("Некоректні відомості про сесію");
+    }
+    return value;
+  };
+  const rows = page.rows.map((value: unknown): HistoryRow => {
+    const row = record(value);
+    expectKeys(row, "session_id", "runtime_id", "provider", "workspace_id", "workspace_label", "display_name",
+      "origin", "observation", "operation_id", "original_owner");
+    const { origin, provider, observation } = row;
+    if ((origin !== "managed" && origin !== "legacy" && origin !== "enrolled_w1") ||
+        (provider !== null && provider !== "claude_code" && provider !== "codex") ||
+        (observation !== "running" && observation !== "confirmed_exited" && observation !== "unavailable")) {
+      throw Error("Некоректний стан історії");
+    }
+    const session_id = scopeId(row.session_id);
+    const runtime_id = optionalId(row.runtime_id);
+    const workspace_id = optionalId(row.workspace_id);
+    const operation_id = optionalId(row.operation_id);
+    if (observation === "running" && (!runtime_id || (origin !== "legacy" && !operation_id))) {
+      throw Error("Бракує ідентифікаторів запущеної сесії");
+    }
+    let original_owner = null;
+    if (origin === "enrolled_w1" && observation === "running") {
+      const owner = record(row.original_owner);
+      expectKeys(owner, "agent_pid", "runtime");
+      const runtime = parseRuntime(owner.runtime, true);
+      if (runtime.origin !== "managed" || runtime.exited || !runtime.pane_pid || !runtime.pane_id ||
+          runtime.session_id !== session_id || runtime.runtime_id !== runtime_id ||
+          runtime.operation_id !== operation_id || runtime.workspace_id !== workspace_id) {
+        throw Error("Початковий агент не підтвердив сесію W1");
+      }
+      original_owner = { agent_pid: integer(owner.agent_pid, 1, 2 ** 31), runtime };
+    } else if (row.original_owner !== null) {
+      throw Error("Неочікуване джерело сесії");
+    }
+    return { session_id, runtime_id, workspace_id, operation_id, origin, observation, provider,
+      workspace_label: optionalText(row.workspace_label), display_name: optionalText(row.display_name), original_owner };
+  });
+  const next = page.next_cursor;
+  if (next !== null && (typeof next !== "string" || rows.length !== 8 || next !== `h1:${rows[rows.length - 1]?.session_id}`)) {
+    throw Error("Некоректне продовження історії");
+  }
+  return { result: "history", rows, next_cursor: next };
+}
+
+export async function readSessionHistory(current: () => boolean = () => true): Promise<readonly HistoryRow[]> {
+  const rows = new Map<string, HistoryRow>();
+  let cursor: string | null = null;
+  let previous = "";
+  do {
+    const page = parseHistoryPage(await invoke<unknown>("local_session_product", { request: { op: "history", cursor } }));
+    if (!current()) throw Error("Запит історії замінено");
+    if (page.result === "blocked") throw Error(workspaceIssueText[page.issue]);
+    for (const row of page.rows) {
+      if (row.session_id <= previous) throw Error("Порушено порядок історії");
+      rows.set(row.session_id, row);
+      previous = row.session_id;
+    }
+    cursor = page.next_cursor;
+  } while (cursor !== null);
+  return [...rows.values()];
+}
+
 export function parseAttachment(value: unknown): Attachment {
   const item = record(value);
   return { view_id: id(item.view_id), cols: integer(item.cols, 2, 500), rows: integer(item.rows, 2, 200) };
@@ -900,6 +990,11 @@ async function invokeFullscreen(action: "read" | "enter" | "exit" | "cancelExit"
 
 export const localClient = {
   inventory: async () => parseInventory(await invoke<unknown>("local_inventory")),
+  historyOwner: async (sessionId: string, runtimeId: string): Promise<Inventory | null> => {
+    const row = (await readSessionHistory()).find(row => row.session_id === sessionId && row.runtime_id === runtimeId);
+    const owner = row?.original_owner;
+    return owner ? { agent_pid: owner.agent_pid, runtimes: [owner.runtime] } : null;
+  },
   windowFullscreen: () => invokeFullscreen("read"),
   enterWindowFullscreen: () => invokeFullscreen("enter"),
   exitWindowFullscreen: (intent: string) => invokeFullscreen("exit", intent),
