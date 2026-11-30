@@ -6,6 +6,8 @@ mod pending_create;
 mod w1_terminal_tests;
 
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(target_os = "macos")]
+use remote_sessions_host::w1_history::Route as W1Route;
 pub use pending_create::{
     CreateDisposition, CreateSubmission, LocalCreate, LocalCreateStatus, ProviderReadiness,
 };
@@ -355,6 +357,8 @@ const CLEANUP_POLL: Duration = Duration::from_millis(5);
 
 #[derive(Default)]
 struct Views {
+    #[cfg(target_os = "macos")]
+    history_routes: HashMap<Uuid, (Weak<View>, Arc<W1Route>)>,
     live: HashMap<Uuid, Arc<View>>,
     writer_candidates: HashMap<Uuid, WriterCandidate>,
     drains: HashMap<Uuid, EofDrain>,
@@ -945,7 +949,22 @@ struct View {
     cleanup_confirmations: AtomicU64,
 }
 impl View {
+    #[cfg(target_os = "macos")]
+    fn history_route(&self) -> Result<Option<Arc<W1Route>>> {
+        let views = self.views.upgrade().context("View detached")?;
+        let views = views.lock().unwrap();
+        Ok(views
+            .history_routes
+            .get(&self.terminal.view_id)
+            .filter(|(view, _)| std::ptr::eq(view.as_ptr(), self))
+            .map(|(_, route)| route.clone()))
+    }
+
     async fn agent_request(&self, message: &Request) -> Result<Response> {
+        #[cfg(target_os = "macos")]
+        if let Some(route) = self.history_route()? {
+            return route.terminal_request(message).await;
+        }
         agent_request(&self.views, &self.directory, message).await
     }
 
@@ -1074,6 +1093,10 @@ impl View {
             drain.discard();
         } else {
             views.live.remove(&id)?;
+        }
+        #[cfg(target_os = "macos")]
+        if !matches!(reason, Retirement::Eof) {
+            views.history_routes.remove(&id);
         }
         views.paste_holds.remove(&id);
         views.control_samples.remove(&id);
@@ -1575,15 +1598,17 @@ impl StatusFailure {
 }
 
 async fn status_reply(view: &View) -> Result<TerminalStatus, StatusFailure> {
-    match request(
-        &view.directory,
-        &Request::TerminalStatus {
-            terminal: view.terminal.clone(),
-        },
-    )
-    .await
-    .map_err(StatusFailure::Unavailable)?
-    {
+    let request_status = Request::TerminalStatus {
+        terminal: view.terminal.clone(),
+    };
+    #[cfg(target_os = "macos")]
+    let reply = match view.history_route().map_err(StatusFailure::Unavailable)? {
+        Some(route) => route.terminal_request(&request_status).await,
+        None => request(&view.directory, &request_status).await,
+    };
+    #[cfg(not(target_os = "macos"))]
+    let reply = request(&view.directory, &request_status).await;
+    match reply.map_err(StatusFailure::Unavailable)? {
         Response::TerminalStatus { status } if status.terminal == view.terminal => Ok(status),
         Response::TerminalStatus { .. } | Response::TerminalChanged {} => {
             Err(StatusFailure::Changed)
@@ -2310,7 +2335,7 @@ impl DesktopBridge {
         generation: u64,
         runtime_id: Uuid,
         mode: AttachmentMode,
-        #[cfg(target_os = "macos")] route: Option<remote_sessions_host::w1_history::Route>,
+        #[cfg(target_os = "macos")] route: Option<W1Route>,
     ) -> Result<Attachment> {
         #[cfg(target_os = "macos")]
         let routed = route
@@ -2387,7 +2412,7 @@ impl DesktopBridge {
         let client_pid = child.owned.as_ref().unwrap().0.process_id().unwrap_or(0);
         drop(pair.slave);
         let (sender, receiver) = mpsc::channel(OUTPUT_SLOTS);
-        let mut view = View {
+        let view = Arc::new(View {
             terminal: status.terminal.clone(),
             directory: directory.clone(),
             tmux: tmux.clone(),
@@ -2415,17 +2440,30 @@ impl DesktopBridge {
             handle: tokio::runtime::Handle::current(),
             #[cfg(test)]
             cleanup_confirmations: AtomicU64::new(0),
-        };
+        });
+        #[cfg(target_os = "macos")]
+        let route = route.map(Arc::new);
+        #[cfg(target_os = "macos")]
+        if let Some(route) = &route {
+            let mut views = self.views.lock().unwrap();
+            views
+                .history_routes
+                .retain(|_, (view, _)| view.strong_count() != 0);
+            views
+                .history_routes
+                .insert(view_id, (Arc::downgrade(&view), route.clone()));
+        }
         let status = prove_attachment(&view, &status).await?;
         #[cfg(target_os = "macos")]
         if let Some(route) = &route {
             route.check_peer().await?;
         }
         let binding = mode.prepare_control(&view, &status).await?;
-        let output = view.output.get_mut();
-        output.status = status.clone();
-        output.refresh_at = Instant::now() + STATUS_REFRESH_INTERVAL;
-        let view = Arc::new(view);
+        {
+            let mut output = view.output.lock().await;
+            output.status = status.clone();
+            output.refresh_at = Instant::now() + STATUS_REFRESH_INTERVAL;
+        }
         self.start_attachment(generation, view.clone(), child, reader, sender)?;
         view.trace_pressure("attached");
         #[cfg(test)]
@@ -3267,9 +3305,17 @@ mod tests {
                 .unwrap()
                 .clone();
             assert_eq!(native.directory, original.directory);
+            assert_eq!(native.history_route().unwrap().unwrap().target(), &exact);
             assert!(bridge.views.lock().unwrap().writer_candidates.is_empty());
             assert!(!bridge.read(&view.view_id).await.unwrap().writable);
+            let view_id = view.status.terminal.view_id;
             bridge.detach(&view.view_id);
+            assert!(!bridge
+                .views
+                .lock()
+                .unwrap()
+                .history_routes
+                .contains_key(&view_id));
             views.push(view.view_id);
             views
         };

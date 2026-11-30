@@ -2511,7 +2511,7 @@ test("the sidebar, saved restore and mounted renderer use the checked production
   assert.match(app, /restoreSaved\(null\);\s*void localClient.createStatus\(\)/);
   assert.match(app, /terminalPanel\(views, id, owner,[\s\S]+terminalPanel\(store.current.views, id, owner/);
   assert.match(app, /groups.map\(group => <div key=\{group.workspaceId[\s\S]+group.rows.map\(row[\s\S]+key=\{row.session_id\}[\s\S]+openHistory\(row.session_id\)/);
-  assert.match(app, /openOriginalHistory\(store.current.views, row\)[\s\S]+historyOwners.current.set\(id, opened.identity\)/);
+  assert.match(app, /openOriginalHistory\(store.current.views, row\)[\s\S]+new Map\(historyOwnersRef.current\).set\(id, opened.identity\)[\s\S]+setHistoryOwners\(owners\)/);
   assert.match(controller, /identity.source === "w1_history" \? \{ history: \{ session_id: identity.sessionId \} \}/);
   assert.match(native, /observer != Some\(true\) \|\| restoration.is_some\(\)[\s\S]+attach_history_observer\(&runtime_id, target\)/);
   assert.match(app, /await localClient.inventory\(\)[\s\S]+inventoryRef.current = inventory;[\s\S]+refreshTerminalRecord\(record, inventory\)[\s\S]+setRuntimes\(inventory.runtimes\)/);

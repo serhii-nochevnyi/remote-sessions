@@ -303,7 +303,7 @@ export function parseHistoryPage(value: unknown): HistoryPage {
       workspace_label: optionalText(row.workspace_label), display_name: optionalText(row.display_name), original_owner };
   });
   const next = page.next_cursor;
-  if (next !== null && (typeof next !== "string" || rows.length !== 8 || next !== `h1:${rows[rows.length - 1]?.session_id}`)) {
+  if (next !== null && (typeof next !== "string" || rows.length === 0 || !/^[A-Za-z0-9:_-]{1,64}$/.test(next))) {
     throw Error("Некоректне продовження історії");
   }
   return { result: "history", rows, next_cursor: next };
@@ -311,6 +311,7 @@ export function parseHistoryPage(value: unknown): HistoryPage {
 
 export async function readSessionHistory(current: () => boolean = () => true): Promise<readonly HistoryRow[]> {
   const rows = new Map<string, HistoryRow>();
+  const cursors = new Set<string>();
   let cursor: string | null = null;
   let previous = "";
   do {
@@ -323,6 +324,10 @@ export async function readSessionHistory(current: () => boolean = () => true): P
       previous = row.session_id;
     }
     cursor = page.next_cursor;
+    if (cursor !== null) {
+      if (cursors.has(cursor)) throw Error("Повторено продовження історії");
+      cursors.add(cursor);
+    }
   } while (cursor !== null);
   return [...rows.values()];
 }

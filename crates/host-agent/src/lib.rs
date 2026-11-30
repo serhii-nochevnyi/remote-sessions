@@ -751,18 +751,16 @@ pub mod w1_history {
         }
 
         pub async fn open_terminal(&self, view_id: Uuid) -> Result<Response> {
+            self.terminal_request(&Request::OpenTerminal {
+                runtime_id: self.target().runtime_id,
+                view_id,
+            })
+            .await
+        }
+
+        pub async fn terminal_request(&self, request: &Request) -> Result<Response> {
             let mut stream = timeout(PROBE_TIMEOUT, self.connection()).await??;
-            timeout(
-                PROBE_TIMEOUT,
-                exchange_on_connection(
-                    &mut stream,
-                    &Request::OpenTerminal {
-                        runtime_id: self.target().runtime_id,
-                        view_id,
-                    },
-                ),
-            )
-            .await?
+            timeout(PROBE_TIMEOUT, exchange_on_connection(&mut stream, request)).await?
         }
 
         pub async fn check_peer(&self) -> Result<()> {
@@ -1510,7 +1508,10 @@ pub mod w1_history {
                     scope,
                     original,
                 ));
-                let mut agent = Agent { job };
+                let mut agent = Agent {
+                    job,
+                    socket: self.directory.join("agent.sock"),
+                };
                 timeout(Duration::from_secs(3), async {
                     loop {
                         if agent.job.is_finished() {
@@ -1542,12 +1543,20 @@ pub mod w1_history {
 
         pub struct Agent {
             job: JoinHandle<Result<()>>,
+            socket: PathBuf,
         }
 
         impl Agent {
             pub async fn stop(mut self) {
                 self.job.abort();
                 let _ = (&mut self.job).await;
+                timeout(Duration::from_secs(3), async {
+                    while self.socket.exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("Fixture host did not release its socket");
             }
         }
 
@@ -2602,9 +2611,25 @@ mod history_tests {
             .unwrap();
         assert_eq!(legacy.runtime_id, Some(legacy_runtime));
         assert_eq!(legacy.origin, HistoryOrigin::Legacy);
+        assert_eq!(legacy.observation, HistoryObservation::Running);
         assert_eq!(
             (legacy.provider, legacy.workspace_id, legacy.operation_id),
             (None, None, None)
+        );
+        w3.run(&[
+            "respawn-pane",
+            "-k",
+            "-t",
+            &format!("={name}:0.0"),
+            "--",
+            "/bin/sleep",
+            "120",
+        ])
+        .unwrap();
+        assert!(
+            rows(&w3.directory).await.iter().any(|row| row.session_id == legacy_session
+                && row.runtime_id == Some(legacy_runtime)
+                && row.observation == HistoryObservation::Unavailable)
         );
 
         let id = "0123456789ab";

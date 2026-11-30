@@ -137,7 +137,8 @@ export default function App() {
   const historyRef = useRef(history);
   const historyRevision = useRef(0);
   const historyPending = useRef(false);
-  const historyOwners = useRef(new Map<string, SessionIdentity>());
+  const [historyOwners, setHistoryOwners] = useState<ReadonlyMap<string, SessionIdentity>>(() => new Map());
+  const historyOwnersRef = useRef(historyOwners);
   const publishHistory = useCallback((next: HistoryState) => {
     historyRef.current = next;
     setHistory(next);
@@ -217,7 +218,7 @@ export default function App() {
     const exposure = preferences.exposures?.find(record => record.runtimeId === id);
     const attachment = attachments.get(id);
     const previousBinding = attachment?.binding ?? null;
-    const source = historyOwners.current.get(id);
+    const source = historyOwners.get(id);
     const owner = source ? sourceObservation(id, history, source) : inventory;
     const mounted = terminalPanel(views, id, owner, source ?? exposure ?? external.get(id),
       attachment, exposure?.state === "closed", selectionRevision.current);
@@ -229,7 +230,7 @@ export default function App() {
   const terminalEpoch = activePanel?.previousBinding?.identity.agentPid ?? agentPid;
 
   function availability(id: string) {
-    const source = historyOwners.current.get(id);
+    const source = historyOwners.get(id);
     if (source) return viewAvailability(sourceObservation(id, history, source)?.runtimes ?? null, id);
     return viewAvailability(online ? runtimes : null, id,
       preferences.exposures?.find(record => record.runtimeId === id)?.operationId ?? external.get(id)?.operationId ?? undefined);
@@ -257,7 +258,7 @@ export default function App() {
     const record = attachmentsRef.current.get(id);
     if ((record?.binding ?? null) !== previous || (record?.attempt ?? 0) !== attempt) return { mode: "missing" };
     const exposure = store.exposure(id);
-    const source = historyOwners.current.get(id);
+    const source = historyOwnersRef.current.get(id);
     const owner = source ? sourceObservation(id, historyRef.current, source) : inventoryRef.current;
     return terminalPanel(store.current.views, id, owner, source ?? exposure ?? externalRef.current.get(id),
       record, exposure?.state === "closed", selectionRevision.current);
@@ -291,7 +292,7 @@ export default function App() {
   }, [store, currentAttachment, updateAttachment]);
   useEffect(() => {
     for (const [id, record] of attachmentsRef.current) {
-      const source = historyOwners.current.get(id);
+      const source = historyOwnersRef.current.get(id);
       if (source) {
         const next = refreshTerminalRecord(record, sourceObservation(id, history, source));
         if (next !== record) updateAttachment(id, next);
@@ -302,7 +303,7 @@ export default function App() {
     if (!canCreate) {
       inventoryRef.current = null;
       for (const [id, record] of attachmentsRef.current) {
-        if (historyOwners.current.has(id)) continue;
+        if (historyOwnersRef.current.has(id)) continue;
         const next = refreshTerminalRecord(record, null);
         if (next !== record) updateAttachment(id, next);
       }
@@ -317,7 +318,7 @@ export default function App() {
         if (disposed) return;
         inventoryRef.current = inventory;
         for (const [id, record] of attachmentsRef.current) {
-          if (historyOwners.current.has(id)) continue;
+          if (historyOwnersRef.current.has(id)) continue;
           const next = refreshTerminalRecord(record, inventory);
           if (next !== record) updateAttachment(id, next);
         }
@@ -330,7 +331,7 @@ export default function App() {
         if (disposed) return;
         inventoryRef.current = null;
         for (const [id, record] of attachmentsRef.current) {
-          if (historyOwners.current.has(id)) continue;
+          if (historyOwnersRef.current.has(id)) continue;
           const next = refreshTerminalRecord(record, null);
           if (next !== record) updateAttachment(id, next);
         }
@@ -563,7 +564,9 @@ export default function App() {
       if (!store.refresh()) return;
       const opened = openOriginalHistory(store.current.views, row);
       if (!opened) return;
-      historyOwners.current.set(id, opened.identity);
+      const owners = new Map(historyOwnersRef.current).set(id, opened.identity);
+      historyOwnersRef.current = owners;
+      setHistoryOwners(owners);
       remembered.current.set(id, opened.owner.runtimes[0]);
       const record = attachmentsRef.current.get(id);
       if (record?.state === "closed") updateAttachment(id, null);
@@ -683,7 +686,7 @@ export default function App() {
     event.stopPropagation();
     zoom(action);
   }
-  const originalOwnerActive = activeId !== null && historyOwners.current.has(activeId);
+  const originalOwnerActive = activeId !== null && historyOwners.has(activeId);
   const showServicePanel = installed && ((!canCreate && !originalOwnerActive) || serviceAction !== null);
   const serviceMessage = serviceAction === "setup" ? "Налаштовуємо локальні служби…"
     : serviceAction === "repair" ? "Відновлюємо локальний агент…"
@@ -702,7 +705,7 @@ export default function App() {
   </div>;
   const groups = groupHistory(history.rows ?? []);
   const historyState = historyPresentation(history.rows, history.fault, views.open.length);
-  const activeSessionId = activeId ? (historyOwners.current.get(activeId)?.sessionId ?? expected?.sessionId ??
+  const activeSessionId = activeId ? (historyOwners.get(activeId)?.sessionId ?? expected?.sessionId ??
     runtimes.find(runtime => runtime.runtime_id === activeId)?.session_id) : undefined;
   return <div ref={app} className={`app${localDesktop ? " desktop" : ""}${activeId ? " has-session" : ""}${expanded && activeId && !showServicePanel ? " expanded" : ""}`}
     onPointerDownCapture={event => {

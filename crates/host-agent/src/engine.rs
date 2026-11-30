@@ -39,9 +39,12 @@ struct LegacyHistoryTarget {
     server_pid: u32,
     server_start: u64,
     server_birth: u64,
+    generation: Option<Uuid>,
     session: String,
     window: String,
     pane: String,
+    pane_pid: u32,
+    pane_birth: Option<u64>,
 }
 
 pub struct Engine {
@@ -2599,8 +2602,7 @@ impl Engine {
                                 (record.row.runtime_id, record.pin.as_deref())
                                 && let Ok(runtime) = self.find(runtime_id).await
                                 && runtime.session_id == record.row.session_id
-                                && self.legacy_history_pin(&runtime).await.as_deref().ok()
-                                    == Some(pin)
+                                && self.legacy_history_matches(&runtime, pin).await
                             {
                                 if !runtime.exited {
                                     record.row.observation = HistoryObservation::Running;
@@ -2698,27 +2700,50 @@ impl Engine {
         HistoryObservation::Unavailable
     }
 
-    async fn legacy_history_pin(&self, runtime: &Runtime) -> Result<String> {
+    async fn legacy_history_matches(&self, runtime: &Runtime, pin: &str) -> bool {
+        let (Ok(expected), Ok(mut current)) = (
+            serde_json::from_str::<LegacyHistoryTarget>(pin),
+            self.legacy_history_target(runtime).await,
+        ) else {
+            return false;
+        };
+        if runtime.exited {
+            current.pane_birth = expected.pane_birth;
+        }
+        current == expected
+    }
+
+    async fn legacy_history_target(&self, runtime: &Runtime) -> Result<LegacyHistoryTarget> {
         let output = self.geometry_output(&runtime.pane_id).await?;
         let fields = Self::geometry_fields(&output)?;
+        Self::check_geometry_layout(&fields)?;
         ensure!(
-            fields[5] == runtime.pane_id
+            !runtime.session_id.is_nil()
+                && !runtime.runtime_id.is_nil()
+                && fields[5] == runtime.pane_id
                 && fields[7] == runtime.tmux_name
+                && fields[7] == tmux_name(runtime.session_id, runtime.runtime_id)
                 && fields[10].is_empty()
                 && fields[11] == if runtime.exited { "1" } else { "0" },
             "Legacy history target changed"
         );
         let server = fields[..3].join("|");
-        let (pid, start, _) = server_fields(&server).context("Invalid legacy generation")?;
+        let (pid, start, token) = server_fields(&server).context("Invalid legacy generation")?;
+        let generation = if token.is_empty() {
+            None
+        } else {
+            Some(parse_uuid(token)?)
+        };
         let birth = self.observed_process_start(pid)?;
         ensure!(
             canonical_tmux_id(fields[3], '$') && canonical_tmux_id(fields[4], '@'),
             "Invalid legacy terminal scope"
         );
+        let pane_pid = runtime.pane_pid.context("Missing legacy process")?;
         let pane_birth = if runtime.exited {
             None
         } else {
-            Some(self.observed_process_start(runtime.pane_pid.context("Missing legacy process")?)?)
+            Some(self.observed_process_start(pane_pid)?)
         };
         self.corroborate_legacy(
             &runtime.pane_id,
@@ -2734,21 +2759,21 @@ impl Engine {
         );
         if let Some(birth) = pane_birth {
             ensure!(
-                runtime
-                    .pane_pid
-                    .and_then(|pid| self.observed_process_start(pid).ok())
-                    == Some(birth),
+                self.observed_process_start(pane_pid)? == birth,
                 "Legacy terminal process changed"
             );
         }
-        Ok(serde_json::to_string(&LegacyHistoryTarget {
+        Ok(LegacyHistoryTarget {
             server_pid: pid,
             server_start: start,
             server_birth: birth,
+            generation,
             session: fields[3].into(),
             window: fields[4].into(),
             pane: fields[5].into(),
-        })?)
+            pane_pid,
+            pane_birth,
+        })
     }
 
     async fn discover_legacy_history(&self, catalog: &CatalogLane) -> bool {
@@ -2757,7 +2782,10 @@ impl Engine {
         };
         let mut changed = false;
         for (runtime, _) in runtimes {
-            let Ok(pin) = self.legacy_history_pin(&runtime).await else {
+            let Ok(target) = self.legacy_history_target(&runtime).await else {
+                continue;
+            };
+            let Ok(pin) = serde_json::to_string(&target) else {
                 continue;
             };
             let row = HistoryRow {
