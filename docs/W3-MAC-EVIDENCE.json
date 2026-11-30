@@ -1,0 +1,23 @@
+{
+  "schema": "w3-installed-mac-1",
+  "installed_acceptance": "HOLD",
+  "build": null,
+  "publication_revision": null,
+  "observations_sha256": null,
+  "events": null,
+  "holds": [
+    "A fresh clean-build producer record and live installed app, packaged and loaded helper, job registrations and private tmux observations are outstanding.",
+    "The disposable pre-setup W1 provider launch, original-host history Open and unavailable-source refusal are outstanding.",
+    "The installed Claude Code and Codex history Opens, tab restoration, fresh control, repair, rename, Stop and natural exit are outstanding.",
+    "The isolated P0 runtime command reached launchd bootstrap, which returned error 5 before runtime observations."
+  ],
+  "stored_compatibility": {
+    "w1_record_preference_fixture": "PASS",
+    "w1_create_v2_migration_rolls_back_and_preserves_populated_operations": "PASS"
+  },
+  "checks": {
+    "installed_builder_self_test": {"status": "PENDING_HOST", "exit_status": null},
+    "installed_evidence_self_test": {"status": "PASS", "exit_status": 0},
+    "isolated_p0_runtime": {"status": "HOLD", "exit_status": 2}
+  }
+}
