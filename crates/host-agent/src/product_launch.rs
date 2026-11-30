@@ -1,6 +1,6 @@
 use crate::{
     engine::LaunchBirth,
-    model::{ProductIssue, ProviderProfile},
+    model::{ProductIssue, ProviderProfile, ProviderReadiness},
 };
 use nix::libc;
 use serde::{Deserialize, Serialize};
@@ -260,18 +260,9 @@ impl ServiceProfiles {
             return Err(ProductIssue::WorkspaceChanged);
         }
 
-        let executable = self.lookup(profile.executable_name())?;
-        self.verify_entrypoint(&executable, MAX_INTERPRETER_DEPTH)
-            .map_err(|issue| match issue {
-                EntryPointIssue::Invalid => ProductIssue::ProviderNotExecutable,
-                EntryPointIssue::Interpreter => ProductIssue::InterpreterUnavailable,
-            })?;
+        let (executable, path) = self.provider_executable(profile)?;
         let metadata = executable
             .metadata()
-            .map_err(|_| ProductIssue::ProviderNotExecutable)?;
-        let path = std::env::join_paths(&self.search)
-            .map_err(|_| ProductIssue::ProviderNotExecutable)?
-            .into_string()
             .map_err(|_| ProductIssue::ProviderNotExecutable)?;
         Ok(PreparedLaunch {
             policy_version: POLICY_VERSION,
@@ -280,6 +271,32 @@ impl ServiceProfiles {
             path,
             executable_identity: (metadata.dev(), metadata.ino()),
         })
+    }
+
+    pub(crate) fn readiness(&self, profile: ProviderProfile) -> ProviderReadiness {
+        match self.provider_executable(profile) {
+            Ok(_) => ProviderReadiness::Ready,
+            Err(ProductIssue::ProviderMissing) => ProviderReadiness::Missing,
+            Err(ProductIssue::InterpreterUnavailable) => ProviderReadiness::InterpreterUnavailable,
+            Err(_) => ProviderReadiness::NotExecutable,
+        }
+    }
+
+    fn provider_executable(
+        &self,
+        profile: ProviderProfile,
+    ) -> Result<(PathBuf, String), ProductIssue> {
+        let executable = self.lookup(profile.executable_name())?;
+        self.verify_entrypoint(&executable, MAX_INTERPRETER_DEPTH)
+            .map_err(|issue| match issue {
+                EntryPointIssue::Invalid => ProductIssue::ProviderNotExecutable,
+                EntryPointIssue::Interpreter => ProductIssue::InterpreterUnavailable,
+            })?;
+        let path = std::env::join_paths(&self.search)
+            .map_err(|_| ProductIssue::ProviderNotExecutable)?
+            .into_string()
+            .map_err(|_| ProductIssue::ProviderNotExecutable)?;
+        Ok((executable, path))
     }
 
     fn lookup(&self, name: &str) -> Result<PathBuf, ProductIssue> {
