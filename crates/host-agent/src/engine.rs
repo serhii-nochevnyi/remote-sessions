@@ -1,15 +1,17 @@
 use crate::{
     catalog::{
         CatalogLane, DiagnosticCreate, HISTORY_LIMIT, Operation, OperationStage, PaneIdentity,
-        ServerGeneration, StoredOutcome, history_cursor,
+        ServerGeneration, StopAdmission, StopHistoryTarget, StopJournal, StopState, StopWitness,
+        StoredOutcome, history_cursor,
     },
     model::{
         CommittedGeometry, CreateState, DesktopSessionReply, DesktopSessionRequest,
         HistoryObservation, HistoryOrigin, HistoryRow, INPUT_CHUNK_LIMIT, INPUT_LEASE_TTL,
         LaunchOutcome, ObservationState, PASTE_LIMIT, PaneLiveness, PasteAdmission, PasteBinding,
         PasteResult, ProductIssue, ProviderProfile, ProviderSample, Request, ResizeEpoch,
-        ResizeIntent, ResizeResult, Response, Runtime, RuntimeOrigin, TerminalSize, TerminalStatus,
-        TerminalTarget, TerminalView, parse_name, tmux_name,
+        ResizeIntent, ResizeResult, Response, Runtime, RuntimeOrigin, StopDisposition,
+        StopIdentity, StopOperation, TerminalSize, TerminalStatus, TerminalTarget, TerminalView,
+        parse_name, tmux_name,
     },
     product_launch::{
         LAUNCH_COMMAND, LaunchGuard, NONCE_ENV, TICKET_ENV, read_setup_fault, workspace_locator,
@@ -45,6 +47,12 @@ struct LegacyHistoryTarget {
     pane: String,
     pane_pid: u32,
     pane_birth: Option<u64>,
+}
+
+const PRODUCT_STOP_FENCE: &str = "@rs_product_stop_fence";
+
+fn stop_fence_text(fence: Option<Uuid>) -> String {
+    fence.map_or_else(String::new, |fence| fence.to_string())
 }
 
 pub struct Engine {
@@ -2555,7 +2563,59 @@ impl Engine {
         catalog: &CatalogLane,
         request: DesktopSessionRequest,
     ) -> DesktopSessionReply {
-        match self.history(catalog, request).await {
+        let result = match request {
+            DesktopSessionRequest::History { cursor } => self.history(catalog, cursor).await,
+            DesktopSessionRequest::Rename {
+                session_id,
+                mutation_id,
+                expected_title_revision,
+                display_name,
+            } => {
+                catalog
+                    .run(move |db, _| {
+                        db.rename_session(
+                            session_id,
+                            mutation_id,
+                            expected_title_revision,
+                            &display_name,
+                        )
+                    })
+                    .await
+            }
+            DesktopSessionRequest::Stop {
+                session_id,
+                expected_runtime_id,
+                mutation_id,
+            } => {
+                self.product_stop(
+                    catalog,
+                    StopIdentity {
+                        session_id,
+                        runtime_id: expected_runtime_id,
+                        mutation_id,
+                    },
+                    true,
+                )
+                .await
+            }
+            DesktopSessionRequest::StopStatus {
+                session_id,
+                expected_runtime_id,
+                mutation_id,
+            } => {
+                self.product_stop(
+                    catalog,
+                    StopIdentity {
+                        session_id,
+                        runtime_id: expected_runtime_id,
+                        mutation_id,
+                    },
+                    false,
+                )
+                .await
+            }
+        };
+        match result {
             Ok(reply) => reply,
             Err(issue) => DesktopSessionReply::Blocked { issue },
         }
@@ -2564,13 +2624,11 @@ impl Engine {
     async fn history(
         &self,
         catalog: &CatalogLane,
-        DesktopSessionRequest::History { cursor }: DesktopSessionRequest,
+        cursor: Option<String>,
     ) -> Result<DesktopSessionReply, ProductIssue> {
         history_cursor(cursor.clone())?;
         let initial = cursor.is_none();
-        let mut records = catalog
-            .run(move |db, _| db.history(DesktopSessionRequest::History { cursor }))
-            .await?;
+        let mut records = catalog.run(move |db, _| db.history(cursor)).await?;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(2400);
         if initial
             && tokio::time::timeout(
@@ -2580,21 +2638,43 @@ impl Engine {
             .await
             .is_ok_and(|changed| changed)
         {
-            records = catalog
-                .run(|db, _| db.history(DesktopSessionRequest::History { cursor: None }))
-                .await?;
+            records = catalog.run(|db, _| db.history(None)).await?;
         }
         let has_more = records.len() > HISTORY_LIMIT;
         let mut rows = Vec::with_capacity(HISTORY_LIMIT);
         for mut record in records.into_iter().take(HISTORY_LIMIT) {
+            let end = deadline.min(tokio::time::Instant::now() + Duration::from_millis(750));
+            if let Some(stop) = record.row.unresolved_stop {
+                if let Ok(Ok(DesktopSessionReply::Stop { operation })) =
+                    tokio::time::timeout_at(end, self.product_stop(catalog, stop.identity, false))
+                        .await
+                {
+                    match operation.disposition {
+                        StopDisposition::Stopped | StopDisposition::AlreadyExited => {
+                            record.row.observation = HistoryObservation::ConfirmedExited;
+                            record.row.unresolved_stop = None;
+                        }
+                        StopDisposition::Refused | StopDisposition::StillRunning => {
+                            record.row.unresolved_stop = None;
+                        }
+                        _ => {}
+                    }
+                }
+                if record.row.unresolved_stop.is_some() {
+                    record.row.observation = HistoryObservation::Unavailable;
+                    rows.push(record.row);
+                    continue;
+                }
+            }
             if record.row.observation == HistoryObservation::Unavailable {
-                let end = deadline.min(tokio::time::Instant::now() + Duration::from_millis(750));
                 let _ = tokio::time::timeout_at(end, async {
                     match record.row.origin {
                         HistoryOrigin::Managed => {
                             if let Some(operation) = record.operation.take() {
                                 record.row.observation =
                                     self.history_observation(catalog, operation).await;
+                                record.row.can_stop =
+                                    record.row.observation == HistoryObservation::Running;
                             }
                         }
                         HistoryOrigin::Legacy => {
@@ -2606,6 +2686,9 @@ impl Engine {
                             {
                                 if !runtime.exited {
                                     record.row.observation = HistoryObservation::Running;
+                                    record.row.can_stop =
+                                        serde_json::from_str::<LegacyHistoryTarget>(pin)
+                                            .is_ok_and(|target| target.generation.is_some());
                                 } else {
                                     let pin = pin.to_owned();
                                     let mut exited = record.row.clone();
@@ -2795,8 +2878,11 @@ impl Engine {
                 workspace_id: None,
                 workspace_label: None,
                 display_name: None,
+                title_revision: 0,
                 operation_id: None,
                 original_owner: None,
+                can_stop: false,
+                unresolved_stop: None,
                 origin: HistoryOrigin::Legacy,
                 observation: if runtime.exited {
                     HistoryObservation::ConfirmedExited
@@ -5969,14 +6055,37 @@ impl Engine {
         let lock = self.lane(runtime_id);
         let mut lane = lock.lock().await;
         let runtime = self.find(runtime_id).await?;
-        let pane = &runtime.pane_id;
-        ensure!(pane == expected_pane_id, "runtime precondition failed");
+        ensure!(
+            runtime.pane_id == expected_pane_id,
+            "runtime precondition failed"
+        );
         let server = self.terminal_generation(&runtime, catalog).await?;
         let read = if runtime.exited {
             self.retained_geometry(&runtime, server).await?
         } else {
             self.geometry_for_runtime(&runtime, server).await?
         };
+        let (checked, guard) = self
+            .prepare_runtime_stop(&runtime, &mut lane, read, catalog)
+            .await?;
+        let witness = format!("rs-stopped-{}", Uuid::new_v4());
+        let reply = self.kill_guarded(&runtime, &guard, &witness, None).await?;
+        ensure!(
+            reply.trim_end() == witness,
+            "Stop target changed or its reply was lost"
+        );
+        Self::clear_stopped_lane(&mut lane, &checked);
+        Ok(Response::Stopped { runtime_id })
+    }
+
+    async fn prepare_runtime_stop(
+        &self,
+        runtime: &Runtime,
+        lane: &mut ResizeLane,
+        read: GeometryReadback,
+        catalog: Option<&CatalogLane>,
+    ) -> Result<(GeometryReadback, String)> {
+        let server = read.server;
         let authorize = async |read: &GeometryReadback, settle| {
             if catalog.is_none() && runtime.exited && read.diagnostic.is_none() {
                 if let Some((nonce, _)) = read.nonce.split_once(':') {
@@ -5991,7 +6100,7 @@ impl Engine {
         authorize(&read, true).await?;
         let snapshot = self.read_custody(server).await?;
         authorize(&read, false).await?;
-        let checked = self.prepare_paste_stop(&mut lane, read, &snapshot).await?;
+        let checked = self.prepare_paste_stop(lane, read, &snapshot).await?;
         let birth = authorize(&checked, false).await?;
         let guard = format_all(
             [
@@ -6004,29 +6113,391 @@ impl Engine {
             .into_iter()
             .chain(birth.as_ref().map(ManagedProvenance::guard)),
         );
-        let witness = format!("rs-stopped-{}", Uuid::new_v4());
-        let printed = pane_witness(pane, &witness);
+        Ok((checked, guard))
+    }
+
+    async fn kill_guarded(
+        &self,
+        runtime: &Runtime,
+        guard: &str,
+        witness: &str,
+        refusal: Option<&str>,
+    ) -> Result<String> {
+        let pane = &runtime.pane_id;
+        let printed = pane_witness(pane, witness);
         let branch = format!("{printed} ; kill-session -t ={}", runtime.tmux_name);
-        self.owners().revoke(runtime_id);
-        let reply = self
-            .command(&["if-shell", "-F", "-t", pane, &guard, &branch])
-            .await?;
-        ensure!(
-            reply.trim_end() == witness,
-            "Stop target changed or its reply was lost"
-        );
+        let mut args = vec!["if-shell", "-F", "-t", pane, guard, &branch];
+        if let Some(refusal) = refusal {
+            args.push(refusal);
+        }
+        self.owners().revoke(runtime.runtime_id);
+        self.command(&args).await
+    }
+
+    fn clear_stopped_lane(lane: &mut ResizeLane, checked: &GeometryReadback) {
         if lane
             .pending_paste
             .as_ref()
-            .is_some_and(|pending| pending.scope.original.same_pane(&checked))
+            .is_some_and(|pending| pending.scope.original.same_pane(checked))
         {
             lane.pending_paste = None;
         }
         lane.paste_quarantines
-            .retain(|scope| !scope.original.same_pane(&checked));
+            .retain(|scope| !scope.original.same_pane(checked));
         lane.confirmed = None;
         lane.reconcile = false;
-        Ok(Response::Stopped { runtime_id })
+    }
+
+    async fn product_stop(
+        &self,
+        catalog: &CatalogLane,
+        identity: StopIdentity,
+        submit: bool,
+    ) -> Result<DesktopSessionReply, ProductIssue> {
+        if identity.session_id.is_nil()
+            || identity.runtime_id.is_nil()
+            || identity.mutation_id.is_nil()
+        {
+            return Err(ProductIssue::InvalidRequest);
+        }
+        let lock = self.lane(identity.runtime_id);
+        let mut lane = lock.lock().await;
+        let (saved, pending) = catalog
+            .run(move |db, _| {
+                let saved = db.stop_operation(identity.mutation_id)?;
+                let pending = submit && saved.is_none() && db.stop_pending(identity.runtime_id)?;
+                Ok((saved, pending))
+            })
+            .await?;
+        let disposition = match saved {
+            Some(saved) if saved.identity != identity => StopDisposition::Conflict,
+            Some(saved) => self.reconcile_stop(catalog, saved).await?,
+            None if pending => StopDisposition::Conflict,
+            None if submit => self.submit_stop(catalog, identity, &mut lane).await?,
+            None => StopDisposition::Absent,
+        };
+        Ok(DesktopSessionReply::Stop {
+            operation: StopOperation {
+                identity,
+                disposition,
+            },
+        })
+    }
+
+    async fn product_stop_read(
+        &self,
+        record: &crate::catalog::HistoryRecord,
+        runtime_id: Uuid,
+    ) -> Result<(Runtime, GeometryReadback, StopHistoryTarget)> {
+        ensure!(
+            record.row.observation != HistoryObservation::ConfirmedExited,
+            "Stop target already exited"
+        );
+        let runtime = self.find(runtime_id).await?;
+        ensure!(
+            !runtime.exited
+                && runtime.session_id == record.row.session_id
+                && Some(runtime.runtime_id) == record.row.runtime_id,
+            "Stop runtime changed or exited"
+        );
+        let (server, history) = match record.row.origin {
+            HistoryOrigin::Managed => {
+                let operation = record
+                    .operation
+                    .as_ref()
+                    .context("Stop launch is unavailable")?;
+                let evidence = operation
+                    .exit_evidence()
+                    .context("Stop launch is unconfirmed")?;
+                ensure!(runtime.pane_id == evidence.pane.pane, "Stop pane changed");
+                (evidence.generation, StopHistoryTarget::Managed(evidence))
+            }
+            HistoryOrigin::Legacy => {
+                let pin = record.pin.as_ref().context("Stop target is unconfirmed")?;
+                let expected: LegacyHistoryTarget = serde_json::from_str(pin)?;
+                ensure!(
+                    self.legacy_history_matches(&runtime, pin).await,
+                    "Stop legacy target changed"
+                );
+                let server = ServerGeneration {
+                    pid: expected.server_pid,
+                    start: expected.server_start,
+                    token: expected
+                        .generation
+                        .context("Stop generation is unavailable")?,
+                };
+                (server, StopHistoryTarget::Legacy(pin.clone()))
+            }
+            HistoryOrigin::EnrolledW1 => bail!("Stop requires the owning host"),
+        };
+        let read = self.geometry_for_runtime(&runtime, server).await?;
+        if let StopHistoryTarget::Legacy(pin) = &history {
+            let expected: LegacyHistoryTarget = serde_json::from_str(pin)?;
+            ensure!(
+                read.target.session == expected.session
+                    && read.target.window == expected.window
+                    && read.target.pane == expected.pane
+                    && read.target.pid == expected.pane_pid
+                    && Some(read.target.process_start) == expected.pane_birth
+                    && self.observed_process_start(server.pid)? == expected.server_birth,
+                "Stop legacy pane changed"
+            );
+        }
+        Ok((runtime, read, history))
+    }
+
+    async fn submit_stop(
+        &self,
+        catalog: &CatalogLane,
+        identity: StopIdentity,
+        lane: &mut ResizeLane,
+    ) -> Result<StopDisposition, ProductIssue> {
+        let record = catalog.run(move |db, _| db.stop_history(identity)).await?;
+        let prepared = async {
+            let record = record.as_ref().context("Stop target is unavailable")?;
+            let (runtime, read, history) =
+                self.product_stop_read(record, identity.runtime_id).await?;
+            let (checked, guard) = self
+                .prepare_runtime_stop(&runtime, lane, read, Some(catalog))
+                .await?;
+            let server_birth = self.observed_process_start(checked.server.pid)?;
+            let fence = self.stop_fence(&checked, server_birth).await?;
+            ensure!(
+                fence != Some(identity.mutation_id),
+                "Stop fence already used"
+            );
+            let witness = StopWitness {
+                server: checked.server,
+                server_birth,
+                target: checked.target.clone(),
+                fence,
+                history,
+            };
+            Ok::<_, anyhow::Error>((runtime, checked, guard, witness))
+        }
+        .await;
+        let (runtime, checked, guard, witness) = match prepared {
+            Ok(prepared) => prepared,
+            Err(_) => {
+                let state = if record.is_some_and(|record| {
+                    record.row.observation == HistoryObservation::ConfirmedExited
+                }) {
+                    StopState::AlreadyExited
+                } else {
+                    StopState::Refused
+                };
+                return Ok(
+                    match catalog
+                        .run(move |db, _| db.admit_stop(identity, state, None))
+                        .await?
+                    {
+                        StopAdmission::Inserted => state.disposition(),
+                        StopAdmission::Existing(disposition) => disposition,
+                    },
+                );
+            }
+        };
+        let guard = format_all([
+            guard,
+            format_equal(PRODUCT_STOP_FENCE, stop_fence_text(witness.fence)),
+        ]);
+        let saved = witness.clone();
+        // @contract: Persist Stop intent before dispatch. Duplicate requests only reconcile it.
+        if let StopAdmission::Existing(disposition) = catalog
+            .run(move |db, _| db.admit_stop(identity, StopState::Submitted, Some(&saved)))
+            .await?
+        {
+            return Ok(disposition);
+        }
+        let printed = format!("rs-stop-{}", identity.mutation_id);
+        let refused = format!("rs-stop-refused-{}", identity.mutation_id);
+        let refusal = rejection_witness(&checked.target.pane, &refused);
+        let Ok(reply) = self
+            .kill_guarded(&runtime, &guard, &printed, Some(&refusal))
+            .await
+        else {
+            return Ok(StopDisposition::Unknown);
+        };
+        if reply.lines().eq([refused.as_str()]) && self.stop_server_matches(&witness).await {
+            return Self::save_stop_state(
+                catalog,
+                identity,
+                StopState::Submitted,
+                StopState::Refused,
+            )
+            .await;
+        }
+        if !reply.lines().eq([printed.as_str()]) {
+            return Ok(StopDisposition::Unknown);
+        }
+        Self::save_stop_state(catalog, identity, StopState::Submitted, StopState::Guarded).await?;
+        if self.stop_confirmed_absence(identity, &witness).await {
+            Self::clear_stopped_lane(lane, &checked);
+            return Self::save_stop_state(
+                catalog,
+                identity,
+                StopState::Guarded,
+                StopState::Stopped,
+            )
+            .await;
+        }
+        Ok(StopDisposition::Unknown)
+    }
+
+    async fn save_stop_state(
+        catalog: &CatalogLane,
+        identity: StopIdentity,
+        previous: StopState,
+        next: StopState,
+    ) -> Result<StopDisposition, ProductIssue> {
+        catalog
+            .run(move |db, _| db.advance_stop(identity, previous, next))
+            .await?;
+        Ok(next.disposition())
+    }
+
+    async fn stop_server_matches(&self, witness: &StopWitness) -> bool {
+        self.generation().await.ok() == Some(witness.server)
+            && self.observed_process_start(witness.server.pid).ok() == Some(witness.server_birth)
+    }
+
+    async fn stop_confirmed_absence(&self, identity: StopIdentity, witness: &StopWitness) -> bool {
+        // @contract: After the guard witness, confirm both the ID and name are absent in the same server generation.
+        tokio::time::timeout(Duration::from_millis(650), async {
+            if !self.stop_server_matches(witness).await {
+                return false;
+            }
+            let Ok(list) = self
+                .command(&[
+                    "display-message",
+                    "-p",
+                    GENERATION_FORMAT,
+                    ";",
+                    "list-sessions",
+                    "-F",
+                    "#{session_id} #{session_name}",
+                ])
+                .await
+            else {
+                return false;
+            };
+            let name = tmux_name(identity.session_id, identity.runtime_id);
+            let mut lines = list.lines();
+            if lines.next().and_then(generation) != Some(witness.server) {
+                return false;
+            }
+            lines.all(|line| {
+                line.split_once(' ').is_some_and(|(id, current)| {
+                    canonical_tmux_id(id, '$') && id != witness.target.session && current != name
+                })
+            }) && self.stop_server_matches(witness).await
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    async fn stop_fence(&self, read: &GeometryReadback, server_birth: u64) -> Result<Option<Uuid>> {
+        let format = format!(
+            "{GENERATION_FORMAT}|#{{session_id}}|#{{window_id}}|#{{pane_id}}|#{{pane_pid}}|#{{pane_dead}}|#{{{PRODUCT_STOP_FENCE}}}"
+        );
+        let output = self
+            .command(&["display-message", "-p", "-t", &read.target.pane, &format])
+            .await?;
+        let fields: Vec<_> = output.trim_end_matches('\n').split('|').collect();
+        let target = &read.target;
+        ensure!(
+            fields.len() == 9
+                && generation(&fields[..3].join("|")) == Some(read.server)
+                && fields[3..6]
+                    == [
+                        target.session.as_str(),
+                        target.window.as_str(),
+                        target.pane.as_str()
+                    ]
+                && fields[6].parse::<u32>() == Ok(target.pid)
+                && fields[7] == "0"
+                && self.observed_process_start(read.server.pid)? == server_birth
+                && self.observed_process_start(target.pid)? == target.process_start,
+            "Stop target changed while checking the fence"
+        );
+        if fields[8].is_empty() {
+            Ok(None)
+        } else {
+            parse_uuid(fields[8]).map(Some)
+        }
+    }
+
+    async fn reconcile_stop(
+        &self,
+        catalog: &CatalogLane,
+        saved: StopJournal,
+    ) -> Result<StopDisposition, ProductIssue> {
+        let StopJournal {
+            identity,
+            witness,
+            state,
+        } = saved;
+        if state.disposition() != StopDisposition::Unknown {
+            return Ok(state.disposition());
+        }
+        let witness = witness.ok_or(ProductIssue::CatalogUnavailable)?;
+        if state == StopState::Guarded && self.stop_confirmed_absence(identity, &witness).await {
+            return Self::save_stop_state(catalog, identity, state, StopState::Stopped).await;
+        }
+        let record = catalog.run(move |db, _| db.stop_history(identity)).await?;
+        if let Some(record) = record
+            && self
+                .fence_running_stop(catalog, identity, &record, &witness)
+                .await
+                .is_ok()
+        {
+            return Self::save_stop_state(catalog, identity, state, StopState::StillRunning).await;
+        }
+        Ok(StopDisposition::Unknown)
+    }
+
+    async fn fence_running_stop(
+        &self,
+        catalog: &CatalogLane,
+        identity: StopIdentity,
+        record: &crate::catalog::HistoryRecord,
+        witness: &StopWitness,
+    ) -> Result<()> {
+        let (_, read, history) = self.product_stop_read(record, identity.runtime_id).await?;
+        ensure!(
+            read.target == witness.target
+                && read.server == witness.server
+                && history == witness.history,
+            "Original Stop target cannot be corroborated"
+        );
+        let birth = self
+            .authorize_terminal_mutation(&read, Some(catalog), false)
+            .await?;
+        let current = self.stop_fence(&read, witness.server_birth).await?;
+        if current != Some(identity.mutation_id) {
+            ensure!(current == witness.fence, "Stop fence changed");
+            // @contract: Fence any queued kill on the original pane before reporting it still running.
+            let guard = format_all(
+                [
+                    read.guard(read.epoch),
+                    format_equal("after-if-shell", ""),
+                    format_equal(PRODUCT_STOP_FENCE, stop_fence_text(current)),
+                ]
+                .into_iter()
+                .chain(birth.as_ref().map(ManagedProvenance::guard)),
+            );
+            let fence = format!(
+                "set-option -p -t {} {PRODUCT_STOP_FENCE} {}",
+                read.target.pane, identity.mutation_id
+            );
+            self.command(&["if-shell", "-F", "-t", &read.target.pane, &guard, &fence])
+                .await?;
+            ensure!(
+                self.stop_fence(&read, witness.server_birth).await? == Some(identity.mutation_id),
+                "Stop fence was not confirmed"
+            );
+        }
+        Ok(())
     }
 
     async fn prove_cli_legacy(&self, runtime: &Runtime) -> Result<()> {

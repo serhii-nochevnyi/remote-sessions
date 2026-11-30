@@ -1,8 +1,8 @@
 use crate::{
     model::{
-        DesktopSessionRequest, HistoryObservation, HistoryOrigin, HistoryRow, LaunchOutcome,
-        ProductIssue, ProductRequest, ProductResponse, ProviderProfile, WorkspaceDisplay,
-        tmux_name,
+        DesktopSessionReply, HistoryObservation, HistoryOrigin, HistoryRow, LaunchOutcome,
+        ProductIssue, ProductRequest, ProductResponse, ProviderProfile, StopDisposition,
+        StopIdentity, StopOperation, TerminalTarget, WorkspaceDisplay, tmux_name,
     },
     product_launch::{PreparedLaunch, ServiceProfiles, WorkspaceIdentity, resolve_workspace},
 };
@@ -32,7 +32,7 @@ use std::{
 };
 
 const APPLICATION_ID: i32 = 0x5253_4341;
-const SCHEMA_VERSION: i32 = 4;
+pub(crate) const SCHEMA_VERSION: i32 = 5;
 pub(crate) const HISTORY_LIMIT: usize = 8;
 const BUSY_TIMEOUT_MS: u32 = 100;
 const PRODUCT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -97,6 +97,20 @@ const LEGACY_HISTORY_SCHEMA: &str = "CREATE TABLE legacy_history (
     confirmed_exit TEXT,
     identity_pin TEXT NOT NULL
 ) STRICT";
+
+const TITLE_REVISION_COLUMN: &str =
+    "title_revision INTEGER NOT NULL DEFAULT 0 CHECK (title_revision BETWEEN 0 AND 4294967295)";
+const TITLE_MUTATION_COLUMN: &str = "title_mutation TEXT";
+const STOP_SCHEMA: &str = "CREATE TABLE stop_operations (
+    mutation_id TEXT PRIMARY KEY NOT NULL,
+    session_id TEXT NOT NULL,
+    runtime_id TEXT NOT NULL,
+    witness TEXT,
+    state TEXT NOT NULL CHECK (state IN ('submitted', 'guarded', 'stopped', 'refused', 'still_running', 'already_exited')),
+    CHECK (witness IS NOT NULL OR state IN ('refused', 'already_exited'))
+) STRICT";
+const STOP_UNRESOLVED: &str = "CREATE UNIQUE INDEX stop_unresolved ON stop_operations (runtime_id)
+    WHERE state IN ('submitted', 'guarded')";
 
 fn added_column(schema: &str, column: &str) -> String {
     format!(
@@ -565,6 +579,14 @@ fn validate_schema(connection: &Connection, version: i32) -> CatalogResult<()> {
     }
     let attempts_v4 = added_column(ATTEMPT_SCHEMA, "confirmed_exit TEXT");
     let sessions_v4 = added_column(SESSION_SCHEMA, "display_name TEXT");
+    let with_title_revision = |schema: &str| {
+        added_column(
+            &added_column(schema, TITLE_REVISION_COLUMN),
+            TITLE_MUTATION_COLUMN,
+        )
+    };
+    let sessions_v5 = with_title_revision(&sessions_v4);
+    let legacy_v5 = with_title_revision(LEGACY_HISTORY_SCHEMA);
     if version >= 2 {
         expected.extend([
             ("create_operations", OPERATION_SCHEMA),
@@ -578,7 +600,9 @@ fn validate_schema(connection: &Connection, version: i32) -> CatalogResult<()> {
             ),
             (
                 "sessions",
-                if version >= 4 {
+                if version >= 5 {
+                    &sessions_v5
+                } else if version >= 4 {
                     &sessions_v4
                 } else {
                     SESSION_SCHEMA
@@ -587,7 +611,20 @@ fn validate_schema(connection: &Connection, version: i32) -> CatalogResult<()> {
         ]);
     }
     if version >= 4 {
-        expected.push(("legacy_history", LEGACY_HISTORY_SCHEMA));
+        expected.push((
+            "legacy_history",
+            if version >= 5 {
+                &legacy_v5
+            } else {
+                LEGACY_HISTORY_SCHEMA
+            },
+        ));
+    }
+    if version >= 5 {
+        expected.extend([
+            ("stop_operations", STOP_SCHEMA),
+            ("stop_unresolved", STOP_UNRESOLVED),
+        ]);
     }
     if version >= 3 {
         expected.push(("diagnostic_creates", DIAGNOSTIC_SCHEMA));
@@ -645,12 +682,30 @@ fn migrate_to_v4(connection: &Connection) -> CatalogResult<()> {
         .map_err(database_error)
 }
 
+fn migrate_to_v5(connection: &Connection) -> CatalogResult<()> {
+    for table in ["sessions", "legacy_history"] {
+        connection
+            .execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {TITLE_REVISION_COLUMN};
+             ALTER TABLE {table} ADD COLUMN {TITLE_MUTATION_COLUMN};"
+            ))
+            .map_err(database_error)?;
+    }
+    for schema in [STOP_SCHEMA, STOP_UNRESOLVED] {
+        connection.execute_batch(schema).map_err(database_error)?;
+    }
+    connection
+        .pragma_update(None, "user_version", 5)
+        .map_err(database_error)
+}
+
 fn migrate_schema(connection: &Connection, version: i32, target: i32) -> CatalogResult<()> {
     let migrations = [
         (1, migrate_to_v1 as fn(&Connection) -> CatalogResult<()>),
         (2, migrate_to_v2),
         (3, migrate_to_v3),
         (4, migrate_to_v4),
+        (5, migrate_to_v5),
     ];
     for (next, migrate) in migrations {
         if version < next && next <= target {
@@ -660,7 +715,7 @@ fn migrate_schema(connection: &Connection, version: i32, target: i32) -> Catalog
     Ok(())
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ExitEvidence {
     pub operation: Uuid,
     pub generation: ServerGeneration,
@@ -672,6 +727,68 @@ pub(crate) struct HistoryRecord {
     pub row: HistoryRow,
     pub operation: Option<Operation>,
     pub pin: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StopWitness {
+    pub server: ServerGeneration,
+    pub server_birth: u64,
+    pub target: TerminalTarget,
+    pub fence: Option<Uuid>,
+    pub history: StopHistoryTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum StopHistoryTarget {
+    Managed(ExitEvidence),
+    Legacy(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StopState {
+    Submitted,
+    Guarded,
+    Stopped,
+    Refused,
+    StillRunning,
+    AlreadyExited,
+}
+
+impl StopState {
+    pub fn disposition(self) -> StopDisposition {
+        match self {
+            Self::Submitted | Self::Guarded => StopDisposition::Unknown,
+            Self::Stopped => StopDisposition::Stopped,
+            Self::Refused => StopDisposition::Refused,
+            Self::StillRunning => StopDisposition::StillRunning,
+            Self::AlreadyExited => StopDisposition::AlreadyExited,
+        }
+    }
+
+    fn as_sql(self) -> &'static str {
+        match self {
+            Self::Submitted => "submitted",
+            Self::Guarded => "guarded",
+            Self::Stopped => "stopped",
+            Self::Refused => "refused",
+            Self::StillRunning => "still_running",
+            Self::AlreadyExited => "already_exited",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct StopJournal {
+    pub identity: StopIdentity,
+    pub witness: Option<StopWitness>,
+    pub state: StopState,
+}
+
+pub(crate) enum StopAdmission {
+    Inserted,
+    Existing(StopDisposition),
 }
 
 pub(crate) fn history_cursor(cursor: Option<String>) -> CatalogResult<Option<Uuid>> {
@@ -691,6 +808,27 @@ pub(crate) fn history_text(text: Option<String>) -> Option<String> {
     text.filter(|text| {
         !text.trim().is_empty() && text.len() <= 256 && !text.chars().any(char::is_control)
     })
+}
+
+fn valid_title(text: &str) -> bool {
+    !text.trim().is_empty()
+        && text.len() <= 480
+        && text.chars().count() <= 120
+        && !text.chars().any(char::is_control)
+}
+
+fn history_title(text: Option<String>, revision: u32) -> CatalogResult<Option<String>> {
+    if revision == 0 {
+        return Ok(history_text(text));
+    }
+    if text
+        .as_deref()
+        .is_some_and(|text| valid_title(text) && text.trim() == text)
+    {
+        Ok(text)
+    } else {
+        Err(ProductIssue::CatalogUnavailable)
+    }
 }
 
 pub(crate) fn history_workspace(locator: &str) -> Option<String> {
@@ -968,11 +1106,7 @@ impl Catalog {
         })
     }
 
-    pub(crate) fn history(
-        &self,
-        request: DesktopSessionRequest,
-    ) -> CatalogResult<Vec<HistoryRecord>> {
-        let DesktopSessionRequest::History { cursor } = request;
+    pub(crate) fn history(&self, cursor: Option<String>) -> CatalogResult<Vec<HistoryRecord>> {
         let after = history_cursor(cursor)?.map_or_else(String::new, |id| id.to_string());
         let mut query = self
             .connection
@@ -996,21 +1130,48 @@ impl Catalog {
             {
                 return Err(ProductIssue::CatalogUnavailable);
             }
-            history.push(if legacy {
+            let mut record = if legacy {
                 self.legacy_history(id)?
                     .ok_or(ProductIssue::CatalogUnavailable)?
             } else {
                 self.managed_history(id)?
-            });
+            };
+            if let Some(runtime) = record.row.runtime_id {
+                record.row.unresolved_stop = self
+                    .connection
+                    .query_row(
+                        "SELECT mutation_id, session_id FROM stop_operations WHERE runtime_id = ?1
+                         AND state IN ('submitted', 'guarded')",
+                        [runtime.to_string()],
+                        |row| Ok((uuid(row, 0)?, uuid(row, 1)?)),
+                    )
+                    .optional()
+                    .map_err(database_error)?
+                    .map(|(mutation_id, session_id)| {
+                        if session_id != id || mutation_id.is_nil() {
+                            return Err(ProductIssue::CatalogUnavailable);
+                        }
+                        Ok(StopOperation {
+                            identity: StopIdentity {
+                                session_id,
+                                runtime_id: runtime,
+                                mutation_id,
+                            },
+                            disposition: StopDisposition::Unknown,
+                        })
+                    })
+                    .transpose()?;
+            }
+            history.push(record);
         }
         Ok(history)
     }
 
     fn managed_history(&self, id: Uuid) -> CatalogResult<HistoryRecord> {
-        let (title, workspace, runtime_id, evidence) = self
+        let (title, workspace, runtime_id, evidence, title_revision) = self
             .connection
             .query_row(
-                "SELECT s.display_name, s.workspace_id, a.id, a.confirmed_exit
+                "SELECT s.display_name, s.workspace_id, a.id, a.confirmed_exit, s.title_revision
              FROM sessions s LEFT JOIN runtime_attempts a ON a.session_id = s.id WHERE s.id = ?1",
                 [id.to_string()],
                 |row| {
@@ -1019,6 +1180,7 @@ impl Catalog {
                         uuid(row, 1)?,
                         row.get::<_, Option<UuidText>>(2)?.map(|id| id.0),
                         row.get::<_, Option<String>>(3)?,
+                        row.get::<_, u32>(4)?,
                     ))
                 },
             )
@@ -1063,12 +1225,15 @@ impl Catalog {
                 runtime_id,
                 workspace_id: Some(workspace),
                 workspace_label: label,
-                display_name: history_text(title),
+                display_name: history_title(title, title_revision)?,
+                title_revision,
                 provider: operation.as_ref().map(|op| op.profile),
                 operation_id: operation.as_ref().map(|op| op.id),
                 origin: HistoryOrigin::Managed,
                 observation,
                 original_owner: None,
+                can_stop: false,
+                unresolved_stop: None,
             },
             operation,
             pin: None,
@@ -1078,7 +1243,7 @@ impl Catalog {
     pub(crate) fn legacy_history(&self, id: Uuid) -> CatalogResult<Option<HistoryRecord>> {
         self.connection.query_row(
             "SELECT runtime_id, origin, profile, workspace_id, workspace_label, display_name,
-                    operation_id, confirmed_exit, identity_pin FROM legacy_history WHERE session_id = ?1",
+                    operation_id, confirmed_exit, identity_pin, title_revision FROM legacy_history WHERE session_id = ?1",
             [id.to_string()],
             |row| {
                 let origin = match row.get::<_, String>(1)?.as_str() {
@@ -1088,6 +1253,7 @@ impl Catalog {
                 };
                 let pin: String = row.get(8)?;
                 let exit: Option<String> = row.get(7)?;
+                let title_revision = row.get(9)?;
                 if exit.as_ref().is_some_and(|exit| exit != &pin) {
                     return Err(invalid(7, io::Error::other("legacy exit identity changed")));
                 }
@@ -1097,16 +1263,288 @@ impl Catalog {
                         provider: row.get::<_, Option<String>>(2)?.map(|_| decode(row, 2)).transpose()?,
                         workspace_id: row.get::<_, Option<UuidText>>(3)?.map(|id| id.0),
                         workspace_label: history_text(row.get(4)?),
-                        display_name: history_text(row.get(5)?),
+                        display_name: history_title(row.get(5)?, title_revision).map_err(|_| {
+                            invalid(5, io::Error::other("invalid persisted session title"))
+                        })?,
+                        title_revision,
                         operation_id: row.get::<_, Option<UuidText>>(6)?.map(|id| id.0),
                         observation: if exit.is_some() { HistoryObservation::ConfirmedExited } else { HistoryObservation::Unavailable },
                         original_owner: None,
+                        can_stop: false,
+                        unresolved_stop: None,
                     },
                     operation: None,
                     pin: Some(pin),
                 })
             },
         ).optional().map_err(database_error)
+    }
+
+    pub(crate) fn rename_session(
+        &mut self,
+        session_id: Uuid,
+        mutation_id: Uuid,
+        expected_revision: u32,
+        display_name: &str,
+    ) -> CatalogResult<DesktopSessionReply> {
+        if session_id.is_nil() || mutation_id.is_nil() || display_name.chars().any(char::is_control)
+        {
+            return Err(ProductIssue::InvalidRequest);
+        }
+        let display_name = display_name.trim();
+        if !valid_title(display_name) {
+            return Err(ProductIssue::InvalidRequest);
+        }
+        let session = session_id.to_string();
+        let mutation = mutation_id.to_string();
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(database_error)?;
+        let mut rows = tx.prepare(
+            "SELECT display_name, title_revision, title_mutation, 0 FROM sessions WHERE id = ?1
+             UNION ALL SELECT display_name, title_revision, title_mutation, 1 FROM legacy_history WHERE session_id = ?1",
+        ).map_err(database_error)?;
+        let mut matches = rows.query([&session]).map_err(database_error)?;
+        let Some(row) = matches.next().map_err(database_error)? else {
+            return Ok(DesktopSessionReply::SessionNotFound {});
+        };
+        let (saved, revision, last, legacy): (Option<String>, u32, Option<UuidText>, bool) = (
+            row.get(0).map_err(database_error)?,
+            row.get(1).map_err(database_error)?,
+            row.get(2).map_err(database_error)?,
+            row.get(3).map_err(database_error)?,
+        );
+        if matches.next().map_err(database_error)?.is_some()
+            || (revision == 0) != last.is_none()
+            || last.as_ref().is_some_and(|last| last.0.is_nil())
+        {
+            return Err(ProductIssue::CatalogUnavailable);
+        }
+        drop(matches);
+        drop(rows);
+        let saved = history_title(saved, revision)?;
+        let renamed = |title_revision| DesktopSessionReply::Renamed {
+            session_id,
+            display_name: display_name.to_owned(),
+            title_revision,
+        };
+        if last.is_some_and(|last| last.0 == mutation_id)
+            && expected_revision.checked_add(1) == Some(revision)
+            && saved.as_deref() == Some(display_name)
+        {
+            return Ok(renamed(revision));
+        }
+        let used: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE title_mutation = ?1)
+                 OR EXISTS(SELECT 1 FROM legacy_history WHERE title_mutation = ?1)",
+                [&mutation],
+                |row| row.get(0),
+            )
+            .map_err(database_error)?;
+        let Some(next) = revision
+            .checked_add(1)
+            .filter(|_| expected_revision == revision && !used)
+        else {
+            return Ok(DesktopSessionReply::RenameConflict {
+                session_id,
+                display_name: saved,
+                title_revision: revision,
+            });
+        };
+        let sql = if legacy {
+            "UPDATE legacy_history SET display_name = ?1, title_revision = ?2, title_mutation = ?3
+             WHERE session_id = ?4 AND title_revision = ?5"
+        } else {
+            "UPDATE sessions SET display_name = ?1, title_revision = ?2, title_mutation = ?3
+             WHERE id = ?4 AND title_revision = ?5"
+        };
+        if tx
+            .execute(
+                sql,
+                params![display_name, next, mutation, session, revision],
+            )
+            .map_err(database_error)?
+            != 1
+        {
+            return Err(ProductIssue::CatalogUnavailable);
+        }
+        tx.commit().map_err(database_error)?;
+        Ok(renamed(next))
+    }
+
+    pub(crate) fn stop_operation(&self, mutation_id: Uuid) -> CatalogResult<Option<StopJournal>> {
+        Self::read_stop(&self.connection, mutation_id)
+    }
+
+    pub(crate) fn stop_pending(&self, runtime_id: Uuid) -> CatalogResult<bool> {
+        Self::has_pending_stop(&self.connection, runtime_id)
+    }
+
+    fn has_pending_stop(connection: &Connection, runtime_id: Uuid) -> CatalogResult<bool> {
+        connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM stop_operations WHERE runtime_id = ?1
+                 AND state IN ('submitted', 'guarded'))",
+                [runtime_id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(database_error)
+    }
+
+    pub(crate) fn stop_history(
+        &self,
+        identity: StopIdentity,
+    ) -> CatalogResult<Option<HistoryRecord>> {
+        let managed: bool = self
+            .connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_attempts WHERE session_id = ?1 AND id = ?2)",
+                params![
+                    identity.session_id.to_string(),
+                    identity.runtime_id.to_string()
+                ],
+                |row| row.get(0),
+            )
+            .map_err(database_error)?;
+        if managed {
+            return self.managed_history(identity.session_id).map(Some);
+        }
+        Ok(self.legacy_history(identity.session_id)?.filter(|record| {
+            record.row.origin == HistoryOrigin::Legacy
+                && record.row.runtime_id == Some(identity.runtime_id)
+        }))
+    }
+
+    fn read_stop(connection: &Connection, mutation_id: Uuid) -> CatalogResult<Option<StopJournal>> {
+        connection.query_row(
+            "SELECT session_id, runtime_id, witness, state FROM stop_operations WHERE mutation_id = ?1",
+            [mutation_id.to_string()],
+            |row| {
+                let identity = StopIdentity { mutation_id, session_id: uuid(row, 0)?, runtime_id: uuid(row, 1)? };
+                let state = match row.get::<_, String>(3)?.as_str() {
+                    "submitted" => StopState::Submitted,
+                    "guarded" => StopState::Guarded,
+                    "stopped" => StopState::Stopped,
+                    "refused" => StopState::Refused,
+                    "still_running" => StopState::StillRunning,
+                    "already_exited" => StopState::AlreadyExited,
+                    _ => return Err(invalid(3, io::Error::other("invalid Stop state"))),
+                };
+                let witness: Option<StopWitness> = row.get::<_, Option<String>>(2)?
+                    .map(|_| decode(row, 2)).transpose()?;
+                if identity.session_id.is_nil() || identity.runtime_id.is_nil()
+                    || witness.as_ref().is_some_and(|witness| {
+                        witness.target.runtime_id != identity.runtime_id
+                            || witness.target.generation != witness.server.token
+                            || witness.server_birth == 0
+                            || witness.fence == Some(identity.mutation_id)
+                    })
+                {
+                    return Err(invalid(2, io::Error::other("invalid Stop witness")));
+                }
+                Ok(StopJournal { identity, witness, state })
+            },
+        ).optional().map_err(database_error)
+    }
+
+    pub(crate) fn admit_stop(
+        &mut self,
+        identity: StopIdentity,
+        state: StopState,
+        witness: Option<&StopWitness>,
+    ) -> CatalogResult<StopAdmission> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(database_error)?;
+        if let Some(saved) = Self::read_stop(&tx, identity.mutation_id)? {
+            return Ok(StopAdmission::Existing(if saved.identity == identity {
+                saved.state.disposition()
+            } else {
+                StopDisposition::Conflict
+            }));
+        }
+        if Self::has_pending_stop(&tx, identity.runtime_id)? {
+            return Ok(StopAdmission::Existing(StopDisposition::Conflict));
+        }
+        tx.execute(
+            "INSERT INTO stop_operations (mutation_id, session_id, runtime_id, witness, state)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                identity.mutation_id.to_string(),
+                identity.session_id.to_string(),
+                identity.runtime_id.to_string(),
+                witness.map(json).transpose()?,
+                state.as_sql()
+            ],
+        )
+        .map_err(database_error)?;
+        tx.commit().map_err(database_error)?;
+        Ok(StopAdmission::Inserted)
+    }
+
+    pub(crate) fn advance_stop(
+        &mut self,
+        identity: StopIdentity,
+        previous: StopState,
+        next: StopState,
+    ) -> CatalogResult<()> {
+        if !matches!(
+            (previous, next),
+            (
+                StopState::Submitted,
+                StopState::Guarded | StopState::Refused | StopState::StillRunning
+            ) | (
+                StopState::Guarded,
+                StopState::Stopped | StopState::StillRunning
+            )
+        ) {
+            return Err(ProductIssue::InvalidRequest);
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(database_error)?;
+        let saved = Self::read_stop(&tx, identity.mutation_id)?
+            .filter(|saved| saved.identity == identity && saved.state == previous)
+            .ok_or(ProductIssue::CatalogUnavailable)?;
+        if next == StopState::Stopped {
+            let witness = saved.witness.ok_or(ProductIssue::CatalogUnavailable)?;
+            let session = identity.session_id.to_string();
+            let runtime = identity.runtime_id.to_string();
+            let written = match witness.history {
+                StopHistoryTarget::Managed(evidence) => {
+                    let operation = tx.query_row(
+                        &format!("{OPERATION_QUERY} WHERE a.id = ?1 AND a.session_id = ?2"),
+                        params![runtime, session], read_operation,
+                    ).map_err(database_error)?;
+                    if operation.exit_evidence().as_ref() != Some(&evidence) {
+                        return Err(ProductIssue::CatalogUnavailable);
+                    }
+                    tx.execute(
+                        "UPDATE runtime_attempts SET confirmed_exit = ?1 WHERE id = ?2 AND session_id = ?3
+                         AND (confirmed_exit IS NULL OR confirmed_exit = ?1)",
+                        params![json(&evidence)?, runtime, session],
+                    )
+                }
+                StopHistoryTarget::Legacy(pin) => tx.execute(
+                    "UPDATE legacy_history SET confirmed_exit = identity_pin WHERE session_id = ?1
+                     AND runtime_id = ?2 AND identity_pin = ?3 AND origin = 'legacy'",
+                    params![session, runtime, pin],
+                ),
+            }.map_err(database_error)?;
+            if written != 1 {
+                return Err(ProductIssue::CatalogUnavailable);
+            }
+        }
+        tx.execute(
+            "UPDATE stop_operations SET state = ?1 WHERE mutation_id = ?2",
+            params![next.as_sql(), identity.mutation_id.to_string()],
+        )
+        .map_err(database_error)?;
+        tx.commit().map_err(database_error)
     }
 
     pub(crate) fn save_history_reference(
@@ -1159,7 +1597,9 @@ impl Catalog {
             return Ok(false);
         }
         tx.execute(
-            "INSERT INTO legacy_history VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO legacy_history (session_id, runtime_id, origin, profile, workspace_id,
+                workspace_label, display_name, operation_id, confirmed_exit, identity_pin)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 row.session_id.to_string(),
                 runtime.to_string(),
@@ -2106,7 +2546,7 @@ mod tests {
         let mut reader = connect(&dir).unwrap();
         reader
             .execute_batch(
-                "DROP TABLE legacy_history; DROP TABLE diagnostic_creates; DROP TABLE create_operations;
+                "DROP TABLE stop_operations; DROP TABLE legacy_history; DROP TABLE diagnostic_creates; DROP TABLE create_operations;
                 DROP TABLE runtime_attempts; DROP TABLE sessions; PRAGMA user_version = 1;",
             )
             .unwrap();
@@ -2140,6 +2580,11 @@ mod tests {
         check_history_migration();
     }
 
+    #[test]
+    fn w3_rename_session_v5_catalog_migration() {
+        check_history_migration();
+    }
+
     fn check_history_migration() {
         let temp =
             tempfile::tempdir().expect("create migration fixture in the test temp directory");
@@ -2148,19 +2593,14 @@ mod tests {
             .canonicalize()
             .expect("canonicalize migration fixture");
         let fresh_dir = workspace.join("fresh-catalog");
-        provision(&fresh_dir).expect("provision a fresh v4 catalog");
+        provision(&fresh_dir).expect("provision a fresh v5 catalog");
         let locator = workspace.to_str().unwrap().to_owned();
         let identity = resolve_workspace(&workspace).unwrap();
         for _ in 0..2 {
-            let fresh = open_fixture(&fresh_dir).expect("open freshly provisioned v4");
-            assert_eq!(pragma::<i32>(&fresh.connection, "user_version").unwrap(), 4);
-            validate_schema(&fresh.connection, 4).unwrap();
-            assert!(
-                fresh
-                    .history(DesktopSessionRequest::History { cursor: None })
-                    .unwrap()
-                    .is_empty()
-            );
+            let fresh = open_fixture(&fresh_dir).expect("open freshly provisioned v5");
+            assert_eq!(pragma::<i32>(&fresh.connection, "user_version").unwrap(), 5);
+            validate_schema(&fresh.connection, 5).unwrap();
+            assert!(fresh.history(None).unwrap().is_empty());
         }
         let dir = workspace.join("populated-catalog");
         provision_version(&dir, 3).expect("provision the original v3 schema");
@@ -2234,19 +2674,47 @@ mod tests {
         );
         drop(version_three);
 
+        let v4 = Catalog::open_version(&dir, 4).unwrap();
+        let reference_session = Uuid::new_v4();
+        let reference_runtime = Uuid::new_v4();
+        let identity_pin = r#"{"source":"fixture","key":"immutable"}"#;
+        v4.connection.execute(
+            "INSERT INTO legacy_history (session_id, runtime_id, origin, display_name, identity_pin)
+             VALUES (?1, ?2, 'enrolled_w1', 'Previous title', ?3)",
+            params![reference_session.to_string(), reference_runtime.to_string(), identity_pin],
+        ).unwrap();
+        v4.connection
+            .execute(
+                "UPDATE sessions SET display_name = 'Before migration' WHERE id = ?1",
+                [session_id.to_string()],
+            )
+            .unwrap();
+        validate_schema(&v4.connection, 4).unwrap();
+        drop(v4);
+
         for _ in 0..2 {
             let db = open_fixture(&dir).unwrap();
-            assert_eq!(pragma::<i32>(&db.connection, "user_version").unwrap(), 4);
-            validate_schema(&db.connection, 4).unwrap();
+            assert_eq!(pragma::<i32>(&db.connection, "user_version").unwrap(), 5);
+            validate_schema(&db.connection, 5).unwrap();
             assert_eq!(db.provision_id, provision);
-            let rows = db
-                .history(DesktopSessionRequest::History { cursor: None })
-                .unwrap();
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].row.session_id, session_id);
-            assert_eq!(rows[0].row.runtime_id, Some(runtime_id));
-            assert_eq!(rows[0].row.operation_id, Some(operation.id));
-            assert_eq!(rows[0].row.observation, HistoryObservation::Unavailable);
+            let rows = db.history(None).unwrap();
+            assert_eq!(rows.len(), 2);
+            let row = &rows
+                .iter()
+                .find(|record| record.row.session_id == session_id)
+                .unwrap()
+                .row;
+            assert_eq!(row.runtime_id, Some(runtime_id));
+            assert_eq!(row.operation_id, Some(operation.id));
+            assert_eq!(row.observation, HistoryObservation::Unavailable);
+            assert_eq!(row.title_revision, 0);
+            assert_eq!(row.display_name.as_deref(), Some("Before migration"));
+            assert!(row.unresolved_stop.is_none());
+            let legacy = db.legacy_history(reference_session).unwrap().unwrap();
+            assert_eq!(legacy.row.runtime_id, Some(reference_runtime));
+            assert_eq!(legacy.row.title_revision, 0);
+            assert_eq!(legacy.row.display_name.as_deref(), Some("Previous title"));
+            assert_eq!(legacy.pin.as_deref(), Some(identity_pin));
             assert_eq!(
                 db.workspace(saved.workspace_id).unwrap(),
                 (locator.clone(), identity.clone())
@@ -2262,6 +2730,13 @@ mod tests {
             assert!(db.diagnostic(runtime_id, session_id).unwrap().is_none());
         }
         let mut db = open_fixture(&dir).unwrap();
+        assert!(matches!(
+            db.rename_session(reference_session, Uuid::new_v4(), 0, "Renamed W1 reference"),
+            Ok(DesktopSessionReply::Renamed {
+                title_revision: 1,
+                ..
+            })
+        ));
         for _ in 0..HISTORY_LIMIT + 1 {
             let row = HistoryRow {
                 session_id: Uuid::new_v4(),
@@ -2269,32 +2744,24 @@ mod tests {
                 workspace_id: None,
                 workspace_label: None,
                 display_name: None,
+                title_revision: 0,
                 provider: None,
                 origin: HistoryOrigin::Legacy,
                 observation: HistoryObservation::Unavailable,
                 operation_id: None,
                 original_owner: None,
+                can_stop: false,
+                unresolved_stop: None,
             };
             assert!(db.save_history_reference(&row, "{}").unwrap());
         }
-        let first = db
-            .history(DesktopSessionRequest::History { cursor: None })
-            .unwrap();
+        let first = db.history(None).unwrap();
         assert_eq!(first.len(), HISTORY_LIMIT + 1);
         let last = first[HISTORY_LIMIT - 1].row.session_id;
-        let next = db
-            .history(DesktopSessionRequest::History {
-                cursor: Some(format!("h1:{last}")),
-            })
-            .unwrap();
-        assert_eq!(next.len(), 2);
+        let next = db.history(Some(format!("h1:{last}"))).unwrap();
+        assert_eq!(next.len(), 3);
         assert!(next.iter().all(|record| record.row.session_id > last));
-        assert!(
-            db.history(DesktopSessionRequest::History {
-                cursor: Some("oversized".repeat(20))
-            })
-            .is_err()
-        );
+        assert!(db.history(Some("oversized".repeat(20))).is_err());
 
         let pane = PaneIdentity {
             session: "$1".into(),
@@ -2328,6 +2795,13 @@ mod tests {
         let record = reopened.managed_history(session_id).unwrap();
         assert_eq!(record.row.runtime_id, Some(runtime_id));
         assert_eq!(record.row.observation, HistoryObservation::ConfirmedExited);
+        let legacy = reopened.legacy_history(reference_session).unwrap().unwrap();
+        assert_eq!(
+            legacy.row.display_name.as_deref(),
+            Some("Renamed W1 reference")
+        );
+        assert_eq!(legacy.row.runtime_id, Some(reference_runtime));
+        assert_eq!(legacy.pin.as_deref(), Some(identity_pin));
     }
 
     #[test]
@@ -2339,7 +2813,7 @@ mod tests {
         let reader = connect(&dir).unwrap();
         reader
             .execute_batch(
-                "DROP TABLE legacy_history; DROP TABLE diagnostic_creates; DROP TABLE create_operations;
+                "DROP TABLE stop_operations; DROP TABLE legacy_history; DROP TABLE diagnostic_creates; DROP TABLE create_operations;
              DROP TABLE runtime_attempts; DROP TABLE sessions; DROP TABLE workspaces;
              PRAGMA user_version = 0;",
             )
@@ -2348,7 +2822,7 @@ mod tests {
         drop(reader);
         let reopened = open_fixture(&dir).unwrap();
         assert_eq!(reopened.provision_id, provision);
-        validate_schema(&reopened.connection, 4).unwrap();
+        validate_schema(&reopened.connection, SCHEMA_VERSION).unwrap();
         assert_eq!(
             pragma::<i32>(&reopened.connection, "user_version").unwrap(),
             SCHEMA_VERSION

@@ -18,6 +18,16 @@ export interface RuntimeInfo {
 }
 export interface Inventory { readonly agent_pid: number; readonly runtimes: readonly RuntimeInfo[] }
 export type HistoryObservation = "running" | "confirmed_exited" | "unavailable";
+export interface StopIdentity {
+  readonly session_id: string;
+  readonly runtime_id: string;
+  readonly mutation_id: string;
+}
+type StopDisposition = "unknown" | "stopped" | "already_exited" | "refused" | "still_running" | "conflict" | "absent";
+export interface StopOperation {
+  readonly identity: StopIdentity;
+  readonly disposition: StopDisposition;
+}
 export interface HistoryRow {
   readonly session_id: string;
   readonly runtime_id: string | null;
@@ -25,12 +35,23 @@ export interface HistoryRow {
   readonly workspace_id: string | null;
   readonly workspace_label: string | null;
   readonly display_name: string | null;
+  readonly title_revision?: number;
   readonly origin: "managed" | "legacy" | "enrolled_w1";
   readonly observation: HistoryObservation;
   readonly operation_id: string | null;
   readonly original_owner: { readonly agent_pid: number; readonly runtime: RuntimeInfo } | null;
+  readonly can_stop?: boolean;
+  readonly unresolved_stop?: StopOperation | null;
 }
-type HistoryPage = { readonly result: "history"; readonly rows: readonly HistoryRow[]; readonly next_cursor: string | null } | Blocked;
+export interface DecodedHistoryRow extends HistoryRow {
+  readonly title_revision: number;
+  readonly can_stop: boolean;
+  readonly unresolved_stop: StopOperation | null;
+}
+type HistoryPage = { readonly result: "history"; readonly rows: readonly DecodedHistoryRow[]; readonly next_cursor: string | null } | Blocked;
+type RenameReply = { readonly result: "renamed" | "rename_conflict"; readonly session_id: string;
+  readonly display_name: string | null; readonly title_revision: number } | { readonly result: "session_not_found" } | Blocked;
+type StopReply = { readonly result: "stop"; readonly operation: StopOperation } | Blocked;
 
 export interface Attachment { readonly view_id: string; readonly cols: number; readonly rows: number }
 export interface TerminalSize { readonly cols: number; readonly rows: number }
@@ -253,6 +274,67 @@ function parseRuntime(value: unknown, inventory = false): RuntimeInfo {
   }
   throw Error("Некоректне походження сесії");
 }
+function titleRevision(value: unknown): number {
+  return integer(value, 0, 0xffffffff);
+}
+
+function parseDisplayName(value: unknown, revision: number): string | null {
+  if (value === null && revision === 0) return null;
+  if (typeof value !== "string" || !value || /[\u0000-\u001f\u007f-\u009f\ud800-\udfff]/u.test(value) ||
+      (revision === 0 ? !value.trim() || value.length > 256
+        : [...value].length > 120 || new TextEncoder().encode(value).length > 480 ||
+          /^\p{White_Space}|\p{White_Space}$/u.test(value))) {
+    throw Error("Некоректна назва сесії");
+  }
+  return value;
+}
+
+function parseStopOperation(value: unknown): StopOperation {
+  const operation = record(value);
+  expectKeys(operation, "identity", "disposition");
+  const identity = record(operation.identity);
+  expectKeys(identity, "session_id", "runtime_id", "mutation_id");
+  const { disposition } = operation;
+  if (disposition !== "unknown" && disposition !== "stopped" && disposition !== "already_exited" &&
+      disposition !== "refused" && disposition !== "still_running" && disposition !== "conflict" && disposition !== "absent") {
+    throw Error("Некоректний стан зупинки");
+  }
+  return { identity: { session_id: scopeId(identity.session_id), runtime_id: scopeId(identity.runtime_id),
+    mutation_id: scopeId(identity.mutation_id) }, disposition };
+}
+
+function parseRenameReply(value: unknown, expectedSession: string): RenameReply {
+  const reply = record(value);
+  if (reply.result === "blocked") return parseWorkspaceIssue(reply);
+  if (reply.result === "session_not_found") {
+    expectKeys(reply, "result");
+    return { result: "session_not_found" };
+  }
+  expectKeys(reply, "result", "session_id", "display_name", "title_revision");
+  if ((reply.result !== "renamed" && reply.result !== "rename_conflict") || reply.session_id !== expectedSession) {
+    throw Error("Некоректна відповідь перейменування");
+  }
+  const title_revision = titleRevision(reply.title_revision);
+  if (reply.result === "renamed" && title_revision === 0) throw Error("Назву сесії не збережено");
+  return { result: reply.result, session_id: expectedSession, title_revision,
+    display_name: parseDisplayName(reply.display_name, title_revision) };
+}
+
+async function sessionStop(op: "stop" | "stop_status", identity: StopIdentity): Promise<StopReply> {
+  const { session_id, runtime_id, mutation_id } = identity;
+  const reply = record(await invoke<unknown>("local_session_product", {
+    request: { op, session_id, expected_runtime_id: runtime_id, mutation_id },
+  }));
+  if (reply.result === "blocked") return parseWorkspaceIssue(reply);
+  expectKeys(reply, "result", "operation");
+  const operation = parseStopOperation(reply.operation);
+  if (reply.result !== "stop" || operation.identity.session_id !== session_id ||
+      operation.identity.runtime_id !== runtime_id || operation.identity.mutation_id !== mutation_id) {
+    throw Error("Некоректна відповідь зупинки");
+  }
+  return { result: "stop", operation };
+}
+
 export function parseHistoryPage(value: unknown): HistoryPage {
   const page = record(value);
   if (page.result === "blocked") return parseWorkspaceIssue(page);
@@ -268,10 +350,10 @@ export function parseHistoryPage(value: unknown): HistoryPage {
     }
     return value;
   };
-  const rows = page.rows.map((value: unknown): HistoryRow => {
+  const rows = page.rows.map((value: unknown): DecodedHistoryRow => {
     const row = record(value);
     expectKeys(row, "session_id", "runtime_id", "provider", "workspace_id", "workspace_label", "display_name",
-      "origin", "observation", "operation_id", "original_owner");
+      "title_revision", "origin", "observation", "operation_id", "original_owner", "can_stop", "unresolved_stop");
     const { origin, provider, observation } = row;
     if ((origin !== "managed" && origin !== "legacy" && origin !== "enrolled_w1") ||
         (provider !== null && provider !== "claude_code" && provider !== "codex") ||
@@ -282,6 +364,7 @@ export function parseHistoryPage(value: unknown): HistoryPage {
     const runtime_id = optionalId(row.runtime_id);
     const workspace_id = optionalId(row.workspace_id);
     const operation_id = optionalId(row.operation_id);
+    const title_revision = titleRevision(row.title_revision);
     if (observation === "running" && (!runtime_id || (origin !== "legacy" && !operation_id))) {
       throw Error("Бракує ідентифікаторів запущеної сесії");
     }
@@ -299,8 +382,17 @@ export function parseHistoryPage(value: unknown): HistoryPage {
     } else if (row.original_owner !== null) {
       throw Error("Неочікуване джерело сесії");
     }
+    const unresolved_stop = row.unresolved_stop === null ? null : parseStopOperation(row.unresolved_stop);
+    const can_stop = row.can_stop;
+    if (typeof can_stop !== "boolean" || (can_stop && (observation !== "running" || origin === "enrolled_w1")) ||
+        (unresolved_stop && (can_stop || origin === "enrolled_w1" || observation !== "unavailable" ||
+          unresolved_stop.disposition !== "unknown" || unresolved_stop.identity.session_id !== session_id ||
+          unresolved_stop.identity.runtime_id !== runtime_id))) {
+      throw Error("Некоректна зупинка в історії");
+    }
     return { session_id, runtime_id, workspace_id, operation_id, origin, observation, provider,
-      workspace_label: optionalText(row.workspace_label), display_name: optionalText(row.display_name), original_owner };
+      workspace_label: optionalText(row.workspace_label), display_name: parseDisplayName(row.display_name, title_revision),
+      title_revision, original_owner, can_stop, unresolved_stop };
   });
   const next = page.next_cursor;
   if (next !== null && (typeof next !== "string" || rows.length === 0 || !/^[A-Za-z0-9:_-]{1,64}$/.test(next))) {
@@ -309,8 +401,8 @@ export function parseHistoryPage(value: unknown): HistoryPage {
   return { result: "history", rows, next_cursor: next };
 }
 
-export async function readSessionHistory(current: () => boolean = () => true): Promise<readonly HistoryRow[]> {
-  const rows = new Map<string, HistoryRow>();
+export async function readSessionHistory(current: () => boolean = () => true): Promise<readonly DecodedHistoryRow[]> {
+  const rows = new Map<string, DecodedHistoryRow>();
   const cursors = new Set<string>();
   let cursor: string | null = null;
   let previous = "";
@@ -995,6 +1087,12 @@ async function invokeFullscreen(action: "read" | "enter" | "exit" | "cancelExit"
 
 export const localClient = {
   inventory: async () => parseInventory(await invoke<unknown>("local_inventory")),
+  renameSession: async (session_id: string, mutation_id: string, expected_title_revision: number, display_name: string) =>
+    parseRenameReply(await invoke<unknown>("local_session_product", {
+      request: { op: "rename", session_id, mutation_id, expected_title_revision, display_name },
+    }), session_id),
+  stopSession: (identity: StopIdentity) => sessionStop("stop", identity),
+  stopStatus: (identity: StopIdentity) => sessionStop("stop_status", identity),
   historyOwner: async (sessionId: string, runtimeId: string): Promise<Inventory | null> => {
     const row = (await readSessionHistory()).find(row => row.session_id === sessionId && row.runtime_id === runtimeId);
     const owner = row?.original_owner;

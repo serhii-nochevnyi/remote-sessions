@@ -12,8 +12,8 @@ import { beginTerminalReconnect, cancelTerminalReconnect, canRestoreTerminalFocu
 import type { BoundTerminal, MountedTerminal, SessionIdentity, SessionViews, TerminalBindingState, TerminalFocusTarget, TerminalRecord } from "./session-state.ts";
 import { createdRuntime, PresentationStore, zoomFont, zoomShortcut } from "./presentation-preferences.ts";
 import type { ZoomAction } from "./presentation-preferences.ts";
-import { localClient, readSessionHistory, runtimeTitle, TerminalDelivery } from "./local-client";
-import type { CreateStatus, HistoryRow, Inventory, LocalCreate, RuntimeInfo } from "./local-client";
+import { localClient, readSessionHistory, runtimeTitle, TerminalDelivery, workspaceIssueText } from "./local-client";
+import type { CreateStatus, DecodedHistoryRow, HistoryRow, Inventory, LocalCreate, RuntimeInfo, StopIdentity, StopOperation } from "./local-client";
 import "./App.css";
 
 const serviceIssues = {
@@ -59,8 +59,133 @@ const historyProvider = (row: HistoryRow) => row.provider === "claude_code" ? "C
   : row.provider === "codex" ? "Codex" : "Провайдера не перевірено";
 
 interface HistoryState {
-  readonly rows: readonly HistoryRow[] | null;
+  readonly rows: readonly DecodedHistoryRow[] | null;
   readonly fault: boolean;
+}
+
+interface SessionActionContext {
+  readonly row: DecodedHistoryRow;
+  readonly selection: number;
+  readonly activeTab: string | null;
+  readonly trigger: HTMLButtonElement;
+}
+type SessionAction = SessionActionContext & ({ readonly kind: "rename" } | {
+  readonly kind: "stop";
+  readonly identity: StopIdentity;
+  readonly runtime: RuntimeInfo;
+  readonly agent: number;
+});
+interface SessionActionFeedback {
+  readonly message: string;
+  readonly titleRevision?: number;
+}
+interface StopFeedback {
+  readonly identity: StopIdentity;
+  readonly checking: boolean;
+  readonly disposition: StopOperation["disposition"];
+}
+
+const stopMessages: Record<StopOperation["disposition"], string> = {
+  unknown: "Результат зупинки невідомий. Оновіть стан.",
+  stopped: "Процес зупинено.",
+  already_exited: "Процес уже завершився.",
+  refused: "Не вдалося підтвердити поточний процес для зупинки.",
+  still_running: "Початковий процес досі працює.",
+  conflict: "Ідентифікатор зупинки конфліктує з іншим запитом. Оновіть історію.",
+  absent: "Агент не має запису про цю спробу зупинки.",
+};
+const destructiveColor = "light-dark(#a12626, #f2a5a5)";
+
+function SessionActionDialog({ action, onConfirm, onDismiss, onReturnFocus }: {
+  readonly action: SessionAction;
+  readonly onConfirm: (draft: string, titleRevision: number) => Promise<SessionActionFeedback | void>;
+  readonly onDismiss: () => void;
+  readonly onReturnFocus: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const start = useRef<HTMLInputElement | null>(null);
+  const cancel = useRef<HTMLButtonElement | null>(null);
+  const inFlight = useRef(false);
+  const mounted = useRef(false);
+  const restoreFocus = useRef(onReturnFocus);
+  const [draft, setDraft] = useState(() => historyTitle(action.row));
+  const [revision, setRevision] = useState(action.row.title_revision);
+  const [feedback, setFeedback] = useState("");
+  const [pending, setPending] = useState(false);
+  const rename = action.kind === "rename";
+
+  useLayoutEffect(() => {
+    const modal = dialog.current;
+    modal?.showModal();
+    (start.current ?? cancel.current)?.focus();
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      modal?.close();
+      queueMicrotask(() => {
+        if (!mounted.current) restoreFocus.current();
+      });
+    };
+  }, []);
+
+  async function confirm() {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setPending(true);
+    setFeedback("");
+    try {
+      const result = await onConfirm(draft, revision);
+      if (result && mounted.current) {
+        setFeedback(result.message);
+        if (result.titleRevision !== undefined) setRevision(result.titleRevision);
+      }
+    } finally {
+      inFlight.current = false;
+      if (mounted.current) setPending(false);
+    }
+  }
+
+  return <dialog ref={dialog} aria-labelledby="session-action-title"
+    aria-describedby={rename ? undefined : "stop-action-description"}
+    onCancel={event => { event.preventDefault(); onDismiss(); }}
+    onKeyDown={event => {
+      if (event.key !== "Tab") return;
+      const controls = event.currentTarget.querySelectorAll<HTMLElement>("input, button:not(:disabled)");
+      const first = controls[0];
+      const last = controls[controls.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last?.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first?.focus();
+      }
+    }}
+    style={{ color: "inherit", background: "var(--surface)", border: "1px solid var(--border)", borderRadius: 12,
+      padding: 24, width: "min(32rem, calc(100vw - 32px))", boxSizing: "border-box", overflowWrap: "anywhere" }}>
+    <h2 id="session-action-title" style={{ marginTop: 0, fontSize: 18 }}>
+      {rename ? "Перейменувати сесію" : `Зупинити «${historyTitle(action.row)}»?`}
+    </h2>
+    <form onSubmit={event => { event.preventDefault(); void confirm(); }}>
+      {rename ? <label style={{ display: "grid", gap: 8 }}>
+        Назва сесії
+        <input ref={start} value={draft} readOnly={pending} onChange={event => {
+          setDraft(event.currentTarget.value);
+          setFeedback("");
+        }} style={{ width: "100%", minWidth: 0, boxSizing: "border-box", font: "inherit", padding: 8 }} />
+      </label> : <p id="stop-action-description">
+        Буде зупинено лише поточний перевірений процес. Запис сесії залишиться в історії; закриття вкладки процес не зупиняє.
+      </p>}
+      {feedback && <p role="alert">{feedback}</p>}
+      {pending && <p role="status">{rename ? "Зберігаємо назву…" : "Перевіряємо поточний процес…"}</p>}
+      <div className="terminal-controls" style={{ marginTop: 16, flexWrap: "wrap" }}>
+        <button ref={cancel} type="button" onClick={onDismiss}>{rename ? "Скасувати" : "Не зупиняти процес"}</button>
+        <button type="submit" disabled={pending} style={{ color: rename ? "var(--accent)" : destructiveColor }}>
+          {rename ? "Зберегти" : "Зупинити процес"}
+        </button>
+      </div>
+    </form>
+  </dialog>;
 }
 
 function sourceObservation(id: string, snapshot: HistoryState, source: SessionIdentity) {
@@ -135,6 +260,12 @@ export default function App() {
   }, [canCreate, services?.setup, inspectServices]);
   const [history, setHistory] = useState<HistoryState>({ rows: null, fault: false });
   const historyRef = useRef(history);
+  const [actionsSession, setActionsSession] = useState<string | null>(null);
+  const [sessionAction, setSessionAction] = useState<SessionAction | null>(null);
+  const sessionActionRef = useRef<SessionAction | null>(null);
+  const [stops, setStops] = useState<ReadonlyMap<string, StopFeedback>>(() => new Map());
+  const stopRequests = useRef(new Set<string>());
+  const stoppedRuntimes = useRef(new Set<string>());
   const historyRevision = useRef(0);
   const historyPending = useRef(false);
   const [historyOwners, setHistoryOwners] = useState<ReadonlyMap<string, SessionIdentity>>(() => new Map());
@@ -220,8 +351,9 @@ export default function App() {
     const previousBinding = attachment?.binding ?? null;
     const source = historyOwners.get(id);
     const owner = source ? sourceObservation(id, history, source) : inventory;
-    const mounted = terminalPanel(views, id, owner, source ?? exposure ?? external.get(id),
-      attachment, exposure?.state === "closed", selectionRevision.current);
+    const mounted: MountedTerminal = stoppedRuntimes.current.has(id) ? { mode: "exited" }
+      : terminalPanel(views, id, owner, source ?? exposure ?? external.get(id),
+        attachment, exposure?.state === "closed", selectionRevision.current);
     const savedExit = history.rows?.some(row => row.runtime_id === id && row.observation === "confirmed_exited");
     return { id, mounted, previousBinding, attempt: attachment?.attempt ?? 0, exited: savedExit || mounted.mode === "exited" };
   });
@@ -230,6 +362,9 @@ export default function App() {
   const terminalEpoch = activePanel?.previousBinding?.identity.agentPid ?? agentPid;
 
   function availability(id: string) {
+    const saved = history.rows?.find(row => row.runtime_id === id);
+    if (saved?.observation === "confirmed_exited") return "exited";
+    if (saved && unresolvedStop(saved)) return "missing";
     const source = historyOwners.get(id);
     if (source) return viewAvailability(sourceObservation(id, history, source)?.runtimes ?? null, id);
     return viewAvailability(online ? runtimes : null, id,
@@ -255,6 +390,7 @@ export default function App() {
     });
   }, [updatePreferences]);
   const currentAttachment = useCallback((id: string, previous: BoundTerminal | null, attempt: number): MountedTerminal => {
+    if (stoppedRuntimes.current.has(id)) return { mode: "exited" };
     const record = attachmentsRef.current.get(id);
     if ((record?.binding ?? null) !== previous || (record?.attempt ?? 0) !== attempt) return { mode: "missing" };
     const exposure = store.exposure(id);
@@ -359,12 +495,12 @@ export default function App() {
     const intent: FullscreenFocusIntent = {
       button,
       original: captured?.textarea,
-      keepTerminal: Boolean(captured?.textarea.isConnected) && !createDialogActive.current,
+      keepTerminal: Boolean(captured?.textarea.isConnected) && !createDialogActive.current && !sessionActionRef.current,
       target: null,
     };
     fullscreenFocus.current = intent;
     const terminalEligible = () => captured && canRestoreTerminalFocus(captured, currentTerminal(),
-      intent.keepTerminal && !createDialogActive.current);
+      intent.keepTerminal && !createDialogActive.current && !sessionActionRef.current);
     const observer = new MutationObserver(() => {
       if (!terminalEligible()) {
         intent.keepTerminal = false;
@@ -379,7 +515,7 @@ export default function App() {
       if (captured && terminalEligible()) return captured.textarea;
       const target = intent.target;
       if (!target?.isConnected || !mountedApp.contains(target) || target.closest(":disabled, [hidden], [inert]")) return null;
-      if (createDialogActive.current && !target.closest("dialog[open]")) return null;
+      if ((createDialogActive.current || sessionActionRef.current) && !target.closest("dialog[open]")) return null;
       return target;
     }
     function dispose() {
@@ -392,7 +528,7 @@ export default function App() {
     };
   }
   useEffect(() => {
-    if (!activeId || createOpen) return;
+    if (!activeId || createOpen || sessionAction) return;
     const requested = focusRuntime.current === activeId;
     const openingFocusedPanel = Boolean(terminalKey) && document.activeElement === panel.current;
     if (!requested && !openingFocusedPanel) return;
@@ -402,7 +538,7 @@ export default function App() {
       focusTerminal();
     });
     return () => cancelAnimationFrame(frame);
-  }, [activeId, terminalKey, createOpen, focusTerminal]);
+  }, [activeId, terminalKey, createOpen, sessionAction, focusTerminal]);
   const showCreated = useCallback((operation: LocalCreate, source: "submit" | "recovery" | "user" | "saved", preserveActive = false) => {
     const runtime = createdRuntime(operation);
     if (!runtime) return false;
@@ -669,8 +805,142 @@ export default function App() {
     return status === "exited" ? `${title(id)} · Завершена` : title(id);
   }
   function focusSidebar() {
-    (createButton.current ?? sidebar.current?.querySelector<HTMLButtonElement>(".session-row") ?? sidebar.current)?.focus();
+    (createButton.current ?? sidebar.current?.querySelector<HTMLButtonElement>(".session-row:not(:disabled)") ?? sidebar.current)?.focus();
   }
+  const changeSessionAction = useCallback((action: SessionAction | null) => {
+    sessionActionRef.current = action;
+    setSessionAction(action);
+  }, []);
+
+  function unresolvedStop(row: HistoryRow) {
+    const tracked = stops.get(row.session_id);
+    return row.unresolved_stop?.identity ?? (tracked?.disposition === "unknown" ? tracked.identity : null);
+  }
+
+  function beginSessionAction(kind: SessionAction["kind"], sessionId: string, trigger: HTMLButtonElement) {
+    if (sessionActionRef.current || createDialogActive.current || historyRef.current.fault) return;
+    const row = historyRef.current.rows?.find(row => row.session_id === sessionId);
+    if (!row) return;
+    cancelTerminalFocusRestore();
+    focusRuntime.current = null;
+    const context = { row, selection: selectionRevision.current, activeTab: activeId, trigger };
+    if (kind === "rename") {
+      changeSessionAction({ ...context, kind });
+      return;
+    }
+    const sampled = inventoryRef.current;
+    const runtime = historyRuntime(row, sampled);
+    if (!row.can_stop || unresolvedStop(row) || !sampled || !runtime) return;
+    const identity = { session_id: row.session_id, runtime_id: runtime.runtime_id, mutation_id: crypto.randomUUID() };
+    changeSessionAction({ ...context, kind, identity, runtime, agent: sampled.agent_pid });
+  }
+
+  function actionCurrent(action: SessionAction) {
+    return sessionActionRef.current === action && action.selection === selectionRevision.current &&
+      action.activeTab === store.current.views.active;
+  }
+
+  function stopTargetCurrent(action: Extract<SessionAction, { kind: "stop" }>,
+    rows: readonly HistoryRow[] | null, sample: Inventory | null) {
+    const row = rows?.find(row => row.session_id === action.identity.session_id);
+    if (!row?.can_stop || row.runtime_id !== action.identity.runtime_id ||
+        row.title_revision !== action.row.title_revision || sample?.agent_pid !== action.agent) return false;
+    const runtime = historyRuntime(row, sample);
+    return runtime !== undefined && sameRuntime(runtime, action.runtime);
+  }
+
+  useLayoutEffect(() => {
+    if (!sessionAction) return;
+    if (!actionCurrent(sessionAction) || (sessionAction.kind === "stop" &&
+        !stopTargetCurrent(sessionAction, history.fault ? null : history.rows, inventory))) {
+      changeSessionAction(null);
+      setNotice("Вибрана сесія або процес змінилися. Відкрийте дію знову.");
+    }
+  });
+
+  async function saveTitle(action: SessionAction, draft: string, titleRevision: number): Promise<SessionActionFeedback | void> {
+    if (!actionCurrent(action)) return;
+    try {
+      const result = await localClient.renameSession(action.row.session_id, crypto.randomUUID(), titleRevision, draft);
+      if (!actionCurrent(action)) return;
+      if (result.result === "blocked") {
+        return { message: result.issue === "invalid_request"
+          ? "Введіть назву від 1 до 120 символів без керівних символів." : workspaceIssueText[result.issue] };
+      }
+      if (result.result === "session_not_found") return { message: "Цю сесію не знайдено." };
+      const snapshot = historyRef.current;
+      const row = snapshot.rows?.find(row => row.session_id === result.session_id);
+      if (snapshot.rows && row && row.title_revision <= result.title_revision) {
+        publishHistory({ ...snapshot, rows: snapshot.rows.map(item => item === row
+          ? { ...item, display_name: result.display_name, title_revision: result.title_revision } : item) });
+      }
+      if (result.result === "rename_conflict") {
+        return { message: `Поточна назва змінилася на «${result.display_name ?? historyTitle(action.row)}». Перевірте введену назву та збережіть її знову.`,
+          titleRevision: Math.max(row?.title_revision ?? 0, result.title_revision) };
+      }
+      changeSessionAction(null);
+    } catch {
+      if (actionCurrent(action)) return { message: "Не вдалося отримати відповідь. Перевірте поточну назву в історії." };
+    } finally {
+      void refreshHistory();
+    }
+  }
+
+  async function checkStop(identity: StopIdentity, submit: boolean) {
+    if (stopRequests.current.has(identity.session_id)) return;
+    stopRequests.current.add(identity.session_id);
+    const update = (disposition: StopOperation["disposition"], checking: boolean) =>
+      setStops(current => new Map(current).set(identity.session_id, { identity, disposition, checking }));
+    update("unknown", true);
+    try {
+      const result = await (submit ? localClient.stopSession(identity) : localClient.stopStatus(identity));
+      if (result.result === "blocked") {
+        update("unknown", false);
+        return;
+      }
+      const { disposition } = result.operation;
+      if (disposition === "stopped" || disposition === "already_exited") {
+        const snapshot = historyRef.current;
+        stoppedRuntimes.current.add(identity.runtime_id);
+        updateAttachment(identity.runtime_id, null);
+        publishHistory({ ...snapshot, rows: snapshot.rows?.map((row): DecodedHistoryRow =>
+          row.session_id === identity.session_id && row.runtime_id === identity.runtime_id
+            ? { ...row, observation: "confirmed_exited", unresolved_stop: null, can_stop: false } : row) ?? null });
+      }
+      update(disposition, false);
+    } catch {
+      update("unknown", false);
+    } finally {
+      stopRequests.current.delete(identity.session_id);
+      void refreshHistory();
+    }
+  }
+
+  async function confirmStop(action: Extract<SessionAction, { kind: "stop" }>): Promise<SessionActionFeedback | void> {
+    const [rows, sample] = await Promise.all([refreshHistory(), localClient.inventory().catch(() => null)]);
+    if (!actionCurrent(action)) return;
+    if (!stopTargetCurrent(action, rows, sample)) {
+      changeSessionAction(null);
+      setNotice("Поточний процес змінився або недоступний. Відкрийте дію знову.");
+      return;
+    }
+    changeSessionAction(null);
+    void checkStop(action.identity, true);
+  }
+
+  function restoreSessionActionFocus(action: SessionAction) {
+    if (sessionActionRef.current) return;
+    const reachable = (target: HTMLElement | null) => target?.isConnected &&
+      !target.closest(":disabled, [hidden], [inert]") && target.getClientRects().length > 0;
+    if (reachable(action.trigger)) {
+      action.trigger.focus();
+      return;
+    }
+    const fallback = document.getElementById(`actions-${action.row.session_id}`);
+    if (fallback && reachable(fallback)) fallback.focus();
+    else focusSidebar();
+  }
+
   function zoom(action: ZoomAction) {
     updatePreferences(value => {
       const next = zoomFont(value.fontSize, action);
@@ -679,7 +949,7 @@ export default function App() {
     focusTerminal();
   }
   function handleZoomShortcut(event: KeyboardEvent<HTMLDivElement>) {
-    if (!activeId || !canCreate || createDialogActive.current || event.defaultPrevented) return;
+    if (!activeId || !canCreate || createDialogActive.current || sessionActionRef.current || event.defaultPrevented) return;
     const action = zoomShortcut(event.nativeEvent);
     if (!action) return;
     event.preventDefault();
@@ -707,6 +977,12 @@ export default function App() {
   const historyState = historyPresentation(history.rows, history.fault, views.open.length);
   const activeSessionId = activeId ? (historyOwners.get(activeId)?.sessionId ?? expected?.sessionId ??
     runtimes.find(runtime => runtime.runtime_id === activeId)?.session_id) : undefined;
+  useLayoutEffect(() => {
+    for (const id of views.open) {
+      const tab = document.getElementById(`tab-${id}`);
+      if (tab) tab.title = tabTitle(id);
+    }
+  });
   return <div ref={app} className={`app${localDesktop ? " desktop" : ""}${activeId ? " has-session" : ""}${expanded && activeId && !showServicePanel ? " expanded" : ""}`}
     onPointerDownCapture={event => {
       const intent = fullscreenFocus.current;
@@ -749,16 +1025,41 @@ export default function App() {
               const canOpen = row.origin === "enrolled_w1"
                 ? historyReady && serviceAction !== "setup" && serviceAction !== "repair" : canCreate;
               const state = row.observation === "confirmed_exited" ? "Завершена" : running ? "Працює" : historyUnavailable;
-              return <button className="session-row" key={row.session_id}
-                disabled={!running || !canOpen} aria-current={activeSessionId === row.session_id ? "true" : undefined}
-                onClick={() => void openHistory(row.session_id)}>
-                <span className="session-icon" aria-hidden="true">›_</span>
-                <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>
-                  <strong>{historyTitle(row)}</strong>
-                  <small>{historyProvider(row)} · {row.workspace_label ?? workspaceUnavailable}</small>
-                  <small>{state}{running && canOpen ? " · Відкрити" : ""}</small>
-                </span>
-              </button>;
+              const menuOpen = actionsSession === row.session_id;
+              const pendingStop = unresolvedStop(row);
+              const stop = stops.get(row.session_id);
+              const stopMessage = stop?.checking ? "Перевіряємо зупинку…"
+                : pendingStop ? stopMessages.unknown : stop ? stopMessages[stop.disposition] : "";
+              return <div key={row.session_id}>
+                <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) auto", alignItems: "center" }}>
+                  <button className="session-row" disabled={!running || !canOpen}
+                    aria-current={activeSessionId === row.session_id ? "true" : undefined}
+                    onClick={() => { setActionsSession(null); void openHistory(row.session_id); }}>
+                    <span className="session-icon" aria-hidden="true">›_</span>
+                    <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>
+                      <strong>{historyTitle(row)}</strong>
+                      <small>{historyProvider(row)} · {row.workspace_label ?? workspaceUnavailable}</small>
+                      <small>{state}{running && canOpen ? " · Відкрити" : ""}</small>
+                    </span>
+                  </button>
+                  <button type="button" id={`actions-${row.session_id}`}
+                    aria-label={`Дії сесії «${historyTitle(row)}»`} aria-expanded={menuOpen}
+                    aria-controls={menuOpen ? `actions-list-${row.session_id}` : undefined}
+                    onClick={() => setActionsSession(menuOpen ? null : row.session_id)}>⋯</button>
+                </div>
+                {menuOpen && <div id={`actions-list-${row.session_id}`} className="terminal-controls"
+                  style={{ flexDirection: "column", alignItems: "stretch", padding: "0 8px 8px" }}>
+                  <button type="button" disabled={history.fault}
+                    onClick={event => beginSessionAction("rename", row.session_id, event.currentTarget)}>Перейменувати сесію…</button>
+                  {running && row.can_stop && !pendingStop && <button type="button" style={{ color: destructiveColor }}
+                    onClick={event => beginSessionAction("stop", row.session_id, event.currentTarget)}>Зупинити процес…</button>}
+                </div>}
+                {stopMessage && <div style={{ padding: "0 8px 8px", overflowWrap: "anywhere" }}>
+                  <small role="status">{stopMessage}</small>
+                  {pendingStop && <button type="button" disabled={stop?.checking}
+                    onClick={() => void checkStop(pendingStop, false)}>Оновити стан зупинки</button>}
+                </div>}
+              </div>;
             })}
           </div>)}
         </div> : <>
@@ -831,5 +1132,8 @@ export default function App() {
     </div><div className="notice" role="status">{closeFault?.message ?? notice}</div>
     {createOpen && <CreateSessionDialog onDismiss={() => changeDialog(false)} onOpen={openCreated}
       captureSubmission={captureSubmission} returnFocus={createButton} connection={connection} />}
+    {sessionAction && <SessionActionDialog action={sessionAction}
+      onConfirm={(draft, revision) => sessionAction.kind === "rename" ? saveTitle(sessionAction, draft, revision) : confirmStop(sessionAction)}
+      onDismiss={() => changeSessionAction(null)} onReturnFocus={() => restoreSessionActionFocus(sessionAction)} />}
   </div>;
 }

@@ -400,7 +400,9 @@ pub async fn serve_history_fixture(
     let lane = CatalogLane::start_with(
         catalog_directory_with_guard(Arc::clone(&guard), move || Ok(catalog)),
         ServiceProfiles::new(None),
-        move |dir| catalog::Catalog::open_version(dir, if original { 3 } else { 4 }),
+        move |dir| {
+            catalog::Catalog::open_version(dir, if original { 3 } else { catalog::SCHEMA_VERSION })
+        },
         || {},
     );
     let mut engine = Engine::new(tmux, directory.join("tmux.sock"));
@@ -1338,10 +1340,13 @@ pub mod w1_history {
                 workspace_label: history_workspace(&operation.locator),
                 provider: Some(operation.profile),
                 display_name: None,
+                title_revision: 0,
                 origin: HistoryOrigin::EnrolledW1,
                 observation: HistoryObservation::Unavailable,
                 operation_id: Some(operation.id),
                 original_owner: None,
+                can_stop: false,
+                unresolved_stop: None,
             };
             let reference = serde_json::json!({
                 "source": &pin, "key": operation.key, "evidence": operation.exit_evidence(), "target": target,
@@ -2539,8 +2544,9 @@ mod history_tests {
     use super::*;
     use model::{
         DesktopSessionReply, DesktopSessionRequest, HistoryObservation, HistoryOrigin, HistoryRow,
-        ProviderProfile,
+        ProviderProfile, Runtime, StopDisposition, StopIdentity, StopOperation,
     };
+    use uuid::Uuid;
     use w1_history::fixture::{self, Tmux};
 
     fn history_tempdir() -> tempfile::TempDir {
@@ -2553,25 +2559,402 @@ mod history_tests {
     }
 
     async fn rows(directory: &Path) -> Vec<HistoryRow> {
-        let response = product_request(
-            directory,
-            &ProductRequest::DesktopSession {
-                request: DesktopSessionRequest::History { cursor: None },
-            },
-        )
-        .await
-        .unwrap();
-        let ProductResponse::DesktopSession {
-            reply:
-                DesktopSessionReply::History {
-                    rows,
-                    next_cursor: None,
-                },
+        let response =
+            session_request(directory, DesktopSessionRequest::History { cursor: None }).await;
+        let DesktopSessionReply::History {
+            rows,
+            next_cursor: None,
         } = response
         else {
             panic!("unexpected history response: {response:?}");
         };
         rows
+    }
+
+    async fn session_request(
+        directory: &Path,
+        request: DesktopSessionRequest,
+    ) -> DesktopSessionReply {
+        let response = product_request(directory, &ProductRequest::DesktopSession { request })
+            .await
+            .unwrap();
+        let ProductResponse::DesktopSession { reply } = response else {
+            panic!("unexpected product response: {response:?}");
+        };
+        reply
+    }
+
+    async fn seed(tmux: &Tmux, catalog: &Path, root: &Path, profile: ProviderProfile) -> Runtime {
+        seed_history_fixture(&tmux.directory, &tmux.binary, catalog, root, profile)
+            .await
+            .unwrap()
+            .0
+    }
+
+    fn stop_identity(runtime: &Runtime) -> StopIdentity {
+        StopIdentity {
+            session_id: runtime.session_id,
+            runtime_id: runtime.runtime_id,
+            mutation_id: Uuid::new_v4(),
+        }
+    }
+
+    fn stop_request(identity: StopIdentity, submit: bool) -> DesktopSessionRequest {
+        let StopIdentity {
+            session_id,
+            runtime_id: expected_runtime_id,
+            mutation_id,
+        } = identity;
+        if submit {
+            DesktopSessionRequest::Stop {
+                session_id,
+                expected_runtime_id,
+                mutation_id,
+            }
+        } else {
+            DesktopSessionRequest::StopStatus {
+                session_id,
+                expected_runtime_id,
+                mutation_id,
+            }
+        }
+    }
+
+    async fn assert_stop(
+        tmux: &Tmux,
+        identity: StopIdentity,
+        submit: bool,
+        disposition: StopDisposition,
+    ) {
+        assert_eq!(
+            session_request(&tmux.directory, stop_request(identity, submit)).await,
+            DesktopSessionReply::Stop {
+                operation: StopOperation {
+                    identity,
+                    disposition
+                }
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn w3_rename_session() {
+        let temporary = history_tempdir();
+        let root = temporary.path().canonicalize().unwrap();
+        let tmux = Tmux::start(root.join("w3")).unwrap();
+        let catalog = root.join("catalog");
+        let original = seed(&tmux, &catalog, &root, ProviderProfile::ClaudeCode).await;
+        let other = seed(&tmux, &catalog, &root, ProviderProfile::Codex).await;
+        let job = tmux.serve(catalog.clone(), None, false).await.unwrap();
+        let long_title = format!("{}я", "🗂".repeat(119));
+        let session_id = original.session_id;
+        let first = Uuid::new_v4();
+        let next = Uuid::new_v4();
+        let rename = |session_id, mutation_id, expected_title_revision, display_name: &str| {
+            session_request(
+                &tmux.directory,
+                DesktopSessionRequest::Rename {
+                    session_id,
+                    mutation_id,
+                    expected_title_revision,
+                    display_name: display_name.into(),
+                },
+            )
+        };
+        let initial = rows(&tmux.directory).await;
+        for _ in 0..2 {
+            assert_eq!(
+                rename(session_id, first, 0, &format!("  {long_title}  ")).await,
+                DesktopSessionReply::Renamed {
+                    session_id,
+                    display_name: long_title.clone(),
+                    title_revision: 1
+                }
+            );
+        }
+        let history = rows(&tmux.directory).await;
+        let titled = history
+            .iter()
+            .find(|row| row.session_id == session_id)
+            .unwrap();
+        assert_eq!(titled.display_name.as_deref(), Some(long_title.as_str()));
+        assert_eq!(titled.title_revision, 1);
+        assert_eq!(
+            rename(session_id, first, 0, "Conflicting name").await,
+            DesktopSessionReply::RenameConflict {
+                session_id,
+                display_name: Some(long_title),
+                title_revision: 1
+            }
+        );
+        assert_eq!(
+            rename(other.session_id, first, 0, "Conflicting session").await,
+            DesktopSessionReply::RenameConflict {
+                session_id: other.session_id,
+                display_name: None,
+                title_revision: 0
+            }
+        );
+        assert_eq!(
+            rename(session_id, next, 1, "Підготовка PR").await,
+            DesktopSessionReply::Renamed {
+                session_id,
+                display_name: "Підготовка PR".into(),
+                title_revision: 2
+            }
+        );
+        assert_eq!(
+            rename(session_id, first, 0, "Stale name").await,
+            DesktopSessionReply::RenameConflict {
+                session_id,
+                display_name: Some("Підготовка PR".into()),
+                title_revision: 2
+            }
+        );
+        assert_eq!(
+            rename(Uuid::new_v4(), Uuid::new_v4(), 0, "Unknown").await,
+            DesktopSessionReply::SessionNotFound {}
+        );
+        let oversized = "🗂".repeat(121);
+        for invalid in [
+            "    ",
+            "\ttrimmed control",
+            "internal\u{0085}control",
+            &oversized,
+        ] {
+            assert_eq!(
+                rename(session_id, Uuid::new_v4(), 2, invalid).await,
+                DesktopSessionReply::Blocked {
+                    issue: ProductIssue::InvalidRequest
+                }
+            );
+        }
+        job.stop().await;
+        let _restarted = tmux.serve(catalog, None, false).await.unwrap();
+        let mut saved = rows(&tmux.directory).await;
+        let renamed = saved
+            .iter_mut()
+            .find(|row| row.session_id == session_id)
+            .unwrap();
+        assert_eq!(renamed.runtime_id, Some(original.runtime_id));
+        assert_eq!(renamed.observation, HistoryObservation::Running);
+        assert_eq!(
+            renamed.display_name.take().as_deref(),
+            Some("Підготовка PR")
+        );
+        assert_eq!(std::mem::replace(&mut renamed.title_revision, 0), 2);
+        assert_eq!(initial, saved);
+    }
+
+    #[tokio::test]
+    async fn w3_stop() {
+        let temporary = history_tempdir();
+        let root = temporary.path().canonicalize().unwrap();
+        let mut tmux = Tmux::start(root.join("w3")).unwrap();
+        let catalog = root.join("catalog");
+        let target = seed(&tmux, &catalog, &root, ProviderProfile::ClaudeCode).await;
+        let survivor = seed(&tmux, &catalog, &root, ProviderProfile::Codex).await;
+        let changed = seed(&tmux, &catalog, &root, ProviderProfile::Codex).await;
+        let ambiguous = seed(&tmux, &catalog, &root, ProviderProfile::Codex).await;
+        let target_stop = stop_identity(&target);
+        let ambiguous_stop = stop_identity(&ambiguous);
+        let still_running = stop_identity(&survivor);
+        let wrapper = root.join("tmux-fixture");
+        std::os::unix::fs::symlink(&tmux.binary, root.join("tmux-fixture.real")).unwrap();
+        fs::write(
+            &wrapper,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+    *'rs-stop-{} ; kill-session'*)
+        printf 'guarded-kill\n' >> "$0.calls"
+        "$0.real" "$@" || exit $?
+        : > "$0.awaiting-proof"
+        exit 0 ;;
+    *'list-sessions -F #{{session_id}} #{{session_name}}'*)
+        if [ -f "$0.awaiting-proof" ]; then
+            rm "$0.awaiting-proof"
+            exit 23
+        fi ;;
+    *'rs-stop-{} ; kill-session'*)
+        printf 'lost-kill\n' >> "$0.calls"
+        "$0.real" "$@" >/dev/null
+        exit 23 ;;
+    *'rs-stop-{} ; kill-session'*)
+        printf 'lost-before-kill\n' >> "$0.calls"
+        exit 23 ;;
+esac
+exec "$0.real" "$@"
+"#,
+                target_stop.mutation_id, ambiguous_stop.mutation_id, still_running.mutation_id,
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+        tmux.binary = wrapper;
+        let job = tmux.serve(catalog.clone(), None, false).await.unwrap();
+        let history = rows(&tmux.directory).await;
+        assert!(history.iter().all(|row| row.can_stop));
+        assert!(matches!(
+            session_request(
+                &tmux.directory,
+                DesktopSessionRequest::Rename {
+                    session_id: target.session_id,
+                    mutation_id: Uuid::new_v4(),
+                    expected_title_revision: 0,
+                    display_name: "Keep this title".into(),
+                }
+            )
+            .await,
+            DesktopSessionReply::Renamed { .. }
+        ));
+        assert_stop(&tmux, target_stop, false, StopDisposition::Absent).await;
+        assert_stop(
+            &tmux,
+            StopIdentity {
+                runtime_id: survivor.runtime_id,
+                mutation_id: Uuid::new_v4(),
+                ..target_stop
+            },
+            true,
+            StopDisposition::Refused,
+        )
+        .await;
+        tmux.run(&[
+            "respawn-pane",
+            "-k",
+            "-t",
+            &changed.pane_id,
+            "--",
+            "/bin/sleep",
+            "120",
+        ])
+        .unwrap();
+        assert_stop(
+            &tmux,
+            stop_identity(&changed),
+            true,
+            StopDisposition::Refused,
+        )
+        .await;
+        let changed_target = format!("={}", changed.tmux_name);
+        tmux.run(&["has-session", "-t", &changed_target]).unwrap();
+
+        // @contract: Keep the peer open for authentication and discard its reply after status confirms completion.
+        let mut stream = connect_agent(&tmux.directory).await.unwrap();
+        let mut frame = serde_json::to_vec(&ProductEnvelope {
+            product: ProductRequest::DesktopSession {
+                request: stop_request(target_stop, true),
+            },
+        })
+        .unwrap();
+        frame.push(b'\n');
+        stream.write_all(&frame).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let response =
+                    session_request(&tmux.directory, stop_request(target_stop, false)).await;
+                if response
+                    == (DesktopSessionReply::Stop {
+                        operation: StopOperation {
+                            identity: target_stop,
+                            disposition: StopDisposition::Stopped,
+                        },
+                    })
+                {
+                    break;
+                }
+                assert!(
+                    matches!(
+                        response,
+                        DesktopSessionReply::Stop {
+                            operation: StopOperation {
+                                disposition: StopDisposition::Unknown | StopDisposition::Absent,
+                                ..
+                            }
+                        }
+                    ),
+                    "{response:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(stream);
+        assert_stop(&tmux, target_stop, true, StopDisposition::Stopped).await;
+        assert_stop(
+            &tmux,
+            StopIdentity {
+                mutation_id: target_stop.mutation_id,
+                ..stop_identity(&survivor)
+            },
+            true,
+            StopDisposition::Conflict,
+        )
+        .await;
+
+        assert_stop(&tmux, ambiguous_stop, true, StopDisposition::Unknown).await;
+        assert_stop(
+            &tmux,
+            StopIdentity {
+                mutation_id: Uuid::new_v4(),
+                ..ambiguous_stop
+            },
+            true,
+            StopDisposition::Conflict,
+        )
+        .await;
+        assert_stop(&tmux, still_running, true, StopDisposition::Unknown).await;
+        assert_stop(&tmux, still_running, false, StopDisposition::StillRunning).await;
+        assert_stop(&tmux, still_running, true, StopDisposition::StillRunning).await;
+        job.stop().await;
+        let _restarted = tmux.serve(catalog, None, false).await.unwrap();
+        assert_stop(&tmux, target_stop, false, StopDisposition::Stopped).await;
+        assert_stop(&tmux, ambiguous_stop, true, StopDisposition::Unknown).await;
+        assert_stop(&tmux, ambiguous_stop, false, StopDisposition::Unknown).await;
+
+        let listed = rows(&tmux.directory).await;
+        let stopped = listed
+            .iter()
+            .find(|row| row.session_id == target.session_id)
+            .unwrap();
+        assert_eq!(stopped.runtime_id, Some(target.runtime_id));
+        assert_eq!(stopped.display_name.as_deref(), Some("Keep this title"));
+        assert_eq!(stopped.observation, HistoryObservation::ConfirmedExited);
+        assert_eq!(stopped.unresolved_stop, None);
+        let unknown = listed
+            .iter()
+            .find(|row| row.session_id == ambiguous.session_id)
+            .unwrap();
+        assert_eq!(unknown.observation, HistoryObservation::Unavailable);
+        assert_eq!(
+            unknown.unresolved_stop,
+            Some(StopOperation {
+                identity: ambiguous_stop,
+                disposition: StopDisposition::Unknown
+            })
+        );
+        assert!(
+            listed
+                .iter()
+                .any(|row| row.session_id == survivor.session_id
+                    && row.observation == HistoryObservation::Running)
+        );
+        tmux.run(&["has-session", "-t", &format!("={}", survivor.tmux_name)])
+            .unwrap();
+        assert!(
+            tmux.run(&["has-session", "-t", &format!("={}", target.tmux_name)])
+                .is_err()
+        );
+        assert!(
+            tmux.run(&["has-session", "-t", &format!("={}", ambiguous.tmux_name)])
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("tmux-fixture.calls")).unwrap(),
+            "guarded-kill\nlost-kill\nlost-before-kill\n"
+        );
     }
 
     #[tokio::test]
