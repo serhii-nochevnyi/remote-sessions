@@ -2564,6 +2564,7 @@ impl Engine {
         request: DesktopSessionRequest,
     ) -> DesktopSessionReply {
         let result = match request {
+            DesktopSessionRequest::ProviderReadiness {} => catalog.provider_readiness().await,
             DesktopSessionRequest::History { cursor } => self.history(catalog, cursor).await,
             DesktopSessionRequest::Rename {
                 session_id,
@@ -7050,6 +7051,62 @@ fn validate_launch(cwd: &Path, argv: &[String]) -> Result<()> {
 mod tests {
     use super::w1_resize_tests::Fixture;
     use super::*;
+
+    #[tokio::test]
+    async fn w3_provider_readiness() {
+        use crate::model::{ProductEnvelope, ProductRequest, ProductResponse, ProviderReadiness};
+        use crate::product_launch::ServiceProfiles;
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let provider = temp.path().join("claude");
+        let witness = temp.path().join("claude.started");
+        fs::write(&provider, "#!/bin/sh\n: > \"$0.started\"\n").unwrap();
+        fs::set_permissions(provider, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let lane = CatalogLane::start(
+            || anyhow::bail!("fixture catalog unavailable"),
+            ServiceProfiles::new(Some(temp.path().as_os_str())),
+        );
+        let engine = Engine::new(PathBuf::from("/unused/tmux"), temp.path().join("tmux.sock"));
+        let creations = tokio::sync::Mutex::new(());
+        let request = ProductEnvelope {
+            product: ProductRequest::DesktopSession {
+                request: DesktopSessionRequest::ProviderReadiness {},
+            },
+        };
+        let bytes = crate::dispatch(
+            &serde_json::to_vec(&request).unwrap(),
+            &engine,
+            &creations,
+            Some(&lane),
+        )
+        .await
+        .unwrap();
+        let response: ProductEnvelope<ProductResponse> = serde_json::from_slice(&bytes).unwrap();
+        assert!(matches!(
+            response.product,
+            ProductResponse::DesktopSession {
+                reply: DesktopSessionReply::ProviderReadiness {
+                    claude_code: ProviderReadiness::Ready,
+                    codex: ProviderReadiness::Missing,
+                }
+            }
+        ));
+        assert!(!witness.exists());
+
+        let invalid = br#"{"product":{"op":"desktop_session","request":{"op":"provider_readiness","path":"/bin/sh"}}}"#;
+        let bytes = crate::dispatch(invalid, &engine, &creations, Some(&lane))
+            .await
+            .unwrap();
+        let response: ProductEnvelope<ProductResponse> = serde_json::from_slice(&bytes).unwrap();
+        assert!(matches!(
+            response.product,
+            ProductResponse::Blocked {
+                issue: ProductIssue::InvalidRequest
+            }
+        ));
+    }
 
     const DRAFT: &[u8] = "Україна\n日本語\t🙂".as_bytes();
     fn file(f: &Fixture, name: &str) -> Vec<u8> {

@@ -14,31 +14,10 @@ import { createdRuntime, PresentationStore, zoomFont, zoomShortcut } from "./pre
 import type { PresentationPreferences, ZoomAction } from "./presentation-preferences.ts";
 import { localClient, readSessionHistory, runtimeTitle, TerminalDelivery, workspaceIssueText } from "./local-client";
 import type { DecodedHistoryRow, HistoryRow, Inventory, LocalCreate, RuntimeInfo, StopIdentity, StopOperation } from "./local-client";
+import { historyCheckFailed, historyCheckFailedState, historyLoading, historyUnavailable, providerFreshnessMs, runtimeStatus, serviceDiagnostics, serviceIssues,
+  serviceLoading, serviceReady, sessionDiagnostics } from "./local-product.ts";
+import type { HistoryState, LocalServiceStatus, ProviderSample } from "./local-product.ts";
 import "./App.css";
-
-const serviceIssues = {
-  bundle_unavailable: "Ресурси локальних служб недоступні. Відкрийте встановлений Remote Sessions і повторіть перевірку.",
-  tmux_required: "Потрібен tmux 3.8. Установіть його в стандартний каталог або ~/.local/bin і повторіть перевірку.",
-  state_unsafe: "Не вдалося підтвердити локальні файли служб. Перевірте доступ до папок Application Support і LaunchAgents та повторіть перевірку.",
-  setup_incomplete: "Налаштування локальних служб не завершено. Повторіть налаштування або перевірку.",
-  label_occupied: "Не вдалося підтвердити реєстрацію локальних служб. Перевірте стан служб і повторіть перевірку.",
-  catalog_blocked: "Сховище сесій недоступне. Перевірте доступ до локального сховища й повторіть перевірку.",
-  tmux_unavailable: "Виділений tmux не готовий. Повторіть перевірку його стану.",
-  agent_unavailable: "Агент недоступний. Повторіть перевірку або відновіть локальну службу; запис сесії та процеси tmux збережено.",
-  repair_unverified: "Не вдалося підтвердити відновлення агента. Повторіть перевірку стану локальних служб.",
-  action_busy: "Локальні служби вже налаштовуються. Дочекайтеся завершення й повторіть перевірку.",
-} as const;
-
-interface LocalServiceStatus {
-  readonly setup: "lab" | "required" | "incomplete" | "complete" | "blocked";
-  readonly agent_ready: boolean;
-  readonly tmux_binary_ready: boolean;
-  readonly tmux_server_version: string | null;
-  readonly catalog_ready: boolean;
-  readonly can_setup: boolean;
-  readonly can_repair: boolean;
-  readonly issue: keyof typeof serviceIssues | null;
-}
 
 const serviceCommands = {
   check: "local_service_status",
@@ -47,21 +26,10 @@ const serviceCommands = {
 } as const;
 type ServiceAction = keyof typeof serviceCommands;
 
-function serviceReady(status: LocalServiceStatus | null): boolean {
-  return status?.setup === "lab" || (status?.setup === "complete" && status.agent_ready &&
-    status.tmux_server_version !== null && status.catalog_ready && status.issue === null);
-}
-
-const historyUnavailable = "Тимчасово недоступна";
 const workspaceUnavailable = "Робоча папка недоступна";
 const historyTitle = (row: HistoryRow) => row.display_name ?? `Сесія · ${row.session_id.slice(0, 8)}`;
 const historyProvider = (row: HistoryRow) => row.provider === "claude_code" ? "Claude Code"
   : row.provider === "codex" ? "Codex" : "Провайдера не перевірено";
-
-interface HistoryState {
-  readonly rows: readonly DecodedHistoryRow[] | null;
-  readonly fault: boolean;
-}
 
 interface SessionActionContext {
   readonly row: DecodedHistoryRow;
@@ -228,15 +196,20 @@ export default function App() {
   const localDesktop = isTauri() && navigator.userAgent.includes("Macintosh");
   const [services, setServices] = useState<LocalServiceStatus | null>(null);
   const [serviceAction, setServiceAction] = useState<ServiceAction | null>(null);
+  const [serviceChecking, setServiceChecking] = useState(false);
+  const [providers, setProviders] = useState<ProviderSample | null>(null);
   const [serviceFault, setServiceFault] = useState(false);
   const [serviceResult, setServiceResult] = useState("");
   const serviceRequest = useRef<{ readonly background: boolean } | null>(null);
   const installed = localDesktop && services?.setup !== "lab";
+  const [inventoryRecheck, setInventoryRecheck] = useState(0);
   const canCreate = localDesktop && serviceReady(services) && serviceAction !== "setup" && serviceAction !== "repair";
   const inspectServices = useCallback(async (action: ServiceAction, background = false) => {
     if (serviceRequest.current && (background || !serviceRequest.current.background)) return;
     const request = { background };
     serviceRequest.current = request;
+    setServiceChecking(true);
+    if (action !== "check") setProviders(null);
     if (!background) {
       setServiceAction(action);
       setServiceResult("");
@@ -246,16 +219,26 @@ export default function App() {
       if (serviceRequest.current !== request) return;
       setServices(status);
       setServiceFault(false);
+      if (!status.agent_ready) setProviders(null);
+      if (!background && action === "check") setInventoryRecheck(value => value + 1);
       if (action !== "check" && serviceReady(status)) {
         setServiceResult(action === "setup" ? "Локальні служби налаштовано." : "Агент відновлено.");
       }
+      if (status.agent_ready) {
+        const observedAt = performance.now();
+        const reply = await localClient.providerReadiness().catch(() => null);
+        if (serviceRequest.current !== request) return;
+        setProviders(reply ? { observedAt, reply } : null);
+      }
     } catch {
       if (serviceRequest.current !== request) return;
+      setProviders(null);
       setServices(null);
       setServiceFault(true);
     } finally {
       if (serviceRequest.current === request) {
         serviceRequest.current = null;
+        setServiceChecking(false);
         if (!background) setServiceAction(null);
       }
     }
@@ -264,10 +247,17 @@ export default function App() {
     if (localDesktop) void inspectServices("check");
   }, [localDesktop, inspectServices]);
   useEffect(() => {
-    if (!canCreate || services?.setup !== "complete") return;
+    if (!installed) return;
     const timer = setInterval(() => void inspectServices("check", true), 5000);
     return () => clearInterval(timer);
-  }, [canCreate, services?.setup, inspectServices]);
+  }, [installed, inspectServices]);
+  useEffect(() => {
+    if (!providers) return;
+    const timer = setTimeout(() => setProviders(current => current === providers ? null : current),
+      Math.max(0, providers.observedAt + providerFreshnessMs - performance.now()));
+    return () => clearTimeout(timer);
+  }, [providers]);
+  useEffect(() => () => { serviceRequest.current = null; }, []);
   const [history, setHistory] = useState<HistoryState>({ rows: null, fault: false });
   const historyRef = useRef(history);
   const [actionsSession, setActionsSession] = useState<string | null>(null);
@@ -278,6 +268,7 @@ export default function App() {
   const stoppedRuntimes = useRef(new Set<string>());
   const historyRevision = useRef(0);
   const historyPending = useRef(false);
+  const [historyChecking, setHistoryChecking] = useState(false);
   const [historyOwners, setHistoryOwners] = useState<ReadonlyMap<string, SessionIdentity>>(() => new Map());
   const historyOwnersRef = useRef(historyOwners);
   const publishHistory = useCallback((next: HistoryState) => {
@@ -287,22 +278,28 @@ export default function App() {
   const refreshHistory = useCallback(async () => {
     const revision = ++historyRevision.current;
     historyPending.current = true;
+    setHistoryChecking(true);
     try {
       const rows = await readSessionHistory(() => historyRevision.current === revision);
       if (historyRevision.current !== revision) return null;
       publishHistory({ rows, fault: false });
       return rows;
     } catch {
-      if (historyRevision.current === revision) publishHistory({ ...historyRef.current, fault: true });
+      if (historyRevision.current === revision) publishHistory(historyCheckFailedState(historyRef.current));
       return null;
     } finally {
-      if (historyRevision.current === revision) historyPending.current = false;
+      if (historyRevision.current === revision) {
+        historyPending.current = false;
+        setHistoryChecking(false);
+      }
     }
   }, [publishHistory]);
-  const historyReady = localDesktop && (services?.setup === "complete" || services?.setup === "lab");
+  const historyReady = localDesktop && (services?.agent_ready === true || services?.setup === "lab")
+    && serviceAction !== "setup" && serviceAction !== "repair";
   useEffect(() => {
     if (!historyReady) {
-      if (historyRef.current.rows !== null) publishHistory({ ...historyRef.current, fault: true });
+      setHistoryChecking(false);
+      if (historyRef.current.rows !== null) publishHistory(historyCheckFailedState(historyRef.current));
       return;
     }
     void refreshHistory();
@@ -354,6 +351,7 @@ export default function App() {
   const liveScope = useRef<{ runtimeId: string; epoch: number } | null>(null);
   const fullscreenFocus = useRef<FullscreenFocusIntent | null>(null);
   const [inventoryOnline, setOnline] = useState(false);
+  const [inventoryFault, setInventoryFault] = useState(false);
   const online = canCreate && inventoryOnline;
   const [agentPid, setAgentPid] = useState(0);
   const [message, setMessage] = useState(isTauri() ? "Підключення до Mac…" : "Для живих сесій відкрийте десктопний застосунок.");
@@ -509,8 +507,8 @@ export default function App() {
           const expected = store.exposure(runtime.runtime_id)?.operationId ?? remembered.current.get(runtime.runtime_id)?.operation_id;
           if (!expected || expected === runtime.operation_id) remembered.current.set(runtime.runtime_id, runtime);
         }
-        setRuntimes(inventory.runtimes); setAgentPid(inventory.agent_pid); setOnline(true); setMessage("Mac підключено");
-      } catch (error) {
+        setRuntimes(inventory.runtimes); setAgentPid(inventory.agent_pid); setOnline(true); setInventoryFault(false); setMessage("Mac підключено");
+      } catch {
         if (disposed) return;
         inventoryRef.current = null;
         for (const [id, record] of attachmentsRef.current) {
@@ -518,13 +516,15 @@ export default function App() {
           const next = refreshTerminalRecord(record, null);
           if (next !== record) updateAttachment(id, next);
         }
-        setOnline(false); setMessage(`Агент недоступний · повторюємо підключення. ${String(error)}`);
+        setOnline(false);
+        setInventoryFault(true);
+        setMessage("Не вдалося перевірити запущені процеси. Повторюємо перевірку.");
       }
       if (!disposed) timer = setTimeout(() => void refresh(), 1000);
     }
     void refresh();
     return () => { disposed = true; clearTimeout(timer); };
-  }, [canCreate, restored, store, updateAttachment]);
+  }, [canCreate, inventoryRecheck, restored, store, updateAttachment]);
   const focusTerminal = useCallback(() => {
     cancelTerminalFocusRestore();
     (panel.current?.querySelector<HTMLTextAreaElement>(".xterm-helper-textarea") ?? panel.current)?.focus();
@@ -728,7 +728,7 @@ export default function App() {
     const rows = await refreshHistory();
     if (selection !== selectionRevision.current) return;
     const row = rows?.find(row => row.session_id === sessionId);
-    if (!row || row.observation !== "running" || !row.runtime_id) {
+    if (!row || row.observation !== "running" || !row.runtime_id || unresolvedStop(row)) {
       setNotice(historyUnavailable);
       return;
     }
@@ -736,7 +736,11 @@ export default function App() {
     if (row.origin === "enrolled_w1") {
       if (!store.refresh()) return;
       const opened = openOriginalHistory(store.current.views, row);
-      if (!opened || !store.rememberSession(id, row.session_id, true)) return;
+      if (!opened) {
+        setNotice(historyUnavailable);
+        return;
+      }
+      if (!store.rememberSession(id, row.session_id, true)) return;
       const owners = new Map(historyOwnersRef.current).set(id, opened.identity);
       historyOwnersRef.current = owners;
       setHistoryOwners(owners);
@@ -1002,32 +1006,41 @@ export default function App() {
     event.stopPropagation();
     zoom(action);
   }
-  const showServicePanel = installed && !activeId && (!canCreate || serviceAction !== null);
+  const historyFault = history.fault || (!historyReady && (
+    history.rows !== null || serviceFault || services?.setup === "blocked" || services?.setup === "complete"
+  ));
+  const historyLoadingNow = historyChecking || (historyReady && history.rows === null && !historyFault);
+  const unavailableSession = history.rows?.some(row =>
+    sessionDiagnostics(row, !historyFault, inventory).runtime === historyUnavailable) ?? false;
+  const diagnostics = serviceDiagnostics(services, providers, performance.now(), historyFault || unavailableSession, inventoryFault);
+  const showServicePanel = installed && !activeId && !canCreate;
   const serviceMessage = serviceAction === "setup" ? "Налаштовуємо локальні служби…"
     : serviceAction === "repair" ? "Відновлюємо локальний агент…"
-    : serviceAction === "check" ? "Перевіряємо локальні служби…"
-    : serviceFault ? "Не вдалося перевірити локальні служби. Повторіть перевірку."
+    : serviceChecking ? serviceLoading
+    : serviceFault ? serviceIssues.agent_unavailable
     : services?.issue ? serviceIssues[services.issue]
     : serviceResult;
-  const serviceControls = (setup: boolean) => <div className="terminal-controls" style={{ justifyContent: setup ? "center" : undefined }}>
-    {setup && services?.can_setup && <button style={{ background: "var(--active)", color: "var(--accent)", maxWidth: "100%", overflowWrap: "anywhere" }}
+  function recheck() {
+    if (serviceAction !== null) return;
+    void inspectServices("check");
+    if (historyReady) void refreshHistory();
+  }
+
+  const serviceControls = (primary: boolean) => <div className={`terminal-controls${primary ? " setup-controls" : ""}`}>
+    {diagnostics.setup && <button className="setup-action"
       disabled={serviceAction !== null} onClick={() => void inspectServices("setup")}>Налаштувати локальні служби</button>}
-    <button disabled={serviceAction !== null} onClick={() => {
-      void inspectServices("check");
-      if (historyReady) void refreshHistory();
-    }}>Перевірити знову</button>
-    {services?.can_repair && <button disabled={serviceAction !== null || createOpen} onClick={() => void inspectServices("repair")}>Відновити агент</button>}
+    {(diagnostics.recheck || serviceFault) && <button aria-disabled={serviceAction !== null} onClick={recheck}>Перевірити знову</button>}
+    {diagnostics.repair && <button disabled={serviceAction !== null || createOpen}
+      onClick={() => void inspectServices("repair")}>Відновити агент</button>}
   </div>;
   const groups = groupHistory(history.rows ?? []);
-  const historyState = historyPresentation(history.rows, history.fault, views.open.length);
+  const historyState = historyPresentation(history.rows, historyFault, views.open.length);
   const activeSessionId = activeId ? (preferences.tabSessions?.get(activeId) ?? historyOwners.get(activeId)?.sessionId ?? expected?.sessionId ??
     runtimes.find(runtime => runtime.runtime_id === activeId)?.session_id) : undefined;
-  useLayoutEffect(() => {
-    for (const id of views.open) {
-      const tab = document.getElementById(`tab-${id}`);
-      if (tab) tab.title = tabTitle(id);
-    }
-  });
+  const activeRow = history.rows?.find(row => row.session_id === activeSessionId && row.runtime_id === activeId);
+  const activeAvailability = activeId ? availability(activeId) : null;
+  const activeRuntimeStatus = activeRow ? sessionDiagnostics(activeRow, !historyFault, inventory).runtime
+    : runtimeStatus(activePanel?.exited === true || activeAvailability === "exited", activeAvailability === "live");
   return <div ref={app} className={`app${localDesktop ? " desktop" : ""}${activeId ? " has-session" : ""}${expanded && activeId && !showServicePanel ? " expanded" : ""}`}
     onPointerDownCapture={event => {
       const intent = fullscreenFocus.current;
@@ -1046,45 +1059,49 @@ export default function App() {
     <header className="titlebar"><strong>Remote Sessions</strong><span className="badge">Локальні сесії</span><span className="connection-badge">{online ? "● Підключено" : "○ Немає з’єднання"}</span></header>
     <div className="workspace">
       <aside className="sidebar" ref={sidebar} tabIndex={-1} aria-label="Сесії на Mac">
-        <div className="host-label" style={installed ? { overflowWrap: "anywhere" } : undefined}>
+        <div className="host-label">
           <strong>Цей Mac</strong>
           {installed ? <>
-            <small>Агент · {services?.agent_ready ? "Працює" : services?.setup === "required" ? "Потрібне налаштування" : services ? "Недоступний" : "Перевіряємо"}</small>
-            <small>{services?.tmux_server_version ? `Готовий · tmux ${services.tmux_server_version}` : services?.tmux_binary_ready ? "Виділений tmux · Не готовий" : "tmux 3.8 · Не підтверджено"}</small>
-            {services?.agent_ready && <small>Сховище сесій · {services.catalog_ready ? "Готове" : "Недоступне"}</small>}
-            {!showServicePanel && serviceControls(services?.setup === "required")}
+            <div className="local-diagnostics" role="status">
+              <div>Агент · {diagnostics.agent}</div>
+              <div>Виділений tmux · {diagnostics.tmux}</div>
+              {diagnostics.tmuxVersions && <small>{diagnostics.tmuxVersions}</small>}
+              <div>Claude Code · {diagnostics.providers.claude_code}</div>
+              <div>Codex · {diagnostics.providers.codex}</div>
+              {services?.agent_ready && !services.catalog_ready && <div>Сховище сесій · Недоступне</div>}
+              {!showServicePanel && serviceMessage && <small>{serviceMessage}</small>}
+              {inventoryFault && canCreate && <small>Не вдалося перевірити запущені процеси.</small>}
+            </div>
+            {!showServicePanel && serviceControls(false)}
           </> : <small>{online ? "Локальне керування" : "Очікуємо агента"}</small>}
         </div>
         <h1>Сесії</h1>
         {canCreate && <button className="session-row" ref={createButton} onClick={() => changeDialog(true)}>
           {installed ? "Створити локальну сесію" : "Створити сесію…"}
         </button>}
-        {installed ? <div aria-label="Історія сесій" style={{ overflowY: "auto", minHeight: 0 }}>
-          {historyReady && historyState === "loading" && <p role="status">Завантажуємо історію сесій…</p>}
-          {history.fault && <p role="status">{serviceIssues.agent_unavailable}</p>}
+        {installed ? <div className="session-history" role="region" aria-label="Історія сесій" tabIndex={0}>
+          {historyLoadingNow && <p role="status">{historyLoading}</p>}
+          {historyFault && <p role="status">{historyCheckFailed}</p>}
           {groups.map(group => <div key={group.workspaceId ?? "unavailable"}>
             {(history.rows?.length ?? 0) > 1 && <h2 style={{ overflowWrap: "anywhere" }}>{group.label ?? workspaceUnavailable}</h2>}
             {group.rows.map(row => {
-              const running = !history.fault && (row.origin === "enrolled_w1"
-                ? originalHistoryOwner(row) !== null : historyRuntime(row, inventory) !== undefined);
-              const canOpen = row.origin === "enrolled_w1"
-                ? historyReady && serviceAction !== "setup" && serviceAction !== "repair" : canCreate;
-              const state = row.observation === "confirmed_exited" ? "Завершена" : running ? "Працює" : historyUnavailable;
+              const session = sessionDiagnostics(row, !historyFault, inventory);
               const menuOpen = actionsSession === row.session_id;
               const pendingStop = unresolvedStop(row);
+              const canOpen = session.open && !pendingStop && (row.origin === "enrolled_w1" ? historyReady : canCreate);
               const stop = stops.get(row.session_id);
               const stopMessage = stop?.checking ? "Перевіряємо зупинку…"
                 : pendingStop ? stopMessages.unknown : stop ? stopMessages[stop.disposition] : "";
               return <div key={row.session_id}>
                 <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) auto", alignItems: "center" }}>
-                  <button className="session-row" disabled={!running || !canOpen}
+                  <button className="session-row" disabled={!canOpen}
                     aria-current={activeSessionId === row.session_id ? "true" : undefined}
                     onClick={() => { setActionsSession(null); void openHistory(row.session_id); }}>
                     <span className="session-icon" aria-hidden="true">›_</span>
                     <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>
                       <strong>{historyTitle(row)}</strong>
                       <small>{historyProvider(row)} · {row.workspace_label ?? workspaceUnavailable}</small>
-                      <small>{state}{running && canOpen ? " · Відкрити" : ""}</small>
+                      <small>{session.runtime}{canOpen ? " · Відкрити" : ""}</small>
                     </span>
                   </button>
                   <button type="button" id={`actions-${row.session_id}`}
@@ -1094,9 +1111,9 @@ export default function App() {
                 </div>
                 {menuOpen && <div id={`actions-list-${row.session_id}`} className="terminal-controls"
                   style={{ flexDirection: "column", alignItems: "stretch", padding: "0 8px 8px" }}>
-                  <button type="button" disabled={history.fault}
+                  <button type="button" disabled={historyFault}
                     onClick={event => beginSessionAction("rename", row.session_id, event.currentTarget)}>Перейменувати сесію…</button>
-                  {running && row.can_stop && !pendingStop && <button type="button" style={{ color: destructiveColor }}
+                  {session.stop && !pendingStop && <button type="button" style={{ color: destructiveColor }}
                     onClick={event => beginSessionAction("stop", row.session_id, event.currentTarget)}>Зупинити процес…</button>}
                 </div>}
                 {stopMessage && <div style={{ padding: "0 8px 8px", overflowWrap: "anywhere" }}>
@@ -1137,10 +1154,13 @@ export default function App() {
             style={{ minHeight: 0, minWidth: 0, padding: "24px", overflowWrap: "anywhere" }}>
             <h2>Локальні служби</h2>
             {services?.setup === "required" && <p>Налаштування реєструє локальний агент і виділений tmux. Вони працюють незалежно, тому закриття застосунку не зупиняє сесії.</p>}
-            <p role="status">{serviceMessage || "Перевіряємо локальні служби…"}</p>
+            {(serviceMessage || !services) && <p role="status">{serviceMessage || serviceLoading}</p>}
             {serviceControls(true)}
           </section> : <>
           <TerminalToolbar title={activeId ? title(activeId) : undefined} fontSize={fontSize} expanded={expanded}
+            runtimeStatus={activeRuntimeStatus} mounted={activePanel?.mounted}
+            onRecheck={installed && activeRuntimeStatus === historyUnavailable ? recheck : undefined}
+            checking={serviceAction !== null}
             nativeWindow={localDesktop} onZoom={zoom} onExpand={() => {
               updatePreferences(value => ({ ...value, expanded: !value.expanded }));
               focusTerminal();
@@ -1153,18 +1173,20 @@ export default function App() {
               currentAttachment={currentAttachment} onBinding={onBinding} onReconnectClosed={reconnectClosedTerminal}
               onRequestControl={requestRestoredControl} onReleaseControl={releaseRestoredControl} />
             {!mounted.key && id === activeId && <div className="empty-state">
-                <h2>{exited ? "Сесія завершена" : mounted.mode === "offline" ? "Агент недоступний"
+                <h2>{exited ? "Сесія завершена"
+                  : installed && historyLoadingNow ? historyLoading
                   : mounted.mode === "pending" ? "Перевіряємо запис сесії"
-                  : installed && historyState === "loading" ? "Завантажуємо історію сесій…" : "Сесію не підтверджено"}</h2>
+                  : installed ? "Сесія тимчасово недоступна"
+                  : mounted.mode === "offline" ? "Агент недоступний" : "Сесію не підтверджено"}</h2>
                 <p>{exited ? "Процес завершився. Створіть нову сесію для нового запуску."
                   : mounted.mode === "offline" ? "Вкладка збережена. Оновимо стан після підключення."
                   : "Вкладка збережена. Стан сесії оновиться, якщо вона з’явиться у списку."}</p>
             </div>}
           </section>)}
           {!activeId && (installed ? <div className="empty-state">
-            {historyState === "loading" && <p role="status">Завантажуємо історію сесій…</p>}
-            {historyState === "unavailable" && <><p role="status">{serviceIssues.agent_unavailable}</p>{serviceControls(false)}</>}
-            {historyState === "empty" && <><h2>Ще немає сесій</h2>
+            {historyLoadingNow && <p role="status">{historyLoading}</p>}
+            {historyState === "unavailable" && <p role="status">{historyCheckFailed}</p>}
+            {historyState === "empty" && !historyChecking && <><h2>Ще немає сесій</h2>
               <p>Створіть локальну сесію, щоб почати роботу. Вона залишиться в історії після завершення процесу.</p>
               <button onClick={() => changeDialog(true)}>Створити локальну сесію</button></>}
             {historyState === "populated" && <p>Виберіть сесію ліворуч.</p>}

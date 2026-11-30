@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
+import { viewControl } from "./local-product.ts";
 import { localClient } from "./local-client";
 import { DEFAULT_TERMINAL_FONT, MAX_TERMINAL_FONT, MIN_TERMINAL_FONT } from "./presentation-preferences.ts";
+import type { MountedTerminal } from "./session-state.ts";
 import type { ZoomAction } from "./presentation-preferences.ts";
 
 export interface FullscreenExitFocus {
@@ -10,6 +12,10 @@ export interface FullscreenExitFocus {
 
 interface TerminalToolbarProps {
   readonly title: string | undefined;
+  readonly runtimeStatus: string;
+  readonly mounted: MountedTerminal | undefined;
+  readonly checking: boolean;
+  readonly onRecheck: (() => void) | undefined;
   readonly fontSize: number;
   readonly expanded: boolean;
   readonly nativeWindow: boolean;
@@ -19,7 +25,7 @@ interface TerminalToolbarProps {
   readonly onFullscreenExit: (button: HTMLButtonElement) => FullscreenExitFocus | undefined;
 }
 
-export function TerminalToolbar({ title, fontSize, expanded, nativeWindow, onZoom, onExpand, onReturnFocus, onFullscreenExit }: TerminalToolbarProps) {
+export function TerminalToolbar({ title, runtimeStatus, mounted, checking, onRecheck, fontSize, expanded, nativeWindow, onZoom, onExpand, onReturnFocus, onFullscreenExit }: TerminalToolbarProps) {
   const [fullscreen, setFullscreen] = useState(false);
   const [changing, setChanging] = useState(false);
   const [readFailed, setReadFailed] = useState(false);
@@ -96,13 +102,21 @@ export function TerminalToolbar({ title, fontSize, expanded, nativeWindow, onZoo
     }
   }
 
+  const controlStatus = viewControl(mounted);
   const fullscreenError = error || (readFailed ? "Не вдалося визначити стан повноекранного режиму." : "");
   if (!title && !fullscreen && !changing && !fullscreenError) return null;
 
   return <div className="session-toolbar" role="group" aria-label="Вигляд термінала">
-    {title && <span>{title}</span>}
+    {title && <div className="terminal-session-status">
+      <strong>{title}</strong>
+      <div role="status">
+        <div>Процес · {runtimeStatus}</div>
+        {controlStatus && <div>{controlStatus}</div>}
+      </div>
+    </div>}
     <div className="terminal-controls">
       {title && <>
+        {onRecheck && <button type="button" aria-disabled={checking} onClick={onRecheck}>Перевірити знову</button>}
         <div className="zoom-controls" role="group" aria-label="Розмір шрифту термінала">
           <button type="button" aria-label="Зменшити шрифт" title="Зменшити шрифт (⌘−)"
             disabled={fontSize === MIN_TERMINAL_FONT} onClick={() => onZoom("out")}>−</button>

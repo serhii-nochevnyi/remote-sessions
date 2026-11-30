@@ -75,7 +75,8 @@ pub struct ServiceStatus {
     pub setup: SetupState,
     pub agent_ready: bool,
     pub tmux_binary_ready: bool,
-    pub tmux_server_version: Option<&'static str>,
+    pub tmux_binary_version: Option<String>,
+    pub tmux_server_version: Option<String>,
     pub catalog_ready: bool,
     pub catalog_issue: Option<ProductIssue>,
     pub can_setup: bool,
@@ -93,6 +94,7 @@ impl ServiceStatus {
             setup,
             agent_ready: false,
             tmux_binary_ready: false,
+            tmux_binary_version: None,
             tmux_server_version: None,
             catalog_ready: false,
             catalog_issue: None,
@@ -102,10 +104,20 @@ impl ServiceStatus {
         }
     }
 
+    fn observe_tmux(&mut self, binary: Option<String>, server: Option<String>) {
+        self.tmux_binary_ready = binary.as_deref() == Some(TMUX_VERSION);
+        self.tmux_binary_version = binary;
+        self.tmux_server_version = server;
+    }
+
+    fn tmux_ready(&self) -> bool {
+        self.tmux_binary_ready && self.tmux_server_version.as_deref() == Some(TMUX_VERSION)
+    }
+
     pub(crate) fn ready(&self) -> bool {
         self.setup == SetupState::Complete
             && self.agent_ready
-            && self.tmux_server_version.is_some()
+            && self.tmux_ready()
             && self.catalog_ready
             && self.issue.is_none()
     }
@@ -828,28 +840,66 @@ async fn diagnose(machine: &impl Machine, scope: &Scope, label: &str) {
     );
 }
 
-async fn check_tmux_binary(machine: &impl Machine, scope: &Scope, path: &Path) -> Result<()> {
+fn tmux_version(value: &str) -> Result<String> {
+    ensure!(
+        value.len() <= 24
+            && value.starts_with(|c: char| c.is_ascii_digit())
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-')),
+        "Invalid tmux version"
+    );
+    Ok(value.to_owned())
+}
+
+async fn tmux_binary_version(machine: &impl Machine, scope: &Scope, path: &Path) -> Result<String> {
     executable_identity(path, scope.uid)?;
     let output = machine.run(path, &[OsStr::new("-V")], scope).await?;
+    let version = output_text(&output)?
+        .trim()
+        .strip_prefix("tmux ")
+        .context("Missing tmux version")?;
+    tmux_version(version)
+}
+
+async fn check_tmux_binary(machine: &impl Machine, scope: &Scope, path: &Path) -> Result<()> {
     ensure!(
-        output_text(&output)?.trim() == "tmux 3.8",
+        tmux_binary_version(machine, scope, path).await? == TMUX_VERSION,
         "Expected tmux 3.8"
     );
     Ok(())
 }
 
-async fn find_tmux(machine: &impl Machine, scope: &Scope) -> Result<PathBuf> {
+async fn find_tmux_version(
+    machine: &impl Machine,
+    scope: &Scope,
+) -> Result<Option<(PathBuf, String)>> {
     timeout(COMMAND_TIMEOUT + PROBE_TIMEOUT, async {
+        let mut fallback = None;
         for dir in std::env::split_paths(&scope.path()) {
             if let Ok(path) = dir.join("tmux").canonicalize()
-                && check_tmux_binary(machine, scope, &path).await.is_ok()
+                && let Ok(version) = tmux_binary_version(machine, scope, &path).await
             {
-                return Ok(path);
+                if version == TMUX_VERSION {
+                    return Some((path, version));
+                }
+                if fallback.is_none() {
+                    fallback = Some((path, version));
+                }
             }
         }
-        bail!("Qualified tmux 3.8 unavailable")
+        fallback
     })
-    .await?
+    .await
+    .map_err(Into::into)
+}
+
+async fn find_tmux(machine: &impl Machine, scope: &Scope) -> Result<PathBuf> {
+    find_tmux_version(machine, scope)
+        .await?
+        .filter(|(_, version)| version == TMUX_VERSION)
+        .map(|(path, _)| path)
+        .context("Qualified tmux 3.8 unavailable")
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -862,6 +912,16 @@ struct TmuxServer {
 }
 
 async fn tmux_server(machine: &impl Machine, scope: &Scope, intent: &Intent) -> Result<TmuxServer> {
+    let (server, version) = observe_tmux_server(machine, scope, intent).await?;
+    ensure!(version == TMUX_VERSION, "Expected dedicated tmux 3.8");
+    Ok(server)
+}
+
+async fn observe_tmux_server(
+    machine: &impl Machine,
+    scope: &Scope,
+    intent: &Intent,
+) -> Result<(TmuxServer, String)> {
     let socket = scope.run().join("tmux.sock");
     private_socket(&socket, scope.uid, &[0o600, 0o700])?;
     let identity = file_identity(&fs::symlink_metadata(&socket)?);
@@ -897,8 +957,7 @@ async fn tmux_server(machine: &impl Machine, scope: &Scope, intent: &Intent) -> 
         bail!("Unrecognized dedicated tmux observation");
     };
     ensure!(
-        *version == TMUX_VERSION
-            && process.parse::<u32>()? == pid
+        process.parse::<u32>()? == pid
             && file_identity(&fs::symlink_metadata(&socket)?) == identity
             && machine.process(pid)? == observed,
         "Dedicated tmux instance changed"
@@ -910,13 +969,16 @@ async fn tmux_server(machine: &impl Machine, scope: &Scope, intent: &Intent) -> 
     } else {
         Some(Uuid::parse_str(generation)?)
     };
-    Ok(TmuxServer {
-        pid,
-        start,
-        generation,
-        birth: observed.birth,
-        socket: identity,
-    })
+    Ok((
+        TmuxServer {
+            pid,
+            start,
+            generation,
+            birth: observed.birth,
+            socket: identity,
+        },
+        tmux_version(version)?,
+    ))
 }
 
 fn kernel_pid(stream: &UnixStream, uid: u32) -> Result<u32> {
@@ -1190,7 +1252,12 @@ impl InstalledServices {
                     );
                 }
                 let mut status = ServiceStatus::empty(SetupState::Required, None);
-                status.tmux_binary_ready = find_tmux(machine, scope).await.is_ok();
+                let binary = find_tmux_version(machine, scope)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|(_, version)| version);
+                status.observe_tmux(binary, None);
                 status.can_setup = status.tmux_binary_ready;
                 if !status.can_setup {
                     status.issue = Some(ServiceIssue::TmuxRequired);
@@ -1230,40 +1297,50 @@ impl InstalledServices {
             None,
         );
         let (binary, server, agent) = tokio::join!(
-            check_tmux_binary(machine, scope, &intent.tmux),
-            tmux_server(machine, scope, intent),
+            tmux_binary_version(machine, scope, &intent.tmux),
+            observe_tmux_server(machine, scope, intent),
             observe_agent(machine, scope, intent, None),
         );
-        status.tmux_binary_ready = binary.is_ok();
-        status.tmux_server_version =
-            (status.tmux_binary_ready && server.is_ok()).then_some(TMUX_VERSION);
+        let server_pid = server.as_ref().ok().map(|(server, _)| server.pid);
+        status.observe_tmux(binary.ok(), server.ok().map(|(_, version)| version));
         status.agent_ready = agent.is_ok();
         drop(agent);
-        let catalog_response = if status.agent_ready {
-            Some(catalog_ready(scope).await)
-        } else {
-            None
-        };
         let catalog = CatalogIdentity::read(&scope.catalog()).ok();
         let catalog_intact = catalog.is_some() && record.catalog == catalog;
-        if let Some(response) = catalog_response {
-            match response {
+        let mut registered_server = false;
+        if status.agent_ready {
+            match catalog_ready(scope).await {
                 Ok(()) if catalog_intact => status.catalog_ready = true,
                 Ok(()) => status.catalog_issue = Some(ProductIssue::CatalogUnsafe),
                 Err(issue) => status.catalog_issue = Some(issue),
             }
+        } else {
+            let registration = jobs(machine, scope).await;
+            let absent = registration
+                .as_ref()
+                .is_ok_and(|state| state.agent == Job::Absent)
+                && exists(&startup_socket(&scope.run(), intent.registration))
+                    .is_ok_and(|exists| !exists)
+                && health_vacant(scope).await.is_ok();
+            if !absent {
+                status.setup = SetupState::Blocked;
+                status.issue = Some(ServiceIssue::RepairUnverified);
+                return Ok(status);
+            }
+            registered_server = registration
+                .is_ok_and(|state| server_pid.is_some() && state.tmux == Job::Loaded(server_pid));
         }
         status.can_setup = !record.complete && status.tmux_binary_ready;
         status.can_repair = catalog_intact
             && agent_definition
             && tmux_definition
-            && status.tmux_server_version.is_some()
-            && (status.agent_ready || health_vacant(scope).await.is_ok());
+            && status.tmux_ready()
+            && registered_server;
         status.issue = if !record.complete {
             Some(ServiceIssue::SetupIncomplete)
         } else if !status.tmux_binary_ready {
             Some(ServiceIssue::TmuxRequired)
-        } else if status.tmux_server_version.is_none() {
+        } else if !status.tmux_ready() {
             Some(ServiceIssue::TmuxUnavailable)
         } else if !status.agent_ready {
             Some(ServiceIssue::AgentUnavailable)
@@ -1766,6 +1843,26 @@ async fn wait_for<T, F: Future<Output = Result<T>>>(mut probe: impl FnMut() -> F
             return outcome;
         }
         sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w3_tmux_binary_and_server_versions_are_independent() {
+    let mut status = ServiceStatus::empty(SetupState::Complete, None);
+    status.agent_ready = true;
+    status.catalog_ready = true;
+    for (binary, server, ready) in [
+        (Some("3.9a"), Some("3.8"), false),
+        (Some("3.8"), Some("3.9a"), false),
+        (None, Some("3.8"), false),
+        (Some("3.8"), None, false),
+        (Some("3.8"), Some("3.8"), true),
+    ] {
+        status.observe_tmux(binary.map(str::to_owned), server.map(str::to_owned));
+        assert_eq!(status.tmux_binary_version.as_deref(), binary);
+        assert_eq!(status.tmux_server_version.as_deref(), server);
+        assert_eq!(status.ready(), ready);
     }
 }
 

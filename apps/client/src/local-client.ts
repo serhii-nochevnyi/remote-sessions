@@ -335,6 +335,25 @@ async function sessionStop(op: "stop" | "stop_status", identity: StopIdentity): 
   return { result: "stop", operation };
 }
 
+export type ProviderReadiness = "ready" | "missing" | "not_executable" | "interpreter_unavailable";
+export type ProviderReadinessReply = {
+  readonly result: "provider_readiness";
+  readonly claude_code: ProviderReadiness;
+  readonly codex: ProviderReadiness;
+} | Blocked;
+
+export function parseProviderReadiness(value: unknown): ProviderReadinessReply {
+  const reply = record(value);
+  if (reply.result === "blocked") return parseWorkspaceIssue(reply);
+  expectKeys(reply, "result", "claude_code", "codex");
+  if (reply.result !== "provider_readiness") throw Error("Некоректна перевірка CLI");
+  function outcome(value: unknown): ProviderReadiness {
+    if (value === "ready" || value === "missing" || value === "not_executable" || value === "interpreter_unavailable") return value;
+    throw Error("Некоректний стан CLI");
+  }
+  return { result: reply.result, claude_code: outcome(reply.claude_code), codex: outcome(reply.codex) };
+}
+
 export function parseHistoryPage(value: unknown): HistoryPage {
   const page = record(value);
   if (page.result === "blocked") return parseWorkspaceIssue(page);
@@ -1086,6 +1105,9 @@ async function invokeFullscreen(action: "read" | "enter" | "exit" | "cancelExit"
 }
 
 export const localClient = {
+  providerReadiness: async () => parseProviderReadiness(await invoke<unknown>("local_session_product", {
+    request: { op: "provider_readiness" },
+  })),
   inventory: async () => parseInventory(await invoke<unknown>("local_inventory")),
   renameSession: async (session_id: string, mutation_id: string, expected_title_revision: number, display_name: string) =>
     parseRenameReply(await invoke<unknown>("local_session_product", {

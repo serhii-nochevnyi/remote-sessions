@@ -75,7 +75,7 @@ export function SessionTabs({ views, title, onFocusTab, onActivate, onMove, onCl
       const tabIndex = stop === id ? 0 : -1;
       return <div className={`tab-wrap ${selected ? "selected" : ""}`} role="presentation" key={id}
         onKeyDown={event => navigate(event, id)}>
-        <button type="button" role="tab" id={`tab-${id}`} aria-selected={selected} aria-controls={`panel-${id}`}
+        <button type="button" role="tab" id={`tab-${id}`} aria-selected={selected} aria-controls={`panel-${id}`} aria-label={name} title={name}
           tabIndex={tabIndex} onFocus={() => { setFocused(id); onFocusTab(); }} onClick={() => activate(id)}>{name}</button>
         <button type="button" className="tab-action" tabIndex={tabIndex} disabled={!adjacentView(views, id, -1)}
           aria-label={`Перемістити вкладку ${name} ліворуч`} title="Перемістити ліворуч"

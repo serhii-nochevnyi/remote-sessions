@@ -2154,6 +2154,21 @@ impl CatalogLane {
         .unwrap_or_else(|issue| ProductResponse::Blocked { issue })
     }
 
+    pub(crate) async fn provider_readiness(&self) -> CatalogResult<DesktopSessionReply> {
+        let (reply, response) = oneshot::channel();
+        let job = Box::new(
+            move |_: &mut CatalogResult<Catalog>, profiles: &ServiceProfiles| {
+                if !reply.is_closed() {
+                    let _ = reply.send(Ok(DesktopSessionReply::ProviderReadiness {
+                        claude_code: profiles.readiness(ProviderProfile::ClaudeCode),
+                        codex: profiles.readiness(ProviderProfile::Codex),
+                    }));
+                }
+            },
+        );
+        self.enqueue(job, response).await
+    }
+
     pub(crate) async fn run<T: Send + 'static>(
         &self,
         action: impl FnOnce(&mut Catalog, &ServiceProfiles) -> CatalogResult<T> + Send + 'static,
@@ -2203,6 +2218,14 @@ impl CatalogLane {
                 let _ = reply.send(result);
             },
         );
+        self.enqueue(job, response).await
+    }
+
+    async fn enqueue<T>(
+        &self,
+        job: Job,
+        response: oneshot::Receiver<CatalogResult<T>>,
+    ) -> CatalogResult<T> {
         match self.jobs.try_send(job) {
             Ok(()) => match tokio::time::timeout(PRODUCT_TIMEOUT, response).await {
                 Ok(Ok(response)) => response,

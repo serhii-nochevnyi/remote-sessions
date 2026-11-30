@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { localClient, parseInventory, parseAttachment, parseChunk, parseCreateSubmission, parseHistoryPage, TerminalDelivery, TerminalViewScope } from "./local-client.ts";
+import { localClient, parseInventory, parseAttachment, parseChunk, parseCreateSubmission, parseHistoryPage, parseProviderReadiness, TerminalDelivery, TerminalViewScope } from "./local-client.ts";
 import type { GeometryEvent, TerminalStatus } from "./local-client.ts";
 import { OrderedGeometry } from "./terminal-geometry.ts";
 import { closeView, openView } from "./session-state.ts";
@@ -556,4 +556,33 @@ test("read-only verification preserves output and drops queued input until a new
   assert.equal(canWrite(), false);
   await scope.send(Uint8Array.of(5));
   assert.equal(sent.length, 2);
+});
+
+test("W3 provider readiness boundary", async t => {
+  const ready = { result: "provider_readiness", claude_code: "ready", codex: "missing" };
+  const original = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { __TAURI_INTERNALS__: {
+      invoke(command: string, args: unknown) {
+        assert.equal(command, "local_session_product");
+        assert.deepEqual(args, { request: { op: "provider_readiness" } });
+        return ready;
+      },
+    } },
+  });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "window", original);
+    else Reflect.deleteProperty(globalThis, "window");
+  });
+  assert.deepEqual(await localClient.providerReadiness(), ready);
+  const blocked = { result: "blocked", issue: "catalog_busy" };
+  assert.deepEqual(parseProviderReadiness(blocked), blocked);
+  for (const invalid of [
+    { ...ready, path: "/bin/claude" },
+    { ...ready, codex: { state: "missing" } },
+    { ...ready, claude_code: null },
+    { result: "provider_readiness", codex: "missing" },
+    { ...blocked, issue: "unexpected" },
+  ]) assert.throws(() => parseProviderReadiness(invalid));
 });

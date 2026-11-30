@@ -24,7 +24,7 @@ h1 { font-size: 12px; text-transform: uppercase; letter-spacing: 1px; color: var
 .tab-wrap { display: flex; border-radius: 6px 6px 0 0; min-width: 0; max-width: 100%; }
 .tab-wrap.selected { background: var(--surface); box-shadow: inset 0 2px var(--accent); }
 .tab-wrap button { border: 0; padding: 12px; background: transparent; font-size: 12px; }
-.tab-wrap [role=tab] { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tab-wrap [role=tab] { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tab-wrap .tab-action { flex: none; padding-inline: 8px; color: var(--muted); }
 .tab-wrap .tab-action:disabled { opacity: 0.4; cursor: default; }
 .session-content, .session-panel { display: flex; flex-direction: column; min-width: 0; min-height: 0; flex: 1; }
@@ -79,3 +79,11 @@ footer span { overflow-wrap:anywhere; }
 .expanded .session-toolbar, .expanded .stream-status { flex: none; }
 .expanded .terminal-view { height: auto; flex: 1; min-height: 0; }
 .expanded .empty-state { min-height: 0; overflow: auto; }
+
+.host-label, .session-history, .terminal-session-status { min-width: 0; overflow-wrap: anywhere; }
+.local-diagnostics { margin: 8px 0; font-size: 13px; line-height: 1.4; }
+.session-history { min-height: 0; overflow-y: auto; max-height: clamp(10rem, 48vh, 36rem); }
+.session-history:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.tab-wrap [role=tab] { min-width: 0; max-width: 16rem; }
+.setup-controls { justify-content: center; }
+.terminal-controls .setup-action { background: var(--active); color: var(--accent); }
