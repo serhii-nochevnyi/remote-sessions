@@ -138,6 +138,8 @@ export default function App() {
   const [runtimes, setRuntimes] = useState<readonly RuntimeInfo[]>([]);
   const remembered = useRef(new Map<string, RuntimeInfo>());
   const inventoryRef = useRef<Inventory | null>(null);
+  const inventorySequence = useRef(0);
+  const appliedInventory = useRef(0);
   const installed = localDesktop && services?.setup !== "lab";
   const [history, setHistory] = useState<{ rows: readonly SessionHistoryRow[] | null; fault: string | null }>({ rows: null, fault: null });
   const historyCurrent = useRef<ReadonlyMap<string, SessionHistoryRow> | null>(null);
@@ -271,12 +273,26 @@ export default function App() {
     return terminalPanel(store.current.views, id, inventoryRef.current, exposure ?? externalRef.current.get(id),
       record, exposure?.state === "closed", selectionRevision.current);
   }, [store]);
-  const reconnectClosedTerminal = useCallback((id: string, binding: BoundTerminal, attempt: number) => {
+  const reconnectCurrentTerminal = useCallback((id: string, binding: BoundTerminal, attempt: number) => {
     const next = beginTerminalReconnect(currentAttachment(id, binding, attempt), binding, selectionRevision.current + 1);
     if (!next) return;
     advanceSelection();
     updateAttachment(id, next);
   }, [advanceSelection, currentAttachment, updateAttachment]);
+  const reconnectClosedTerminal = useCallback((id: string, binding: BoundTerminal, attempt: number) => {
+    const w1 = w1IntentsRef.current.get(id);
+    if (!w1) {
+      reconnectCurrentTerminal(id, binding, attempt);
+      return;
+    }
+    const selection = selectionRevision.current;
+    void refreshHistory().then(rows => {
+      if (selection === selectionRevision.current && w1IntentsRef.current.get(id) === w1 &&
+          w1HistoryInventory(rows?.get(w1.sessionId), w1)) {
+        reconnectCurrentTerminal(id, binding, attempt);
+      }
+    });
+  }, [reconnectCurrentTerminal, refreshHistory]);
   const onBinding = useCallback((binding: BoundTerminal, state: TerminalBindingState | "rendered", previous: BoundTerminal | null, attempt: number) => {
     const id = binding.terminal.target.runtime_id;
     const current = attachmentsRef.current.get(id);
@@ -287,49 +303,48 @@ export default function App() {
     updateAttachment(id, next);
     return true;
   }, [store, currentAttachment, updateAttachment]);
+  const publishInventory = useCallback((sample: number, inventory: Inventory | null) => {
+    if (sample < appliedInventory.current) return false;
+    appliedInventory.current = sample;
+    inventoryRef.current = inventory;
+    for (const [id, record] of attachmentsRef.current) {
+      if (w1IntentsRef.current.has(id)) continue;
+      const next = refreshTerminalRecord(record, inventory);
+      if (next !== record) updateAttachment(id, next);
+    }
+    setOnline(inventory !== null);
+    if (inventory) {
+      for (const runtime of inventory.runtimes) {
+        const expected = store.exposure(runtime.runtime_id)?.operationId ?? remembered.current.get(runtime.runtime_id)?.operation_id;
+        if (!expected || expected === runtime.operation_id) remembered.current.set(runtime.runtime_id, runtime);
+      }
+      setRuntimes(inventory.runtimes);
+      setAgentPid(inventory.agent_pid);
+    }
+    return true;
+  }, [store, updateAttachment]);
   useEffect(() => {
     if (!canCreate) {
-      inventoryRef.current = null;
-      for (const [id, record] of attachmentsRef.current) {
-        if (w1IntentsRef.current.has(id)) continue;
-        const next = refreshTerminalRecord(record, null);
-        if (next !== record) updateAttachment(id, next);
-      }
-      setOnline(false);
+      publishInventory(++inventorySequence.current, null);
       return;
     }
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     async function refresh() {
+      const sample = ++inventorySequence.current;
       try {
         const inventory = await localClient.inventory();
-        if (disposed) return;
-        inventoryRef.current = inventory;
-        for (const [id, record] of attachmentsRef.current) {
-          if (w1IntentsRef.current.has(id)) continue;
-          const next = refreshTerminalRecord(record, inventory);
-          if (next !== record) updateAttachment(id, next);
-        }
-        for (const runtime of inventory.runtimes) {
-          const expected = store.exposure(runtime.runtime_id)?.operationId ?? remembered.current.get(runtime.runtime_id)?.operation_id;
-          if (!expected || expected === runtime.operation_id) remembered.current.set(runtime.runtime_id, runtime);
-        }
-        setRuntimes(inventory.runtimes); setAgentPid(inventory.agent_pid); setOnline(true); setMessage("Mac підключено");
+        if (!disposed && publishInventory(sample, inventory)) setMessage("Mac підключено");
       } catch (error) {
-        if (disposed) return;
-        inventoryRef.current = null;
-        for (const [id, record] of attachmentsRef.current) {
-          if (w1IntentsRef.current.has(id)) continue;
-          const next = refreshTerminalRecord(record, null);
-          if (next !== record) updateAttachment(id, next);
+        if (!disposed && publishInventory(sample, null)) {
+          setMessage(`Агент недоступний · повторюємо підключення. ${String(error)}`);
         }
-        setOnline(false); setMessage(`Агент недоступний · повторюємо підключення. ${String(error)}`);
       }
       if (!disposed) timer = setTimeout(() => void refresh(), 1000);
     }
     void refresh();
     return () => { disposed = true; clearTimeout(timer); };
-  }, [canCreate, store, updateAttachment]);
+  }, [canCreate, publishInventory]);
   const focusTerminal = useCallback(() => {
     cancelTerminalFocusRestore();
     (panel.current?.querySelector<HTMLTextAreaElement>(".xterm-helper-textarea") ?? panel.current)?.focus();
@@ -540,17 +555,14 @@ export default function App() {
     if (!canCreate) return;
     cancelTerminalFocusRestore();
     const selection = advanceSelection();
+    const sample = fromHistory ? ++inventorySequence.current : 0;
     const sampled = fromHistory ? await localClient.inventory().catch(() => null) : inventoryRef.current;
     if (selection !== selectionRevision.current) return;
-    const runtime = fromHistory ? historyRuntime(fromHistory, sampled) : sampled?.runtimes.find(entry => entry.runtime_id === id);
+    if (fromHistory && !publishInventory(sample, sampled)) return;
+    const runtime = sampled?.runtimes.find(entry => entry.runtime_id === id);
     if (fromHistory) {
       const row = historyCurrent.current?.get(fromHistory.session_id);
-      if (!sampled || !runtime || !row || !historyRuntime(row, sampled)) return;
-      inventoryRef.current = sampled;
-      setRuntimes(sampled.runtimes);
-      setAgentPid(sampled.agent_pid);
-      setOnline(true);
-      remembered.current.set(runtime.runtime_id, runtime);
+      if (!row || !runtime || historyRuntime(row, sampled) !== runtime) return;
     }
     if (!runtime) return;
     const exposure = store.exposure(id);
@@ -614,7 +626,7 @@ export default function App() {
     if (record?.state === "closed") updateAttachment(id, null);
     focusRuntime.current = id;
     setViews(value => openView(value, id, [id]));
-    if (record?.state === "view-closed") reconnectClosedTerminal(id, record.binding, record.attempt);
+    if (record?.state === "view-closed") reconnectCurrentTerminal(id, record.binding, record.attempt);
     if (record?.state === "retired") updateAttachment(id, { ...record, attempt: selection });
   }
   function close(id: string) {
@@ -723,7 +735,7 @@ export default function App() {
         {canCreate && <button className="session-row" ref={createButton} onClick={() => changeDialog(true)}>
           {installed ? "Створити локальну сесію" : "Створити сесію…"}
         </button>}
-        {installed ? <div aria-label="Історія сесій" style={{ minHeight: 0, overflowY: "auto", overflowWrap: "anywhere" }}>
+        {installed ? <div aria-label="Історія сесій" style={{ minHeight: 0, maxHeight: "max(12rem, 55vh)", overflowY: "auto", overflowWrap: "anywhere" }}>
           {history.rows === null && !history.fault && <p role="status">Завантажуємо історію сесій…</p>}
           {history.fault && <p role="status">{history.fault}</p>}
           {groups.map(group => <section key={group.workspaceId ?? "unavailable"}>

@@ -117,6 +117,91 @@ mod w1_create_tests {
                 fs::read(fixture.catalog.join("catalog.sqlite3")).unwrap(),
                 original_db
             );
+
+            let history_host = Fixture::new();
+            let history_lane = history_host.lane().await;
+            let history_job = history_host.serve(history_lane.clone()).await;
+            let attempt = operation.launched_identity().unwrap();
+            let session_id = attempt.session_id;
+            let runtime_id = attempt.runtime_id;
+            let reference = model::SessionHistoryRow {
+                session_id,
+                runtime_id: Some(runtime_id),
+                workspace_id: Some(operation.workspace_id),
+                workspace_label: None,
+                display_name: None,
+                provider: Some(operation.profile),
+                operation_id: Some(operation.id),
+                origin: model::HistoryOrigin::EnrolledW1,
+                observation: HistoryObservation::Running,
+                source_id: None,
+                original_owner: None,
+            };
+            // The live join above supplies the operation and terminal proof. This
+            // fixture has no registered source, so resolving it can never attach.
+            let proof = catalog::LegacyHistoryProof::W1 {
+                source_id: Uuid::nil(),
+                source: catalog::W1Source {
+                    id: "fixture".into(),
+                    state: (0, 0),
+                    catalog: identity,
+                    provision,
+                    helper: (0, 0),
+                    tmux: fixture.root.join("tmux"),
+                    tmux_binary: (0, 0),
+                    tmux_socket: (0, 0),
+                    agent_socket: (0, 0),
+                    agent_pid: std::process::id(),
+                    agent_birth: 1,
+                    tmux_birth: 1,
+                },
+                attempt,
+                terminal: original_target,
+            };
+            assert_eq!(
+                history_lane
+                    .run(move |db, _| db.retain_history(vec![(reference, proof)]))
+                    .await
+                    .unwrap(),
+                1
+            );
+            drop(history_lane);
+            let history_job = history_host.restart(history_job).await;
+            let route = crate::w1_history::resolve(&history_host.root, session_id, runtime_id)
+                .await
+                .unwrap();
+            assert!(route.open(Uuid::new_v4()).await.is_err());
+            assert!(
+                crate::w1_history::resolve(&history_host.root, session_id, Uuid::new_v4())
+                    .await
+                    .is_err()
+            );
+            let ProductResponse::DesktopSession {
+                response:
+                    DesktopSessionResponse::History {
+                        rows,
+                        next_cursor: None,
+                    },
+            } = product_request(
+                &history_host.root,
+                &ProductRequest::DesktopSession {
+                    request: DesktopSessionRequest::History { cursor: None },
+                },
+            )
+            .await
+            .unwrap()
+            else {
+                panic!("retained W1 history is unavailable");
+            };
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                (rows[0].session_id, rows[0].runtime_id),
+                (session_id, Some(runtime_id))
+            );
+            assert_eq!(rows[0].origin, model::HistoryOrigin::EnrolledW1);
+            assert_eq!(rows[0].observation, HistoryObservation::Unavailable);
+            assert!(rows[0].original_owner.is_none());
+            stop(history_job).await;
         }
         #[cfg(not(all(target_os = "macos", debug_assertions)))]
         assert_eq!(original_target.runtime_id, runtime.runtime_id);
@@ -1106,6 +1191,7 @@ pub mod w1_history {
                 self.engine()
                     .history_retained_exit(operation, terminal)
                     .await?;
+                self.check_tmux_peer(attempt.generation.pid).await?;
                 return Ok(None);
             }
             ensure!(
@@ -1241,6 +1327,7 @@ pub mod w1_history {
                 );
                 let peer = SourceObservation::connection(&sample.scope, source).await?;
                 let status = open_verified(peer, attempt.runtime_id, view_id, terminal).await?;
+                sample.check_tmux_peer(attempt.generation.pid).await?;
                 Ok((sample.scope.state, source.tmux.clone(), status))
             })
             .await?

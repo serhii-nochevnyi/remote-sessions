@@ -2546,6 +2546,7 @@ test("the sidebar, saved restore and mounted renderer use the checked production
   assert.match(app, /!requiresTerminalReopen\(record\?\.state\) && currentAttachment[\s\S]+explicitTerminalOpen\(status, latest, store.exposure\(id\)/);
   assert.match(app, /showCreated\(decision, "user"\)[\s\S]+approveExternal\(latest\)[\s\S]+if \(retry && latestRecord\?\.state === "view-closed"\) reconnectClosedTerminal\(id, latestRecord.binding, latestRecord.attempt\)[\s\S]+if \(retry && latestRecord\?\.state === "retired"\)/);
   assert.match(app, /beginTerminalReconnect\(currentAttachment\(id, binding, attempt\)[\s\S]+onReconnectClosed=\{reconnectClosedTerminal\}/);
+  assert.match(app, /const reconnectClosedTerminal = useCallback\([\s\S]+refreshHistory\(\).then\(rows => \{[\s\S]+w1HistoryInventory\(rows\?\.get\(w1.sessionId\), w1\)[\s\S]+reconnectCurrentTerminal\(id, binding, attempt\)/);
   assert.match(app, /inventoryOpen\(status, observed, exposure, "saved"\)/);
   assert.match(app, /restoreSaved\(null\);\s*void localClient.createStatus\(\)/);
   assert.match(app, /historyWorkspaceGroups\(history.rows \?\? \[\]\)[\s\S]+key=\{group.workspaceId \?\? "unavailable"\}[\s\S]+key=\{row.session_id\}[\s\S]+selectHistory\(row.session_id\)/);
@@ -2553,7 +2554,8 @@ test("the sidebar, saved restore and mounted renderer use the checked production
   assert.match(app, /Завантажуємо історію сесій…[\s\S]+Немає відкритих вкладок[\s\S]+Ще немає сесій/);
   assert.match(controller, /historyTarget: \{ session_id: identity.sessionId \}/);
   assert.match(native, /history_target: Option<HistoryTarget>[\s\S]+bridge\s*\.attach_history_observer\(&runtime_id, target\)/);
-  assert.match(app, /await localClient.inventory\(\)[\s\S]+inventoryRef.current = inventory;[\s\S]+refreshTerminalRecord\(record, inventory\)[\s\S]+setRuntimes\(inventory.runtimes\)/);
+  assert.match(app, /sample < appliedInventory.current[\s\S]+inventoryRef.current = inventory;[\s\S]+refreshTerminalRecord\(record, inventory\)[\s\S]+setRuntimes\(inventory.runtimes\)[\s\S]+await localClient.inventory\(\)[\s\S]+publishInventory\(sample, inventory\)/);
+  assert.match(app, /fromHistory \? await localClient.inventory\(\).catch\(\(\) => null\)[\s\S]+publishInventory\(sample, sampled\)[\s\S]+historyRuntime\(row, sampled\)/);
   assert.match(app, /updateTerminalRecord\(current, currentAttachment\(id, previous, attempt\)/);
   assert.match(app, /<TerminalView key=\{props.mounted.key\}[\s\S]+panels.map\([\s\S]+<section key=\{id\}[\s\S]+hidden=\{id !== activeId\}[\s\S]+<PanelTerminal[\s\S]+previousBinding=\{previousBinding\}[\s\S]+currentAttachment=\{currentAttachment\}/);
   assert.match(view, /const \{ mode, agent \} = mountedTerminalEffect\(mounted, activeEffect.current, delivery.mayRestore\)/);

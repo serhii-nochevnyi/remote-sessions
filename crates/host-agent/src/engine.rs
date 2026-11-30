@@ -2787,7 +2787,8 @@ impl Engine {
             .await?;
         if !exited {
             ensure!(
-                self.observed_process_start(target.pid)? == target.process_start,
+                valid_pane_tty(fields[15])
+                    && self.observed_process_start(target.pid)? == target.process_start,
                 "Legacy history process changed"
             );
         }
