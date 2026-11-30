@@ -16,7 +16,15 @@
     "w1_create_v2_migration_rolls_back_and_preserves_populated_operations": "PASS"
   },
   "checks": {
-    "installed_builder_self_test": {"status": "PENDING_HOST", "exit_status": null},
+    "installed_builder_self_test": {
+      "status": "PENDING_HOST",
+      "exit_status": null,
+      "reviewer_report": {
+        "status": "PASS",
+        "revision": "3078949dfa6f9b2acfd7e8ad2c22b5ad6a3ee707",
+        "url": "https://github.com/serhii-nochevnyi/remote-sessions/pull/183#discussion_r4737329010"
+      }
+    },
     "installed_evidence_self_test": {"status": "PASS", "exit_status": 0},
     "missing_producer_intake": {"status": "HOLD", "exit_status": 2},
     "isolated_p0_runtime": {"status": "HOLD", "exit_status": 2}

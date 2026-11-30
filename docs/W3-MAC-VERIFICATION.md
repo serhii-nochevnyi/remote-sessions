@@ -20,7 +20,9 @@ node --test --test-name-pattern='W3 saved tab migration|the actual reordered tab
 cargo test --offline --locked -p remote-sessions-host w1_create_v2_migration_rolls_back_and_preserves_populated_operations
 ```
 
-All three commands exited 0. The evidence self-test printed its exact PASS line, both preference tests passed, and the named catalog test passed. The evidence self-test also rejects changes in the dedicated tmux process or managed generation and provider births outside the expected launch interval. Intake with a missing producer record returned HOLD (exit 2). The builder self-test is pending trusted-host execution.
+All three commands exited 0. The evidence self-test printed its exact PASS line, both preference tests passed, and the named catalog test passed. The evidence self-test also rejects changes in the dedicated tmux process or managed generation and provider births outside the expected launch interval. Intake with a missing producer record returned HOLD (exit 2).
+
+The reviewer reported PASS for the builder self-test at `3078949dfa6f9b2acfd7e8ad2c22b5ad6a3ee707`. Trusted-host verification for the review candidate is pending. [Reviewer command and result](https://github.com/serhii-nochevnyi/remote-sessions/pull/183#discussion_r4737329010)
 
 The P0 runtime target was attempted with the locked checkout toolchain and a temporary Makefile that redirected only its report path. Cargo built the host and server. The disposable tmux LaunchAgent bootstrap returned error 5 and the make target exited 2. The historical P0 report was preserved.
 
