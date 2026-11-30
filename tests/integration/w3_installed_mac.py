@@ -111,7 +111,6 @@ def process(pid):
     require(type(pid) is int and pid > 0, "Invalid process ID")
     libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
     def birth():
-        # Darwin PROC_PIDTBSDINFO (sys/proc_info.h).
         layout = struct.Struct("@12I48s6I2Q")
         info = ctypes.create_string_buffer(layout.size)
         if libproc.proc_pidinfo(pid, 3, 0, info, len(info)) != len(info):
@@ -139,7 +138,6 @@ def ipc(endpoint, payload, peer=True, timeout=3):
         uid, gid = ctypes.c_uint(), ctypes.c_uint()
         require(libsystem.getpeereid(connection.fileno(), ctypes.byref(uid), ctypes.byref(gid)) == 0
                 and uid.value == (os.getuid() if peer else 0), "Unexpected socket peer owner")
-        # Darwin LOCAL_PEERPID on SOL_LOCAL.
         pid = connection.getsockopt(0, 2) if peer else None
         connection.sendall(json.dumps(payload).encode() + b"\n")
         with connection.makefile("rb") as stream:
@@ -779,14 +777,12 @@ def report_events(events, salt):
     result = []
     for event in events:
         name = event["step"]
-        # Operator input is free-form JSON. Publish only the specified fields.
         gui_keys = re.findall(r"(?:^|, )([a-z_]+)", FIELDS[name])
         selected = {key: event["gui"][key] for key in gui_keys if key in event["gui"] and key != "views"}
         if name == "before_quit":
             selected["views"] = {key: event["gui"]["views"][key] for key in PROVIDERS}
         redacted = redact({**event, "gui": selected}, salt)
         if name != "w1_launch":
-            # These values were collected from fixed version commands and verified.
             for key in ("macos", "macos_build", "tmux_binary_version", "tmux_server_version", "providers", "artifacts"):
                 redacted["installed"][key] = event["installed"][key]
         result.append(redacted)
