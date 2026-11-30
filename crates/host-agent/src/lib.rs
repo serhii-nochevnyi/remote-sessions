@@ -140,7 +140,7 @@ mod w1_create_tests {
             };
             let proof = catalog::LegacyHistoryProof::W1 {
                 source_id: Uuid::nil(),
-                source: catalog::W1Source {
+                source: Box::new(catalog::W1Source {
                     id: "fixture".into(),
                     state: (0, 0),
                     catalog: identity,
@@ -153,8 +153,8 @@ mod w1_create_tests {
                     agent_pid: std::process::id(),
                     agent_birth: 1,
                     tmux_birth: 1,
-                },
-                attempt,
+                }),
+                attempt: Box::new(attempt),
                 terminal: original_target,
             };
             assert_eq!(
@@ -1193,13 +1193,13 @@ pub mod w1_history {
                 anyhow::bail!("Missing original W1 reference");
             };
             ensure!(
-                source == &self.source && !source_id.is_nil(),
+                source.as_ref() == &self.source && !source_id.is_nil(),
                 "Original W1 source changed"
             );
             let operation = self
                 .operations
                 .iter()
-                .find(|operation| operation.launched_identity().as_ref() == Some(attempt))
+                .find(|operation| operation.launched_identity().as_ref() == Some(attempt.as_ref()))
                 .context("Original W1 catalog operation changed")?;
             let runtime = self
                 .runtimes
@@ -1311,8 +1311,8 @@ pub mod w1_history {
                 },
                 LegacyHistoryProof::W1 {
                     source_id: Uuid::nil(),
-                    source: sample.source.clone(),
-                    attempt,
+                    source: Box::new(sample.source.clone()),
+                    attempt: Box::new(attempt),
                     terminal,
                 },
             ));
