@@ -4,14 +4,14 @@ import test from "node:test";
 import type { TestContext } from "node:test";
 import xterm from "@xterm/xterm";
 import { localClient, parseInventory, TerminalDelivery, TerminalViewScope } from "./local-client.ts";
-import type { CreateStatus, Inventory, LocalCreate, RuntimeInfo, TerminalScope, TerminalStatus } from "./local-client.ts";
+import type { CreateStatus, HistoryRow, Inventory, LocalCreate, RuntimeInfo, TerminalScope, TerminalStatus } from "./local-client.ts";
 import type { CreateExposure } from "./presentation-preferences.ts";
 import { acceptMountedRenderer, adoptCurrentTerminal, attachCurrentTerminal, beginTerminalReconnect, cancelTerminalReconnect,
   canRestoreTerminalFocus, closeView, confirmMountedWriter, demoSessions, focusAfterClose, explicitClosedReconnect,
-  explicitTerminalOpen, inventoryOpen, makeRefusedWriterReconnect, mountedTerminal, mountedTerminalEffect, mountedTerminalEntry, moveView, openView, parseScaffoldStatus,
+  explicitTerminalOpen, groupHistory, historyPresentation, inventoryOpen, openOriginalHistory, makeRefusedWriterReconnect, mountedTerminal, mountedTerminalEffect, mountedTerminalEntry, moveView, openView, parseScaffoldStatus,
   refreshTerminalRecord, restoreFullscreenExitFocus, runMountedTerminalStream, tabKey, tabStop, terminalPanel, terminalProofOnly,
   terminalStreamAccess, TerminalAttachmentIdentityError, updateMountedStream, updateTerminalRecord } from "./session-state.ts";
-import type { ActiveTerminalEffect, AttachmentMode, BoundTerminal, MountedTerminal, SessionViews, TerminalBindingState, TerminalRecord } from "./session-state.ts";
+import type { ActiveTerminalEffect, AttachmentMode, BoundTerminal, MountedTerminal, SessionIdentity, SessionViews, TerminalBindingState, TerminalRecord } from "./session-state.ts";
 import { mountedResize, OrderedGeometry, sameTerminal } from "./terminal-geometry.ts";
 import { bindTerminalProtocol } from "./terminal-protocol.ts";
 
@@ -303,10 +303,10 @@ const nativeData = (data: number[], sample?: ReturnType<typeof nativeAttachment>
 });
 const nativeClosure = (closure: object) => ({ data: [], closed: true, writable: false, status: null, geometry: null, closure });
 
-function mountedNativeFixture(t: TestContext, row = nativeRuntime) {
+function mountedNativeFixture(t: TestContext, row = nativeRuntime, fromHistory = false) {
   let latest: Inventory | null = null;
   let replyInventory = inventory(row);
-  let views: SessionViews = { open: [runtimeId, secondTab], active: runtimeId };
+  let views: SessionViews = fromHistory ? { open: [], active: null } : { open: [runtimeId, secondTab], active: runtimeId };
   let record: TerminalRecord | undefined;
   let selection = 0;
   let retained: { binding: BoundTerminal; dispose: () => void } | undefined;
@@ -314,7 +314,7 @@ function mountedNativeFixture(t: TestContext, row = nativeRuntime) {
   let activeEffect: ActiveTerminalEffect | undefined;
   let syncMountedEffect: (() => void) | undefined;
   let detached = Promise.resolve();
-  const identity = { sessionId: row.session_id, operationId: row.operation_id ?? null };
+  let identity: SessionIdentity = { sessionId: row.session_id, operationId: row.operation_id ?? null };
   const calls: { command: string; args: unknown }[] = [];
   const steps = new Map<string, ((args: unknown) => Promise<unknown>)[]>();
   const cleanup: (() => Promise<void>)[] = [];
@@ -591,6 +591,15 @@ function mountedNativeFixture(t: TestContext, row = nativeRuntime) {
   }
   return {
     calls, counts, park, publish, selected, entry, connect, delivery,
+    openHistory(row: HistoryRow) {
+      const opened = openOriginalHistory(views, row);
+      if (opened) {
+        latest = opened.owner;
+        identity = opened.identity;
+        views = opened.views;
+      }
+      return { ...row, observation: opened ? "running" : "unavailable" };
+    },
     async refreshMounted(row: RuntimeInfo | null, pid = 12) {
       const panel = await publish(row, pid);
       syncMountedEffect?.();
@@ -631,6 +640,67 @@ async function connectFixture(fixture: MountedFixture, mode: AttachmentMode, sam
   await mounted.confirmation.settled;
   return mounted;
 }
+
+const w1HistoryRow: HistoryRow = {
+  session_id: nativeRuntime.session_id, runtime_id: runtimeId, operation_id: nativeRuntime.operation_id ?? null,
+  workspace_id: nativeRuntime.workspace_id ?? null, workspace_label: "Project", provider: "codex",
+  display_name: null, origin: "enrolled_w1", observation: "running",
+  original_owner: { agent_pid: 73, runtime: nativeRuntime },
+};
+
+test("W1 history Open attaches read-only through the original owner", async t => {
+  const fixture = mountedNativeFixture(t, nativeRuntime, true);
+  assert.equal(fixture.binding(), null);
+  assert.equal(fixture.openHistory(w1HistoryRow).observation, "running");
+  assert.equal(fixture.effect().agent, 73);
+  const mounted = await connectFixture(fixture, "observer", nativeAttachment(observedView));
+  assert.deepEqual(fixture.counts("terminal_attach"), [{
+    runtimeId, observer: true, history: { session_id: w1HistoryRow.session_id },
+  }]);
+  assert.equal(mounted.binding.identity.source, "w1_history");
+  assert.equal(mounted.binding.identity.sessionId, w1HistoryRow.session_id);
+  assert.equal(mounted.binding.terminal.target.runtime_id, runtimeId);
+  assert.equal(fixture.binding()?.terminal.view_id, observedView);
+  assert.equal(mounted.scope.canWrite, false);
+  assert.equal(mounted.confirmation.confirmed, false);
+  mounted.scheduleLayout();
+  await mounted.flushResize();
+  await mounted.scope.send(Uint8Array.of(65));
+  assert.deepEqual(mutatingCommands(fixture), []);
+  assert.equal(fixture.counts("terminal_confirm_writer").length, 0);
+  assert.equal(fixture.counts("local_inventory").length, 0);
+});
+
+test("W1 history Open refuses unavailable or mismatched source without attaching", async t => {
+  for (const row of [
+    { ...w1HistoryRow, observation: "unavailable" as const, original_owner: null },
+    { ...w1HistoryRow, original_owner: { agent_pid: 81, runtime: { ...nativeRuntime, operation_id: fixtureId(99) } } },
+  ]) {
+    const fixture = mountedNativeFixture(t, nativeRuntime, true);
+    const retained = fixture.openHistory(row);
+    assert.equal(retained.session_id, w1HistoryRow.session_id);
+    assert.equal(retained.observation, "unavailable");
+    assert.equal(await fixture.connect(), undefined);
+    assert.equal(fixture.binding(), null);
+    assert.equal(fixture.attemptScope(), undefined);
+    assert.deepEqual(fixture.calls, []);
+  }
+});
+
+test("installed history distinguishes loading, empty and no tabs and groups by workspace identity", () => {
+  const another = { ...w1HistoryRow, session_id: fixtureId(20), workspace_id: fixtureId(21) };
+  const unknown = { ...w1HistoryRow, session_id: fixtureId(22), workspace_id: null, workspace_label: null };
+  const rows = [w1HistoryRow, another, unknown];
+  assert.equal(historyPresentation(null, false, 0), "loading");
+  assert.equal(historyPresentation([], false, 0), "empty");
+  assert.equal(historyPresentation(rows, false, 0), "no_tabs");
+  assert.equal(historyPresentation(rows, true, 1), "populated");
+  assert.deepEqual(groupHistory(rows).map(group => [group.workspaceId, group.label, group.rows.length]), [
+    [w1HistoryRow.workspace_id, "Project", 1],
+    [another.workspace_id, "Project", 1],
+    [null, null, 1],
+  ]);
+});
 
 function mutatingCommands(fixture: MountedFixture) {
   return fixture.calls.filter(({ command }) => /input|paste|resize|acknowledge_grid|create_session|stop/.test(command));
@@ -2439,7 +2509,11 @@ test("the sidebar, saved restore and mounted renderer use the checked production
   assert.match(app, /beginTerminalReconnect\(currentAttachment\(id, binding, attempt\)[\s\S]+onReconnectClosed=\{reconnectClosedTerminal\}/);
   assert.match(app, /inventoryOpen\(status, observed, exposure, "saved"\)/);
   assert.match(app, /restoreSaved\(null\);\s*void localClient.createStatus\(\)/);
-  assert.match(app, /terminalPanel\(views, id, inventory,[\s\S]+terminalPanel\(store.current.views, id, inventoryRef.current/);
+  assert.match(app, /terminalPanel\(views, id, owner,[\s\S]+terminalPanel\(store.current.views, id, owner/);
+  assert.match(app, /groups.map\(group => <div key=\{group.workspaceId[\s\S]+group.rows.map\(row[\s\S]+key=\{row.session_id\}[\s\S]+openHistory\(row.session_id\)/);
+  assert.match(app, /openOriginalHistory\(store.current.views, row\)[\s\S]+new Map\(historyOwnersRef.current\).set\(id, opened.identity\)[\s\S]+setHistoryOwners\(owners\)/);
+  assert.match(controller, /identity.source === "w1_history" \? \{ history: \{ session_id: identity.sessionId \} \}/);
+  assert.match(native, /observer != Some\(true\) \|\| restoration.is_some\(\)[\s\S]+attach_history_observer\(&runtime_id, target\)/);
   assert.match(app, /await localClient.inventory\(\)[\s\S]+inventoryRef.current = inventory;[\s\S]+refreshTerminalRecord\(record, inventory\)[\s\S]+setRuntimes\(inventory.runtimes\)/);
   assert.match(app, /updateTerminalRecord\(current, currentAttachment\(id, previous, attempt\)/);
   assert.match(app, /<TerminalView key=\{props.mounted.key\}[\s\S]+panels.map\([\s\S]+<section key=\{id\}[\s\S]+hidden=\{id !== activeId\}[\s\S]+<PanelTerminal[\s\S]+previousBinding=\{previousBinding\}[\s\S]+currentAttachment=\{currentAttachment\}/);

@@ -1,13 +1,14 @@
 use crate::{
     catalog::{
-        CatalogLane, DiagnosticCreate, Operation, OperationStage, PaneIdentity, ServerGeneration,
-        StoredOutcome,
+        CatalogLane, DiagnosticCreate, HISTORY_LIMIT, Operation, OperationStage, PaneIdentity,
+        ServerGeneration, StoredOutcome, history_cursor,
     },
     model::{
-        CommittedGeometry, CreateState, INPUT_CHUNK_LIMIT, INPUT_LEASE_TTL, LaunchOutcome,
-        ObservationState, PASTE_LIMIT, PaneLiveness, PasteAdmission, PasteBinding, PasteResult,
-        ProductIssue, ProviderProfile, ProviderSample, Request, ResizeEpoch, ResizeIntent,
-        ResizeResult, Response, Runtime, RuntimeOrigin, TerminalSize, TerminalStatus,
+        CommittedGeometry, CreateState, DesktopSessionReply, DesktopSessionRequest,
+        HistoryObservation, HistoryOrigin, HistoryRow, INPUT_CHUNK_LIMIT, INPUT_LEASE_TTL,
+        LaunchOutcome, ObservationState, PASTE_LIMIT, PaneLiveness, PasteAdmission, PasteBinding,
+        PasteResult, ProductIssue, ProviderProfile, ProviderSample, Request, ResizeEpoch,
+        ResizeIntent, ResizeResult, Response, Runtime, RuntimeOrigin, TerminalSize, TerminalStatus,
         TerminalTarget, TerminalView, parse_name, tmux_name,
     },
     product_launch::{
@@ -33,10 +34,25 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct LegacyHistoryTarget {
+    server_pid: u32,
+    server_start: u64,
+    server_birth: u64,
+    generation: Option<Uuid>,
+    session: String,
+    window: String,
+    pane: String,
+    pane_pid: u32,
+    pane_birth: Option<u64>,
+}
+
 pub struct Engine {
     tmux: PathBuf,
     socket: PathBuf,
     agent_epoch: Uuid,
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    pub(crate) history_fixture: Option<PathBuf>,
     ownership: Arc<Mutex<crate::ownership::Ownership>>,
     lanes: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<ResizeLane>>>>,
     historical_views: Mutex<HashMap<Uuid, IssuedHistoricalView>>,
@@ -1569,6 +1585,8 @@ impl Engine {
         Self {
             tmux,
             socket,
+            #[cfg(all(target_os = "macos", debug_assertions))]
+            history_fixture: None,
             agent_epoch: Uuid::new_v4(),
             ownership: Arc::default(),
             lanes: Mutex::default(),
@@ -2530,6 +2548,434 @@ impl Engine {
             Ok(false) => unknown(None),
             Err(issue) => unknown(issue),
         }
+    }
+
+    pub(crate) async fn desktop_session(
+        &self,
+        catalog: &CatalogLane,
+        request: DesktopSessionRequest,
+    ) -> DesktopSessionReply {
+        match self.history(catalog, request).await {
+            Ok(reply) => reply,
+            Err(issue) => DesktopSessionReply::Blocked { issue },
+        }
+    }
+
+    async fn history(
+        &self,
+        catalog: &CatalogLane,
+        DesktopSessionRequest::History { cursor }: DesktopSessionRequest,
+    ) -> Result<DesktopSessionReply, ProductIssue> {
+        history_cursor(cursor.clone())?;
+        let initial = cursor.is_none();
+        let mut records = catalog
+            .run(move |db, _| db.history(DesktopSessionRequest::History { cursor }))
+            .await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(2400);
+        if initial
+            && tokio::time::timeout(
+                Duration::from_millis(550),
+                self.discover_legacy_history(catalog),
+            )
+            .await
+            .is_ok_and(|changed| changed)
+        {
+            records = catalog
+                .run(|db, _| db.history(DesktopSessionRequest::History { cursor: None }))
+                .await?;
+        }
+        let has_more = records.len() > HISTORY_LIMIT;
+        let mut rows = Vec::with_capacity(HISTORY_LIMIT);
+        for mut record in records.into_iter().take(HISTORY_LIMIT) {
+            if record.row.observation == HistoryObservation::Unavailable {
+                let end = deadline.min(tokio::time::Instant::now() + Duration::from_millis(750));
+                let _ = tokio::time::timeout_at(end, async {
+                    match record.row.origin {
+                        HistoryOrigin::Managed => {
+                            if let Some(operation) = record.operation.take() {
+                                record.row.observation =
+                                    self.history_observation(catalog, operation).await;
+                            }
+                        }
+                        HistoryOrigin::Legacy => {
+                            if let (Some(runtime_id), Some(pin)) =
+                                (record.row.runtime_id, record.pin.as_deref())
+                                && let Ok(runtime) = self.find(runtime_id).await
+                                && runtime.session_id == record.row.session_id
+                                && self.legacy_history_matches(&runtime, pin).await
+                            {
+                                if !runtime.exited {
+                                    record.row.observation = HistoryObservation::Running;
+                                } else {
+                                    let pin = pin.to_owned();
+                                    let mut exited = record.row.clone();
+                                    exited.observation = HistoryObservation::ConfirmedExited;
+                                    if catalog
+                                        .run(move |db, _| db.save_history_reference(&exited, &pin))
+                                        .await
+                                        == Ok(true)
+                                    {
+                                        record.row.observation =
+                                            HistoryObservation::ConfirmedExited;
+                                    }
+                                }
+                            }
+                        }
+                        HistoryOrigin::EnrolledW1 =>
+                        {
+                            #[cfg(target_os = "macos")]
+                            if let Some(pin) = record.pin.as_deref() {
+                                use crate::w1_history::Observation;
+                                match crate::w1_history::observe(self, &record.row, pin).await {
+                                    Ok(Observation::Running { owner, .. }) => {
+                                        record.row.original_owner = Some(owner);
+                                        record.row.observation = HistoryObservation::Running;
+                                    }
+                                    Ok(Observation::Exited) => {
+                                        let mut exited = record.row.clone();
+                                        exited.observation = HistoryObservation::ConfirmedExited;
+                                        let pin = pin.to_owned();
+                                        if catalog
+                                            .run(move |db, _| {
+                                                db.save_history_reference(&exited, &pin)
+                                            })
+                                            .await
+                                            == Ok(true)
+                                        {
+                                            record.row.observation =
+                                                HistoryObservation::ConfirmedExited;
+                                        }
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                    }
+                })
+                .await;
+            }
+            rows.push(record.row);
+        }
+        let next_cursor = rows
+            .last()
+            .filter(|_| has_more)
+            .map(|row| format!("h1:{}", row.session_id));
+        let reply = DesktopSessionReply::History { rows, next_cursor };
+        if serde_json::to_vec(&reply).map_or(true, |bytes| bytes.len() > crate::RESPONSE_LIMIT / 2)
+        {
+            return Err(ProductIssue::CatalogUnavailable);
+        }
+        Ok(reply)
+    }
+
+    async fn history_observation(
+        &self,
+        catalog: &CatalogLane,
+        operation: Operation,
+    ) -> HistoryObservation {
+        let Some(evidence) = operation.exit_evidence() else {
+            return HistoryObservation::Unavailable;
+        };
+        let Ok(observed) = self.observe(&operation).await else {
+            return HistoryObservation::Unavailable;
+        };
+        if observed.identity != evidence.pane {
+            return HistoryObservation::Unavailable;
+        }
+        if observed.runtime.exited {
+            if catalog
+                .run(move |db, _| db.confirm_history_exit(&operation))
+                .await
+                == Ok(true)
+            {
+                return HistoryObservation::ConfirmedExited;
+            }
+        } else if self
+            .prove_observed_managed(&operation, &observed, false)
+            .await
+            .is_ok()
+        {
+            return HistoryObservation::Running;
+        }
+        HistoryObservation::Unavailable
+    }
+
+    async fn legacy_history_matches(&self, runtime: &Runtime, pin: &str) -> bool {
+        let (Ok(expected), Ok(mut current)) = (
+            serde_json::from_str::<LegacyHistoryTarget>(pin),
+            self.legacy_history_target(runtime).await,
+        ) else {
+            return false;
+        };
+        if runtime.exited {
+            current.pane_birth = expected.pane_birth;
+        }
+        current == expected
+    }
+
+    async fn legacy_history_target(&self, runtime: &Runtime) -> Result<LegacyHistoryTarget> {
+        let output = self.geometry_output(&runtime.pane_id).await?;
+        let fields = Self::geometry_fields(&output)?;
+        Self::check_geometry_layout(&fields)?;
+        ensure!(
+            !runtime.session_id.is_nil()
+                && !runtime.runtime_id.is_nil()
+                && fields[5] == runtime.pane_id
+                && fields[7] == runtime.tmux_name
+                && fields[7] == tmux_name(runtime.session_id, runtime.runtime_id)
+                && fields[10].is_empty()
+                && fields[11] == if runtime.exited { "1" } else { "0" },
+            "Legacy history target changed"
+        );
+        let server = fields[..3].join("|");
+        let (pid, start, token) = server_fields(&server).context("Invalid legacy generation")?;
+        let generation = if token.is_empty() {
+            None
+        } else {
+            Some(parse_uuid(token)?)
+        };
+        let birth = self.observed_process_start(pid)?;
+        ensure!(
+            canonical_tmux_id(fields[3], '$') && canonical_tmux_id(fields[4], '@'),
+            "Invalid legacy terminal scope"
+        );
+        let pane_pid = runtime.pane_pid.context("Missing legacy process")?;
+        let pane_birth = if runtime.exited {
+            None
+        } else {
+            Some(self.observed_process_start(pane_pid)?)
+        };
+        self.corroborate_legacy(
+            &runtime.pane_id,
+            &runtime.tmux_name,
+            runtime.pane_pid,
+            runtime.exited,
+            &fields[..5].join("|"),
+        )
+        .await?;
+        ensure!(
+            self.observed_process_start(pid)? == birth,
+            "Legacy server identity changed"
+        );
+        if let Some(birth) = pane_birth {
+            ensure!(
+                self.observed_process_start(pane_pid)? == birth,
+                "Legacy terminal process changed"
+            );
+        }
+        Ok(LegacyHistoryTarget {
+            server_pid: pid,
+            server_start: start,
+            server_birth: birth,
+            generation,
+            session: fields[3].into(),
+            window: fields[4].into(),
+            pane: fields[5].into(),
+            pane_pid,
+            pane_birth,
+        })
+    }
+
+    async fn discover_legacy_history(&self, catalog: &CatalogLane) -> bool {
+        let Ok(runtimes) = self.list_runtimes(false, None).await else {
+            return false;
+        };
+        let mut changed = false;
+        for (runtime, _) in runtimes {
+            let Ok(target) = self.legacy_history_target(&runtime).await else {
+                continue;
+            };
+            let Ok(pin) = serde_json::to_string(&target) else {
+                continue;
+            };
+            let row = HistoryRow {
+                session_id: runtime.session_id,
+                runtime_id: Some(runtime.runtime_id),
+                provider: None,
+                workspace_id: None,
+                workspace_label: None,
+                display_name: None,
+                operation_id: None,
+                original_owner: None,
+                origin: HistoryOrigin::Legacy,
+                observation: if runtime.exited {
+                    HistoryObservation::ConfirmedExited
+                } else {
+                    HistoryObservation::Running
+                },
+            };
+            changed |= catalog
+                .run(move |db, _| db.save_history_reference(&row, &pin))
+                .await
+                == Ok(true);
+        }
+        changed
+    }
+
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    pub(crate) async fn seed_history_fixture(
+        &self,
+        catalog: &Path,
+        workspace: &Path,
+        profile: ProviderProfile,
+    ) -> Result<(Runtime, TerminalTarget)> {
+        use crate::{
+            catalog::Catalog,
+            product_launch::{PreparedLaunch, resolve_workspace},
+        };
+        let blocked = |issue| anyhow::anyhow!("fixture catalog: {issue:?}");
+        let mut db = Catalog::open_version(catalog, 3).map_err(blocked)?;
+        let locator = workspace.to_str().context("fixture workspace")?.to_owned();
+        let workspace = resolve_workspace(workspace).map_err(blocked)?;
+        let saved = db
+            .register(locator.clone(), workspace.clone())
+            .map_err(blocked)?;
+        let generation = match self.sample_generation().await? {
+            GenerationSample::Stamped(generation) => generation,
+            GenerationSample::Unstamped { pid, start } => {
+                self.establish_generation(ServerGeneration {
+                    pid,
+                    start,
+                    token: Uuid::new_v4(),
+                })
+                .await?
+            }
+        };
+        let session_id = Uuid::new_v4();
+        let runtime_id = Uuid::new_v4();
+        let operation = Operation {
+            key: Uuid::new_v4(),
+            id: Uuid::new_v4(),
+            workspace_id: saved.workspace_id,
+            profile,
+            session_id,
+            runtime_id,
+            nonce: Uuid::new_v4(),
+            target: tmux_name(session_id, runtime_id),
+            generation,
+            locator,
+            policy: PreparedLaunch {
+                policy_version: 1,
+                workspace,
+                executable: PathBuf::from("/bin/sleep"),
+                path: "/usr/bin:/bin".into(),
+                executable_identity: (0, 0),
+            },
+            stage: OperationStage::Reserved,
+        };
+        assert!(db.reserve(&operation).map_err(blocked)?);
+        assert!(db.mark(operation.key, runtime_id).map_err(blocked)?);
+        let receipt = self
+            .command(&[
+                "new-session",
+                "-d",
+                "-P",
+                "-F",
+                RECEIPT_FORMAT,
+                "-s",
+                &operation.target,
+                "-e",
+                &format!("{NONCE_ENV}={}", operation.nonce),
+                "--",
+                "/bin/sh",
+                "-c",
+                "read -r line",
+            ])
+            .await?;
+        let identity = pane_identity(&receipt.trim_end().split('|').collect::<Vec<_>>())
+            .context("fixture pane identity unavailable")?;
+        self.command(&[
+            "set-option",
+            "-p",
+            "-t",
+            &identity.pane,
+            PANE_OPTION,
+            &format!(
+                "{}:{}:{}:{}:{}",
+                operation.nonce, identity.session, identity.window, identity.pane, identity.pid
+            ),
+            ";",
+            "set-option",
+            "-p",
+            "-t",
+            &identity.pane,
+            PASTE_LAUNCH_OPTION,
+            &Uuid::new_v4().to_string(),
+        ])
+        .await?;
+        let geometry = self.geometry(runtime_id, &identity.pane).await?;
+        self.command(&[
+            "set-option",
+            "-p",
+            "-t",
+            &identity.pane,
+            PASTE_OPTION,
+            &geometry.ready_marker(None),
+        ])
+        .await?;
+        let observed = self.observe(&operation).await?;
+        assert_eq!(observed.identity, identity);
+        assert!(
+            db.finalize(
+                operation.key,
+                runtime_id,
+                &StoredOutcome::Launched {
+                    identity,
+                    outcome: Box::new(LaunchOutcome {
+                        runtime: observed.runtime.clone(),
+                        setup_issue: None
+                    }),
+                }
+            )
+            .map_err(blocked)?
+        );
+        let op = db.operation(operation.key).map_err(blocked)?.unwrap();
+        let exact = self
+            .w1_history_terminal(&op, false)
+            .await?
+            .context("Fixture terminal exited unexpectedly")?;
+        Ok((observed.runtime, exact))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn w1_history_terminal(
+        &self,
+        operation: &Operation,
+        exited: bool,
+    ) -> Result<Option<TerminalTarget>> {
+        let evidence = operation
+            .exit_evidence()
+            .context("W1 launch is unsettled")?;
+        let observed = self.observe(operation).await?;
+        ensure!(
+            observed.runtime.exited == exited && observed.identity == evidence.pane,
+            "W1 pane changed"
+        );
+        let read = if exited {
+            self.retained_geometry(&observed.runtime, operation.generation)
+                .await?
+        } else {
+            self.geometry_for_runtime(&observed.runtime, operation.generation)
+                .await?
+        };
+        let identity = read.identity();
+        ensure!(
+            self.corroborate_terminal(&identity, &operation.nonce.to_string())
+                .await?
+                == evidence.pane,
+            "W1 terminal identity changed"
+        );
+        if exited {
+            return Ok(None);
+        }
+        let proof = self
+            .verify_terminal_birth(&identity, operation, &evidence.pane)
+            .await?;
+        ensure!(
+            proof.is_some_and(|proof| proof.tty() == read.tty),
+            "W1 process proof unavailable"
+        );
+        Ok(Some(read.target))
     }
 
     pub(crate) async fn inventory(&self, catalog: Option<&CatalogLane>) -> Result<Vec<Runtime>> {

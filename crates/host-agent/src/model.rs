@@ -370,6 +370,9 @@ pub(crate) struct ProductEnvelope<T> {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProductRequest {
     CatalogReadiness {},
+    DesktopSession {
+        request: DesktopSessionRequest,
+    },
     RegisterWorkspace {
         locator: String,
     },
@@ -386,6 +389,62 @@ pub enum ProductRequest {
     },
     CreateStatus {
         key: Uuid,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DesktopSessionRequest {
+    History { cursor: Option<String> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryOrigin {
+    Managed,
+    Legacy,
+    EnrolledW1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryObservation {
+    Running,
+    ConfirmedExited,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryRow {
+    pub session_id: Uuid,
+    pub runtime_id: Option<Uuid>,
+    pub provider: Option<ProviderProfile>,
+    pub workspace_id: Option<Uuid>,
+    pub workspace_label: Option<String>,
+    pub display_name: Option<String>,
+    pub origin: HistoryOrigin,
+    pub observation: HistoryObservation,
+    pub operation_id: Option<Uuid>,
+    pub original_owner: Option<HistoryOwnerObservation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryOwnerObservation {
+    pub agent_pid: u32,
+    pub runtime: Runtime,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DesktopSessionReply {
+    History {
+        rows: Vec<HistoryRow>,
+        next_cursor: Option<String>,
+    },
+    Blocked {
+        issue: ProductIssue,
     },
 }
 
@@ -438,6 +497,7 @@ pub struct InstalledAgentMessage<T> {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProductResponse {
+    DesktopSession { reply: DesktopSessionReply },
     WorkspaceRegistered { workspace: WorkspaceDisplay },
     Ready {},
     Blocked { issue: ProductIssue },
