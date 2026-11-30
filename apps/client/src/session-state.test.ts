@@ -2504,6 +2504,7 @@ test("W1 history Open refuses unavailable or mismatched source without attaching
   const cases: SessionHistoryRow[] = [
     { ...w1History, observation: "unavailable", original_owner: null },
     { ...w1History, original_owner: { ...w1History.original_owner, sourceId: fixtureId(42) } },
+    { ...w1History, operation_id: null },
   ];
   for (const row of cases) {
     fixture.resetCalls();

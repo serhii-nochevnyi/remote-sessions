@@ -83,6 +83,7 @@ mod w1_create_tests {
 
         #[cfg(all(target_os = "macos", debug_assertions))]
         {
+            crate::w1_history::check_tmux_executable_fixture(&fixture.root);
             catalog::fixture_restore_v3(&fixture.catalog).unwrap();
             let (identity, provision) =
                 catalog::installed_catalog_identity(&fixture.catalog).unwrap();
@@ -855,6 +856,30 @@ pub mod w1_history {
         Ok(inode(&metadata))
     }
 
+    fn tmux_executable(path: &Path, uid: u32) -> Result<(PathBuf, (u64, u64))> {
+        ensure!(path.is_absolute(), "Invalid W1 tmux launch path");
+        let binary = fs::canonicalize(path)?;
+        let identity = executable(&binary, uid)?;
+        Ok((binary, identity))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_tmux_executable_fixture(directory: &Path) {
+        let uid = geteuid().as_raw();
+        let installed = directory.join("tmux");
+        let next = directory.join("replacement-tmux");
+        fs::copy(&installed, &next).unwrap();
+        let launcher = directory.join("tmux-link");
+        std::os::unix::fs::symlink(&installed, &launcher).unwrap();
+        let original = tmux_executable(&launcher, uid).unwrap();
+        assert_eq!(original.0, installed);
+        fs::remove_file(&launcher).unwrap();
+        std::os::unix::fs::symlink(&next, &launcher).unwrap();
+        let replacement = tmux_executable(&launcher, uid).unwrap();
+        assert_eq!(replacement.0, next);
+        assert_ne!(replacement.1, original.1);
+    }
+
     fn socket(path: &Path, uid: u32, modes: &[u32]) -> Result<(u64, u64)> {
         let metadata = private_metadata(path, uid, modes)?;
         ensure!(
@@ -985,7 +1010,7 @@ pub mod w1_history {
         Ok(())
     }
 
-    async fn sample(scope: &Scope, tmux: &Path) -> Result<W1Source> {
+    async fn sample(scope: &Scope, tmux: &Path) -> Result<(W1Source, PathBuf)> {
         validate_directory(&scope.state)?;
         ensure!(
             fs::canonicalize(&scope.state)? == scope.state,
@@ -1001,7 +1026,7 @@ pub mod w1_history {
             "Invalid staged W1 helper"
         );
         let helper = executable(&helper_path, scope.uid)?;
-        let tmux_binary = executable(tmux, scope.uid)?;
+        let (tmux_client, tmux_binary) = tmux_executable(tmux, scope.uid)?;
         let agent_path = scope.state.join("agent.sock");
         let agent_socket = socket(&agent_path, scope.uid, &[0o600])?;
         let tmux_path = scope.state.join("tmux.sock");
@@ -1014,7 +1039,7 @@ pub mod w1_history {
         let server = process_identity(tmux_pid)?;
         ensure!(
             agent.executable == helper_path
-                && server.executable == tmux
+                && server.executable == tmux_client
                 && process_working_directory(agent_pid)?
                     == (model::LocalFileIdentity {
                         device: state.0,
@@ -1040,10 +1065,10 @@ pub mod w1_history {
                 && socket(&agent_path, scope.uid, &[0o600])? == agent_socket
                 && socket(&tmux_path, scope.uid, &[0o600, 0o700])? == tmux_socket
                 && executable(&helper_path, scope.uid)? == helper
-                && executable(tmux, scope.uid)? == tmux_binary,
+                && tmux_executable(tmux, scope.uid)? == (tmux_client.clone(), tmux_binary),
             "W1 peer or route changed"
         );
-        Ok(W1Source {
+        let source = W1Source {
             id: scope.id.clone(),
             state,
             catalog,
@@ -1056,18 +1081,20 @@ pub mod w1_history {
             agent_pid,
             agent_birth: agent.birth,
             tmux_birth: server.birth,
-        })
+        };
+        Ok((source, tmux_client))
     }
 
     pub(crate) struct SourceObservation {
         source: W1Source,
         scope: Scope,
+        tmux_client: PathBuf,
         runtimes: Vec<model::Runtime>,
         operations: Vec<Operation>,
     }
 
     impl SourceObservation {
-        async fn read(scope: Scope, source: W1Source) -> Result<Self> {
+        async fn read(scope: Scope, source: W1Source, tmux_client: PathBuf) -> Result<Self> {
             let peer = Self::connection(&scope, &source).await?;
             let Response::Runtimes { runtimes } = exchange_on(peer, &Request::List {}).await?
             else {
@@ -1091,6 +1118,7 @@ pub mod w1_history {
             Ok(Self {
                 source,
                 scope,
+                tmux_client,
                 runtimes,
                 operations,
             })
@@ -1115,7 +1143,7 @@ pub mod w1_history {
         }
 
         fn engine(&self) -> Engine {
-            Engine::new(self.source.tmux.clone(), self.scope.state.join("tmux.sock"))
+            Engine::new(self.tmux_client.clone(), self.scope.state.join("tmux.sock"))
         }
 
         async fn join_live(
@@ -1142,8 +1170,9 @@ pub mod w1_history {
             ensure!(
                 peer_pid(&peer, self.scope.uid)? == pid
                     && identity.birth == self.source.tmux_birth
-                    && identity.executable == self.source.tmux
-                    && executable(&self.source.tmux, self.scope.uid)? == self.source.tmux_binary
+                    && identity.executable == self.tmux_client
+                    && tmux_executable(&self.source.tmux, self.scope.uid)?
+                        == (self.tmux_client.clone(), self.source.tmux_binary)
                     && socket(&path, self.scope.uid, &[0o600, 0o700])? == self.source.tmux_socket,
                 "Original W1 tmux peer changed"
             );
@@ -1218,9 +1247,9 @@ pub mod w1_history {
 
     pub(crate) async fn observe_source(source: &W1Source) -> Result<SourceObservation> {
         let scope = Scope::for_id(&source.id)?;
-        let fresh = sample(&scope, &source.tmux).await?;
+        let (fresh, tmux_client) = sample(&scope, &source.tmux).await?;
         ensure!(&fresh == source, "Original W1 source has changed");
-        SourceObservation::read(scope, fresh).await
+        SourceObservation::read(scope, fresh, tmux_client).await
     }
 
     async fn enroll(manifest: PathBuf, catalog: &CatalogLane) -> Result<usize> {
@@ -1244,13 +1273,13 @@ pub mod w1_history {
                     ],
             "Unexpected W1 source record"
         );
-        let source = sample(&scope, &manifest.tmux).await?;
+        let (source, tmux_client) = sample(&scope, &manifest.tmux).await?;
         ensure!(
             source.state == manifest.state_identity
                 && source.catalog[0] == manifest.catalog_identity,
             "W1 source directories changed"
         );
-        let sample = SourceObservation::read(scope, source).await?;
+        let sample = SourceObservation::read(scope, source, tmux_client).await?;
         let mut rows = Vec::new();
         for operation in &sample.operations {
             let Some(attempt) = operation.launched_identity() else {
@@ -1326,7 +1355,7 @@ pub mod w1_history {
                 let peer = SourceObservation::connection(&sample.scope, source).await?;
                 let status = open_verified(peer, attempt.runtime_id, view_id, terminal).await?;
                 sample.check_tmux_peer(attempt.generation.pid).await?;
-                Ok((sample.scope.state, source.tmux.clone(), status))
+                Ok((sample.scope.state, sample.tmux_client, status))
             })
             .await?
         }

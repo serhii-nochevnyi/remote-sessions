@@ -110,17 +110,16 @@ export function w1HistoryInventory(row: SessionHistoryRow | undefined, expected:
 
 export function selectW1History(row: SessionHistoryRow) {
   const { session_id, runtime_id, operation_id, workspace_id, source_id } = row;
-  if (row.origin !== "enrolled_w1" || row.observation !== "running" ||
-      !runtime_id || !operation_id || !workspace_id || !source_id) {
+  if (row.origin !== "enrolled_w1" || row.observation !== "running") {
     return { row, intent: undefined };
   }
+  const unavailable = { row: { ...row, observation: "unavailable" as const, original_owner: null }, intent: undefined };
+  if (!runtime_id || !operation_id || !workspace_id || !source_id) return unavailable;
   const intent: W1HistoryIntent = {
     sessionId: session_id, operationId: operation_id, workspaceId: workspace_id,
     runtimeId: runtime_id, historySourceId: source_id,
   };
-  return w1HistoryInventory(row, intent)
-    ? { row, intent }
-    : { row: { ...row, observation: "unavailable" as const, original_owner: null }, intent: undefined };
+  return w1HistoryInventory(row, intent) ? { row, intent } : unavailable;
 }
 
 export interface BoundTerminal {
@@ -544,11 +543,10 @@ export async function attachCurrentTerminal(
     (terminal.view_id !== previous.terminal.view_id && rollover === (terminal.agent_epoch !== previous.terminal.agent_epoch)));
   const proofMatches = matchesPane(intent.runtime, terminal) && sameTarget && matchesAttempt;
   const needsFreshInventory = rollover || intent.reconnect;
-  const historyOwner = client.historyOwner;
-  const ownerInventory = identity.historySourceId && historyOwner
+  const ownerInventory = identity.historySourceId
     ? async () => {
-      const inventory = await historyOwner(identity.sessionId).catch(() => null);
-      return inventory?.sourceId === identity.historySourceId ? inventory : null;
+      const inventory = await client.historyOwner?.(identity.sessionId).catch(() => null);
+      return inventory && inventory.sourceId === identity.historySourceId ? inventory : null;
     } : undefined;
   const fresh = needsFreshInventory && proofMatches && stillCurrent()
     ? await (identity.historySourceId ? ownerInventory?.() : client.inventory().catch(() => null)) ?? null : null;

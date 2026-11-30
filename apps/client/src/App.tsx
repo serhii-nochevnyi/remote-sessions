@@ -215,7 +215,16 @@ export default function App() {
   const [notice, setNotice] = useState("Локальні сесії · процеси працюють незалежно від вкладок.");
   const [closeFault, setCloseFault] = useState<{ runtimeId: string; message: string } | null>(null);
   const activeId = views.active;
-  const activeSessionId = activeId ? (w1Intents.get(activeId)?.sessionId ?? remembered.current.get(activeId)?.session_id) : undefined;
+  const savedByRuntime = new Map(history.rows?.flatMap(row => row.runtime_id ? [[row.runtime_id, row] as const] : []));
+  function sessionForView(id: string) {
+    return w1Intents.get(id)?.sessionId ?? preferences.exposures?.find(record => record.runtimeId === id)?.sessionId ??
+      remembered.current.get(id)?.session_id ?? savedByRuntime.get(id)?.session_id;
+  }
+  function historyForView(id: string) {
+    const saved = savedByRuntime.get(id);
+    return saved?.session_id === sessionForView(id) ? saved : undefined;
+  }
+  const activeSessionId = activeId ? sessionForView(activeId) : undefined;
   const activeRuntime = online ? runtimes.find(runtime => runtime.runtime_id === activeId) : undefined;
   const expected = activeId ? preferences.exposures?.find(record => record.runtimeId === activeId) ?? external.get(activeId) : undefined;
   const inventory = online ? { agent_pid: agentPid, runtimes } : null;
@@ -236,10 +245,11 @@ export default function App() {
   const terminalEpoch = activePanel?.previousBinding?.identity.agentPid ?? agentPid;
 
   function availability(id: string) {
+    if (historyForView(id)?.observation === "confirmed_exited") return "exited";
     const w1 = w1Intents.get(id);
     if (w1) {
       const row = historyCurrent.current?.get(w1.sessionId);
-      return row?.observation === "confirmed_exited" ? "exited" : w1HistoryInventory(row, w1) ? "live" : "missing";
+      return w1HistoryInventory(row, w1) ? "live" : "missing";
     }
     return viewAvailability(online ? runtimes : null, id,
       preferences.exposures?.find(record => record.runtimeId === id)?.operationId ?? external.get(id)?.operationId ?? undefined);
@@ -657,9 +667,7 @@ export default function App() {
     if (id !== activeId) setViews(value => openView(value, id, value.open));
   }
   function title(id: string) {
-    const w1 = w1Intents.get(id);
-    const sessionId = w1?.sessionId ?? remembered.current.get(id)?.session_id;
-    const saved = history.rows?.find(row => row.session_id === sessionId);
+    const saved = historyForView(id);
     if (saved) return historyTitle(saved);
     const known = remembered.current.get(id);
     return known ? runtimeTitle(known) : `Сесія · ${id.slice(0, 6)}`;
@@ -687,7 +695,8 @@ export default function App() {
     event.stopPropagation();
     zoom(action);
   }
-  const showServicePanel = installed && !canCreate && !(activeId && w1Intents.has(activeId));
+  const showServicePanel = installed && !canCreate && !(activeId &&
+    (w1Intents.has(activeId) || historyForView(activeId)?.observation === "confirmed_exited"));
   const serviceMessage = serviceAction === "setup" ? "Налаштовуємо локальні служби…"
     : serviceAction === "repair" ? "Відновлюємо локальний агент…"
     : serviceAction === "check" ? "Перевіряємо локальні служби…"
@@ -792,20 +801,23 @@ export default function App() {
               updatePreferences(value => ({ ...value, expanded: !value.expanded }));
               focusTerminal();
             }} onReturnFocus={activeId ? focusTerminal : focusSidebar} onFullscreenExit={captureFullscreenFocus} />
-          {panels.map(({ id, mounted, previousBinding, attempt }) => <section key={id} ref={id === activeId ? panel : undefined}
-            id={`panel-${id}`} tabIndex={-1} hidden={id !== activeId} className={id === activeId ? "session-panel" : undefined}
-            role="tabpanel" aria-labelledby={`tab-${id}`}>
-            <PanelTerminal runtimeId={id} label={`Термінал ${title(id)}`}
-              fontSize={fontSize} mounted={mounted} previousBinding={previousBinding} attempt={attempt}
-              currentAttachment={currentAttachment} onBinding={onBinding} onReconnectClosed={reconnectClosedTerminal} />
-            {!mounted.key && id === activeId && <div className="empty-state">
-                <h2>{mounted.mode === "offline" ? "Агент недоступний" : mounted.mode === "exited" ? "Сесія завершена"
+          {panels.map(({ id, mounted, previousBinding, attempt }) => {
+            const exited = mounted.mode === "exited" || historyForView(id)?.observation === "confirmed_exited";
+            return <section key={id} ref={id === activeId ? panel : undefined}
+              id={`panel-${id}`} tabIndex={-1} hidden={id !== activeId} className={id === activeId ? "session-panel" : undefined}
+              role="tabpanel" aria-labelledby={`tab-${id}`}>
+              <PanelTerminal runtimeId={id} label={`Термінал ${title(id)}`}
+                fontSize={fontSize} mounted={mounted} previousBinding={previousBinding} attempt={attempt}
+                currentAttachment={currentAttachment} onBinding={onBinding} onReconnectClosed={reconnectClosedTerminal} />
+              {!mounted.key && id === activeId && <div className="empty-state">
+                <h2>{exited ? "Сесія завершена" : mounted.mode === "offline" ? "Агент недоступний"
                   : mounted.mode === "pending" ? "Перевіряємо запис сесії" : "Сесію не підтверджено"}</h2>
-                <p>{mounted.mode === "offline" ? "Вкладка збережена. Оновимо стан після підключення."
-                  : mounted.mode === "exited" ? "Процес завершився. Створіть нову сесію для нового запуску."
+                <p>{exited ? "Процес завершився. Створіть нову сесію для нового запуску."
+                  : mounted.mode === "offline" ? "Вкладка збережена. Оновимо стан після підключення."
                   : "Вкладка збережена. Стан сесії оновиться, якщо вона з’явиться у списку."}</p>
-            </div>}
-          </section>)}
+              </div>}
+            </section>;
+          })}
           {!activeId && <div className="empty-state">
             {installed ? history.rows?.length ? views.open.length === 0 ? <>
               <h2>Немає відкритих вкладок</h2>
