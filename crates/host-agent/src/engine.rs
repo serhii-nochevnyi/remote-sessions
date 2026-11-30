@@ -2645,22 +2645,20 @@ impl Engine {
         for mut record in records.into_iter().take(HISTORY_LIMIT) {
             let end = deadline.min(tokio::time::Instant::now() + Duration::from_millis(750));
             if let Some(stop) = record.row.unresolved_stop {
-                match tokio::time::timeout_at(end, self.product_stop(catalog, stop.identity, false))
-                    .await
+                if let Ok(Ok(DesktopSessionReply::Stop { operation })) =
+                    tokio::time::timeout_at(end, self.product_stop(catalog, stop.identity, false))
+                        .await
                 {
-                    Ok(Ok(DesktopSessionReply::Stop { operation })) => {
-                        match operation.disposition {
-                            StopDisposition::Stopped | StopDisposition::AlreadyExited => {
-                                record.row.observation = HistoryObservation::ConfirmedExited;
-                                record.row.unresolved_stop = None;
-                            }
-                            StopDisposition::Refused | StopDisposition::StillRunning => {
-                                record.row.unresolved_stop = None;
-                            }
-                            _ => {}
+                    match operation.disposition {
+                        StopDisposition::Stopped | StopDisposition::AlreadyExited => {
+                            record.row.observation = HistoryObservation::ConfirmedExited;
+                            record.row.unresolved_stop = None;
                         }
+                        StopDisposition::Refused | StopDisposition::StillRunning => {
+                            record.row.unresolved_stop = None;
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
                 if record.row.unresolved_stop.is_some() {
                     record.row.observation = HistoryObservation::Unavailable;
