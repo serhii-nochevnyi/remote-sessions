@@ -18,6 +18,7 @@
   "checks": {
     "installed_builder_self_test": {"status": "PENDING_HOST", "exit_status": null},
     "installed_evidence_self_test": {"status": "PASS", "exit_status": 0},
+    "missing_producer_intake": {"status": "HOLD", "exit_status": 2},
     "isolated_p0_runtime": {"status": "HOLD", "exit_status": 2}
   }
 }

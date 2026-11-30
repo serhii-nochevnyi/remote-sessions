@@ -476,6 +476,8 @@ def validate(record, expected, observations):
             "Expected a separately seeded, settled W1 provider launch")
     w1_provider = original_ops[0]["provider"]
     original_pair = live_pair(original_ops, w1_provider)
+    require(original_pair["live"]["birth"] * 1000 < by_step["w1_launch"]["at"],
+            "Original W1 process did not exist at the pre-setup launch checkpoint")
     for sample in w1.values():
         for key in ("source_sha256", "peer"):
             require(field(sample, key) == field(original, key), "W1 source or original peer changed")
@@ -509,6 +511,11 @@ def validate(record, expected, observations):
     saved = w3["before_quit"]
     require(len(saved) == 2, "Expected two W3 managed provider launches")
     pairs = {provider: live_pair(saved, provider) for provider in PROVIDERS}
+    pre_setup = by_step["setup"]["at"]
+    before_quit = by_step["before_quit"]["at"]
+    for pair in pairs.values():
+        require(pre_setup < pair["live"]["birth"] * 1000 < before_quit,
+                "W3 provider process was not started between setup and the pre-quit capture")
     for key in ("session", "runtime", "workspace", "operation"):
         require(len({pair[key] for pair in pairs.values()}) == 2, "W3 launches must have distinct identities")
     for name in ("relaunch", "control", "claude_open", "codex_open", "repair", "rename"):
@@ -565,6 +572,15 @@ def validate(record, expected, observations):
         zero(event, "extra_starts")
 
     pre_repair = native["codex_open"]
+    original_tmux = native["setup"]["tmux_generation"]
+    for sample in native.values():
+        current_tmux = field(sample, "tmux_generation")
+        require(all(field(current_tmux, key) == field(original_tmux, key) for key in ("pid", "start")),
+                "Dedicated tmux process changed during the installed run")
+    for name in ("before_quit", "relaunch", "control", "claude_open", "codex_open", "repair", "rename",
+                 "stop", "exit"):
+        require(all(pair["live"]["generation"] == native[name]["tmux_generation"]
+                    for pair in pairs.values()), "Installed tmux generation differs from the managed launches")
     for name in ("w1_before_open", "w1_open", "w1_refusal", "before_quit", "relaunch", "control", "claude_open"):
         require(native[name]["agent"] == native["setup"]["agent"] == pre_repair["agent"],
                 "Agent changed before the explicit repair")
@@ -625,6 +641,7 @@ def self_test():
                          "generation": {"pid": 11, "start": 1, "token": uid()}}}
 
     w1, claude, codex = pair("claude_code"), pair("claude_code"), pair("codex", 2)
+    codex["live"]["generation"] = claude["live"]["generation"]
     earlier, reopened, closed, restored = uid(), uid(), uid(), uid()
     tabs = [claude["runtime"], codex["runtime"]]
     fixture = {
@@ -634,6 +651,8 @@ def self_test():
             ("bundle_sha256", "binary_sha256", "resources_sha256", "helper_sha256"), "b" * 64)},
         "versions": dict.fromkeys(("macos", "macos_build", "rustc", "cargo", "node", "npm", "tauri", "host_agent"), "fixture"),
     }
+    for row in (claude, codex):
+        row["live"]["birth"] = fixture["produced_at"] // 1000 + 30
     w1_view = uid()
     w1_peer = {"pid": 21, "birth": 1}
     prior_agent = {"registration": uid(), "instance": uid(), "registration_birth": 1}
@@ -684,7 +703,7 @@ def self_test():
     events = []
     app_instance = 0
     for index, name in enumerate(STEPS):
-        event = {"step": name, "at": fixture["produced_at"] + index + 1, "gui": gui[name]}
+        event = {"step": name, "at": fixture["produced_at"] + 10_000 * (index + 1), "gui": gui[name]}
         if name != "w1_launch":
             if name in ("setup", "w1_before_open", "relaunch", "rename"):
                 app_instance += 1
@@ -741,6 +760,11 @@ def self_test():
     rejected(lambda _, ev: ev[3]["gui"].update(extra_starts=1), ValueError)
     rejected(lambda _, ev: ev[4]["gui"].update(view=uid()), ValueError)
     rejected(lambda _, ev: ev[1]["installed"].update(loaded_helper_sha256="0" * 64), ValueError)
+    rejected(lambda _, ev: ev[1]["installed"].update(
+        tmux_generation={**ev[1]["installed"]["tmux_generation"], "pid": 99}), ValueError)
+    rejected(lambda _, ev: ev[-1]["installed"].update(
+        tmux_generation={**ev[-1]["installed"]["tmux_generation"], "token": uid()}), ValueError)
+    rejected(lambda _, ev: ev[5]["w3"]["operations"][0]["live"].update(birth=1), ValueError)
     for index in (8, 9):
         rejected(lambda _, ev: ev.pop(index), Hold)
         rejected(lambda _, ev: ev[index]["gui"].update(extra_starts=None), Hold)
@@ -826,23 +850,28 @@ def main():
         parser.error("Producer path, independent SHA-256, observations path and mode-specific path are required")
     report = {"schema": "w3-installed-mac-1", "installed_acceptance": "HOLD", "build": None,
               "publication_revision": None, "events": None, "holds": []}
+    prerequisite = "The private producer record is unavailable"
     try:
         record = producer(args.build_record, args.build_record_sha256)
         report["build"] = {**record, "producer_sha256": args.build_record_sha256}
         if args.collect_native:
+            prerequisite = "A live installed or original W1 collection probe is unavailable"
             capture(record, args.build_record_sha256, args.observations, args.w1_source)
             return 0
+        prerequisite = "The private installed observations are unavailable"
         raw = private_path(args.observations, existing=True).read_bytes()
         observations = json.loads(raw)
         events = validate(record, args.build_record_sha256, observations)
         if sys.platform != "darwin":
             raise Hold("Native intake requires the logged-in Mac running the tested app")
         last = events[-1]
+        prerequisite = "The exact installed app or W3 service could not be corroborated live"
         current, scope = installed(record, field(last["gui"], "app_pid"))
         require(current == last["installed"] and managed_snapshot(*scope) == last["w3"]
                 and history(scope[1]) == last["history"]
                 and app_clients(*scope[:2], last["gui"]["app_pid"]) == last["clients"], "Installed artifact or live service witness changed")
         source = Path(field(observations, "source_record"))
+        prerequisite = "The resumed original W1 service could not be corroborated live"
         resumed = w1_snapshot(source)
         require(resumed == events[5]["w1"], "Original W1 host or live Runtime changed after resume")
         report["events"] = report_events(events, uuid.uuid4().hex)
@@ -852,7 +881,7 @@ def main():
             sqlite3.OperationalError, EOFError, ConnectionError, KeyError) as exc:
         report["holds"] = [
             str(exc) if isinstance(exc, Hold) else "A required observation field is absent"
-            if isinstance(exc, KeyError) else "Required native input or live probe unavailable"
+            if isinstance(exc, KeyError) else prerequisite
         ]
     except (ValueError, TypeError, IndexError) as exc:
         report["installed_acceptance"] = "FAIL"
