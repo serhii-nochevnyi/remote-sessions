@@ -586,7 +586,7 @@ export default function App() {
     });
     return () => cancelAnimationFrame(frame);
   }, [activeId, terminalKey, createOpen, sessionAction, focusTerminal]);
-  const showCreated = useCallback((operation: LocalCreate, source: "submit" | "recovery" | "user", preserveActive = false) => {
+  const showCreated = useCallback((operation: LocalCreate, source: "submit" | "recovery" | "user" | "saved", preserveActive = false) => {
     const runtime = createdRuntime(operation);
     if (!runtime) return false;
     const observed = inventoryRef.current?.runtimes.find(item => item.runtime_id === runtime.runtime_id);
@@ -1020,7 +1020,8 @@ export default function App() {
   </div>;
   const groups = groupHistory(history.rows ?? []);
   const historyState = historyPresentation(history.rows, history.fault, views.open.length);
-  const activeSessionId = activeId ? (preferences.tabSessions?.get(activeId) ?? historyOwners.get(activeId)?.sessionId ?? expected?.sessionId) : undefined;
+  const activeSessionId = activeId ? (preferences.tabSessions?.get(activeId) ?? historyOwners.get(activeId)?.sessionId ?? expected?.sessionId ??
+    runtimes.find(runtime => runtime.runtime_id === activeId)?.session_id) : undefined;
   useLayoutEffect(() => {
     for (const id of views.open) {
       const tab = document.getElementById(`tab-${id}`);
