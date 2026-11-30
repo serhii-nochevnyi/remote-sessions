@@ -1,10 +1,53 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { localClient, parseInventory, parseAttachment, parseChunk, parseCreateSubmission, TerminalDelivery, TerminalViewScope } from "./local-client.ts";
+import { localClient, parseInventory, parseAttachment, parseChunk, parseCreateSubmission, parseHistoryPage, TerminalDelivery, TerminalViewScope } from "./local-client.ts";
 import type { GeometryEvent, TerminalStatus } from "./local-client.ts";
 import { OrderedGeometry } from "./terminal-geometry.ts";
 import { closeView, openView } from "./session-state.ts";
 const id = "11111111-1111-4111-8111-111111111111";
+const historyRow = {
+  session_id: id,
+  runtime_id: "22222222-2222-4222-8222-222222222222",
+  operation_id: "33333333-3333-4333-8333-333333333333",
+  workspace_id: "44444444-4444-4444-8444-444444444444",
+  provider: "codex",
+  workspace_label: "Проєкт",
+  display_name: "🗂".repeat(119) + "я",
+  title_revision: 2,
+  origin: "managed",
+  observation: "running",
+  original_owner: null,
+  can_stop: true,
+  unresolved_stop: null,
+};
+
+test("history decodes the full saved title and its revision", () => {
+  const page = { result: "history", rows: [historyRow], next_cursor: null };
+  assert.deepEqual(parseHistoryPage(page), page);
+  for (const title_revision of [undefined, -1, 1.5, 2 ** 32]) {
+    assert.throws(() => parseHistoryPage({ ...page, rows: [{ ...historyRow, title_revision }] }));
+  }
+  assert.throws(() => parseHistoryPage({ ...page, rows: [{ ...historyRow, display_name: "🗂".repeat(121) }] }));
+});
+
+test("history keeps an unresolved Stop bound to its own Session and Runtime", () => {
+  const identity = { session_id: id, runtime_id: historyRow.runtime_id, mutation_id: "55555555-5555-4555-8555-555555555555" };
+  const unresolved_stop = { identity, disposition: "unknown" };
+  const row = { ...historyRow, observation: "unavailable", can_stop: false, unresolved_stop };
+  const page = { result: "history", rows: [row], next_cursor: null };
+  assert.deepEqual(parseHistoryPage(page), page);
+  for (const invalid of [
+    { ...row, can_stop: true },
+    { ...row, observation: "running" },
+    { ...row, origin: "enrolled_w1" },
+    { ...row, unresolved_stop: { identity, disposition: "stopped" } },
+    { ...row, unresolved_stop: { ...unresolved_stop, identity: { ...identity, runtime_id: id } } },
+    { ...row, unresolved_stop: { ...unresolved_stop, identity: { ...identity, pane_id: "%1" } } },
+  ]) {
+    assert.throws(() => parseHistoryPage({ ...page, rows: [invalid] }));
+  }
+});
+
 test("real view identities survive disconnection and close only removes the view", () => {
   const inventory = parseInventory({ agent_pid: 12, runtimes: [{ runtime_id: id, session_id: id, command: "codex", pane_pid: 15, exited: false, width: 100, height: 30 }] });
   const views = openView({ open: [], active: null }, id, inventory.runtimes.map(r => r.runtime_id));

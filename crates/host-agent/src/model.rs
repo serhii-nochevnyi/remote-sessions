@@ -395,7 +395,52 @@ pub enum ProductRequest {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DesktopSessionRequest {
-    History { cursor: Option<String> },
+    History {
+        cursor: Option<String>,
+    },
+    Rename {
+        session_id: Uuid,
+        mutation_id: Uuid,
+        expected_title_revision: u32,
+        display_name: String,
+    },
+    Stop {
+        session_id: Uuid,
+        expected_runtime_id: Uuid,
+        mutation_id: Uuid,
+    },
+    StopStatus {
+        session_id: Uuid,
+        expected_runtime_id: Uuid,
+        mutation_id: Uuid,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopIdentity {
+    pub session_id: Uuid,
+    pub runtime_id: Uuid,
+    pub mutation_id: Uuid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopDisposition {
+    Unknown,
+    Stopped,
+    AlreadyExited,
+    Refused,
+    StillRunning,
+    Conflict,
+    Absent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopOperation {
+    pub identity: StopIdentity,
+    pub disposition: StopDisposition,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -423,10 +468,13 @@ pub struct HistoryRow {
     pub workspace_id: Option<Uuid>,
     pub workspace_label: Option<String>,
     pub display_name: Option<String>,
+    pub title_revision: u32,
     pub origin: HistoryOrigin,
     pub observation: HistoryObservation,
     pub operation_id: Option<Uuid>,
     pub original_owner: Option<HistoryOwnerObservation>,
+    pub can_stop: bool,
+    pub unresolved_stop: Option<StopOperation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -442,6 +490,20 @@ pub enum DesktopSessionReply {
     History {
         rows: Vec<HistoryRow>,
         next_cursor: Option<String>,
+    },
+    Renamed {
+        session_id: Uuid,
+        display_name: String,
+        title_revision: u32,
+    },
+    RenameConflict {
+        session_id: Uuid,
+        display_name: Option<String>,
+        title_revision: u32,
+    },
+    SessionNotFound {},
+    Stop {
+        operation: StopOperation,
     },
     Blocked {
         issue: ProductIssue,
