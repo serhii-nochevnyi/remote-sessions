@@ -1094,10 +1094,6 @@ impl View {
         } else {
             views.live.remove(&id)?;
         }
-        #[cfg(target_os = "macos")]
-        if !matches!(reason, Retirement::Eof) {
-            views.history_routes.remove(&id);
-        }
         views.paste_holds.remove(&id);
         views.control_samples.remove(&id);
         views.forget_writer_candidate(&self.terminal);
@@ -3318,13 +3314,7 @@ mod tests {
                     .readable_view(&view_id)
                     .is_none()
             );
-            assert!(!bridge
-                .views
-                .lock()
-                .unwrap()
-                .history_routes
-                .contains_key(&view_id));
-            assert!(native.history_route().unwrap().is_none());
+            assert_eq!(native.history_route().unwrap().unwrap().target(), &exact);
             views.push(view.view_id);
             views
         };
