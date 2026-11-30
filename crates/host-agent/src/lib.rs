@@ -2840,8 +2840,7 @@ exec "$0.real" "$@"
         let changed_target = format!("={}", changed.tmux_name);
         tmux.run(&["has-session", "-t", &changed_target]).unwrap();
 
-        // Leave the initiating peer available for authentication and discard its unread
-        // acknowledgement after a separate connection sees durable completion.
+        // @contract: Keep the peer open for authentication and discard its reply after status confirms completion.
         let mut stream = connect_agent(&tmux.directory).await.unwrap();
         let mut frame = serde_json::to_vec(&ProductEnvelope {
             product: ProductRequest::DesktopSession {

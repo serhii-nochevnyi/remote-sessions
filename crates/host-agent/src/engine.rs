@@ -6304,7 +6304,7 @@ impl Engine {
             format_equal(PRODUCT_STOP_FENCE, stop_fence_text(witness.fence)),
         ]);
         let saved = witness.clone();
-        // The durable intent must precede dispatch. A repeated request can only reconcile it.
+        // @contract: Persist Stop intent before dispatch. Duplicate requests only reconcile it.
         if let StopAdmission::Existing(disposition) = catalog
             .run(move |db, _| db.admit_stop(identity, StopState::Submitted, Some(&saved)))
             .await?
@@ -6364,8 +6364,7 @@ impl Engine {
     }
 
     async fn stop_confirmed_absence(&self, identity: StopIdentity, witness: &StopWitness) -> bool {
-        // The pre-kill witness alone proves admission. Require a current, same-server session
-        // listing after it, and check both the native session ID and the canonical name.
+        // @contract: After the guard witness, confirm both the ID and name are absent in the same server generation.
         tokio::time::timeout(Duration::from_millis(650), async {
             if !self.stop_server_matches(witness).await {
                 return false;
@@ -6479,8 +6478,7 @@ impl Engine {
         let current = self.stop_fence(&read, witness.server_birth).await?;
         if current != Some(identity.mutation_id) {
             ensure!(current == witness.fence, "Stop fence changed");
-            // If a timed-out tmux client left a queued command, invalidate its original
-            // predicate on the same live pane before publishing a still-running result.
+            // @contract: Fence any queued kill on the original pane before reporting it still running.
             let guard = format_all(
                 [
                     read.guard(read.epoch),
