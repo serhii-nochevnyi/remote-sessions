@@ -137,8 +137,6 @@ mod w1_create_tests {
                 source_id: None,
                 original_owner: None,
             };
-            // The live join above supplies the operation and terminal proof. This
-            // fixture has no registered source, so resolving it can never attach.
             let proof = catalog::LegacyHistoryProof::W1 {
                 source_id: Uuid::nil(),
                 source: catalog::W1Source {
