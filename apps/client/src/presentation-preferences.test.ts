@@ -3,7 +3,8 @@ import test from "node:test";
 import { localClient, selectCreatedRuntime } from "./local-client.ts";
 import type { LocalCreate } from "./local-client.ts";
 import { loadPresentation, parsePresentation, PresentationStore, savePresentation, zoomFont, zoomShortcut } from "./presentation-preferences.ts";
-import { moveView, viewAvailability } from "./session-state.ts";
+import { moveView, verifiedSavedTab, viewAvailability } from "./session-state.ts";
+import type { HistoryRow } from "./local-client.ts";
 
 const a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
@@ -24,7 +25,9 @@ test("the actual reordered tabs and selection survive relaunch and delayed inven
     fullscreen: true, writer: "lease", stream: [1, 2, 3], pending: c,
   };
   savePresentation(presentation, storage);
-  assert.deepEqual([...saved.values()].map(value => JSON.parse(value)), [record]);
+  assert.deepEqual([...saved.values()].map(value => JSON.parse(value)), [{ ...record,
+    version: 3, open: [c, a, b].map(runtimeId => ({ runtimeId })), exposures: [],
+  }]);
 
   const restored = loadPresentation(storage);
   assert.deepEqual(restored, { views: { open: [c, a, b], active: b }, fontSize: 18, expanded: true });
@@ -40,6 +43,41 @@ test("the actual reordered tabs and selection survive relaunch and delayed inven
   const laterInventory = [{ runtime_id: a, exited: true }, { runtime_id: b, exited: false }];
   assert.deepEqual(restored.views.open.map(id => viewAvailability(laterInventory, id)), ["missing", "exited", "live"]);
   assert.deepEqual(loadPresentation(storage), restored);
+});
+
+test("W3 saved tab migration", () => {
+  const session = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const observed = { ...created.disposition.runtime, session_id: session, pane_id: "%2" };
+  const row: HistoryRow = { session_id: session, runtime_id: b, operation_id: a, workspace_id: a,
+    provider: "codex", workspace_label: "Project", display_name: "Saved", origin: "managed", observation: "running", original_owner: null };
+  const installed = { agent_pid: 42, runtimes: [observed] };
+  const presented = { reference: c, runtimeId: b, operationId: a, sessionId: session, state: "presented" };
+  for (const savedRecord of [record, { ...record, version: 2, exposures: [presented] }]) {
+    let saved = JSON.stringify(savedRecord);
+    const storage = { getItem: () => saved, setItem: (_: string, value: string) => { saved = value; } };
+    const store = new PresentationStore(storage);
+    assert.deepEqual(store.current.views, { open: [c, a, b], active: b });
+    const witness = (id: string, rows: readonly HistoryRow[] | null, inventory = installed) =>
+      verifiedSavedTab(id, store.current.tabSessions?.get(id), store.exposure(id), rows, inventory);
+    assert.equal(witness(b, null), undefined);
+    assert.equal(witness(b, [row], { ...installed, runtimes: [] }), undefined);
+    assert.equal(witness(b, [row], { ...installed, runtimes: [{ ...observed, session_id: c }] }), undefined);
+    assert.equal(witness(b, [row, { ...row, session_id: c }]), undefined);
+    assert.equal(witness(a, [row]), undefined);
+    const verified = witness(b, [row]);
+    assert.ok(verified);
+    assert.equal(store.rememberSession(b, verified.identity.sessionId), true);
+    assert.equal(store.rememberSession(a, session), false);
+    assert.equal(store.rememberSession(b, c), false);
+    assert.deepEqual(JSON.parse(saved), { version: 3, open: [{ runtimeId: c }, { runtimeId: a }, { sessionId: session, runtimeId: b }],
+      active: session, fontSize: 18, expanded: true, exposures: savedRecord.version === 2 ? [presented] : [] });
+    assert.deepEqual(new PresentationStore(storage).current, store.current);
+    const v3 = JSON.parse(saved);
+    assert.deepEqual(parsePresentation({ ...v3, open: [...v3.open, { sessionId: session, runtimeId: b }] })?.views, store.current.views);
+    assert.equal(parsePresentation({ ...v3, open: [...v3.open, { sessionId: session, runtimeId: c }] }), undefined);
+    const replacement = { ...row, session_id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee" };
+    assert.equal(witness(b, [replacement], { ...installed, runtimes: [{ ...observed, session_id: replacement.session_id }] }), undefined);
+  }
 });
 
 test("create recovery preserves saved order and a null selection", () => {
@@ -219,7 +257,7 @@ test("first submit and first recovery write before exposure and suppress both re
     const [exposure] = store.unsettled();
     assert.ok(exposure);
     checkFallback = () => {
-      assert.equal(fixture.saved().version, 2);
+      assert.equal(fixture.saved().version, 3);
       assert.deepEqual(fixture.saved().exposures, [exposure]);
       assert.equal(exposure.state, "unresolved");
     };
@@ -228,7 +266,7 @@ test("first submit and first recovery write before exposure and suppress both re
     fixture.rejectWrites(true);
     assert.equal(store.close(b), "closed-unsaved");
     assert.deepEqual({ ...store.current.views }, originalViews);
-    assert.deepEqual(fixture.saved().open, [c, a, b]);
+    assert.deepEqual(fixture.saved().open, [{ runtimeId: c }, { runtimeId: a }, { sessionId: b, runtimeId: b }]);
     hostAcknowledgeFails = false;
     const late = await localClient.acknowledgeCreate(exposure.reference);
     assert.equal(store.settle(exposure, late), "ignored");
@@ -317,7 +355,7 @@ test("first exposure retains a newer selection, including an explicit return to 
     store.update(value => ({ ...value, views: { ...value.views, active } }));
     assert.equal(store.expose(created, "submit", true).result, "opened");
     assert.deepEqual(store.current.views, { open: [c, a, b], active });
-    assert.deepEqual(fixture.saved().open, [c, a, b]);
+    assert.deepEqual(fixture.saved().open, [{ runtimeId: c }, { runtimeId: a }, { sessionId: b, runtimeId: b }]);
     assert.equal(fixture.saved().active, active);
   }
   const fixture = presentationFixture();
