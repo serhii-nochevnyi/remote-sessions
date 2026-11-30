@@ -6,8 +6,6 @@ mod pending_create;
 mod w1_terminal_tests;
 
 use anyhow::{Context, Result, bail, ensure};
-#[cfg(target_os = "macos")]
-use remote_sessions_host::w1_history::Route as W1Route;
 pub use pending_create::{
     CreateDisposition, CreateSubmission, LocalCreate, LocalCreateStatus, ProviderReadiness,
 };
@@ -20,6 +18,8 @@ pub use remote_sessions_host::model::{
 pub use remote_sessions_host::model::{
     ResizeEpoch, ResizeResult, TerminalSize, TerminalStatus, TerminalView,
 };
+#[cfg(target_os = "macos")]
+use remote_sessions_host::w1_history::Route as W1Route;
 use remote_sessions_host::{
     engine::set_local_pty_nonblocking,
     model::{
@@ -3203,10 +3203,7 @@ mod tests {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.t");
         fs::create_dir_all(&parent).unwrap();
         let parent = parent.canonicalize().unwrap();
-        let root = parent.join(format!(
-            "r-{}",
-            &Uuid::new_v4().simple().to_string()[..6]
-        ));
+        let root = parent.join(format!("r-{}", &Uuid::new_v4().simple().to_string()[..6]));
         fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
         let _cleanup = Fixture(root.clone());
         let w3 = Tmux::start(root.join("w3")).unwrap();

@@ -2141,7 +2141,8 @@ mod tests {
     }
 
     fn check_history_migration() {
-        let temp = tempfile::tempdir().expect("create migration fixture in the test temp directory");
+        let temp =
+            tempfile::tempdir().expect("create migration fixture in the test temp directory");
         let workspace = temp
             .path()
             .canonicalize()

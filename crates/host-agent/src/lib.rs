@@ -1085,10 +1085,9 @@ pub mod w1_history {
             )
             .context("W1 tmux peer identity")?;
             drop(tmux);
-            let response: Response =
-                exchange_on_connection(&mut health, &Request::Health {})
-                    .await
-                    .context("W1 health request")?;
+            let response: Response = exchange_on_connection(&mut health, &Request::Health {})
+                .await
+                .context("W1 health request")?;
             ensure!(
                 matches!(response, Response::Health { agent_pid, remote_execution_enabled: false } if agent_pid == agent.0),
                 "W1 health peer mismatch"
@@ -2627,9 +2626,12 @@ mod history_tests {
         ])
         .unwrap();
         assert!(
-            rows(&w3.directory).await.iter().any(|row| row.session_id == legacy_session
-                && row.runtime_id == Some(legacy_runtime)
-                && row.observation == HistoryObservation::Unavailable)
+            rows(&w3.directory)
+                .await
+                .iter()
+                .any(|row| row.session_id == legacy_session
+                    && row.runtime_id == Some(legacy_runtime)
+                    && row.observation == HistoryObservation::Unavailable)
         );
 
         let id = "0123456789ab";
