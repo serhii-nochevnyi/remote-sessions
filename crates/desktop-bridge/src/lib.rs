@@ -256,6 +256,23 @@ pub struct TerminalRestoration {
     operation_id: Option<Uuid>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalObserverUpgrade {
+    restoration: TerminalRestoration,
+    owner: TerminalObserverOwner,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum TerminalObserverOwner {
+    Local,
+    History {
+        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+        source_id: Uuid,
+    },
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalInventoryBinding {
@@ -538,7 +555,7 @@ const CLEANUP_POLL: Duration = Duration::from_millis(5);
 struct Views {
     live: HashMap<Uuid, Arc<View>>,
     writer_candidates: HashMap<Uuid, WriterCandidate>,
-    observers: HashMap<Uuid, ObserverSource>,
+    observers: HashMap<Uuid, Arc<ObserverSource>>,
     restored_writers: HashMap<Uuid, RestoredWriter>,
     drains: HashMap<Uuid, EofDrain>,
     notices: VecDeque<ClosureNotice>,
@@ -612,6 +629,27 @@ struct WriterCandidate {
     proof: Option<(TerminalInventoryBinding, Instant)>,
 }
 
+struct PendingUpgrade<'a> {
+    views: &'a Mutex<Views>,
+    runtime_id: Uuid,
+    view_id: Uuid,
+    admitted: bool,
+}
+
+impl Drop for PendingUpgrade<'_> {
+    fn drop(&mut self) {
+        if self.admitted {
+            return;
+        }
+        let mut views = self.views.lock().unwrap();
+        if let Some(view) = views.readable_view(&self.view_id).cloned() {
+            view.retire_locked(&mut views, Retirement::Failed);
+        } else {
+            views.remove_writer_candidate(self.runtime_id, self.view_id);
+        }
+    }
+}
+
 #[cfg(test)]
 struct PasteFixtureFrame {
     request: String,
@@ -682,11 +720,14 @@ impl Views {
     }
 
     fn forget_writer_candidate(&mut self, terminal: &TerminalView) {
-        let runtime = terminal.target.runtime_id;
+        self.remove_writer_candidate(terminal.target.runtime_id, terminal.view_id);
+    }
+
+    fn remove_writer_candidate(&mut self, runtime: Uuid, view_id: Uuid) {
         if self
             .writer_candidates
             .get(&runtime)
-            .is_some_and(|candidate| candidate.view_id == terminal.view_id)
+            .is_some_and(|candidate| candidate.view_id == view_id)
         {
             self.writer_candidates.remove(&runtime);
         }
@@ -924,6 +965,21 @@ pub enum PasteAction {
 }
 
 impl NativeLease {
+    fn fresh(token: Uuid, epoch: ResizeEpoch, deadline: Instant) -> Self {
+        Self {
+            token,
+            epoch,
+            deadline,
+            input_sequence: 0,
+            resize_sequence: 0,
+            incarnation: Uuid::new_v4(),
+            paste_wire_incarnation: Uuid::new_v4(),
+            paste_high_water: 0,
+            staged_paste: None,
+            pending_paste: None,
+        }
+    }
+
     fn writable(&self, now: Instant) -> bool {
         self.pending_paste.is_none() && self.deadline > now
     }
@@ -1666,18 +1722,7 @@ async fn refresh_control_attempt(view: &View, renew_only: bool, now: impl Fn() -
                     {
                         lease.extend(applied_at, deadline);
                     } else {
-                        control.lease = Some(NativeLease {
-                            token: *token,
-                            epoch: *epoch,
-                            deadline,
-                            input_sequence: 0,
-                            resize_sequence: 0,
-                            incarnation: Uuid::new_v4(),
-                            paste_wire_incarnation: Uuid::new_v4(),
-                            paste_high_water: 0,
-                            staged_paste: None,
-                            pending_paste: None,
-                        });
+                        control.lease = Some(NativeLease::fresh(*token, *epoch, deadline));
                     }
                     if let Some(registry) = registry.as_mut() {
                         registry.paste_holds.remove(&view.terminal.view_id);
@@ -1745,6 +1790,20 @@ fn start_control_loop(view: &Arc<View>, renew_only: bool) -> tokio::task::JoinHa
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
             if renew_only && !refresh_control_attempt(&view, true, Instant::now).await {
+                if let Some(registry) = view.views.upgrade() {
+                    let mut views = registry.lock().unwrap();
+                    let id = view.terminal.view_id;
+                    if !view.closed()
+                        && views
+                            .live
+                            .get(&id)
+                            .is_some_and(|registered| Arc::ptr_eq(registered, &view))
+                        && let Some(writer) = views.restored_writers.get(&id)
+                    {
+                        let source = writer.source.clone();
+                        views.observers.insert(id, source);
+                    }
+                }
                 break;
             }
         }
@@ -1767,16 +1826,83 @@ async fn inventory(views: &Weak<Mutex<Views>>, directory: &Path) -> Result<Inven
     }
 }
 
-#[derive(Clone)]
 enum ObserverSource {
     Local,
     #[cfg(target_os = "macos")]
-    History(Arc<HistoryRoute>),
+    History(HistoryRoute),
+}
+
+#[derive(Clone)]
+struct UpgradeSource {
+    observer: Weak<View>,
+    owner: Arc<ObserverSource>,
+}
+
+impl UpgradeSource {
+    fn current(&self, views: &Views) -> Result<Arc<View>> {
+        let observer = self
+            .observer
+            .upgrade()
+            .filter(|view| !view.closed())
+            .context("Terminal observer is no longer current")?;
+        let id = observer.terminal.view_id;
+        ensure!(
+            views
+                .live
+                .get(&id)
+                .is_some_and(|view| Arc::ptr_eq(view, &observer))
+                && views
+                    .observers
+                    .get(&id)
+                    .is_some_and(|owner| Arc::ptr_eq(owner, &self.owner)),
+            "Terminal observer is no longer current"
+        );
+        Ok(observer)
+    }
+
+    fn current_for_candidate(
+        &self,
+        views: &Views,
+        runtime_id: Uuid,
+        view_id: Uuid,
+    ) -> Result<Arc<View>> {
+        let observer = self.current(views)?;
+        ensure!(
+            views
+                .writer_candidates
+                .get(&runtime_id)
+                .is_some_and(|candidate| candidate.view_id == view_id),
+            "Terminal candidate is no longer current"
+        );
+        Ok(observer)
+    }
+}
+
+enum AttachmentSource {
+    Observer(Arc<ObserverSource>),
+    Upgrade(UpgradeSource),
+}
+
+impl AttachmentSource {
+    fn owner(&self) -> &Arc<ObserverSource> {
+        match self {
+            Self::Observer(owner) => owner,
+            Self::Upgrade(source) => &source.owner,
+        }
+    }
+
+    fn upgrade(&self) -> Option<&UpgradeSource> {
+        match self {
+            Self::Observer(_) => None,
+            Self::Upgrade(source) => Some(source),
+        }
+    }
 }
 
 #[derive(Clone)]
 struct RestoredWriter {
-    source: ObserverSource,
+    source: Arc<ObserverSource>,
+    upgrade: Option<UpgradeSource>,
     acknowledged_grid: Option<CommittedGeometry>,
 }
 
@@ -1793,28 +1919,144 @@ impl RestoredWriter {
     }
 }
 
+impl Views {
+    fn check_upgrade_writer(
+        &mut self,
+        view: &View,
+        expected: TerminalInventoryBinding,
+        snapshot: &RestoredWriter,
+    ) -> Result<Arc<View>> {
+        let id = view.terminal.view_id;
+        let registered = self
+            .restored_writers
+            .get(&id)
+            .filter(|writer| writer.upgrade.is_some())
+            .context("Terminal candidate cannot confirm writer control")?;
+        let current = self
+            .live
+            .get(&id)
+            .is_some_and(|view_ref| std::ptr::eq(view_ref.as_ref(), view) && !view.closed());
+        let observer = snapshot
+            .upgrade
+            .as_ref()
+            .context("Terminal observer upgrade required")?
+            .current(self);
+        if observer.is_err()
+            || !current
+            || !self
+                .writer_candidates
+                .get(&view.terminal.target.runtime_id)
+                .is_some_and(|candidate| {
+                    candidate.view_id == id
+                        && candidate
+                            .proof
+                            .is_some_and(|(_, expires)| expires > Instant::now())
+                })
+        {
+            if current {
+                view.retire_locked(self, Retirement::Failed);
+            }
+            bail!("Terminal observer or candidate is no longer current");
+        }
+        self.writer_candidate(&view.terminal, expected)?;
+        ensure!(
+            registered.acknowledged_grid == snapshot.acknowledged_grid,
+            "Terminal grid acknowledgement changed"
+        );
+        observer
+    }
+}
+
 #[cfg(target_os = "macos")]
 struct HistoryRoute {
     catalog: PathBuf,
+    source_id: Uuid,
+    binding: TerminalInventoryBinding,
+    pin: Box<remote_sessions_host::w1_history::Route>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Deserialize)]
+struct HistoryPinIdentity {
+    proof: HistoryPinProof,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum HistoryPinProof {
+    W1 {
+        source_id: Uuid,
+        source: HistoryPinOwner,
+        attempt: HistoryPinAttempt,
+    },
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Deserialize)]
+struct HistoryPinOwner {
+    agent_pid: u32,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Deserialize)]
+struct HistoryPinAttempt {
     session_id: Uuid,
-    pin: Arc<remote_sessions_host::w1_history::Route>,
+    operation_id: Uuid,
+    workspace_id: Uuid,
 }
 
 #[cfg(target_os = "macos")]
 impl HistoryRoute {
+    fn new(
+        catalog: PathBuf,
+        session_id: Uuid,
+        pin: Box<remote_sessions_host::w1_history::Route>,
+    ) -> Result<Self> {
+        // @contract: Read observer ownership from the native catalog route.
+        let wire = encode_local_observation(pin.as_ref())?;
+        let identity: HistoryPinIdentity =
+            remote_sessions_host::decode_local_fixture(wire.as_bytes())?;
+        let HistoryPinProof::W1 {
+            source_id,
+            source,
+            attempt,
+        } = identity.proof;
+        ensure!(
+            !source_id.is_nil() && attempt.session_id == session_id,
+            "Original W1 source unavailable"
+        );
+        Ok(Self {
+            catalog,
+            source_id,
+            pin,
+            binding: TerminalInventoryBinding {
+                agent_pid: source.agent_pid,
+                session_id: attempt.session_id,
+                operation_id: Some(attempt.operation_id),
+                workspace_id: Some(attempt.workspace_id),
+            },
+        })
+    }
+
     async fn open_current(
         &self,
         runtime_id: Uuid,
         view_id: Uuid,
+        before_open: impl FnOnce() -> Result<()>,
     ) -> Result<(PathBuf, PathBuf, TerminalStatus)> {
-        let current =
-            remote_sessions_host::w1_history::resolve(&self.catalog, self.session_id, runtime_id)
-                .await?;
+        let current = remote_sessions_host::w1_history::resolve(
+            &self.catalog,
+            self.binding.session_id,
+            runtime_id,
+        )
+        .await?;
         ensure!(
             encode_local_observation(current.as_ref())?
                 == encode_local_observation(self.pin.as_ref())?,
             "Original W1 reference changed"
         );
+        before_open()?;
         current.open(view_id).await
     }
 }
@@ -2552,15 +2794,13 @@ impl DesktopBridge {
             generation == self.generation.load(Ordering::SeqCst),
             "View context changed"
         );
-        let route = HistoryRoute {
-            catalog,
-            session_id: target.session_id,
-            pin: Arc::from(pin),
-        };
+        let route = HistoryRoute::new(catalog, target.session_id, pin)?;
         self.attach_view(
             runtime_id,
             AttachmentMode::Observer,
-            Some(ObserverSource::History(Arc::new(route))),
+            Some(AttachmentSource::Observer(Arc::new(
+                ObserverSource::History(route),
+            ))),
         )
         .await
     }
@@ -2602,13 +2842,13 @@ impl DesktopBridge {
                         "Terminal observer is no longer current"
                     );
                     #[cfg(target_os = "macos")]
-                    if let ObserverSource::History(route) = source {
+                    if let ObserverSource::History(route) = source.as_ref() {
                         ensure!(
-                            route.session_id == restoration.session_id,
+                            route.binding.session_id == restoration.session_id,
                             "Original W1 session changed"
                         );
                     }
-                    Some(source.clone())
+                    Some(AttachmentSource::Observer(source.clone()))
                 }
                 None => None,
             }
@@ -2617,40 +2857,152 @@ impl DesktopBridge {
             .await
     }
 
+    fn admit_observer_upgrade(
+        &self,
+        runtime_id: &str,
+        upgrade: TerminalObserverUpgrade,
+    ) -> Result<(TerminalRestoration, UpgradeSource)> {
+        let TerminalObserverUpgrade { restoration, owner } = upgrade;
+        let previous = &restoration.previous;
+        ensure!(
+            Uuid::parse_str(runtime_id)? == previous.target.runtime_id,
+            "Terminal runtime changed"
+        );
+        let views = self.views.lock().unwrap();
+        let observer = views
+            .live
+            .get(&previous.view_id)
+            .filter(|view| !view.closed() && view.terminal == *previous)
+            .context("Terminal observer is no longer current")?;
+        let registered = views
+            .observers
+            .get(&previous.view_id)
+            .context("Terminal observer is no longer current")?;
+        match (registered.as_ref(), owner) {
+            (ObserverSource::Local, TerminalObserverOwner::Local) => {}
+            #[cfg(target_os = "macos")]
+            (ObserverSource::History(route), TerminalObserverOwner::History { source_id })
+                if route.source_id == source_id =>
+            {
+                restoration.check_inventory(route.binding)?
+            }
+            _ => bail!("Terminal observer owner changed"),
+        }
+        Ok((
+            restoration,
+            UpgradeSource {
+                observer: Arc::downgrade(observer),
+                owner: registered.clone(),
+            },
+        ))
+    }
+
+    pub async fn upgrade_observer(
+        &self,
+        runtime_id: &str,
+        upgrade: TerminalObserverUpgrade,
+    ) -> Result<Attachment> {
+        let (restoration, source) = self.admit_observer_upgrade(runtime_id, upgrade)?;
+        if matches!(source.owner.as_ref(), ObserverSource::Local) {
+            let observer = source.current(&self.views.lock().unwrap())?;
+            let corroborate = async {
+                #[cfg(target_os = "macos")]
+                self.require_local_services().await?;
+                ensure!(
+                    self.directory()? == &observer.directory && self.tmux_path()? == &observer.tmux,
+                    "Terminal observer owner changed"
+                );
+                source.current(&self.views.lock().unwrap())?;
+                let current = inventory(&observer.views, &observer.directory).await?;
+                restoration.check_inventory(TerminalInventoryBinding::current(
+                    &observer.terminal,
+                    &current,
+                )?)?;
+                source.current(&self.views.lock().unwrap())?;
+                status_reply(&observer)
+                    .await
+                    .map_err(StatusFailure::into_error)?;
+                Ok(())
+            };
+            tokio::select! {
+                biased;
+                _ = observer.retired() => bail!("Terminal observer is no longer current"),
+                result = corroborate => result?,
+            }
+        }
+        self.attach_view(
+            runtime_id,
+            AttachmentMode::Restore(restoration),
+            Some(AttachmentSource::Upgrade(source)),
+        )
+        .await
+    }
+
     pub async fn confirm_writer(
         &self,
         terminal: TerminalView,
         expected: TerminalInventoryBinding,
     ) -> Result<()> {
-        self.confirm_writer_with(terminal, expected, async |view, restored| {
-            match restored.map(|writer| &writer.source) {
-                #[cfg(target_os = "macos")]
-                Some(ObserverSource::History(route)) => {
-                    let (directory, tmux, status) = route
-                        .open_current(view.terminal.target.runtime_id, view.terminal.view_id)
-                        .await?;
+        let (view, renew_only) = self
+            .confirm_writer_with(
+                terminal,
+                expected,
+                async |view, restored| {
+                    let check_upgrade = || -> Result<()> {
+                        if let Some(writer) = restored.filter(|writer| writer.upgrade.is_some()) {
+                            self.views
+                                .lock()
+                                .unwrap()
+                                .check_upgrade_writer(view, expected, writer)?;
+                        }
+                        Ok(())
+                    };
+                    match restored.map(|writer| writer.source.as_ref()) {
+                        #[cfg(target_os = "macos")]
+                        Some(ObserverSource::History(route)) => {
+                            let (directory, tmux, status) = route
+                                .open_current(
+                                    view.terminal.target.runtime_id,
+                                    view.terminal.view_id,
+                                    check_upgrade,
+                                )
+                                .await?;
+                            ensure!(
+                                directory == view.directory
+                                    && tmux == view.tmux
+                                    && status.terminal == view.terminal,
+                                "Original W1 terminal changed"
+                            );
+                            check_upgrade()?;
+                        }
+                        Some(ObserverSource::Local) | None => {}
+                    }
+                    let current = inventory(&view.views, &view.directory).await?;
                     ensure!(
-                        directory == view.directory
-                            && tmux == view.tmux
-                            && status.terminal == view.terminal,
-                        "Original W1 terminal changed"
+                        TerminalInventoryBinding::current(&view.terminal, &current)? == expected,
+                        "Terminal inventory binding changed"
                     );
-                }
-                Some(ObserverSource::Local) | None => {}
-            }
-            let current = inventory(&view.views, &view.directory).await?;
-            ensure!(
-                TerminalInventoryBinding::current(&view.terminal, &current)? == expected,
-                "Terminal inventory binding changed"
-            );
-            let grid = client_grid(view).await?;
-            let status = terminal_status(view).await?;
-            if let Some(writer) = restored {
-                writer.check_grid(status.committed, grid.size)?;
-            }
-            Ok(())
-        })
-        .await
+                    check_upgrade()?;
+                    let grid = client_grid(view).await?;
+                    let status = terminal_status(view).await?;
+                    if let Some(writer) = restored {
+                        writer.check_grid(status.committed, grid.size)?;
+                    }
+                    Ok(())
+                },
+                async |view, writer, epoch| {
+                    let grid = client_grid(view).await?;
+                    let status = terminal_status(view).await?;
+                    ensure!(
+                        status.epoch == Some(epoch),
+                        "Fresh terminal control unavailable"
+                    );
+                    writer.check_grid(status.committed, grid.size)
+                },
+            )
+            .await?;
+        start_control_loop(&view, renew_only);
+        Ok(())
     }
 
     async fn confirm_writer_with(
@@ -2658,21 +3010,52 @@ impl DesktopBridge {
         terminal: TerminalView,
         expected: TerminalInventoryBinding,
         corroborate: impl AsyncFnOnce(&View, Option<&RestoredWriter>) -> Result<()>,
-    ) -> Result<()> {
+        corroborate_grant: impl AsyncFnOnce(&View, &RestoredWriter, ResizeEpoch) -> Result<()>,
+    ) -> Result<(Arc<View>, bool)> {
         let generation = self.generation.load(Ordering::SeqCst);
-        let (view, expires, restored) = {
-            let views = self.views.lock().unwrap();
-            let (view, expires) = views.writer_candidate(&terminal, expected)?;
+        let (view, expires, restored, observer) = {
+            let mut views = self.views.lock().unwrap();
             let restored = views.restored_writers.get(&terminal.view_id).cloned();
-            (view.clone(), expires, restored)
+            let observer =
+                if let Some(writer) = restored.as_ref().filter(|writer| writer.upgrade.is_some()) {
+                    let view = views
+                        .live
+                        .get(&terminal.view_id)
+                        .filter(|view| view.terminal == terminal)
+                        .cloned()
+                        .context("Terminal candidate is no longer current")?;
+                    Some(views.check_upgrade_writer(&view, expected, writer)?)
+                } else {
+                    None
+                };
+            let (view, expires) = views.writer_candidate(&terminal, expected)?;
+            (view.clone(), expires, restored, observer)
         };
-        tokio::select! {
+        let proof = tokio::select! {
             biased;
-            _ = view.retired() => bail!("Terminal candidate is no longer current"),
+            _ = view.retired() => Err(anyhow::anyhow!("Terminal candidate is no longer current")),
+            _ = async {
+                if let Some(observer) = &observer {
+                    observer.retired().await;
+                } else {
+                    std::future::pending().await
+                }
+            } => Err(anyhow::anyhow!("Terminal observer is no longer current")),
             proof = tokio::time::timeout_at(expires.into(), corroborate(&view, restored.as_ref())) => {
-                proof.context("Terminal candidate expired")??;
+                proof.context("Terminal candidate expired").and_then(|result| result)
             }
+        };
+        if let Some(writer) = restored.as_ref().filter(|writer| writer.upgrade.is_some()) {
+            self.views
+                .lock()
+                .unwrap()
+                .check_upgrade_writer(&view, expected, writer)?;
+            proof?;
+            self.confirm_upgrade_control(&view, expected, writer, expires, corroborate_grant)
+                .await?;
+            return Ok((view, true));
         }
+        proof?;
         {
             let mut views = self.views.lock().unwrap();
             let (current, _) = views.writer_candidate(&terminal, expected)?;
@@ -2703,49 +3086,168 @@ impl DesktopBridge {
                 granted && !view.closed(),
                 "Fresh terminal control unavailable"
             );
-            start_control_loop(&view, true);
-        } else {
-            start_control(&view);
         }
-        Ok(())
+        Ok((view, restored.is_some()))
+    }
+
+    async fn confirm_upgrade_control(
+        &self,
+        view: &View,
+        expected: TerminalInventoryBinding,
+        writer: &RestoredWriter,
+        expires: Instant,
+        corroborate_grant: impl AsyncFnOnce(&View, &RestoredWriter, ResizeEpoch) -> Result<()>,
+    ) -> Result<()> {
+        let mut control = view.control.lock().await;
+        self.views
+            .lock()
+            .unwrap()
+            .check_upgrade_writer(view, expected, writer)?;
+        ensure!(
+            writer.acknowledged_grid.is_some(),
+            "Terminal grid acknowledgement required"
+        );
+        ensure!(
+            control.lease.is_none(),
+            "Terminal candidate already controls the terminal"
+        );
+        let lease_deadline = Instant::now() + INPUT_LEASE_TTL;
+        let deadline = expires.min(lease_deadline);
+        let grant = tokio::time::timeout_at(
+            deadline.into(),
+            view.agent_request(&Request::AcquireTerminal {
+                terminal: view.terminal.clone(),
+            }),
+        )
+        .await;
+        let grant = match grant {
+            Ok(Ok(Response::TerminalControl { token, epoch })) => Some((token, epoch)),
+            Ok(Ok(Response::ControlRecovering { paste_admission })) => {
+                view.hold_paste(paste_admission);
+                None
+            }
+            _ => None,
+        };
+        let current = self
+            .views
+            .lock()
+            .unwrap()
+            .check_upgrade_writer(view, expected, writer);
+        let proof = match (&current, grant) {
+            (Ok(observer), Some((token, epoch)))
+                if !token.is_nil()
+                    && !epoch.owner.is_nil()
+                    && epoch.agent == view.terminal.agent_epoch =>
+            {
+                tokio::select! {
+                    biased;
+                    _ = view.retired() => Err(anyhow::anyhow!("Terminal candidate is no longer current")),
+                    _ = observer.retired() => Err(anyhow::anyhow!("Terminal observer is no longer current")),
+                    proof = tokio::time::timeout_at(deadline.into(), corroborate_grant(view, writer, epoch)) => {
+                        proof.context("Terminal candidate expired").and_then(|result| result)
+                    }
+                }
+            }
+            _ => Err(anyhow::anyhow!("Fresh terminal control unavailable")),
+        };
+        let admitted = current.and_then(|_| {
+            let mut views = self.views.lock().unwrap();
+            views
+                .check_upgrade_writer(view, expected, writer)
+                .and_then(|_| {
+                    let id = view.terminal.view_id;
+                    views.forget_writer_candidate(&view.terminal);
+                    views.restored_writers.get_mut(&id).unwrap().upgrade = None;
+                    proof?;
+                    ensure!(
+                        Instant::now() < deadline
+                            && view.reader_state.load(Ordering::Acquire) == RESUME,
+                        "Terminal grid or control changed"
+                    );
+                    let (token, epoch) = grant.context("Fresh terminal control unavailable")?;
+                    control.lease = Some(NativeLease::fresh(token, epoch, lease_deadline));
+                    views.paste_holds.remove(&id);
+                    views.publish_control(id, &control);
+                    Ok(())
+                })
+        });
+        drop(control);
+        if admitted.is_err()
+            && let Some((token, _)) = grant
+        {
+            view.release(token).await;
+        }
+        admitted
     }
 
     async fn attach_view(
         &self,
         runtime_id: &str,
         mode: AttachmentMode,
-        source: Option<ObserverSource>,
+        source: Option<AttachmentSource>,
     ) -> Result<Attachment> {
-        #[cfg(target_os = "macos")]
-        let history_route = match &source {
-            Some(ObserverSource::History(route)) => Some((route.clone(), mode.is_candidate())),
-            _ => None,
-        };
-        self.attach_view_with_source(runtime_id, mode, source, async |runtime_id, view_id| {
-            #[cfg(target_os = "macos")]
-            if let Some((route, revalidate)) = history_route {
-                return if revalidate {
-                    route.open_current(runtime_id, view_id).await
-                } else {
-                    route.pin.open(view_id).await
+        self.attach_view_with_source(
+            runtime_id,
+            mode,
+            source,
+            async |runtime_id, view_id, _mode, source| {
+                let upgrade = source.and_then(AttachmentSource::upgrade);
+                #[cfg(target_os = "macos")]
+                if let Some(ObserverSource::History(route)) =
+                    source.map(|source| source.owner().as_ref())
+                {
+                    return if _mode.is_candidate() {
+                        route
+                            .open_current(runtime_id, view_id, || {
+                                if let Some(source) = upgrade {
+                                    source.current_for_candidate(
+                                        &self.views.lock().unwrap(),
+                                        runtime_id,
+                                        view_id,
+                                    )?;
+                                }
+                                Ok(())
+                            })
+                            .await
+                    } else {
+                        route.pin.open(view_id).await
+                    };
+                }
+                if let Some(source) = upgrade {
+                    let observer = source.current_for_candidate(
+                        &self.views.lock().unwrap(),
+                        runtime_id,
+                        view_id,
+                    )?;
+                    let Response::TerminalOpened { status } = observer
+                        .agent_request(&Request::OpenTerminal {
+                            runtime_id,
+                            view_id,
+                        })
+                        .await?
+                    else {
+                        bail!("Attachment not authorized");
+                    };
+                    return Ok((observer.directory.clone(), observer.tmux.clone(), status));
+                }
+                #[cfg(target_os = "macos")]
+                self.require_local_services().await?;
+                let directory = self.directory()?;
+                let Response::TerminalOpened { status } = agent_request(
+                    &Arc::downgrade(&self.views),
+                    directory,
+                    &Request::OpenTerminal {
+                        runtime_id,
+                        view_id,
+                    },
+                )
+                .await?
+                else {
+                    bail!("Attachment not authorized");
                 };
-            }
-            #[cfg(target_os = "macos")]
-            self.require_local_services().await?;
-            let directory = self.directory()?;
-            let Response::TerminalOpened { status } = request(
-                directory,
-                &Request::OpenTerminal {
-                    runtime_id,
-                    view_id,
-                },
-            )
-            .await?
-            else {
-                bail!("Attachment not authorized");
-            };
-            Ok((directory.clone(), self.tmux_path()?.clone(), status))
-        })
+                Ok((directory.clone(), self.tmux_path()?.clone(), status))
+            },
+        )
         .await
     }
 
@@ -2756,23 +3258,54 @@ impl DesktopBridge {
         mode: AttachmentMode,
         open: impl AsyncFnOnce(Uuid, Uuid) -> Result<(PathBuf, PathBuf, TerminalStatus)>,
     ) -> Result<Attachment> {
-        self.attach_view_with_source(runtime_id, mode, None, open)
-            .await
+        self.attach_view_with_source(runtime_id, mode, None, async |runtime, view, _, _| {
+            open(runtime, view).await
+        })
+        .await
     }
 
     async fn attach_view_with_source(
         &self,
         runtime_id: &str,
         mode: AttachmentMode,
-        source: Option<ObserverSource>,
-        open: impl AsyncFnOnce(Uuid, Uuid) -> Result<(PathBuf, PathBuf, TerminalStatus)>,
+        source: Option<AttachmentSource>,
+        open: impl AsyncFnOnce(
+            Uuid,
+            Uuid,
+            &AttachmentMode,
+            Option<&AttachmentSource>,
+        ) -> Result<(PathBuf, PathBuf, TerminalStatus)>,
     ) -> Result<Attachment> {
         let generation = self.generation.load(Ordering::SeqCst);
         let runtime_id = Uuid::parse_str(runtime_id)?;
         let view_id = Uuid::new_v4();
+        let upgrade = source.as_ref().and_then(AttachmentSource::upgrade);
         let writer = mode.is_candidate().then_some((runtime_id, view_id));
-        let allocation = self.reserve(generation, writer)?;
-        let (directory, tmux, status) = open(runtime_id, view_id).await?;
+        let (allocation, observer) = self.reserve_attachment(generation, writer, upgrade)?;
+        let mut pending_upgrade = upgrade.map(|_| PendingUpgrade {
+            views: &self.views,
+            runtime_id,
+            view_id,
+            admitted: false,
+        });
+        let opening = open(runtime_id, view_id, &mode, source.as_ref());
+        let (directory, tmux, status) = if let Some((source, observer)) =
+            upgrade.zip(observer.as_ref())
+        {
+            let opened = tokio::select! {
+                biased;
+                _ = observer.retired() => Err(anyhow::anyhow!("Terminal observer is no longer current")),
+                result = opening => result,
+            }?;
+            source.current_for_candidate(&self.views.lock().unwrap(), runtime_id, view_id)?;
+            ensure!(
+                opened.0 == observer.directory && opened.1 == observer.tmux,
+                "Terminal observer owner changed"
+            );
+            opened
+        } else {
+            opening.await?
+        };
         ensure!(
             status.terminal.target.runtime_id == runtime_id
                 && status.terminal.view_id == view_id
@@ -2843,8 +3376,23 @@ impl DesktopBridge {
             #[cfg(test)]
             cleanup_confirmations: AtomicU64::new(0),
         };
-        let status = prove_attachment(&view, &status).await?;
-        let binding = mode.prepare_control(&view, &status).await?;
+        let prove = async {
+            let status = prove_attachment(&view, &status).await?;
+            if let Some(upgrade) = upgrade {
+                upgrade.current_for_candidate(&self.views.lock().unwrap(), runtime_id, view_id)?;
+            }
+            let binding = mode.prepare_control(&view, &status).await?;
+            Ok::<_, anyhow::Error>((status, binding))
+        };
+        let (status, binding) = if let Some(observer) = &observer {
+            tokio::select! {
+                biased;
+                _ = observer.retired() => bail!("Terminal observer is no longer current"),
+                result = prove => result?,
+            }
+        } else {
+            prove.await?
+        };
         let output = view.output.get_mut();
         output.status = status.clone();
         output.refresh_at = Instant::now() + STATUS_REFRESH_INTERVAL;
@@ -2860,7 +3408,16 @@ impl DesktopBridge {
         }
         if let Some(binding) = binding {
             let mut views = self.views.lock().unwrap();
-            if let (AttachmentMode::Restore(expected), Some(_)) = (&mode, &source)
+            if let Some(upgrade) = upgrade
+                && (view.closed()
+                    || upgrade
+                        .current_for_candidate(&views, runtime_id, view_id)
+                        .is_err())
+            {
+                bail!("Terminal observer or candidate is no longer current");
+            }
+            if let (AttachmentMode::Restore(expected), Some(AttachmentSource::Observer(_))) =
+                (&mode, &source)
                 && !views
                     .live
                     .get(&expected.previous.view_id)
@@ -2873,11 +3430,12 @@ impl DesktopBridge {
                 && candidate.view_id == view_id
             {
                 candidate.proof = Some((binding, Instant::now() + WRITER_CANDIDATE_TTL));
-                if let Some(source) = source {
+                if let Some(source) = &source {
                     views.restored_writers.insert(
                         view_id,
                         RestoredWriter {
-                            source,
+                            source: source.owner().clone(),
+                            upgrade: upgrade.cloned(),
                             acknowledged_grid: None,
                         },
                     );
@@ -2888,10 +3446,16 @@ impl DesktopBridge {
         } else {
             let mut views = self.views.lock().unwrap();
             if views.live.contains_key(&view_id) {
-                views
-                    .observers
-                    .insert(view_id, source.unwrap_or(ObserverSource::Local));
+                views.observers.insert(
+                    view_id,
+                    source
+                        .map(|source| source.owner().clone())
+                        .unwrap_or_else(|| Arc::new(ObserverSource::Local)),
+                );
             }
+        }
+        if let Some(pending) = &mut pending_upgrade {
+            pending.admitted = true;
         }
         Ok(Attachment {
             view_id: view_id.to_string(),
@@ -2901,12 +3465,18 @@ impl DesktopBridge {
         })
     }
 
-    fn reserve(&self, generation: u64, writer: Option<(Uuid, Uuid)>) -> Result<Arc<Allocation>> {
+    fn reserve_attachment(
+        &self,
+        generation: u64,
+        writer: Option<(Uuid, Uuid)>,
+        upgrade: Option<&UpgradeSource>,
+    ) -> Result<(Arc<Allocation>, Option<Arc<View>>)> {
         let mut views = self.views.lock().unwrap();
         ensure!(
             generation == self.generation.load(Ordering::SeqCst),
             "View context changed"
         );
+        let observer = upgrade.map(|source| source.current(&views)).transpose()?;
         if views.allocated.load(Ordering::Relaxed) == VIEW_LIMIT {
             views.reclaim_eof_slot();
         }
@@ -2929,7 +3499,13 @@ impl DesktopBridge {
                 },
             );
         }
-        Ok(allocation)
+        Ok((allocation, observer))
+    }
+
+    #[cfg(test)]
+    fn reserve(&self, generation: u64, writer: Option<(Uuid, Uuid)>) -> Result<Arc<Allocation>> {
+        self.reserve_attachment(generation, writer, None)
+            .map(|(allocation, _)| allocation)
     }
 
     fn start_attachment(
@@ -3685,7 +4261,10 @@ mod tests {
     impl PasteIpc {
         fn new() -> Self {
             let (sender, frames) = mpsc::unbounded_channel();
-            let bridge = Arc::new(DesktopBridge::new(None, "/unused/tmux".into()));
+            let bridge = Arc::new(DesktopBridge::new(
+                Some("/fixture".into()),
+                "/unused/tmux".into(),
+            ));
             bridge.views.lock().unwrap().paste_fixture = Some(sender);
             Self {
                 bridge,
@@ -3734,7 +4313,7 @@ mod tests {
             let (sender, receiver) = mpsc::channel(1);
             let view = Arc::new(View {
                 terminal,
-                directory: PathBuf::new(),
+                directory: "/fixture".into(),
                 tmux: "/unused/tmux".into(),
                 client_pid: 12,
                 tty: PathBuf::new(),
@@ -3930,6 +4509,48 @@ mod tests {
             let (peer, request) = self.receive().await;
             assert!(matches!(request, Request::List {}));
             Self::reply(peer, Response::Runtimes { runtimes });
+        }
+
+        async fn local_upgrade_open(
+            &self,
+            observer: &View,
+            agent_pid: u32,
+            runtime: Runtime,
+        ) -> (tokio::sync::oneshot::Sender<String>, TerminalStatus) {
+            self.reply_inventory(agent_pid, vec![runtime]).await;
+            let (peer, request) = self.receive().await;
+            assert!(
+                matches!(request, Request::TerminalStatus { terminal } if terminal == observer.terminal)
+            );
+            let mut status = observer.output.lock().await.status.clone();
+            Self::reply(
+                peer,
+                Response::TerminalStatus {
+                    status: status.clone(),
+                },
+            );
+            let (peer, request) = self.receive().await;
+            let Request::OpenTerminal {
+                runtime_id,
+                view_id,
+            } = request
+            else {
+                panic!("Expected upgrade to reach its recorded host");
+            };
+            assert_eq!(runtime_id, observer.terminal.target.runtime_id);
+            assert_ne!(view_id, observer.terminal.view_id);
+            status.terminal.view_id = view_id;
+            (peer, status)
+        }
+
+        async fn probe_local_upgrade(&self, observer: &View, agent_pid: u32, runtime: Runtime) {
+            let (peer, _) = self.local_upgrade_open(observer, agent_pid, runtime).await;
+            Self::reply(
+                peer,
+                Response::Error {
+                    message: "Probe only".into(),
+                },
+            );
         }
     }
 
@@ -4397,7 +5018,8 @@ mod tests {
             ipc.reply_inventory(agent_pid, vec![runtime])
         );
         assert!(admission.unwrap().is_some());
-        start_control(&view);
+        // @invariant: Drive each refresh so a background renewal cannot race the input assertion.
+        let denied = PasteIpc::refresh(&view);
         let (peer, request) = ipc.receive().await;
         assert!(
             matches!(request, Request::AcquireTerminal { terminal } if terminal == view.terminal)
@@ -4408,6 +5030,7 @@ mod tests {
                 message: "catalog unavailable".into(),
             },
         );
+        denied.await.unwrap();
         assert!(
             ipc.input(&view, previous_incarnation, b'x')
                 .await
@@ -4421,21 +5044,7 @@ mod tests {
                 .is_err()
         );
         assert!(!ipc.bridge.read(&id).await.unwrap().writable);
-        let (peer, request) = ipc.receive().await;
-        assert!(
-            matches!(request, Request::AcquireTerminal { terminal } if terminal == view.terminal)
-        );
-        let token = Uuid::new_v4();
-        PasteIpc::reply(peer, Response::TerminalControl { token, epoch });
-        assert!(view.control.lock().await.lease.is_some());
-        view.output.lock().await.status.epoch = Some(epoch);
-        let current = ipc
-            .bridge
-            .read(&id)
-            .await
-            .unwrap()
-            .paste_incarnation
-            .unwrap();
+        let (token, _, current) = ipc.grant(&view).await;
         assert_ne!(current, previous_incarnation);
         assert!(
             ipc.input(&view, previous_incarnation, b'x')
@@ -4452,6 +5061,139 @@ mod tests {
         PasteIpc::reply(peer, Response::Accepted {});
         send.await.unwrap().unwrap();
         ipc.bridge.detach(&id);
+        ipc.no_request().await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn w1_terminal_observer_restore_control_requires_original_registration() {
+        let ipc = PasteIpc::new();
+        let (observer, _output) = ipc.attach();
+        let runtime_id = ipc.target.runtime_id.to_string();
+        let id = Uuid::new_v4();
+        let source_id = Uuid::new_v4();
+        let target = encode_local_observation(&ipc.target).unwrap();
+        let wire = format!(
+            r#"{{"proof":{{"kind":"w1","source_id":"{source_id}",
+                "source":{{"id":"fixture","state":[0,0],"catalog":[[0,0],[0,0],[0,0]],
+                    "provision":"{id}","helper":[0,0],"tmux":"/original/tmux","tmux_binary":[0,0],
+                    "tmux_socket":[0,0],"agent_socket":[0,0],"agent_pid":62,"agent_birth":1,"tmux_birth":1}},
+                "attempt":{{"key":"{id}","operation_id":"{id}","session_id":"{id}","runtime_id":"{runtime_id}",
+                    "workspace_id":"{id}","profile":"codex","nonce":"{id}",
+                    "generation":{{"pid":23,"start":1,"token":"{id}"}},
+                    "pane":{{"session":"$0","window":"@0","pane":"%0","pid":42}}}},
+                "terminal":{target}}}}}"#,
+        );
+        let pin = remote_sessions_host::decode_local_fixture(wire.as_bytes()).unwrap();
+        let route = HistoryRoute::new("/enrollment".into(), id, pin).unwrap();
+        let owner = Arc::new(ObserverSource::History(route));
+        ipc.bridge
+            .views
+            .lock()
+            .unwrap()
+            .observers
+            .insert(observer.terminal.view_id, owner.clone());
+        let upgrade = |source_id| TerminalObserverUpgrade {
+            restoration: TerminalRestoration {
+                previous: observer.terminal.clone(),
+                agent_pid: 62,
+                session_id: id,
+                operation_id: Some(id),
+            },
+            owner: TerminalObserverOwner::History { source_id },
+        };
+        let wrong = ipc
+            .bridge
+            .upgrade_observer(&runtime_id, upgrade(Uuid::new_v4()))
+            .await;
+        assert!(wrong.err().unwrap().to_string().contains("owner changed"));
+        let mut local_claim = upgrade(source_id);
+        local_claim.owner = TerminalObserverOwner::Local;
+        let wrong = ipc.bridge.upgrade_observer(&runtime_id, local_claim).await;
+        assert!(wrong.err().unwrap().to_string().contains("owner changed"));
+        let mut wrong_session = upgrade(source_id);
+        wrong_session.restoration.session_id = Uuid::new_v4();
+        assert!(
+            ipc.bridge
+                .upgrade_observer(&runtime_id, wrong_session)
+                .await
+                .is_err()
+        );
+        assert!(
+            ipc.bridge
+                .views
+                .lock()
+                .unwrap()
+                .writer_candidates
+                .is_empty()
+        );
+
+        let (restoration, source) = ipc
+            .bridge
+            .admit_observer_upgrade(&runtime_id, upgrade(source_id))
+            .unwrap();
+        let opened = ipc
+            .bridge
+            .attach_view_with_source(
+                &runtime_id,
+                AttachmentMode::Restore(restoration),
+                Some(AttachmentSource::Upgrade(source)),
+                async |runtime, view, _, source| {
+                    let source = source.unwrap().upgrade().unwrap();
+                    assert!(Arc::ptr_eq(&source.owner, &owner));
+                    let ObserverSource::History(route) = source.owner.as_ref() else {
+                        panic!("Expected original enrolled W1 owner");
+                    };
+                    assert_eq!(route.catalog, Path::new("/enrollment"));
+                    assert_eq!(route.source_id, source_id);
+                    assert_eq!(runtime, ipc.target.runtime_id);
+                    assert_ne!(view, observer.terminal.view_id);
+                    let mut status = observer.output.lock().await.status.clone();
+                    status.terminal.view_id = view;
+                    Ok(("/replacement".into(), "/replacement/tmux".into(), status))
+                },
+            )
+            .await;
+        assert!(opened.err().unwrap().to_string().contains("owner changed"));
+        assert!(
+            ipc.bridge
+                .views
+                .lock()
+                .unwrap()
+                .writer_candidates
+                .is_empty()
+        );
+
+        let (restoration, source) = ipc
+            .bridge
+            .admit_observer_upgrade(&runtime_id, upgrade(source_id))
+            .unwrap();
+        ipc.bridge.detach(&observer.terminal.view_id.to_string());
+        assert!(
+            ipc.bridge
+                .upgrade_observer(&runtime_id, upgrade(source_id))
+                .await
+                .is_err()
+        );
+        assert!(
+            ipc.bridge
+                .attach_view_with_source(
+                    &runtime_id,
+                    AttachmentMode::Restore(restoration),
+                    Some(AttachmentSource::Upgrade(source)),
+                    async |_, _, _, _| panic!("Stale W1 upgrade reached host dispatch"),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            ipc.bridge
+                .views
+                .lock()
+                .unwrap()
+                .writer_candidates
+                .is_empty()
+        );
         ipc.no_request().await;
     }
 
@@ -4528,13 +5270,244 @@ mod tests {
         );
         ipc.no_request().await;
 
-        let mode = AttachmentMode::Restore(TerminalRestoration {
-            previous: observer.terminal.clone(),
-            agent_pid: expected.agent_pid,
-            session_id: expected.session_id,
-            operation_id: expected.operation_id,
-        });
-        for competing in [true, false] {
+        let upgrade_from = |view: &View| TerminalObserverUpgrade {
+            restoration: TerminalRestoration {
+                previous: view.terminal.clone(),
+                agent_pid: expected.agent_pid,
+                session_id: expected.session_id,
+                operation_id: expected.operation_id,
+            },
+            owner: TerminalObserverOwner::Local,
+        };
+        let runtime_id = ipc.target.runtime_id.to_string();
+        let (unregistered, _unregistered_output) = ipc.attach();
+        let (retired, _output) = ipc.attach();
+        {
+            let mut views = ipc.bridge.views.lock().unwrap();
+            for view in [&observer, &retired] {
+                views
+                    .observers
+                    .insert(view.terminal.view_id, Arc::new(ObserverSource::Local));
+            }
+        }
+        ipc.bridge.detach(&retired.terminal.view_id.to_string());
+        let mut wrong_owner = upgrade_from(&observer);
+        wrong_owner.owner = TerminalObserverOwner::History {
+            source_id: Uuid::new_v4(),
+        };
+        let mut wrong_scope = upgrade_from(&observer);
+        wrong_scope.restoration.previous.agent_epoch = Uuid::new_v4();
+        for upgrade in [
+            upgrade_from(&unregistered),
+            upgrade_from(&retired),
+            wrong_owner,
+            wrong_scope,
+        ] {
+            assert!(
+                ipc.bridge
+                    .upgrade_observer(&runtime_id, upgrade)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                ipc.bridge
+                    .views
+                    .lock()
+                    .unwrap()
+                    .writer_candidates
+                    .is_empty()
+            );
+        }
+        ipc.bridge
+            .detach(&unregistered.terminal.view_id.to_string());
+        ipc.no_request().await;
+
+        let (other_candidate, _output) = ipc.attach();
+        let other_id = other_candidate.terminal.view_id;
+        let reservation = ipc
+            .bridge
+            .reserve(0, Some((ipc.target.runtime_id, other_id)))
+            .unwrap();
+        ipc.bridge
+            .views
+            .lock()
+            .unwrap()
+            .writer_candidates
+            .get_mut(&ipc.target.runtime_id)
+            .unwrap()
+            .proof = Some((expected, Instant::now() + WRITER_CANDIDATE_TTL));
+        let mut wrong_session = upgrade_from(&observer);
+        wrong_session.restoration.session_id = Uuid::new_v4();
+        let (result, ()) = tokio::join!(
+            ipc.bridge.upgrade_observer(&runtime_id, wrong_session),
+            ipc.reply_inventory(expected.agent_pid, vec![runtime.clone()])
+        );
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("not corroborated")
+        );
+        let (stale, ()) = tokio::join!(
+            ipc.bridge
+                .upgrade_observer(&runtime_id, upgrade_from(&observer)),
+            async {
+                let (peer, request) = ipc.receive().await;
+                assert!(matches!(request, Request::Health {}));
+                PasteIpc::reply(
+                    peer,
+                    Response::Health {
+                        agent_pid: expected.agent_pid,
+                        remote_execution_enabled: false,
+                    },
+                );
+                let (peer, request) = ipc.receive().await;
+                assert!(matches!(request, Request::List {}));
+                ipc.bridge
+                    .views
+                    .lock()
+                    .unwrap()
+                    .observers
+                    .insert(observer.terminal.view_id, Arc::new(ObserverSource::Local));
+                PasteIpc::reply(
+                    peer,
+                    Response::Runtimes {
+                        runtimes: vec![runtime.clone()],
+                    },
+                );
+            }
+        );
+        assert!(
+            stale
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("observer is no longer current")
+        );
+        ipc.no_request().await;
+        {
+            let views = ipc.bridge.views.lock().unwrap();
+            assert!(
+                views
+                    .writer_candidate(&other_candidate.terminal, expected)
+                    .is_ok()
+            );
+            assert!(views.restored_writers.is_empty());
+        }
+        ipc.bridge.detach(&other_id.to_string());
+        drop(reservation);
+        ipc.no_request().await;
+
+        let (current, ()) = tokio::join!(
+            ipc.bridge
+                .upgrade_observer(&runtime_id, upgrade_from(&observer)),
+            ipc.probe_local_upgrade(&observer, expected.agent_pid, runtime.clone())
+        );
+        assert!(current.is_err());
+        assert!(
+            ipc.bridge
+                .views
+                .lock()
+                .unwrap()
+                .writer_candidates
+                .is_empty()
+        );
+
+        let (changed, ()) = tokio::join!(
+            ipc.bridge
+                .upgrade_observer(&runtime_id, upgrade_from(&observer)),
+            async {
+                let (peer, mut status) = ipc
+                    .local_upgrade_open(&observer, expected.agent_pid, runtime.clone())
+                    .await;
+                status.terminal.target.generation = Uuid::new_v4();
+                PasteIpc::reply(peer, Response::TerminalOpened { status });
+            }
+        );
+        assert_eq!(
+            changed.err().unwrap().to_string(),
+            "Terminal attachment identity changed"
+        );
+        assert!(
+            ipc.bridge
+                .views
+                .lock()
+                .unwrap()
+                .writer_candidates
+                .is_empty()
+        );
+
+        let (replacement, _output) = ipc.attach();
+        let runtime_uuid = ipc.target.runtime_id;
+        let (superseded, reservation) = tokio::join!(
+            ipc.bridge
+                .upgrade_observer(&runtime_id, upgrade_from(&observer)),
+            async {
+                let (peer, status) = ipc
+                    .local_upgrade_open(&observer, expected.agent_pid, runtime.clone())
+                    .await;
+                let reservation = ipc
+                    .bridge
+                    .reserve(0, Some((runtime_uuid, replacement.terminal.view_id)))
+                    .unwrap();
+                PasteIpc::reply(peer, Response::TerminalOpened { status });
+                reservation
+            }
+        );
+        assert_eq!(
+            superseded.err().unwrap().to_string(),
+            "Terminal candidate is no longer current"
+        );
+        {
+            let views = ipc.bridge.views.lock().unwrap();
+            let current = &views.writer_candidates[&ipc.target.runtime_id];
+            assert_eq!(current.view_id, replacement.terminal.view_id);
+            assert!(current.proof.is_none());
+            assert!(views.restored_writers.is_empty());
+        }
+        ipc.bridge.detach(&replacement.terminal.view_id.to_string());
+        drop(reservation);
+        ipc.no_request().await;
+
+        let (reconnect, ()) = tokio::join!(
+            ipc.bridge
+                .restore_attachment(&runtime_id, upgrade_from(&retired).restoration),
+            async {
+                let (peer, request) = ipc.receive().await;
+                assert!(
+                    matches!(request, Request::OpenTerminal { runtime_id, .. } if runtime_id == ipc.target.runtime_id)
+                );
+                PasteIpc::reply(
+                    peer,
+                    Response::Error {
+                        message: "Probe only".into(),
+                    },
+                );
+            }
+        );
+        assert!(reconnect.is_err());
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Confirmation {
+            Competing,
+            ReplacedDuringProof,
+            ReplacedDuringGrant,
+            ReplacedDuringGrantProof,
+            Current,
+        }
+        for scenario in [
+            Confirmation::Competing,
+            Confirmation::ReplacedDuringProof,
+            Confirmation::ReplacedDuringGrant,
+            Confirmation::ReplacedDuringGrantProof,
+            Confirmation::Current,
+        ] {
+            let (restoration, source) = ipc
+                .bridge
+                .admit_observer_upgrade(&runtime_id, upgrade_from(&observer))
+                .unwrap();
+            let mode = AttachmentMode::Restore(restoration);
             let (candidate, output) = ipc.attach();
             let id = candidate.terminal.view_id;
             let wire_id = id.to_string();
@@ -4568,7 +5541,8 @@ mod tests {
                 views.restored_writers.insert(
                     id,
                     RestoredWriter {
-                        source: ObserverSource::Local,
+                        source: source.owner.clone(),
+                        upgrade: Some(source),
                         acknowledged_grid: None,
                     },
                 );
@@ -4597,22 +5571,49 @@ mod tests {
                     .to_string()
                     .contains("stale or mismatched")
             );
-            let confirm = |current| {
+            let registry = &ipc.bridge.views;
+            let observer_view = observer.terminal.view_id;
+            let confirm = |current, replace| {
                 ipc.bridge.confirm_writer_with(
                     proof.terminal.clone(),
                     expected,
                     async move |view, restored| {
                         assert_eq!(view.terminal.target.runtime_id, runtime.runtime_id);
                         let writer = restored.unwrap();
-                        assert!(matches!(writer.source, ObserverSource::Local));
+                        assert!(matches!(writer.source.as_ref(), ObserverSource::Local));
+                        if replace {
+                            tokio::task::yield_now().await;
+                            registry
+                                .lock()
+                                .unwrap()
+                                .observers
+                                .insert(observer_view, Arc::new(ObserverSource::Local));
+                        }
                         writer.check_grid(current, size)
+                    },
+                    async |_, writer, granted_epoch| {
+                        assert!(
+                            scenario != Confirmation::ReplacedDuringGrant,
+                            "Stale upgrade reached grid proof"
+                        );
+                        assert_eq!(granted_epoch, epoch);
+                        if scenario == Confirmation::ReplacedDuringGrantProof {
+                            tokio::task::yield_now().await;
+                            registry
+                                .lock()
+                                .unwrap()
+                                .observers
+                                .insert(observer_view, Arc::new(ObserverSource::Local));
+                        }
+                        writer.check_grid(proof.committed, size)
                     },
                 )
             };
             assert!(
-                confirm(proof.committed)
+                confirm(proof.committed, false)
                     .await
-                    .unwrap_err()
+                    .err()
+                    .unwrap()
                     .to_string()
                     .contains("grid acknowledgement")
             );
@@ -4639,15 +5640,35 @@ mod tests {
                 ..proof.committed
             };
             assert!(
-                confirm(changed_grid)
+                confirm(changed_grid, false)
                     .await
-                    .unwrap_err()
+                    .err()
+                    .unwrap()
                     .to_string()
                     .contains("Terminal grid changed")
             );
             ipc.no_request().await;
+            if scenario == Confirmation::ReplacedDuringProof {
+                assert!(confirm(proof.committed, true).await.is_err());
+                assert!(candidate.closed());
+                assert!(candidate.control.lock().await.lease.is_none());
+                assert!(
+                    ipc.bridge
+                        .views
+                        .lock()
+                        .unwrap()
+                        .writer_candidates
+                        .is_empty()
+                );
+                ipc.no_request().await;
+                continue;
+            }
             let token = Uuid::new_v4();
-            let (result, ()) = tokio::join!(confirm(proof.committed), async {
+            let competing = scenario == Confirmation::Competing;
+            let replace_during_grant = scenario == Confirmation::ReplacedDuringGrant;
+            let stale_grant =
+                replace_during_grant || scenario == Confirmation::ReplacedDuringGrantProof;
+            let (result, ()) = tokio::join!(confirm(proof.committed, false), async {
                 let (peer, request) = ipc.receive().await;
                 assert!(
                     matches!(request, Request::AcquireTerminal { terminal } if terminal == candidate.terminal)
@@ -4659,10 +5680,35 @@ mod tests {
                 } else {
                     Response::TerminalControl { token, epoch }
                 };
+                if replace_during_grant {
+                    ipc.bridge
+                        .views
+                        .lock()
+                        .unwrap()
+                        .observers
+                        .insert(observer.terminal.view_id, Arc::new(ObserverSource::Local));
+                }
                 PasteIpc::reply(peer, response);
+                if stale_grant {
+                    ipc.release(token).await;
+                }
             });
-            assert_eq!(result.is_err(), competing);
-            assert!(confirm(proof.committed).await.is_err());
+            assert_eq!(result.is_err(), competing || stale_grant);
+            assert!(confirm(proof.committed, false).await.is_err());
+            if stale_grant {
+                assert!(candidate.closed());
+                assert!(candidate.control.lock().await.lease.is_none());
+                assert!(
+                    ipc.bridge
+                        .views
+                        .lock()
+                        .unwrap()
+                        .writer_candidates
+                        .is_empty()
+                );
+                ipc.no_request().await;
+                continue;
+            }
             if competing {
                 assert!(!ipc.bridge.read(&wire_id).await.unwrap().writable);
                 assert!(
@@ -4726,6 +5772,10 @@ mod tests {
                     );
                 });
             assert!(matches!(resized.unwrap(), ResizeResult::Busy { .. }));
+            let (confirmed, renew_only) = result.unwrap();
+            assert!(Arc::ptr_eq(&confirmed, &candidate));
+            assert!(renew_only);
+            let renewal = start_control_loop(&confirmed, renew_only);
             let (peer, request) = ipc.receive().await;
             assert!(matches!(request, Request::Renew { token: current, .. } if current == token));
             PasteIpc::reply(
@@ -4735,9 +5785,10 @@ mod tests {
                 },
             );
             ipc.release(token).await;
+            renewal.await.unwrap();
             ipc.no_request().await;
             assert!(candidate.control.lock().await.lease.is_none());
-            assert!(confirm(proof.committed).await.is_err());
+            assert!(confirm(proof.committed, false).await.is_err());
             assert!(ipc.input(&candidate, fresh, b'x').await.unwrap().is_err());
             assert!(
                 ipc.bridge
@@ -4751,6 +5802,15 @@ mod tests {
             assert_eq!(live.data, b"still live");
             assert!(!live.closed && !live.writable && live.paste_incarnation.is_none());
             assert!(Arc::ptr_eq(&ipc.bridge.view(&wire_id).unwrap(), &candidate));
+            let (recovered, ()) = tokio::join!(
+                ipc.bridge
+                    .upgrade_observer(&runtime_id, upgrade_from(&candidate)),
+                ipc.probe_local_upgrade(&candidate, expected.agent_pid, runtime.clone())
+            );
+            assert_eq!(
+                recovered.err().unwrap().to_string(),
+                "Attachment not authorized"
+            );
 
             candidate.output.lock().await.refresh_at = Instant::now();
             let (read, ()) = tokio::join!(ipc.bridge.read(&wire_id), async {

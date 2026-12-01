@@ -2846,6 +2846,30 @@ test("W3 selected tab attaches read-only", async t => {
   assert.deepEqual(mutatingCommands(fixture), []);
 });
 
+test("a local observer request carries an upgrade intent and the exact previous native View", async t => {
+  const fixture = restoredFixture(t);
+  await fixture.publish(nativeRuntime);
+  const sample = nativeAttachment(observedView);
+  const opening = await fixture.beginAttach("observer", sample);
+  opening.status.resolve(sample.status);
+  const observer = await opening.connected;
+  assert.ok(observer);
+  assert.equal(fixture.requestControl(), true);
+
+  const attach = fixture.park("terminal_attach");
+  const upgrading = fixture.connect("ordinary");
+  const reconnect = restoration(observer.binding, 12, nativeRuntime);
+  const upgrade = {
+    runtimeId, observerUpgrade: { restoration: reconnect.restoration, owner: { kind: "local" } },
+  };
+  assert.deepEqual(await attach.entered, upgrade);
+  attach.reject(Error("Terminal observer is no longer current"));
+  await assert.rejects(upgrading, /observer is no longer current/);
+  assert.deepEqual(fixture.counts("terminal_attach"), [{ runtimeId, observer: true }, upgrade]);
+  assert.deepEqual(fixture.counts("terminal_confirm_writer"), []);
+  assert.deepEqual(mutatingCommands(fixture), []);
+});
+
 test("W3 restored control requires a fresh grant", { timeout: 5000 }, async t => {
   const fixture = restoredFixture(t, w1History);
   await fixture.publish(nativeRuntime);
@@ -2865,12 +2889,17 @@ test("W3 restored control requires a fresh grant", { timeout: 5000 }, async t =>
   assert.equal(fixture.requestControl(), true);
   const denied = nativeAttachment(firstView);
   const preparing = await fixture.beginAttach("ordinary", denied);
-  assert.deepEqual(preparing.args, { runtimeId, restoration: { previous: sample.status.terminal,
-    agent_pid: 62, session_id: nativeRuntime.session_id, operation_id: nativeRuntime.operation_id } });
+  const upgradeFrom = (source: BoundTerminal) => {
+    const reconnect = restoration(source, 62, nativeRuntime);
+    return { runtimeId, observerUpgrade: { restoration: reconnect.restoration,
+      owner: { kind: "history", source_id: leasedHistorySource } } };
+  };
+  assert.deepEqual(preparing.args, upgradeFrom(observer.binding));
   preparing.status.resolve(denied.status);
   const candidate = await preparing.connected;
   assert.ok(candidate);
   observer.scope.retire();
+  assert.deepEqual(fixture.counts("terminal_detach"), []);
   assert.equal(candidate.binding.restoredControl, true);
   const geometryFor = (attachment: typeof sample) => {
     const grid = { size, sampled_at_us: 1 };
@@ -2890,12 +2919,14 @@ test("W3 restored control requires a fresh grant", { timeout: 5000 }, async t =>
   ack.resolve(geometryFor(denied));
   assert.deepEqual(await grant.entered, writerAssertions(firstView, nativeRuntime, nativeAgent, 62));
   await refusedRead.entered;
+  assert.deepEqual(fixture.counts("terminal_detach"), []);
   grant.reject(Error("another owner"));
   await candidate.confirmation.settled;
   refusedRead.resolve(nativeData([], denied, nativeIncarnation));
   await deniedStream;
   assert.equal(candidate.scope.canWrite, false);
   assert.equal(fixture.entry(), "observer");
+  assert.equal(fixture.counts("terminal_detach").some(args => (args as { viewId: string }).viewId === observedView), true);
   assert.equal(fixture.counts("terminal_detach").some(args => (args as { viewId: string }).viewId === firstView), true);
 
   const replacement = nativeAttachment(fixtureId(42));
@@ -2907,6 +2938,7 @@ test("W3 restored control requires a fresh grant", { timeout: 5000 }, async t =>
   assert.equal(fixture.requestControl(), true);
   const fresh = nativeAttachment(finalView);
   const granting = await fixture.beginAttach("ordinary", fresh);
+  assert.deepEqual(granting.args, upgradeFrom(nextObserver.binding));
   granting.status.resolve(fresh.status);
   const controller = await granting.connected;
   assert.ok(controller);
@@ -2996,10 +3028,12 @@ test("W3 restored control requires a fresh grant", { timeout: 5000 }, async t =>
   const reopening = await fixture.beginAttach("observer", recovered);
   assert.deepEqual(reopening.args, route);
   reopening.status.resolve(recovered.status);
-  assert.ok(await reopening.connected);
+  const recoveredObserver = await reopening.connected;
+  assert.ok(recoveredObserver);
   assert.equal(fixture.requestControl(), true);
   const unselected = nativeAttachment(fixtureId(44));
   const regrant = await fixture.beginAttach("ordinary", unselected);
+  assert.deepEqual(regrant.args, upgradeFrom(recoveredObserver.binding));
   regrant.status.resolve(unselected.status);
   const pendingControl = await regrant.connected;
   assert.ok(pendingControl);
@@ -3030,6 +3064,7 @@ test("W3 restored control requires a fresh grant", { timeout: 5000 }, async t =>
   assert.equal(fixture.requestControl(), true);
   const restored = nativeAttachment(fixtureId(46));
   const restoredOpening = await fixture.beginAttach("ordinary", restored);
+  assert.deepEqual(restoredOpening.args, upgradeFrom(currentObserver.binding));
   restoredOpening.status.resolve(restored.status);
   const newController = await restoredOpening.connected;
   assert.ok(newController);
@@ -3200,8 +3235,9 @@ test("the sidebar, saved restore and mounted renderer use the checked production
   assert.match(view, /beginRestoredControl\(currentAttachment\(runtimeId, observer, attempt\), observer\)[\s\S]+Запросити керування/);
   assert.match(controller, /await attachCurrentTerminal\([\s\S]+scope.bind\(terminal.view_id\)[\s\S]+accept\(binding\)/);
   assert.match(controller, /if \(!armed && confirmed && canConfirm\(\)\) \{[\s\S]+scope.setInputEligible\(true\)[\s\S]+await client.confirmWriter\(terminal,[\s\S]+confirmed = true;\s+updateEligibility\(access\)/);
-  assert.match(native, /#\[cfg\(target_os = "macos"\)\]\s*mod desktop[\s\S]+bridge.attach_observer\(&runtime_id\)[\s\S]+bridge.restore_attachment\(&runtime_id, expected\)[\s\S]+bridge.prepare_attachment\(&runtime_id\)[\s\S]+terminal_confirm_writer\([\s\S]+\.confirm_writer\(terminal, expected\)/);
+  assert.match(native, /#\[cfg\(target_os = "macos"\)\]\s*mod desktop[\s\S]+bridge.attach_observer\(&runtime_id\)[\s\S]+bridge.restore_attachment\(&runtime_id, expected\)[\s\S]+bridge.upgrade_observer\(&runtime_id, upgrade\)[\s\S]+bridge.prepare_attachment\(&runtime_id\)[\s\S]+terminal_confirm_writer\([\s\S]+\.confirm_writer\(terminal, expected\)/);
   assert.match(native, /#\[cfg\(target_os = "macos"\)\]\s*let builder = \{[\s\S]+desktop::terminal_attach,\s*desktop::terminal_confirm_writer,[\s\S]+#\[cfg\(not\(target_os = "macos"\)\)\]\s*let builder = builder.invoke_handler\(tauri::generate_handler!\[scaffold_status\]\)/);
   assert.match(bridge, /mode.check_opened\(&status.terminal\)[\s\S]+prove_attachment\(&view, &status\).await\?[\s\S]+mode.prepare_control\(&view, &status\)[\s\S]+candidate.proof = Some[\s\S]+else if matches!\(mode, AttachmentMode::Ordinary\) \{\s*start_control\(&view\)/);
-  assert.match(bridge, /pub async fn confirm_writer\([\s\S]+let \(current, _\) = views.writer_candidate\(&terminal, expected\)\?[\s\S]+views.forget_writer_candidate\(&terminal\);[\s\S]+start_control_loop\(&view, true\)[\s\S]+start_control\(&view\)/);
+  assert.match(bridge, /pub async fn confirm_writer\([\s\S]+let \(view, renew_only\) = self\s*\.confirm_writer_with\([\s\S]+\.await\?;\s*start_control_loop\(&view, renew_only\)/);
+  assert.match(bridge, /async fn confirm_writer_with\([\s\S]+confirm_upgrade_control\(&view, expected, writer, expires, corroborate_grant\)[\s\S]+return Ok\(\(view, true\)\)[\s\S]+let \(current, _\) = views.writer_candidate\(&terminal, expected\)\?[\s\S]+views.forget_writer_candidate\(&terminal\);[\s\S]+Ok\(\(view, restored.is_some\(\)\)\)/);
 });

@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { parseTerminalStatus } from "./local-client.ts";
-import type { Chunk, CreateStatus, GeometryEvent, Inventory, LocalCreate, RuntimeInfo, SessionHistoryRow, StopIdentity, TerminalScope,
+import type { Chunk, CreateStatus, GeometryEvent, Inventory, LocalCreate, RuntimeInfo, SessionHistoryRow, StopIdentity, TerminalAttachOptions, TerminalScope,
   TerminalStatus, TerminalViewScope, localClient } from "./local-client.ts";
 import type { CreateExposure, SavedTab } from "./presentation-preferences.ts";
 import type { OrderedGeometry } from "./terminal-geometry.ts";
@@ -633,7 +633,7 @@ export class TerminalAttachmentIdentityError extends Error {
 }
 
 type AttachmentClient = Pick<typeof localClient, "attach" | "detach" | "inventory"> &
-  Partial<Pick<typeof localClient, "historyOwner" | "terminalStatus">>;
+  Partial<Pick<typeof localClient, "historyOwner" | "terminalStatus" | "retainObserverForConfirmation">>;
 
 export async function attachCurrentTerminal(
   runtimeId: string,
@@ -671,12 +671,23 @@ export async function attachCurrentTerminal(
       sameInventoryIdentity(identity, latest.identity) &&
       sameRuntime(latest.runtime, intent.runtime) ? latest : undefined;
   };
-  const options = mode === "observer" ? {
-    observer: true as const,
-    ...(identity.historySourceId ? { historyTarget: { session_id: identity.sessionId } } : {}),
+  let options: TerminalAttachOptions | undefined;
+  if (mode === "observer") {
+    options = {
+      observer: true,
+      ...(identity.historySourceId ? { historyTarget: { session_id: identity.sessionId } } : {}),
+    };
+  } else if (intent.controlFrom) {
+    const { terminal, identity: observer } = intent.controlFrom;
+    options = { observerUpgrade: {
+      restoration: { previous: terminal, agent_pid: observer.agentPid,
+        session_id: observer.sessionId, operation_id: observer.operationId },
+      owner: observer.historySourceId ? { kind: "history", source_id: observer.historySourceId } : { kind: "local" },
+    } };
+  } else if (previous) {
+    options = { restoration: { previous: previous.terminal, agent_pid: identity.agentPid,
+      session_id: identity.sessionId, operation_id: identity.operationId } };
   }
-    : previous ? { restoration: { previous: previous.terminal, agent_pid: identity.agentPid,
-      session_id: identity.sessionId, operation_id: identity.operationId } } : undefined;
   const attachment = await client.attach(runtimeId, options).catch((error: unknown) => {
     if (stillCurrent()) throw error;
   });
@@ -750,6 +761,9 @@ export async function adoptCurrentTerminal(
   if (!accept(binding)) {
     scope.retire();
     return;
+  }
+  if (binding.restoredControl && previous && scope.owns(terminal.view_id)) {
+    client.retainObserverForConfirmation?.(previous.terminal.view_id, terminal.view_id);
   }
   return candidate;
 }
