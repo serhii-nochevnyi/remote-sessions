@@ -925,7 +925,6 @@ def self_test():
             pass
         else:
             raise AssertionError("Accepted an unbound producer record")
-        # W1Record exposes the qualified executable as a string from its manifest.
         tmux = directory / "tmux"
         tmux.write_bytes(b"fixture executable")
         with patch(__name__ + ".W1Record") as record_type, \
