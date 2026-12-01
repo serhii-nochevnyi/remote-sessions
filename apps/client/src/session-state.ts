@@ -1202,7 +1202,6 @@ export async function runMountedTerminalStream(stream: MountedStream) {
         return;
       }
       validateScope(chunk);
-      // The bridge obtains this status from the registered View's original owner.
       if (chunk.status) confirmation.corroborateOwner();
       const currentStatus = chunk.geometry?.status ?? chunk.status ?? routing.status;
       const ready = !binding.restoredControl || (routing.applied === currentStatus.committed.revision &&

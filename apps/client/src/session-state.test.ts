@@ -2704,7 +2704,6 @@ for (const confirmation of ["before EOF", "after EOF"] as const) {
 for (const failure of ["loss of owner proof", "a conflicting epoch"] as const) {
   test(`W3 History loss keeps the W1 reader until ${failure}`, { timeout: 5000 }, async t => {
     const fixture = restoredFixture(t, w1History);
-    // W3 reports a separate agent for the same Runtime ID.
     await fixture.publish(nativeRuntime, 12);
     const reply = nativeAttachment(firstView);
     const opening = await fixture.beginAttach("observer", reply);
