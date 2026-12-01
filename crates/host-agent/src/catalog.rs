@@ -988,9 +988,11 @@ pub(crate) struct HistoryRecord {
 }
 
 impl HistoryRecord {
-    pub(crate) fn matches_stop(&self, witness: &StopWitness) -> bool {
+    pub(crate) fn matches_stop(&self, operation: StopIdentity, witness: &StopWitness) -> bool {
         let terminal = &witness.terminal;
-        if self.row.runtime_id != Some(terminal.runtime_id)
+        if self.row.session_id != operation.session_id
+            || self.row.runtime_id != Some(operation.runtime_id)
+            || operation.runtime_id != terminal.runtime_id
             || witness.generation.token != terminal.generation
             || terminal.generation.is_nil()
             || witness.agent_epoch.is_nil()
@@ -1734,7 +1736,7 @@ impl Catalog {
             .map_err(database_error)?;
         if let Some(witness) = &witness {
             let current = self.history_exact(operation.session_id)?;
-            if !matches!(current, Some(record) if record.matches_stop(witness)
+            if !matches!(current, Some(record) if record.matches_stop(operation, witness)
                 && record.row.observation != HistoryObservation::ConfirmedExited)
             {
                 return Ok(false);
@@ -1757,7 +1759,16 @@ impl Catalog {
         from: StopDisposition,
         to: StopDisposition,
     ) -> CatalogResult<bool> {
-        self.connection
+        let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)
+            .map_err(database_error)?;
+        let current = self.history_exact(operation.session_id)?;
+        if !current
+            .and_then(|record| record.row.stop_operation)
+            .is_some_and(|stop| stop.operation == operation)
+        {
+            return Ok(false);
+        }
+        let changed = tx
             .execute(
                 "UPDATE stop_operations SET disposition = ?1 WHERE mutation_id = ?2
              AND session_id = ?3 AND runtime_id = ?4 AND disposition = ?5",
@@ -1769,8 +1780,9 @@ impl Catalog {
                     from.as_sql()
                 ],
             )
-            .map(|changed| changed == 1)
-            .map_err(database_error)
+            .map_err(database_error)?;
+        tx.commit().map_err(database_error)?;
+        Ok(changed == 1)
     }
 
     fn history_query(comparison: &str) -> String {
@@ -1956,7 +1968,7 @@ impl Catalog {
             ).optional()?
         {
             if stop.operation.mutation_id.is_nil()
-                || !stop.witness.as_ref().is_some_and(|witness| history.matches_stop(witness))
+                || !stop.witness.as_ref().is_some_and(|witness| history.matches_stop(stop.operation, witness))
             {
                 return Err(invalid(1, io::Error::other("Stop witness changed")));
             }
