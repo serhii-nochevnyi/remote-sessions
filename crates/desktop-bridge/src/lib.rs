@@ -1613,9 +1613,21 @@ async fn refresh_control_attempt(view: &View, renew_only: bool, now: impl Fn() -
     if view.closed() {
         return false;
     }
+    let requested_at = now();
+    let renewal_deadline = control
+        .lease
+        .as_ref()
+        .filter(|_| renew_only)
+        .map(|lease| lease.deadline);
     let message = match &control.lease {
-        Some(lease) if lease.pending_paste.is_some() => return true,
-        Some(lease) if renew_only && lease.deadline <= now() => return false,
+        Some(lease) if lease.pending_paste.is_some() => {
+            // The pending receipt already fences writes and can still be acknowledged after expiry.
+            if renew_only && lease.deadline <= requested_at {
+                view.publish_control(&control);
+                return false;
+            }
+            return true;
+        }
         Some(lease) => Request::Renew {
             runtime_id: view.terminal.target.runtime_id,
             token: lease.token,
@@ -1625,13 +1637,25 @@ async fn refresh_control_attempt(view: &View, renew_only: bool, now: impl Fn() -
             terminal: view.terminal.clone(),
         },
     };
-    let deadline = now() + INPUT_LEASE_TTL;
-    let result = view.agent_request(&message).await;
+    let deadline = requested_at + INPUT_LEASE_TTL;
+    let result = match renewal_deadline {
+        Some(expires) if expires <= requested_at => Err(anyhow::anyhow!("Writer lease expired")),
+        Some(expires) => {
+            match tokio::time::timeout_at(expires.into(), view.agent_request(&message)).await {
+                Ok(reply) => reply,
+                Err(error) => Err(error.into()),
+            }
+        }
+        None => view.agent_request(&message).await,
+    };
     {
         let views = view.views.upgrade();
         let mut registry = views.as_ref().map(|views| views.lock().unwrap());
         let applied_at = now();
-        if !view.closed() && applied_at < deadline {
+        if !view.closed()
+            && applied_at < deadline
+            && renewal_deadline.is_none_or(|expires| applied_at < expires)
+        {
             match &result {
                 Ok(Response::TerminalControl { token, epoch })
                     if !renew_only && epoch.agent == view.terminal.agent_epoch =>
@@ -1707,7 +1731,7 @@ fn start_control(view: &Arc<View>) {
     start_control_loop(view, false);
 }
 
-fn start_control_loop(view: &Arc<View>, renew_only: bool) {
+fn start_control_loop(view: &Arc<View>, renew_only: bool) -> tokio::task::JoinHandle<()> {
     let active = Arc::downgrade(view);
     tokio::spawn(async move {
         while let Some(view) = active.upgrade() {
@@ -1722,11 +1746,11 @@ fn start_control_loop(view: &Arc<View>, renew_only: bool) {
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
             if renew_only && !refresh_control_attempt(&view, true, Instant::now).await {
-                view.retire(Retirement::Failed);
+                // Losing the writer lease leaves the live reader or its registered EOF drain intact.
                 break;
             }
         }
-    });
+    })
 }
 
 async fn inventory(views: &Weak<Mutex<Views>>, directory: &Path) -> Result<Inventory> {
@@ -1853,14 +1877,12 @@ impl StatusFailure {
 }
 
 async fn status_reply(view: &View) -> Result<TerminalStatus, StatusFailure> {
-    match request(
-        &view.directory,
-        &Request::TerminalStatus {
+    match view
+        .agent_request(&Request::TerminalStatus {
             terminal: view.terminal.clone(),
-        },
-    )
-    .await
-    .map_err(StatusFailure::Unavailable)?
+        })
+        .await
+        .map_err(StatusFailure::Unavailable)?
     {
         Response::TerminalStatus { status } if status.terminal == view.terminal => Ok(status),
         Response::TerminalStatus { .. } | Response::TerminalChanged {} => {
@@ -3684,6 +3706,13 @@ mod tests {
         }
 
         fn attach(&self) -> (Arc<View>, mpsc::Sender<PtyEvent>) {
+            self.attach_with_allocation(Weak::new())
+        }
+
+        fn attach_with_allocation(
+            &self,
+            allocation: Weak<Allocation>,
+        ) -> (Arc<View>, mpsc::Sender<PtyEvent>) {
             use remote_sessions_host::model::CommittedGeometry;
             let terminal = TerminalView {
                 target: self.target.clone(),
@@ -3727,7 +3756,7 @@ mod tests {
                 drain_revision: AtomicU64::new(0),
                 reader_state: Arc::new(AtomicU64::new(RESUME)),
                 views: Arc::downgrade(&self.bridge.views),
-                allocation: Weak::new(),
+                allocation,
                 retirement: watch::channel(None).0,
                 reading: AtomicBool::new(false),
                 handle: tokio::runtime::Handle::current(),
@@ -4508,7 +4537,7 @@ mod tests {
             operation_id: expected.operation_id,
         });
         for competing in [true, false] {
-            let (candidate, _output) = ipc.attach();
+            let (candidate, output) = ipc.attach();
             let id = candidate.terminal.view_id;
             let wire_id = id.to_string();
             let proof = candidate.output.lock().await.status.clone();
@@ -4699,24 +4728,18 @@ mod tests {
                     );
                 });
             assert!(matches!(resized.unwrap(), ResizeResult::Busy { .. }));
-            let (renewed, ()) = tokio::join!(
-                refresh_control_attempt(&candidate, true, Instant::now),
-                async {
-                    let (peer, request) = ipc.receive().await;
-                    assert!(
-                        matches!(request, Request::Renew { token: current, .. } if current == token)
-                    );
-                    PasteIpc::reply(
-                        peer,
-                        Response::Error {
-                            message: "Expired".into(),
-                        },
-                    );
-                    ipc.release(token).await;
-                }
+            let (peer, request) = ipc.receive().await;
+            assert!(matches!(request, Request::Renew { token: current, .. } if current == token));
+            PasteIpc::reply(
+                peer,
+                Response::Error {
+                    message: "Refused".into(),
+                },
             );
-            assert!(!renewed);
-            assert!(!refresh_control_attempt(&candidate, true, Instant::now).await);
+            ipc.release(token).await;
+            ipc.no_request().await;
+            assert!(candidate.control.lock().await.lease.is_none());
+            assert!(confirm(proof.committed).await.is_err());
             assert!(ipc.input(&candidate, fresh, b'x').await.unwrap().is_err());
             assert!(
                 ipc.bridge
@@ -4724,10 +4747,137 @@ mod tests {
                     .await
                     .is_err()
             );
-            ipc.bridge.detach(&wire_id);
+            let mut publisher = PtyPublisher::new(output);
+            assert!(candidate.publish(&mut publisher, PtyRead::Bytes(b"still live")));
+            let live = ipc.bridge.read(&wire_id).await.unwrap();
+            assert_eq!(live.data, b"still live");
+            assert!(!live.closed && !live.writable && live.paste_incarnation.is_none());
+            assert!(Arc::ptr_eq(&ipc.bridge.view(&wire_id).unwrap(), &candidate));
+
+            candidate.output.lock().await.refresh_at = Instant::now();
+            let (read, ()) = tokio::join!(ipc.bridge.read(&wire_id), async {
+                let (peer, request) = ipc.receive().await;
+                assert!(
+                    matches!(request, Request::TerminalStatus { terminal } if terminal == candidate.terminal)
+                );
+                let mut status = proof.clone();
+                status.terminal.target.generation = Uuid::new_v4();
+                PasteIpc::reply(peer, Response::TerminalStatus { status });
+            });
+            assert!(read.err().unwrap().to_string().contains("identity changed"));
+            assert!(ipc.bridge.read(&wire_id).await.is_err());
         }
         ipc.bridge.detach(&observer_id);
         ipc.no_request().await;
+    }
+
+    #[tokio::test]
+    async fn w3_restored_view_authority_preserves_in_flight_eof() {
+        let ipc = PasteIpc::new();
+        let allocation = ipc.bridge.reserve(0, None).unwrap();
+        let (view, output) = ipc.attach_with_allocation(Arc::downgrade(&allocation));
+        let id = view.terminal.view_id;
+        let wire_id = id.to_string();
+        let (token, _, _) = ipc.grant(&view).await;
+        let renewal = start_control_loop(&view, true);
+        let (peer, request) = ipc.receive().await;
+        assert!(matches!(request, Request::Renew { token: current, .. } if current == token));
+
+        let mut publisher = PtyPublisher::new(output);
+        let tail = b"final output";
+        assert!(view.publish(&mut publisher, PtyRead::Bytes(tail)));
+        let eof_at = Instant::now();
+        view.retire(Retirement::Eof);
+        let expires = ipc.bridge.views.lock().unwrap().drains[&id].expires;
+        assert!(expires >= eof_at + EOF_TTL);
+        drop(publisher);
+        drop(allocation);
+
+        PasteIpc::reply(
+            peer,
+            Response::Error {
+                message: "Refused".into(),
+            },
+        );
+        ipc.release(token).await;
+        renewal.await.unwrap();
+        {
+            let views = ipc.bridge.views.lock().unwrap();
+            let drain = &views.drains[&id];
+            assert!(Arc::ptr_eq(&drain.view, &view));
+            assert_eq!(drain.expires, expires);
+            assert!(!views.control_samples.contains_key(&id));
+        }
+        assert!(view.control.lock().await.lease.is_none());
+        let buffered = ipc.bridge.read(&wire_id).await.unwrap();
+        assert_eq!(buffered.data, tail);
+        assert!(!buffered.closed && !buffered.writable);
+        let eof = ipc.bridge.read(&wire_id).await.unwrap();
+        assert_eq!(eof.closure, Some(TerminalClosure::Eof));
+        assert!(eof.closed && !eof.writable && eof.data.is_empty());
+        assert!(Instant::now() < expires);
+        assert!(ipc.bridge.read(&wire_id).await.is_err());
+        ipc.no_request().await;
+    }
+
+    #[tokio::test]
+    async fn w3_restored_view_authority_expires_without_reacquiring() {
+        let ipc = PasteIpc::new();
+        for already_expired in [true, false] {
+            let (view, output) = ipc.attach();
+            let id = view.terminal.view_id;
+            let wire_id = id.to_string();
+            let (token, epoch, incarnation) = ipc.grant(&view).await;
+            {
+                let mut control = view.control.lock().await;
+                control.lease.as_mut().unwrap().deadline = Instant::now()
+                    + if already_expired {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_secs(2)
+                    };
+                view.publish_control(&control);
+            }
+            let renewal = start_control_loop(&view, true);
+            let pending = if already_expired {
+                None
+            } else {
+                let (peer, request) = ipc.receive().await;
+                assert!(
+                    matches!(request, Request::Renew { token: current, .. } if current == token)
+                );
+                Some(peer)
+            };
+            ipc.release(token).await;
+            if let Some(peer) = pending {
+                assert!(
+                    peer.send(encode_local_observation(&Response::Accepted {}).unwrap() + "\n")
+                        .is_err()
+                );
+            }
+            renewal.await.unwrap();
+            assert!(view.control.lock().await.lease.is_none());
+            assert!(
+                ipc.bridge.views.lock().unwrap().control_samples[&id]
+                    .lease
+                    .is_none()
+            );
+            assert!(ipc.input(&view, incarnation, b'x').await.unwrap().is_err());
+            let size = view.output.lock().await.status.committed.size;
+            assert!(
+                ipc.bridge
+                    .resize(&wire_id, size, epoch, incarnation)
+                    .await
+                    .is_err()
+            );
+            let mut publisher = PtyPublisher::new(output);
+            assert!(view.publish(&mut publisher, PtyRead::Bytes(b"after deadline")));
+            let live = ipc.bridge.read(&wire_id).await.unwrap();
+            assert_eq!(live.data, b"after deadline");
+            assert!(!live.closed && !live.writable && live.paste_incarnation.is_none());
+            ipc.bridge.detach(&wire_id);
+            ipc.no_request().await;
+        }
     }
 
     #[tokio::test]

@@ -60,6 +60,7 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
   const retainedRenderer = useRef<{ binding: BoundTerminal; dispose: () => void } | null>(null);
   const [status, setStatus] = useState("Підключення…");
   const [control, setControlState] = useState<RestoredControl>();
+  const [readOnlyRestoredView, setReadOnlyRestoredView] = useState<BoundTerminal>();
   const controlRef = useRef<RestoredControl | undefined>(undefined);
   const heldObserver = useRef<BoundTerminal | undefined>(undefined);
   const liveObserver = useRef<BoundTerminal | undefined>(undefined);
@@ -68,7 +69,9 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
   const [, refreshDelivery] = useState(0);
   const { intent, observation, outputOnly } = mounted;
   const controlled = withRestoredControl(mounted, control);
-  const { mode, agent } = mountedTerminalEffect(controlled, activeEffect.current, delivery.mayRestore);
+  const activeBinding = activeEffect.current?.binding;
+  const { mode, agent } = mountedTerminalEffect(controlled, activeEffect.current,
+    delivery.mayRestore || activeBinding?.restoredControl === true);
   const setControl = useCallback((request: RestoredControl | undefined) => {
     controlRef.current = request;
     setControlState(request);
@@ -87,7 +90,8 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
     const binding = activeEffect.current?.binding;
     const observingControl = binding?.restoredControl &&
       (controlled.observation === binding || controlled.outputOnly === binding);
-    if (control && !observingControl && (!controlled.intent?.controlFrom || !delivery.mayRestore)) {
+    if (control && !observingControl &&
+      (!controlled.intent?.controlFrom || (!delivery.mayRestore && !binding?.restoredControl))) {
       releaseObserver(control.observer);
       setControl(undefined);
     }
@@ -158,10 +162,14 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
       const intent = current().intent;
       return !stale && intent?.identity.agentPid === agent ? intent : undefined;
     };
+    // Delivery uncertainty blocks new grants. The already bound View can still read.
     const access = (): ReturnType<typeof terminalStreamAccess> => binding && !stale
-      ? terminalStreamAccess(current(), binding, attachmentMode, delivery.mayRestore) : "stale";
+      ? terminalStreamAccess(current(), binding, attachmentMode, delivery.mayRestore || binding.restoredControl === true) : "stale";
 
     function report() {
+      if (binding?.restoredControl && confirmation?.confirmed) {
+        setReadOnlyRestoredView(scope.canWrite ? undefined : binding);
+      }
       if (confirmation?.recovery) {
         setStatus("Перевіряємо останній вивід · режим перегляду…");
         return;
@@ -179,13 +187,13 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
       const deliveryIssue = delivery.inputIssue;
       const issue = deliveryIssue === undefined ? inputIssue
         : `Ввід перервано; автоматично не повторюємо.${deliveryIssue ? ` ${deliveryIssue}` : ""}`;
-      if (issue) {
-        setStatus(paste ? `${issue} · ${paste}` : issue);
-        return;
-      }
       const owner = routing.status.epoch?.owner;
       const authority = scope.canWrite ? "Ви керуєте" : owner ? `Режим перегляду · керує ${owner.slice(0, 8)}`
         : protocol.inputAvailable ? "Режим перегляду" : "Ввід недоступний";
+      if (issue) {
+        setStatus(`${authority} · ${issue}${paste ? ` · ${paste}` : ""}`);
+        return;
+      }
       setStatus(`Наживо · ${authority} · ${geometryText(routing.status)}${resizeUnavailable ? " · зміна розміру недоступна" : ""}${paste ? ` · ${paste}` : ""}`);
     }
 
@@ -397,7 +405,7 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
         confirmation = confirmMountedWriter(candidate, attachmentMode, current, () => delivery.mayRestore,
           streamEligibility, report, localClient);
         if (upgrade && access() === "attached") controlTimeout = setTimeout(() => {
-          scope.retire({ error: Error("Агент не підтвердив керування") });
+          if (!confirmation?.confirmed) scope.retire({ error: Error("Агент не підтвердив керування") });
         }, 10_000);
         await runMountedTerminalStream({
           ...streamEligibility, binding: candidate.binding, routing: ordered, sink, confirmation,
@@ -430,10 +438,14 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
           },
           consume(view, chunk, render) {
             streamStage = "geometry_routing";
-            return protocol.consume(scope, view, chunk, render);
+            if (!chunk.writable) revokeMutations();
+            return protocol.consume(scope, view, chunk, () => {
+              if (!chunk.writable) report();
+              return render();
+            });
           },
           rendered(chunk) {
-            if (upgrade && scope.canWrite) clearTimeout(controlTimeout);
+            if (upgrade && confirmation?.confirmed) clearTimeout(controlTimeout);
             if (access() === "attached" && resize.observe(chunk)) {
               resizeUnavailable = false;
             }
@@ -468,6 +480,7 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
   const displayStatus = mounted.mode === "completed" ? "Процес завершився · режим перегляду"
     : mounted.mode === "view-closed" && !intent ? "Потік термінала закрито · режим перегляду"
     : intent || (observation && mode) || outputOnly ? status : "Очікуємо підтвердження термінала…";
+  const requestingControl = Boolean(control) && (readOnlyRestoredView === undefined || readOnlyRestoredView !== activeBinding);
   return <><div className="stream-status" role="status"><span>{displayStatus}</span>
     {!control && observerReady && intent?.mode === "live" && !intent.reconnect &&
       intent.restoredSelection !== undefined && previousBinding?.readOnly && delivery.mayRestore &&
@@ -481,7 +494,7 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
         setControl(request);
       }}>Запросити керування</button>}
     <button type="button"
-    disabled={Boolean(control) || intent?.reconnect === true || (!intent && !explicitClosedReconnect(mounted))} onClick={() => {
+    disabled={requestingControl || intent?.reconnect === true || (!intent && !explicitClosedReconnect(mounted))} onClick={() => {
     const current = currentAttachment(runtimeId, previousRef.current, attempt);
     const closedBinding = explicitClosedReconnect(current);
     if (closedBinding) {
