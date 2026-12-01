@@ -2729,7 +2729,7 @@ impl DesktopBridge {
         .await
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     async fn attach_view_from(
         &self,
         runtime_id: &str,
