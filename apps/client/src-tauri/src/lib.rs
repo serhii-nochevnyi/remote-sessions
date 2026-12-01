@@ -11,6 +11,7 @@ mod desktop {
         ResizeEpoch, ResizeResult, TerminalInputError, TerminalInventoryBinding,
         TerminalRestoration, TerminalSize, TerminalStatus, TerminalView, WorkspaceReadiness,
         WorkspaceSelection, encode_local_observation, encode_renderer_observation,
+        installed_services::ServiceStatus,
     };
     use tauri::{State, WebviewWindow, async_runtime};
     use tauri_plugin_dialog::{DialogExt, FilePath};
@@ -19,11 +20,36 @@ mod desktop {
     pub struct WorkspacePicker(async_runtime::Mutex<()>);
 
     #[tauri::command]
+    pub async fn local_service_status(
+        bridge: State<'_, DesktopBridge>,
+    ) -> Result<ServiceStatus, String> {
+        Ok(bridge.service_status().await)
+    }
+
+    #[tauri::command]
+    pub async fn local_setup_services(
+        bridge: State<'_, DesktopBridge>,
+    ) -> Result<ServiceStatus, String> {
+        Ok(bridge.setup_services().await)
+    }
+
+    #[tauri::command]
+    pub async fn local_repair_agent(
+        bridge: State<'_, DesktopBridge>,
+    ) -> Result<ServiceStatus, String> {
+        Ok(bridge.repair_agent().await)
+    }
+
+    #[tauri::command]
     pub async fn local_pick_workspace(
         window: WebviewWindow,
         picker: State<'_, WorkspacePicker>,
         bridge: State<'_, DesktopBridge>,
     ) -> Result<WorkspaceSelection, String> {
+        bridge
+            .require_local_services()
+            .await
+            .map_err(|error| error.to_string())?;
         let _selection = picker
             .0
             .try_lock()
@@ -65,6 +91,10 @@ mod desktop {
         continue_reference: Option<String>,
         bridge: State<'_, DesktopBridge>,
     ) -> Result<CreateSubmission, String> {
+        bridge
+            .require_local_services()
+            .await
+            .map_err(|error| error.to_string())?;
         Ok(bridge
             .create_session(
                 &workspace_id,
@@ -874,28 +904,74 @@ pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(target_os = "macos")]
     let builder = {
-        use remote_sessions_desktop_bridge::DesktopBridge;
+        use remote_sessions_desktop_bridge::{
+            DesktopBridge, installed_services::InstalledServices,
+        };
+        use std::path::PathBuf;
         use tauri::Manager;
-        let directory = std::env::var_os("RS_STATE_DIR").map(std::path::PathBuf::from);
-        let tmux = std::env::var_os("RS_TMUX_BIN")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| "/opt/homebrew/bin/tmux".into());
         builder
             .plugin(tauri_plugin_dialog::init())
             .manage(desktop::WorkspacePicker::default())
-            .manage(DesktopBridge::new(directory, tmux))
+            .setup(|app| {
+                let resources = app.path().resource_dir().ok();
+                let executable = std::env::current_exe()
+                    .and_then(|path| path.canonicalize())
+                    .ok();
+                let bundle = executable.as_deref().and_then(|executable| {
+                    let macos = executable.parent()?;
+                    let contents = macos.parent()?;
+                    let bundle = contents.parent()?;
+                    (macos.ends_with("MacOS")
+                        && contents.ends_with("Contents")
+                        && bundle.extension().is_some_and(|ext| ext == "app"))
+                    .then_some(bundle)
+                });
+                let expected_resources = bundle.map(|path| path.join("Contents/Resources"));
+                let marked = expected_resources
+                    .as_deref()
+                    .is_some_and(InstalledServices::is_marked);
+                let bridge = if cfg!(debug_assertions)
+                    && executable.is_some()
+                    && !marked
+                    && bundle.is_none_or(|path| {
+                        path.parent()
+                            .is_some_and(|parent| parent.ends_with("debug/bundle/macos"))
+                    })
+                    && let Some(directory) = std::env::var_os("RS_STATE_DIR")
+                {
+                    let tmux = std::env::var_os("RS_TMUX_BIN")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| "/opt/homebrew/bin/tmux".into());
+                    DesktopBridge::new(Some(directory.into()), tmux)
+                } else {
+                    let bundled = resources.filter(|path| {
+                        app.config().identifier == "dev.remotesessions.app"
+                            && expected_resources.as_ref() == Some(path)
+                    });
+                    DesktopBridge::installed(bundled)
+                };
+                app.manage(bridge);
+                Ok(())
+            })
             .on_page_load(|webview, payload| {
-                if payload.event() == tauri::webview::PageLoadEvent::Started {
-                    webview.state::<DesktopBridge>().detach_all();
+                if payload.event() == tauri::webview::PageLoadEvent::Started
+                    && let Some(bridge) = webview.try_state::<DesktopBridge>()
+                {
+                    bridge.detach_all();
                 }
             })
             .on_window_event(|window, event| {
-                if matches!(event, tauri::WindowEvent::Destroyed) {
-                    window.state::<DesktopBridge>().detach_all();
+                if matches!(event, tauri::WindowEvent::Destroyed)
+                    && let Some(bridge) = window.try_state::<DesktopBridge>()
+                {
+                    bridge.detach_all();
                 }
             })
             .invoke_handler(tauri::generate_handler![
                 scaffold_status,
+                desktop::local_service_status,
+                desktop::local_setup_services,
+                desktop::local_repair_agent,
                 desktop::local_inventory,
                 desktop::local_window_fullscreen,
                 desktop::local_pick_workspace,
