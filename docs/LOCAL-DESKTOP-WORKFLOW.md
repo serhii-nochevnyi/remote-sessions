@@ -119,3 +119,40 @@ The parser also supports a `--controlled-build paste` record for host, probe and
 | R7 | Distinct provider CLI and native WebView workflows and menus, one tab per native create, rapid concurrent tab switching, presentation and separate restarts, provenance, and legacy and signed-device regressions. |
 
 The verification report lists every canonical subcase and its owed witness. Native outcomes and prompt counts remain unknown. W1, P0 and pilot completion are held. [Full held case inventory](W1-VERIFICATION.md) · [GitHub issue #10](https://github.com/serhii-nochevnyi/remote-sessions/issues/10)
+
+## Installed Mac workflow (W3)
+
+Use a logged-in macOS desktop with qualified tmux 3.8, both provider CLIs, and their existing account, trust and approval settings. Open `/Applications/Remote Sessions.app` from Finder with ordinary login settings. Setup registers independent per-user host-agent and dedicated tmux services. On later launches, the app discovers those services. The host, dedicated tmux, both provider readiness rows, Session status and View control indicator show the current conditions. A closed tab detaches its View. Use history **Open** to attach to a verified existing Runtime, and request control explicitly when a View opens read-only. **Rename** changes the Session title. Confirmed **Stop** targets the selected Runtime and retains the Session in history.
+
+### Prepare a disposable acceptance run
+
+Use an isolated owned macOS account and disposable application installation. Keep private inputs and reports outside the checkout in an owned 0700 directory. Use 0600 for every raw record and observation file. Keep the candidate checkout clean, prepare the pinned Node and Cargo tools and use the locked dependencies. Save the producer digest printed by the builder independently of the private build record.
+
+```sh
+umask 077
+PRIVATE_DIR=$(mktemp -d)
+npm ci
+python3 scripts/build_installed_mac.py --build-record "$PRIVATE_DIR/w3-build.json"
+python3 tests/integration/w3_installed_mac.py --describe-native
+```
+
+Install the reported bundle at `/Applications/Remote Sessions.app` in the disposable environment. Preserve the built bundle bytes and modes. Finish installation before launch. The intake checks that the installed app executable and staged helper have not changed since their observed processes started. The intake checks the running executable's bundle ID `dev.remotesessions.app`, bundled `Contents/Resources/host-agent`, the installed service copy and running helper, launchd labels `dev.remotesessions.app.host-agent` and `dev.remotesessions.app.tmux`, and the account's `~/Library/Application Support/dev.remotesessions.app/run` with mode 0700 and a resolved path length of at most 80 bytes. A new build needs a new build record and run.
+
+1. Before W3 Setup, prepare a separate disposable W1 checkout with the debug app and the documented `desktop_lab.py up --w1` and `run --w1` workflow. Create one actual Claude Code or Codex Session and capture the settled managed launch before quitting W1. Retain the original W1 record and leave its catalog, agent and dedicated tmux running. The legacy fixture seeded by the lab is separate from this provider Session.
+2. Open the installed W3 app from Finder without `RS_STATE_DIR` or `RS_TMUX_BIN`. Run Setup, enroll the original record from the **Sessions** menu, quit and relaunch normally. Use history **Open** and capture the same W1 operation, Session, Runtime, tmux pane and running process with a fresh read-only View. If requesting control, verify the grant came from the original host. Close the View, suspend only the verified original W1 agent, capture the unavailable history and refusal, then resume that exact instance. Use the cleanup procedure printed by the capture helper.
+3. Create one Session for each provider in different approved workspaces. Use interaction that submits no model requests. Exercise close and reopen, save the two tabs and selected Session, and quit normally. In the next Finder launch, verify order, selection and selected-only read-only attachment and request fresh control. Close the restored tabs. Choose **Open** from the durable history row for Claude Code and then for Codex. Capture each original Session/Runtime pair, the replacement View, and the unchanged managed launch records.
+4. Repair the agent and capture the unavailable interval, new agent birth and live registration, original tmux generation and both managed Runtimes. Use the original W1 tmux as the unrelated control. Rename one W3 Session, verify its title after relaunch, and Stop its exact Runtime. Verify the other Runtime is still live, exit it normally and confirm that both history rows persist.
+
+Use the capture tool's printed order and field list for the per-event private JSON and operator observations. Capture native terminal status for View identity and target. For the W1 Open, restored View and fresh control, also capture the same View's native read metadata from the settled read loop, excluding terminal bytes. A writable read must include its native lease incarnation. Capture both observations together before control changes. An installed build without an available native status observation path remains on HOLD. Leave the final installed app and services live for the intake's independent recheck. Set `W3_BUILD_RECORD_SHA256` to the independently retained producer digest before running intake.
+
+The capture checks the private tmux socket's OS peer against the server PID and qualified executable. Keep the same W3 server running from Setup through natural exit. The managed operation digest must remain equal to the pre-quit baseline at every subsequent capture, including the Repair outage and the final two exits. Capture both durable history Opens in the Finder-launched app process observed at the tab restoration step.
+
+```sh
+python3 tests/integration/w3_installed_mac.py \
+  --build-record "$PRIVATE_DIR/w3-build.json" \
+  --build-record-sha256 "$W3_BUILD_RECORD_SHA256" \
+  --observations "$PRIVATE_DIR/w3-observations.json" \
+  --report "$PRIVATE_DIR/w3-report.json"
+```
+
+The intake returns 0 for PASS, 1 for a conclusive mismatch and 2 for HOLD with unavailable prerequisites. Publish the matching outcome and redacted lifecycle/build evidence together. Keep project paths, raw terminal or inspector contents, credentials and build outputs private. Use a disposable checkout for `make check-runtime`, since that target writes its report at `docs/P0-RUNTIME-EVIDENCE.json`. The W1 preference `record` and `w1_create_v2_migration_rolls_back_and_preserves_populated_operations` exercise stored-data compatibility in disposable state separately. [W3 verification](W3-MAC-VERIFICATION.md)
