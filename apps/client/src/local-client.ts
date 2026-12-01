@@ -357,7 +357,7 @@ export function parseSessionHistory(value: unknown): SessionHistoryPage {
       const operation = parseStopIdentity(stop.operation);
       const { status } = stop;
       if ((status !== "unconfirmed" && status !== "stopped") || origin === "enrolled_w1" ||
-          observation !== (status === "stopped" ? "confirmed_exited" : "unavailable") ||
+          (status === "stopped") !== (observation === "confirmed_exited") ||
           operation.session_id !== session_id || operation.runtime_id !== runtime_id) {
         throw Error("Некоректний запис зупинки процесу");
       }

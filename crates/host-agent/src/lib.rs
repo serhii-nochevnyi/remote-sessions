@@ -348,19 +348,32 @@ mod w1_create_tests {
         fixture.set("stop-intact", "");
         fixture.set("stop-followup-unavailable", "");
         check(intact, true, StopStatus::Unconfirmed).await;
+        let pending_observation = || async {
+            let rows = session_history(&fixture).await;
+            let row = rows.iter().find(|row| row.session_id == session).unwrap();
+            assert_eq!(row.runtime_id, Some(runtime));
+            assert_eq!(row.operation_id, outcome.runtime.operation_id);
+            assert_eq!(
+                row.stop_operation,
+                Some(model::HistoryStop {
+                    operation: intact,
+                    status: model::HistoryStopStatus::Unconfirmed,
+                })
+            );
+            assert!(!row.can_stop);
+            assert!(rows.iter().any(|peer| peer.session_id == other_session
+                && peer.runtime_id == Some(other_runtime)
+                && peer.observation == HistoryObservation::Running
+                && peer.can_stop));
+            row.observation
+        };
+        assert_eq!(pending_observation().await, HistoryObservation::Running);
         fs::remove_file(fixture.root.join("stop-followup-unavailable")).unwrap();
         fixture.set(&pane_file, format!("$1|@1|%7|{}\n", std::process::id()));
-        assert!(session_history(&fixture).await.iter().any(|row| {
-            row.session_id == session
-                && row.runtime_id == Some(runtime)
-                && row.stop_operation
-                    == Some(model::HistoryStop {
-                        operation: intact,
-                        status: model::HistoryStopStatus::Unconfirmed,
-                    })
-                && row.observation == HistoryObservation::Unavailable
-                && !row.can_stop
-        }));
+        assert_eq!(
+            pending_observation().await,
+            HistoryObservation::Unavailable
+        );
         fixture.set(&pane_file, pane);
         assert!(session_history(&fixture).await.iter().any(|row| {
             row.session_id == session
@@ -449,13 +462,21 @@ mod w1_create_tests {
         let rows = session_history(&fixture).await;
         assert!(rows.iter().any(|row| {
             row.session_id == other_session
+                && row.runtime_id == Some(other_runtime)
                 && row.observation == HistoryObservation::Unavailable
-                && row
-                    .stop_operation
-                    .is_some_and(|stop| stop.operation == uncertain)
+                && row.stop_operation
+                    == Some(model::HistoryStop {
+                        operation: uncertain,
+                        status: model::HistoryStopStatus::Unconfirmed,
+                    })
+                && !row.can_stop
         }));
         assert_eq!(
             fs::read_to_string(fixture.root.join("stopped")).unwrap(),
+            format!("{target}\n{other_target}\n")
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("stop-dispatched")).unwrap(),
             format!("{target}\n{other_target}\n")
         );
         stop(job).await;
@@ -613,7 +634,14 @@ mod w1_create_tests {
             row.clone()
         };
         let pending = history().await;
-        assert_eq!(pending.observation, HistoryObservation::Unavailable);
+        assert_eq!(
+            pending.observation,
+            if reply_lost_before_effect {
+                HistoryObservation::Running
+            } else {
+                HistoryObservation::Unavailable
+            }
+        );
         assert_eq!(
             pending.stop_operation,
             Some(model::HistoryStop {
@@ -622,6 +650,13 @@ mod w1_create_tests {
             })
         );
         if reply_lost_before_effect {
+            assert_eq!(
+                desktop(&fixture, stop_request(operation, false)).await,
+                DesktopSessionResponse::Stop {
+                    operation,
+                    status: StopStatus::Unconfirmed
+                },
+            );
             assert_eq!(
                 desktop(&fixture, stop_request(operation, true)).await,
                 DesktopSessionResponse::Stop {
@@ -649,6 +684,23 @@ mod w1_create_tests {
                     && current.pane_id == runtime.pane_id
                     && !current.exited
             }));
+            fixture.set("names", "");
+            assert_eq!(
+                history().await,
+                SessionHistoryRow {
+                    observation: HistoryObservation::Unavailable,
+                    ..pending.clone()
+                }
+            );
+            assert_eq!(
+                desktop(&fixture, stop_request(operation, false)).await,
+                DesktopSessionResponse::Stop {
+                    operation,
+                    status: StopStatus::Unconfirmed
+                },
+            );
+            fixture.set("names", format!("{}\n", runtime.tmux_name));
+            assert_eq!(history().await, pending);
             assert!(!killed.exists());
         } else {
             fs::remove_file(fixture.root.join("replacement-server")).unwrap();
