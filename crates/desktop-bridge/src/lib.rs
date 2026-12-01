@@ -2902,59 +2902,60 @@ impl DesktopBridge {
         terminal: TerminalView,
         expected: TerminalInventoryBinding,
     ) -> Result<()> {
-        let (view, renew_only) = self.confirm_writer_with(
-            terminal,
-            expected,
-            async |view, restored| {
-                match restored.map(|writer| writer.source.as_ref()) {
-                    #[cfg(target_os = "macos")]
-                    Some(ObserverSource::History(route)) => {
-                        let (directory, tmux, status) = route
-                            .open_current(
-                                view.terminal.target.runtime_id,
-                                view.terminal.view_id,
-                                || {
-                                    if let Some(source) =
-                                        restored.and_then(|writer| writer.upgrade.as_ref())
-                                    {
-                                        source.current(&self.views.lock().unwrap())?;
-                                    }
-                                    Ok(())
-                                },
-                            )
-                            .await?;
-                        ensure!(
-                            directory == view.directory
-                                && tmux == view.tmux
-                                && status.terminal == view.terminal,
-                            "Original W1 terminal changed"
-                        );
+        let (view, renew_only) = self
+            .confirm_writer_with(
+                terminal,
+                expected,
+                async |view, restored| {
+                    match restored.map(|writer| writer.source.as_ref()) {
+                        #[cfg(target_os = "macos")]
+                        Some(ObserverSource::History(route)) => {
+                            let (directory, tmux, status) = route
+                                .open_current(
+                                    view.terminal.target.runtime_id,
+                                    view.terminal.view_id,
+                                    || {
+                                        if let Some(source) =
+                                            restored.and_then(|writer| writer.upgrade.as_ref())
+                                        {
+                                            source.current(&self.views.lock().unwrap())?;
+                                        }
+                                        Ok(())
+                                    },
+                                )
+                                .await?;
+                            ensure!(
+                                directory == view.directory
+                                    && tmux == view.tmux
+                                    && status.terminal == view.terminal,
+                                "Original W1 terminal changed"
+                            );
+                        }
+                        Some(ObserverSource::Local) | None => {}
                     }
-                    Some(ObserverSource::Local) | None => {}
-                }
-                let current = inventory(&view.views, &view.directory).await?;
-                ensure!(
-                    TerminalInventoryBinding::current(&view.terminal, &current)? == expected,
-                    "Terminal inventory binding changed"
-                );
-                let grid = client_grid(view).await?;
-                let status = terminal_status(view).await?;
-                if let Some(writer) = restored {
-                    writer.check_grid(status.committed, grid.size)?;
-                }
-                Ok(())
-            },
-            async |view, writer, epoch| {
-                let grid = client_grid(view).await?;
-                let status = terminal_status(view).await?;
-                ensure!(
-                    status.epoch == Some(epoch),
-                    "Fresh terminal control unavailable"
-                );
-                writer.check_grid(status.committed, grid.size)
-            },
-        )
-        .await?;
+                    let current = inventory(&view.views, &view.directory).await?;
+                    ensure!(
+                        TerminalInventoryBinding::current(&view.terminal, &current)? == expected,
+                        "Terminal inventory binding changed"
+                    );
+                    let grid = client_grid(view).await?;
+                    let status = terminal_status(view).await?;
+                    if let Some(writer) = restored {
+                        writer.check_grid(status.committed, grid.size)?;
+                    }
+                    Ok(())
+                },
+                async |view, writer, epoch| {
+                    let grid = client_grid(view).await?;
+                    let status = terminal_status(view).await?;
+                    ensure!(
+                        status.epoch == Some(epoch),
+                        "Fresh terminal control unavailable"
+                    );
+                    writer.check_grid(status.committed, grid.size)
+                },
+            )
+            .await?;
         start_control_loop(&view, renew_only);
         Ok(())
     }
@@ -4451,8 +4452,10 @@ mod tests {
             let status = observer.output.lock().await.status.clone();
             Self::reply(peer, Response::TerminalStatus { status });
             let (peer, request) = self.receive().await;
-            assert!(matches!(request, Request::OpenTerminal { runtime_id, view_id }
-                if runtime_id == observer.terminal.target.runtime_id && view_id != observer.terminal.view_id));
+            assert!(
+                matches!(request, Request::OpenTerminal { runtime_id, view_id }
+                if runtime_id == observer.terminal.target.runtime_id && view_id != observer.terminal.view_id)
+            );
             Self::reply(
                 peer,
                 Response::Error {
@@ -4926,7 +4929,7 @@ mod tests {
             ipc.reply_inventory(agent_pid, vec![runtime])
         );
         assert!(admission.unwrap().is_some());
-        // Drive each refresh so a background renewal cannot race the input assertion.
+        // @invariant: Drive each refresh so a background renewal cannot race the input assertion.
         let denied = PasteIpc::refresh(&view);
         let (peer, request) = ipc.receive().await;
         assert!(
@@ -5226,7 +5229,8 @@ mod tests {
                     .is_empty()
             );
         }
-        ipc.bridge.detach(&unregistered.terminal.view_id.to_string());
+        ipc.bridge
+            .detach(&unregistered.terminal.view_id.to_string());
         ipc.no_request().await;
 
         let (other_candidate, _output) = ipc.attach();
@@ -5257,7 +5261,8 @@ mod tests {
                 .contains("not corroborated")
         );
         let (stale, ()) = tokio::join!(
-            ipc.bridge.upgrade_observer(&runtime_id, upgrade_from(&observer)),
+            ipc.bridge
+                .upgrade_observer(&runtime_id, upgrade_from(&observer)),
             async {
                 let (peer, request) = ipc.receive().await;
                 assert!(matches!(request, Request::Health {}));
@@ -5270,10 +5275,12 @@ mod tests {
                 );
                 let (peer, request) = ipc.receive().await;
                 assert!(matches!(request, Request::List {}));
-                ipc.bridge.views.lock().unwrap().observers.insert(
-                    observer.terminal.view_id,
-                    Arc::new(ObserverSource::Local),
-                );
+                ipc.bridge
+                    .views
+                    .lock()
+                    .unwrap()
+                    .observers
+                    .insert(observer.terminal.view_id, Arc::new(ObserverSource::Local));
                 PasteIpc::reply(
                     peer,
                     Response::Runtimes {
@@ -5627,7 +5634,8 @@ mod tests {
             assert!(!live.closed && !live.writable && live.paste_incarnation.is_none());
             assert!(Arc::ptr_eq(&ipc.bridge.view(&wire_id).unwrap(), &candidate));
             let (recovered, ()) = tokio::join!(
-                ipc.bridge.upgrade_observer(&runtime_id, upgrade_from(&candidate)),
+                ipc.bridge
+                    .upgrade_observer(&runtime_id, upgrade_from(&candidate)),
                 ipc.probe_local_upgrade(&candidate, expected.agent_pid, runtime.clone())
             );
             assert_eq!(
