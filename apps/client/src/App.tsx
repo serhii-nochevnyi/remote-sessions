@@ -6,14 +6,14 @@ import { TerminalToolbar } from "./TerminalToolbar";
 import type { FullscreenExitFocus } from "./TerminalToolbar";
 import { CreateSessionDialog } from "./CreateSessionDialog";
 import { SessionTabs } from "./SessionTabs";
-import { beginTerminalReconnect, cancelTerminalReconnect, canRestoreTerminalFocus, explicitTerminalOpen, historyRuntime, historyWorkspaceGroups, moveView, openView,
+import { beginTerminalReconnect, cancelTerminalReconnect, canRestoreTerminalFocus, explicitTerminalOpen, historyRuntime, historyWorkspaceGroups, inventoryOpen, moveView, openView,
   refreshTerminalRecord, requiresTerminalReopen, restoredTerminalPanel, restoreFullscreenExitFocus, sameRuntime, terminalPanel, updateTerminalRecord,
   selectW1History, verifiedSavedTab, viewAvailability, w1HistoryInventory } from "./session-state.ts";
 import type { BoundTerminal, MountedTerminal, SessionViews, TerminalBindingState, TerminalFocusTarget, TerminalRecord, W1HistoryIntent } from "./session-state.ts";
 import { createdRuntime, PresentationStore, savedTab, zoomFont, zoomShortcut } from "./presentation-preferences.ts";
 import type { ZoomAction } from "./presentation-preferences.ts";
 import { localClient, runtimeTitle, TerminalDelivery, validSessionTitle, workspaceIssueText } from "./local-client";
-import type { DesktopSessionHistoryRow, Inventory, LocalCreate, RuntimeInfo, SessionHistoryRow, StopIdentity } from "./local-client";
+import type { CreateStatus, DesktopSessionHistoryRow, Inventory, LocalCreate, RuntimeInfo, SessionHistoryRow, StopIdentity } from "./local-client";
 import "./App.css";
 
 const serviceIssues = {
@@ -367,6 +367,10 @@ export default function App() {
     return row?.runtime_id === id ? row : undefined;
   }
   const activeSessionId = activeId ? sessionForView(activeId) : undefined;
+  const activeRuntime = online ? runtimes.find(runtime => runtime.runtime_id === activeId) : undefined;
+  const expected = activeId ? preferences.exposures?.find(record => record.runtimeId === activeId) ?? external.get(activeId) : undefined;
+  const savedOperation = !expected && activeRuntime
+    ? `${activeRuntime.runtime_id}:${activeRuntime.origin}:${activeRuntime.operation_id ?? ""}` : null;
   const inventory = online ? { agent_pid: agentPid, runtimes } : null;
   const restoredPanel = useCallback((id: string, record: TerminalRecord | undefined): MountedTerminal => {
     const value = store.current;
@@ -392,8 +396,8 @@ export default function App() {
     const attachment = attachments.get(id);
     const previousBinding = attachment?.binding ?? null;
     const w1 = w1Intents.get(id);
-    const mounted: MountedTerminal = store.isRestored(id) ? restoredPanel(id, attachment)
-      : historyForView(id)?.stop_operation?.status === "stopped" ? { mode: "exited" } : w1
+    const mounted: MountedTerminal = historyForView(id)?.stop_operation?.status === "stopped" ? { mode: "exited" }
+      : store.isRestored(id) ? restoredPanel(id, attachment) : w1
       ? terminalPanel(views, id, w1HistoryInventory(historyCurrent.current?.get(w1.sessionId), w1), w1,
         attachment, false, selectionRevision.current)
       : terminalPanel(views, id, inventory, exposure ?? external.get(id),
@@ -585,7 +589,7 @@ export default function App() {
     });
     return () => cancelAnimationFrame(frame);
   }, [activeId, terminalKey, createOpen, sessionAction, focusTerminal]);
-  const showCreated = useCallback((operation: LocalCreate, source: "submit" | "recovery" | "user", preserveActive = false) => {
+  const showCreated = useCallback((operation: LocalCreate, source: "submit" | "recovery" | "user" | "saved", preserveActive = false) => {
     const runtime = createdRuntime(operation);
     if (!runtime) return false;
     const observed = inventoryRef.current?.runtimes.find(item => item.runtime_id === runtime.runtime_id);
@@ -622,13 +626,26 @@ export default function App() {
   useEffect(() => {
     if (!canCreate || createOpen || !connection) return;
     let disposed = false;
-    void localClient.createStatus().catch(() => null).then(status => {
-      if (disposed || createDialogActive.current) return;
+    function restoreSaved(status: CreateStatus | null) {
       if (!store.refresh()) {
         setNotice("Не вдалося прочитати збережені вкладки. Повторіть відкриття з попередніх спроб.");
-        return;
+        return false;
       }
       setPreferences(store.current);
+      for (const id of store.current.views.open) {
+        const exposure = store.exposure(id);
+        if (exposure?.state === "presented") continue;
+        const observed = inventoryRef.current?.runtimes.find(runtime => runtime.runtime_id === id);
+        if (!observed) continue;
+        const decision = inventoryOpen(status, observed, exposure, "saved");
+        if (decision === "inventory") approveExternal(observed);
+        else if (decision !== "blocked") showCreated(decision, "saved");
+      }
+      return true;
+    }
+    restoreSaved(null);
+    void localClient.createStatus().catch(() => null).then(status => {
+      if (disposed || createDialogActive.current || !restoreSaved(status)) return;
       for (const operation of status && !status.issue ? status.operations : []) {
         const result = operation.disposition;
         if (!operation.presented &&
@@ -646,7 +663,7 @@ export default function App() {
       if (!disposed && !createDialogActive.current) setNotice("Не вдалося відновити записи створення.");
     });
     return () => { disposed = true; };
-  }, [canCreate, connection, createOpen, showCreated, store]);
+  }, [canCreate, connection, createOpen, showCreated, store, approveExternal, savedOperation]);
   useEffect(() => {
     if (!canCreate || !connection) return;
     let disposed = false;
@@ -824,7 +841,8 @@ export default function App() {
     setViews(value => openView(value, id, value.open));
   }
   function title(id: string) {
-    const saved = historyForView(id);
+    const sessionId = sessionForView(id);
+    const saved = sessionId && historyBySession.get(sessionId);
     if (saved) return historyTitle(saved);
     const known = remembered.current.get(id);
     return known && (!store.isRestored(id) || known.session_id === sessionForView(id))
