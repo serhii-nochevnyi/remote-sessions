@@ -1,10 +1,44 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { localClient, parseInventory, parseAttachment, parseChunk, parseCreateSubmission, TerminalDelivery, TerminalViewScope } from "./local-client.ts";
+import { localClient, parseInventory, parseAttachment, parseChunk, parseCreateSubmission, parseSessionHistory,
+  TerminalDelivery, TerminalViewScope, validSessionTitle } from "./local-client.ts";
 import type { GeometryEvent, TerminalStatus } from "./local-client.ts";
 import { OrderedGeometry } from "./terminal-geometry.ts";
 import { closeView, openView } from "./session-state.ts";
 const id = "11111111-1111-4111-8111-111111111111";
+
+test("history decodes persisted title revisions and keeps the Stop identity separate from create", () => {
+  const runtime = "22222222-2222-4222-8222-222222222222";
+  const create = "33333333-3333-4333-8333-333333333333";
+  const mutation = "44444444-4444-4444-8444-444444444444";
+  const title = "🧪".repeat(120);
+  const running = {
+    session_id: id, runtime_id: runtime, provider: "codex", workspace_id: id, workspace_label: "Workspace",
+    display_name: title, title_revision: 2, origin: "managed", observation: "running",
+    operation_id: create, source_id: null, original_owner: null, can_stop: true, stop_operation: null,
+  };
+  const pending = {
+    ...running, observation: "unavailable", can_stop: false,
+    stop_operation: { operation: { session_id: id, runtime_id: runtime, mutation_id: mutation }, status: "unconfirmed" },
+  };
+  const completed = { ...pending, observation: "confirmed_exited",
+    stop_operation: { ...pending.stop_operation, status: "stopped" } };
+  const page = (row: unknown) => ({ result: "history", rows: [row], next_cursor: null });
+  assert.deepEqual(parseSessionHistory(page(running)), page(running));
+  assert.deepEqual(parseSessionHistory(page(pending)), page(pending));
+  assert.deepEqual(parseSessionHistory(page(completed)), page(completed));
+  for (const invalid of [
+    { ...running, title_revision: -1 }, { ...running, title_revision: undefined }, { ...running, extra: true },
+    { ...pending, can_stop: true }, { ...pending, observation: "running" }, { ...pending, runtime_id: mutation },
+    { ...pending, stop_operation: { ...pending.stop_operation, status: "stopped" } },
+    { ...pending, stop_operation: { ...pending.stop_operation, operation: { ...pending.stop_operation.operation, pane_id: "%1" } } },
+  ]) {
+    assert.throws(() => parseSessionHistory(page(invalid)));
+  }
+  assert.ok(validSessionTitle(` ${title} `));
+  assert.ok(!validSessionTitle(`${title}a`) && !validSessionTitle("title\n"));
+});
+
 test("real view identities survive disconnection and close only removes the view", () => {
   const inventory = parseInventory({ agent_pid: 12, runtimes: [{ runtime_id: id, session_id: id, command: "codex", pane_pid: 15, exited: false, width: 100, height: 30 }] });
   const views = openView({ open: [], active: null }, id, inventory.runtimes.map(r => r.runtime_id));

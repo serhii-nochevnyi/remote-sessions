@@ -395,7 +395,25 @@ pub enum ProductRequest {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DesktopSessionRequest {
-    History { cursor: Option<String> },
+    History {
+        cursor: Option<String>,
+    },
+    Rename {
+        session_id: Uuid,
+        mutation_id: Uuid,
+        expected_title_revision: u32,
+        display_name: String,
+    },
+    Stop {
+        session_id: Uuid,
+        expected_runtime_id: Uuid,
+        mutation_id: Uuid,
+    },
+    StopStatus {
+        session_id: Uuid,
+        expected_runtime_id: Uuid,
+        mutation_id: Uuid,
+    },
 }
 
 pub const HISTORY_PAGE_LIMIT: usize = 16;
@@ -407,9 +425,66 @@ pub enum DesktopSessionResponse {
         rows: Vec<SessionHistoryRow>,
         next_cursor: Option<String>,
     },
+    Renamed {
+        session_id: Uuid,
+        display_name: String,
+        title_revision: u32,
+    },
+    TitleConflict {
+        session_id: Uuid,
+        display_name: Option<String>,
+        title_revision: u32,
+    },
+    RenameRejected {
+        reason: RenameRejection,
+    },
+    Stop {
+        operation: StopIdentity,
+        status: StopStatus,
+    },
     Blocked {
         issue: ProductIssue,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RenameRejection {
+    InvalidTitle,
+    SessionUnknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopIdentity {
+    pub session_id: Uuid,
+    pub runtime_id: Uuid,
+    pub mutation_id: Uuid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopStatus {
+    Stopped,
+    AlreadyExited,
+    Refused,
+    NotStopped,
+    Unconfirmed,
+    Conflict,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryStop {
+    pub operation: StopIdentity,
+    pub status: HistoryStopStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryStopStatus {
+    Unconfirmed,
+    Stopped,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -437,6 +512,9 @@ pub struct SessionHistoryRow {
     pub workspace_id: Option<Uuid>,
     pub workspace_label: Option<String>,
     pub display_name: Option<String>,
+    pub title_revision: u32,
+    pub can_stop: bool,
+    pub stop_operation: Option<HistoryStop>,
     pub origin: HistoryOrigin,
     pub observation: HistoryObservation,
     pub operation_id: Option<Uuid>,
