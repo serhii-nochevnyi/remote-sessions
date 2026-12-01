@@ -2848,10 +2848,8 @@ impl DesktopBridge {
                         !observer.closed() && observer.terminal == expected.previous
                     })
             {
-                view.retire_locked(&mut views, Retirement::Failed);
-                bail!("Terminal observer is no longer current");
-            }
-            if let Some(candidate) = views.writer_candidates.get_mut(&runtime_id)
+                views.forget_writer_candidate(&view.terminal);
+            } else if let Some(candidate) = views.writer_candidates.get_mut(&runtime_id)
                 && candidate.view_id == view_id
             {
                 candidate.proof = Some((binding, Instant::now() + WRITER_CANDIDATE_TTL));
