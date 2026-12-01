@@ -167,6 +167,14 @@ def process(pid):
     return path, {"pid": pid, "birth": before, "path_digest": token(str(path))}
 
 
+def executable_witness(path, identity):
+    metadata = path.lstat()
+    require(stat.S_ISREG(metadata.st_mode), "Expected a regular executable at the OS path")
+    require(metadata.st_ctime_ns <= identity["birth"] * 1000,
+            "Executable changed after the observed process started")
+    return metadata.st_dev, metadata.st_ino, metadata.st_ctime_ns
+
+
 def app_sample(record):
     binary = APP_PATH / "Contents/MacOS" / field(record["bundle"], "executable")
     require(binary.parent == APP_PATH / "Contents/MacOS", "Invalid bundle executable")
@@ -187,9 +195,12 @@ def app_sample(record):
             matches.append(identity)
     if len(matches) != 1:
         raise Hold("Expected one live process from the installed bundle")
+    executable = executable_witness(binary, matches[0])
     actual = bundle_identity(APP_PATH)
     require(actual == record["bundle"], "Observed bundle differs from producer")
-    require(process(matches[0]["pid"]) == (binary, matches[0]), "Installed app process changed")
+    require(process(matches[0]["pid"]) == (binary, matches[0])
+            and executable_witness(binary, matches[0]) == executable,
+            "Installed app process or executable changed during capture")
     return {"location": str(APP_PATH), "process": matches[0], "bundle": actual}
 
 
@@ -237,6 +248,7 @@ def agent_sample(run, record):
     pid = health(run)
     path, identity, plist = definition(LABELS[0], pid)
     expected = record["bundle"]["helper_sha256"]
+    executable = executable_witness(path, identity)
     require(path == run.parent / "helpers" / f"host-agent-{expected}"
             and sha256(path) == expected, "Loaded helper differs from the packaged helper")
     request = {"installed": {"op": "identify"}}
@@ -248,7 +260,8 @@ def agent_sample(run, record):
     endpoint = run / ("p" + uuid.UUID(proof["registration"]).hex[:20])
     _, checked = ipc(endpoint, request)
     require(checked == reply and proof["birth"] == identity["birth"]
-            and process(pid) == (path, identity), "Live registration changed")
+            and process(pid) == (path, identity)
+            and executable_witness(path, identity) == executable, "Live registration changed")
     for name, file in (("support", run.parent), ("run", run), ("helper", path)):
         metadata = file.stat()
         require(proof[name] == {"device": metadata.st_dev, "inode": metadata.st_ino},
@@ -927,6 +940,16 @@ def self_test():
             raise AssertionError("Accepted an unbound producer record")
         tmux = directory / "tmux"
         tmux.write_bytes(b"fixture executable")
+        birth = tmux.stat().st_ctime_ns // 1000
+        assert executable_witness(tmux, {"birth": birth + 1})[:2] == (
+            tmux.stat().st_dev, tmux.stat().st_ino,
+        )
+        try:
+            executable_witness(tmux, {"birth": birth - 1})
+        except Fail:
+            pass
+        else:
+            raise AssertionError("Accepted an executable changed after process start")
         with patch(__name__ + ".W1Record") as record_type, \
                 patch(__name__ + ".process") as live_process, \
                 patch(__name__ + ".tmux_command", return_value="42|1|generation|3.8"), \
