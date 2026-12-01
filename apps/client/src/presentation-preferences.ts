@@ -57,7 +57,7 @@ export function parsePresentation(value: unknown): PresentationPreferences | und
 
   const tabs: SavedTab[] = [];
   const identities = new Map<string, string>();
-  const runtimes = new Set<string>();
+  const runtimes = new Map<string, string | null>();
   for (const entry of open) {
     let runtimeId: string;
     let sessionId: string | null = null;
@@ -71,14 +71,15 @@ export function parsePresentation(value: unknown): PresentationPreferences | und
       runtimeId = entry.toLowerCase();
     }
     const identity = sessionId ?? runtimeId;
+    if (version === 3 && runtimes.get(runtimeId) === sessionId) continue;
     if (identities.has(identity) || runtimes.has(runtimeId)) return;
     identities.set(identity, runtimeId);
-    runtimes.add(runtimeId);
+    runtimes.set(runtimeId, sessionId);
     if (sessionId !== null) tabs.push({ runtimeId, sessionId });
   }
   if (active !== null && (!isUuid(active) || !identities.has(active.toLowerCase()))) return;
   const preferences = {
-    views: { open: [...runtimes], active: active === null ? null : identities.get(active.toLowerCase()) ?? null },
+    views: { open: [...runtimes.keys()], active: active === null ? null : identities.get(active.toLowerCase()) ?? null },
     fontSize, expanded, ...(tabs.length ? { tabs } : {}),
   };
   if (version === 1 || !Array.isArray(exposures)) return preferences;

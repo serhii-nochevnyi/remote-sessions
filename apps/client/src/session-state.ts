@@ -135,7 +135,7 @@ export function verifiedSavedTab(
   const matches = [...(history?.values() ?? [])].filter(row => row.runtime_id === tab.runtimeId);
   const [row] = matches;
   if (matches.length !== 1 || !row || (tab.sessionId !== null && row.session_id !== tab.sessionId) ||
-      (exposure && (exposure.state !== "presented" || row.session_id !== exposure.sessionId ||
+      (exposure && (exposure.state !== "presented" || exposure.runtimeId !== tab.runtimeId || row.session_id !== exposure.sessionId ||
         row.operation_id !== exposure.operationId))) return;
   const w1 = selectW1History(row).intent;
   const owner = w1 ? w1HistoryInventory(row, w1) : inventory;
@@ -365,7 +365,7 @@ export function restoredTerminalPanel(
 ): MountedTerminal {
   const id = tab.runtimeId;
   if (views.active !== id || !views.open.includes(id)) return { mode: "inactive" };
-  if (!verified || tab.sessionId !== verified.identity.sessionId) return { mode: "missing" };
+  if (!verified || tab.sessionId !== verified.identity.sessionId || id !== verified.runtime.runtime_id) return { mode: "missing" };
   const mounted = terminalPanel(views, id, verified.inventory, verified.identity, record, false, selection);
   if (!mounted.intent) return mounted;
   return { ...mounted, intent: { ...mounted.intent, restoredSelection: selection } };
@@ -755,12 +755,14 @@ export function confirmMountedWriter(
   const { scope } = stream;
   const { binding, runtime } = candidate;
   const { terminal, identity } = binding;
-  const restored = current().intent?.controlFrom;
+  const initialIntent = current().intent;
+  const restored = initialIntent?.controlFrom;
   const canConfirm = () => {
     const intent = current().intent;
     return mode === "ordinary" && !binding.readOnly && scope.owns(terminal.view_id) && stream.access() === "attached" &&
       mayRestore() && intent?.mode === "live" &&
       intent.controlFrom === restored && (intent.restoredSelection === undefined || restored !== undefined) &&
+      intent.restoredSelection === initialIntent?.restoredSelection &&
       sameInventoryIdentity(intent.identity, identity) && sameRuntime(intent.runtime, runtime) &&
       matchesPane(intent.runtime, terminal);
   };
@@ -1096,8 +1098,10 @@ export async function runMountedTerminalStream(stream: MountedStream) {
         return;
       }
       validateScope(chunk);
-      const currentGrid = chunk.geometry?.status.committed ?? chunk.status?.committed ?? routing.status.committed;
-      const ready = !binding.restoredControl || routing.applied === currentGrid.revision;
+      const currentStatus = chunk.geometry?.status ?? chunk.status ?? routing.status;
+      const ready = !binding.restoredControl || (routing.applied === currentStatus.committed.revision &&
+        currentStatus.epoch?.agent === terminal.agent_epoch &&
+        (chunk.paste_incarnation !== undefined || chunk.paste_completion !== undefined));
       const sample = !ready || access !== "attached" || !wasArmed || !confirmation.armed || checkEligibility(chunk) !== chunk
         ? readOnly(chunk) : chunk;
       const { rendered, submitted } = await render(sample);

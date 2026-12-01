@@ -177,7 +177,7 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
         return;
       }
       const owner = routing.status.epoch?.owner;
-      const authority = scope.canWrite ? "Ви керуєте" : owner && !upgrade ? `Режим перегляду · керує ${owner.slice(0, 8)}`
+      const authority = scope.canWrite ? "Ви керуєте" : owner ? `Режим перегляду · керує ${owner.slice(0, 8)}`
         : protocol.inputAvailable ? "Режим перегляду" : "Ввід недоступний";
       setStatus(`Наживо · ${authority} · ${geometryText(routing.status)}${resizeUnavailable ? " · зміна розміру недоступна" : ""}${paste ? ` · ${paste}` : ""}`);
     }
@@ -387,7 +387,7 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
         confirmation = confirmMountedWriter(candidate, attachmentMode, current, () => delivery.mayRestore,
           streamEligibility, report, localClient);
         if (upgrade) controlTimeout = setTimeout(() => {
-          if (!confirmation?.confirmed) scope.retire({ error: Error("Агент не підтвердив керування") });
+          scope.retire({ error: Error("Агент не підтвердив керування") });
         }, 10_000);
         await runMountedTerminalStream({
           ...streamEligibility, binding: candidate.binding, routing: ordered, sink, confirmation,
@@ -423,6 +423,7 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
             return protocol.consume(scope, view, chunk, render);
           },
           rendered(chunk) {
+            if (upgrade && scope.canWrite) clearTimeout(controlTimeout);
             if (access() === "attached" && resize.observe(chunk)) {
               resizeUnavailable = false;
             }

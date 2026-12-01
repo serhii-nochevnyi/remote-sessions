@@ -301,9 +301,12 @@ export default function App() {
         return next;
       });
       for (const [id, record] of attachmentsRef.current) {
-        const intent = w1IntentsRef.current.get(id);
-        if (!intent) continue;
-        const next = refreshTerminalRecord(record, w1HistoryInventory(current.get(intent.sessionId), intent));
+        const identity = record.binding?.identity;
+        if (!identity?.historySourceId) continue;
+        const row = current.get(identity.sessionId);
+        const intent = row && selectW1History(row).intent;
+        const owner = intent ? w1HistoryInventory(row, intent) : null;
+        const next = refreshTerminalRecord(record, owner);
         if (next !== record) updateAttachment(id, next);
       }
       setHistory({ rows, fault: null });
@@ -484,7 +487,7 @@ export default function App() {
     appliedInventory.current = sample;
     inventoryRef.current = inventory;
     for (const [id, record] of attachmentsRef.current) {
-      if (w1IntentsRef.current.has(id)) continue;
+      if (record.binding?.identity.historySourceId) continue;
       const next = refreshTerminalRecord(record, inventory);
       if (next !== record) updateAttachment(id, next);
     }

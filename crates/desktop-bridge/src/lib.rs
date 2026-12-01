@@ -209,8 +209,8 @@ pub use remote_sessions_host::model::{
 use remote_sessions_host::{
     engine::set_local_pty_nonblocking,
     model::{
-        INPUT_CHUNK_LIMIT, INPUT_LEASE_TTL, PasteAdmission, PasteBinding, ProductRequest,
-        ProductResponse, Request, Response, Runtime, RuntimeOrigin,
+        CommittedGeometry, INPUT_CHUNK_LIMIT, INPUT_LEASE_TTL, PasteAdmission, PasteBinding,
+        ProductRequest, ProductResponse, Request, Response, Runtime, RuntimeOrigin,
     },
     product_launch::workspace_locator,
     product_request, request,
@@ -1136,7 +1136,7 @@ impl View {
                     .restored_writers
                     .get(&self.terminal.view_id)
                     .is_none_or(|writer| {
-                        writer.grid_acknowledged
+                        writer.acknowledged_grid.is_some()
                             && self.reader_state.load(Ordering::Acquire) == RESUME
                     })
         })
@@ -1752,9 +1752,23 @@ enum ObserverSource {
     History(Arc<HistoryRoute>),
 }
 
+#[derive(Clone)]
 struct RestoredWriter {
     source: ObserverSource,
-    grid_acknowledged: bool,
+    acknowledged_grid: Option<CommittedGeometry>,
+}
+
+impl RestoredWriter {
+    fn check_grid(&self, current: CommittedGeometry, client_size: TerminalSize) -> Result<()> {
+        let acknowledged = self
+            .acknowledged_grid
+            .context("Terminal grid acknowledgement required")?;
+        ensure!(
+            acknowledged == current && acknowledged.size == client_size,
+            "Terminal grid changed"
+        );
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -2588,18 +2602,21 @@ impl DesktopBridge {
         terminal: TerminalView,
         expected: TerminalInventoryBinding,
     ) -> Result<()> {
-        self.confirm_writer_with(terminal, expected, async |view, source| {
-            #[cfg(target_os = "macos")]
-            if let Some(ObserverSource::History(route)) = source {
-                let (directory, tmux, status) = route
-                    .open_current(view.terminal.target.runtime_id, view.terminal.view_id)
-                    .await?;
-                ensure!(
-                    directory == view.directory
-                        && tmux == view.tmux
-                        && status.terminal == view.terminal,
-                    "Original W1 terminal changed"
-                );
+        self.confirm_writer_with(terminal, expected, async |view, restored| {
+            match restored.map(|writer| &writer.source) {
+                #[cfg(target_os = "macos")]
+                Some(ObserverSource::History(route)) => {
+                    let (directory, tmux, status) = route
+                        .open_current(view.terminal.target.runtime_id, view.terminal.view_id)
+                        .await?;
+                    ensure!(
+                        directory == view.directory
+                            && tmux == view.tmux
+                            && status.terminal == view.terminal,
+                        "Original W1 terminal changed"
+                    );
+                }
+                Some(ObserverSource::Local) | None => {}
             }
             let current = inventory(&view.views, &view.directory).await?;
             ensure!(
@@ -2608,10 +2625,9 @@ impl DesktopBridge {
             );
             let grid = client_grid(view).await?;
             let status = terminal_status(view).await?;
-            ensure!(
-                source.is_none() || grid.size == status.committed.size,
-                "Terminal grid changed"
-            );
+            if let Some(writer) = restored {
+                writer.check_grid(status.committed, grid.size)?;
+            }
             Ok(())
         })
         .await
@@ -2621,22 +2637,19 @@ impl DesktopBridge {
         &self,
         terminal: TerminalView,
         expected: TerminalInventoryBinding,
-        corroborate: impl AsyncFnOnce(&View, Option<&ObserverSource>) -> Result<()>,
+        corroborate: impl AsyncFnOnce(&View, Option<&RestoredWriter>) -> Result<()>,
     ) -> Result<()> {
         let generation = self.generation.load(Ordering::SeqCst);
-        let (view, expires, source) = {
+        let (view, expires, restored) = {
             let views = self.views.lock().unwrap();
             let (view, expires) = views.writer_candidate(&terminal, expected)?;
-            let source = views
-                .restored_writers
-                .get(&terminal.view_id)
-                .map(|writer| writer.source.clone());
-            (view.clone(), expires, source)
+            let restored = views.restored_writers.get(&terminal.view_id).cloned();
+            (view.clone(), expires, restored)
         };
         tokio::select! {
             biased;
             _ = view.retired() => bail!("Terminal candidate is no longer current"),
-            proof = tokio::time::timeout_at(expires.into(), corroborate(&view, source.as_ref())) => {
+            proof = tokio::time::timeout_at(expires.into(), corroborate(&view, restored.as_ref())) => {
                 proof.context("Terminal candidate expired")??;
             }
         }
@@ -2647,16 +2660,19 @@ impl DesktopBridge {
                 generation == self.generation.load(Ordering::SeqCst) && Arc::ptr_eq(current, &view),
                 "Terminal candidate is no longer current"
             );
-            ensure!(
-                views
+            if let Some(writer) = &restored {
+                let current_grid = views
                     .restored_writers
                     .get(&terminal.view_id)
-                    .is_none_or(|writer| writer.grid_acknowledged),
-                "Terminal grid acknowledgement required"
-            );
+                    .and_then(|writer| writer.acknowledged_grid);
+                ensure!(
+                    current_grid.is_some() && current_grid == writer.acknowledged_grid,
+                    "Terminal grid acknowledgement required"
+                );
+            }
             views.forget_writer_candidate(&terminal);
         }
-        if source.is_some() {
+        if restored.is_some() {
             let granted = tokio::time::timeout_at(
                 expires.into(),
                 refresh_control_attempt(&view, false, Instant::now),
@@ -2844,7 +2860,7 @@ impl DesktopBridge {
                         view_id,
                         RestoredWriter {
                             source,
-                            grid_acknowledged: false,
+                            acknowledged_grid: None,
                         },
                     );
                 }
@@ -3348,8 +3364,8 @@ impl DesktopBridge {
             .get_mut(&id)
             .context("Terminal candidate is no longer current")?;
         ensure!(!view.closed(), "View detached");
+        writer.acknowledged_grid = Some(status.committed);
         output.renderer_id = Some(acknowledgement.renderer_id);
-        writer.grid_acknowledged = true;
         Ok(event)
     }
 
@@ -4528,7 +4544,7 @@ mod tests {
                     id,
                     RestoredWriter {
                         source: ObserverSource::Local,
-                        grid_acknowledged: false,
+                        acknowledged_grid: None,
                     },
                 );
             }
@@ -4556,19 +4572,20 @@ mod tests {
                     .to_string()
                     .contains("stale or mismatched")
             );
-            let confirm = || {
+            let confirm = |current| {
                 ipc.bridge.confirm_writer_with(
                     proof.terminal.clone(),
                     expected,
-                    async |view, source| {
+                    async move |view, restored| {
                         assert_eq!(view.terminal.target.runtime_id, runtime.runtime_id);
-                        assert!(matches!(source, Some(ObserverSource::Local)));
-                        Ok(())
+                        let writer = restored.unwrap();
+                        assert!(matches!(writer.source, ObserverSource::Local));
+                        writer.check_grid(current, size)
                     },
                 )
             };
             assert!(
-                confirm()
+                confirm(proof.committed)
                     .await
                     .unwrap_err()
                     .to_string()
@@ -4586,10 +4603,26 @@ mod tests {
                     .restored_writers
                     .get_mut(&id)
                     .unwrap()
-                    .grid_acknowledged = true;
+                    .acknowledged_grid = Some(proof.committed);
             }
+            let changed_grid = CommittedGeometry {
+                revision: proof.committed.revision + 1,
+                intent: Some(remote_sessions_host::model::ResizeIntent {
+                    epoch,
+                    id: Uuid::new_v4(),
+                }),
+                ..proof.committed
+            };
+            assert!(
+                confirm(changed_grid)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Terminal grid changed")
+            );
+            ipc.no_request().await;
             let token = Uuid::new_v4();
-            let (result, ()) = tokio::join!(confirm(), async {
+            let (result, ()) = tokio::join!(confirm(proof.committed), async {
                 let (peer, request) = ipc.receive().await;
                 assert!(
                     matches!(request, Request::AcquireTerminal { terminal } if terminal == candidate.terminal)
@@ -4604,7 +4637,7 @@ mod tests {
                 PasteIpc::reply(peer, response);
             });
             assert_eq!(result.is_err(), competing);
-            assert!(confirm().await.is_err());
+            assert!(confirm(proof.committed).await.is_err());
             if competing {
                 assert!(!ipc.bridge.read(&wire_id).await.unwrap().writable);
                 assert!(

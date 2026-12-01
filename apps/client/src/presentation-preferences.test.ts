@@ -88,7 +88,7 @@ test("W3 saved tab migration", () => {
       { ...running, session_id: otherSession }]]), { ...inventory, runtimes: [
       { ...activeRuntime, session_id: otherSession },
     ] }), undefined);
-    assert.equal(parsePresentation({ ...v3, open: [...v3.open, v3.open[0]] }), undefined);
+    assert.deepEqual(parsePresentation({ ...v3, open: [...v3.open, ...v3.open] }), relaunched.current);
     assert.equal(parsePresentation({ ...v3, open: [...v3.open, { runtimeId: b, sessionId: c }] }), undefined);
     assert.equal(parsePresentation({ ...v3, open: [...v3.open, { runtimeId: activeSession, sessionId: otherSession }] }), undefined);
     for (const state of ["closed", "unresolved"]) {
