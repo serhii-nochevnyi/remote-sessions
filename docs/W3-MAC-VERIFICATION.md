@@ -18,8 +18,8 @@
 | `bash -ec 'result=$(python3 tests/integration/w3_installed_mac.py --self-test); printf "%s\n" "$result"; grep -Fxq "W3 installed evidence self-test: PASS" <<<"$result"'` | Exit 0. Evidence fixtures passed. |
 | `node --test apps/client/src/presentation-preferences.test.ts` | Exit 0. All 13 tests passed, including the W1 `record` fixture. |
 | `cargo test --locked -p remote-sessions-host w1_create_v2_migration_rolls_back_and_preserves_populated_operations` | Exit 0 in the isolated source tree. One matching catalog fixture passed. |
-| `make check-runtime` | Exit 2 in the isolated source tree. Default PATH lacked Cargo. With the pinned cached toolchain, compilation succeeded and `launchctl bootstrap` returned exit 5, Input/output error. The historical P0 runtime evidence is intact. |
-| `bash -ec 'result=$(python3 scripts/build_installed_mac.py --self-test); printf "%s\n" "$result"; grep -Fxq "W3 installed builder self-test: PASS" <<<"$result"'` | The prepared baseline records exit 0. Trusted-host verification of the current candidate is pending. |
+| `make check-runtime` | Exit 2 in an isolated source tree with the pinned cached toolchain. Compilation succeeded and `launchctl bootstrap` returned exit 5, Input/output error. The historical P0 runtime evidence is intact. |
+| `bash -ec 'result=$(python3 scripts/build_installed_mac.py --self-test); printf "%s\n" "$result"; grep -Fxq "W3 installed builder self-test: PASS" <<<"$result"'` | Trusted-host verification of the current candidate is pending. |
 
 ## Reproduce the installed run
 

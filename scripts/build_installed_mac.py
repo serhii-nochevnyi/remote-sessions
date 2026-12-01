@@ -53,6 +53,13 @@ def tree_digest(directory):
 
 def bundle_identity(app):
     contents = app / "Contents"
+    resources = contents / "Resources"
+    for directory in (app, contents, contents / "MacOS", resources):
+        if not directory.is_dir() or directory.is_symlink():
+            raise ValueError("Expected real bundle directories")
+    helper = resources / "host-agent"
+    if not helper.is_file() or helper.is_symlink() or not os.access(helper, os.X_OK):
+        raise ValueError("Expected a regular executable packaged helper")
     with (contents / "Info.plist").open("rb") as stream:
         info = plistlib.load(stream)
     executable = info["CFBundleExecutable"]
@@ -61,7 +68,6 @@ def bundle_identity(app):
     binary = contents / "MacOS" / executable
     if binary.resolve(strict=True) != binary or not binary.is_file():
         raise ValueError("Expected regular bundle executable")
-    resources = contents / "Resources"
     return {
         "bundle_id": info["CFBundleIdentifier"],
         "bundle_version": info["CFBundleVersion"],
@@ -69,7 +75,7 @@ def bundle_identity(app):
         "app_sha256": tree_digest(app),
         "resources_sha256": tree_digest(resources),
         "binary_sha256": sha256(binary),
-        "helper_sha256": sha256(resources / "host-agent"),
+        "helper_sha256": sha256(helper),
     }
 
 

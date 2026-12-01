@@ -145,6 +145,8 @@ Install the reported bundle at `/Applications/Remote Sessions.app` in the dispos
 
 Use the capture tool's printed order and field list for the per-event private JSON and operator observations. Capture the full native terminal status, including the View ID and ownership epoch. Capture it immediately before the host recheck, since requesting or losing control can change the epoch. An installed build without an available native status observation path remains on HOLD. Leave the final installed app and services live for the intake's independent recheck. Set `W3_BUILD_RECORD_SHA256` to the independently retained producer digest before running intake.
 
+The capture checks the private tmux socket's OS peer against the server PID and qualified executable. Keep the same W3 server running from Setup through natural exit. Capture both durable history Opens in the Finder-launched app process observed at the tab restoration step.
+
 ```sh
 python3 tests/integration/w3_installed_mac.py \
   --build-record "$PRIVATE_DIR/w3-build.json" \

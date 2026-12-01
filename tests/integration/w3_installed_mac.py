@@ -123,10 +123,14 @@ def validate_producer(record):
         require(hex_id(value, 40) or hex_id(value), "Invalid clean source identity")
     bundle = field(record, "bundle")
     require(field(bundle, "bundle_id") == IDENTIFIER, "Unexpected producer bundle ID")
+    executable = field(bundle, "executable")
+    require(isinstance(executable, str) and executable not in {"", ".", ".."}
+            and Path(executable).name == executable, "Invalid producer bundle executable")
     for name in ("app_sha256", "binary_sha256", "resources_sha256", "helper_sha256"):
         require(hex_id(field(bundle, name)), "Invalid producer artifact digest")
     for name in ("macos_version", "macos_build", "rustc", "cargo", "node", "npm", "host_agent"):
-        require(isinstance(field(field(record, "versions"), name), str), "Invalid producer version")
+        version = field(field(record, "versions"), name)
+        require(isinstance(version, str) and bool(version.strip()), "Invalid producer version")
 
 
 class ProcBsdInfo(ctypes.Structure):
@@ -276,17 +280,38 @@ def tmux_command(tmux, run, *args):
 
 
 def tmux_sample(tmux, run):
+    endpoint = run / "tmux.sock"
+    metadata = endpoint.lstat()
+    require(stat.S_ISSOCK(metadata.st_mode) and metadata.st_uid == os.getuid()
+            and stat.S_IMODE(metadata.st_mode) in (0o600, 0o700),
+            "Dedicated tmux socket is outside the private service scope")
+    with socket.socket(socket.AF_UNIX) as stream:
+        stream.settimeout(4)
+        stream.connect(str(endpoint))
+        peer = stream.getsockopt(0, 2)
+    if peer <= 0:
+        raise Hold("OS did not provide the dedicated tmux peer PID")
+    path, identity = process(peer)
+    require(path == tmux, "Dedicated tmux peer does not use the qualified executable")
+    executable = executable_witness(path, identity)
     pid, started, generation, version = tmux_command(
         tmux, run, "display-message", "-p",
         "#{pid}|#{start_time}|#{@rs_create_generation}|#{version}"
     ).split("|")
     require(pid.isdecimal() and started.isdecimal(), "Missing dedicated tmux server identity")
+    require(int(pid) == peer, "Dedicated tmux reported a different server PID")
     executable_version = command(tmux, "-V")
     require(executable_version == "tmux 3.8" and version == "3.8",
             "Dedicated tmux executable or private server differs from 3.8")
-    return {"pid": int(pid), "generation": token([int(pid), int(started), generation]),
+    digest = sha256(path)
+    after = endpoint.lstat()
+    require((after.st_dev, after.st_ino) == (metadata.st_dev, metadata.st_ino)
+            and process(peer) == (path, identity) and executable_witness(path, identity) == executable,
+            "Dedicated tmux socket, process or executable changed during capture")
+    return {"pid": peer, "process": identity, "socket_digest": token([after.st_dev, after.st_ino]),
+            "generation": token([peer, int(started), generation]),
             "executable_version": executable_version, "server_version": version,
-            "executable_sha256": sha256(tmux)}
+            "executable_sha256": digest}
 
 
 def operations(catalog, run, tmux, environment=None):
@@ -321,7 +346,8 @@ def operations(catalog, run, tmux, environment=None):
         item = observed[runtime] = dict(zip(
             ("key", "operation", "workspace", "session", "runtime"), identities))
         server = json.loads(generation)
-        item.update(provider=profile, generation=token([server["pid"], server["start"], server["token"]]))
+        item.update(provider=profile, generation=token([server["pid"], server["start"], server["token"]]),
+                    target_generation=server["token"])
         pane = live.get(runtime)
         if pane:
             require(pane["origin"] == "managed" and pane["operation_id"] == op
@@ -440,7 +466,11 @@ def w1_sample(manifest, event):
     pid = lab.loaded_pid("agent")
     path, identity = process(pid)
     require(path == lab.host, "W1 peer executable changed")
-    result = {"source_digest": sha256(lab.manifest), "peer": identity}
+    loaded = executable_witness(path, identity)
+    digest = sha256(path)
+    require(process(pid) == (path, identity) and executable_witness(path, identity) == loaded,
+            "W1 peer changed during executable capture")
+    result = {"source_digest": sha256(lab.manifest), "peer": {**identity, "executable_sha256": digest}}
     result["tmux"] = tmux_sample(tmux, lab.state)
     require(result["tmux"]["pid"] == lab.loaded_pid("tmux"), "W1 dedicated tmux changed")
     if event == "w1_refusal":
@@ -471,6 +501,7 @@ def terminal_samples(run, sample, status_path):
         row = field(sample["operations"], runtime)
         pane = field(row, "pane")
         require(identifier(view_id) and runtime not in verified
+                and field(target, "generation") == field(row, "target_generation")
                 and all(field(target, name) == pane[name] for name in ("session", "window", "pane", "pid"))
                 and field(target, "process_start") == pane["birth"],
                 "Native View target did not match the live managed pane")
@@ -529,6 +560,12 @@ def live_provider(sample, provider=None):
 
 def pair(row):
     return [row["session"], row["runtime"]]
+
+
+def managed_launch_set(sample):
+    observed = field(sample, "operation_set")
+    require(hex_id(observed), "Invalid managed launch-set digest")
+    return observed
 
 
 def same_runtime(before, after):
@@ -609,6 +646,9 @@ def validate_events(record, digest, captures, observations):
     for name, sample in samples.items():
         for key in ("run_digest", "support_digest"):
             require(field(sample, key) == field(setup, key), "Installed support or run path changed")
+        for key in ("process", "socket_digest", "executable_sha256", "executable_version", "server_version"):
+            require(field(field(sample, "tmux"), key) == field(field(setup, "tmux"), key),
+                    "Dedicated W3 tmux instance or executable changed")
         if name != "repair_unavailable":
             require(field(sample["agent"], "registration") == setup["agent"]["registration"],
                     "Installed registration changed")
@@ -620,8 +660,12 @@ def validate_events(record, digest, captures, observations):
         require(readiness == {"result": "provider_readiness", **dict.fromkeys(PROVIDERS, "ready")},
                 "Typed provider readiness did not confirm both providers")
     true_fields(gui["w1_before_open"], "ordinary")
-    require(setup["app"]["process"] != samples["w1_before_open"]["app"]["process"],
+    w1_relaunch = field(samples["w1_before_open"]["app"], "process")
+    require(field(setup["app"], "process") != w1_relaunch,
             "W1 continuity did not cross an installed app relaunch")
+    for event in ("w1_open", "w1_refusal", "w1_resumed"):
+        require(field(samples[event]["app"], "process") == w1_relaunch,
+                "W1 continuity or refusal did not occur in the observed relaunch")
 
     seen = set()
     fresh_view(gui["w1_launch"], seen)
@@ -636,11 +680,11 @@ def validate_events(record, digest, captures, observations):
         require(field(current, "tmux") == field(w1, "tmux"), "W1 dedicated server changed")
         if event != "w1_refusal":
             same_runtime(original, live_provider(current))
-            require(field(current, "operation_set") == field(w1, "operation_set"),
+            require(managed_launch_set(current) == managed_launch_set(w1),
                     "W1 operation set changed")
         else:
             require(field(current, "client_count") == 0, "Unavailable W1 Open attached a tmux client")
-        require(field(samples[event], "operation_set") == field(setup, "operation_set")
+        require(managed_launch_set(samples[event]) == managed_launch_set(setup)
                 and not field(samples[event], "operations"),
                 "W3 managed launch occurred during W1 continuity")
     require(not field(live_provider(captures["w1_before_open"]["w1"]), "clients"),
@@ -678,7 +722,8 @@ def validate_events(record, digest, captures, observations):
         fresh_view(gui[event], seen)
         checked_view(captures[event], launched[provider_name], gui[event]["view"])
         same_runtime(launched[provider_name], live_provider(before_quit, provider_name))
-        field(field(before_quit, "provider_versions"), provider_name)
+        version = field(field(before_quit, "provider_versions"), provider_name)
+        require(isinstance(version, str) and bool(version), "Invalid provider version witness")
     claude, codex = (launched[name] for name in PROVIDERS)
     require(claude["workspace"] != codex["workspace"] and claude["session"] != codex["session"]
             and claude["runtime"] != codex["runtime"], "Provider launches did not use distinct workspaces and identities")
@@ -731,9 +776,12 @@ def validate_events(record, digest, captures, observations):
     open_events = ("claude_code_open", "codex_open")
     for event in ("relaunch", "fresh_control", *open_events):
         sample = samples[event]
-        require(field(sample, "operation_set") == field(before_quit, "operation_set")
+        require(field(sample["app"], "process") == field(samples["relaunch"]["app"], "process"),
+                "Provider history Open did not occur in the observed relaunch")
+        require(field(sample, "tmux") == field(before_quit, "tmux")
+                and managed_launch_set(sample) == managed_launch_set(before_quit)
                 and field(sample, "provider_versions") == field(before_quit, "provider_versions"),
-                "Managed launch records or versions changed across relaunch and Open")
+                "Dedicated tmux, managed launch records or versions changed across relaunch and Open")
         for name in PROVIDERS:
             same_runtime(live_provider(before_quit, name), live_provider(sample, name))
     for name, event in zip(PROVIDERS, open_events):
@@ -759,7 +807,7 @@ def validate_events(record, digest, captures, observations):
             and prior["agent"]["instance"] != repaired["agent"]["instance"],
             "Repair did not produce a new agent process birth and instance")
     require(prior["tmux"] == samples["repair_unavailable"]["tmux"] == repaired["tmux"]
-            and prior["operation_set"] == repaired["operation_set"],
+            and managed_launch_set(prior) == managed_launch_set(repaired),
             "Repair changed the dedicated tmux generation or managed launch records")
     for name in PROVIDERS:
         same_runtime(live_provider(prior, name), live_provider(repaired, name))
@@ -780,12 +828,16 @@ def validate_events(record, digest, captures, observations):
     stopped = history_row(samples["stop"], row)
     require(stopped["observation"] == "confirmed_exited" and stopped["stop_status"] == "stopped",
             "Typed history did not confirm the exact stopped Runtime")
+    require("pane" not in field(field(samples["stop"], "operations"), row["runtime"]),
+            "Stopped Runtime still has a live managed pane")
     same_runtime(peer, live_provider(samples["stop"], peer["provider"]))
     true_fields(gui["natural_exit"], "confirmed", "history_retained")
     exited = history_row(samples["natural_exit"], peer)
     require(exited["observation"] == "confirmed_exited" and exited["stop_status"] is None
             and history_row(samples["natural_exit"], row)["stop_status"] == "stopped",
             "Natural exit or retained Stop history was not confirmed")
+    require(all("pane" not in field(field(samples["natural_exit"], "operations"), item["runtime"])
+                for item in launched.values()), "A Runtime still has a live pane after Stop and natural exit")
 
     return {"w1_pair": pair(original), "w1_additional_provider_starts": 0,
             "w3_pairs": {name: pair(row) for name, row in launched.items()},
@@ -797,7 +849,7 @@ def fixture():
     record = {
         "schema": 1, "completed_ns": time.time_ns() - 10_000_000_000, "run_id": str(uuid.uuid4()),
         "source": dict.fromkeys(("revision", "tree"), "a" * 40),
-        "bundle": {"bundle_id": IDENTIFIER, **dict.fromkeys(
+        "bundle": {"bundle_id": IDENTIFIER, "executable": "client", **dict.fromkeys(
             ("app_sha256", "binary_sha256", "resources_sha256", "helper_sha256"), "a" * 64)},
         "versions": dict.fromkeys(("macos_version", "macos_build", "rustc", "cargo",
                                     "node", "npm", "host_agent"), "fixture"),
@@ -821,7 +873,11 @@ def fixture():
     layout = {
         "app": {"location": str(APP_PATH), "bundle": record["bundle"], "process": 1},
         "labels": LABELS, "run_mode": "0700", "run_length": 70, "run_digest": token("run"),
-        "support_digest": token("support"), "tmux": {"generation": "fixture"},
+        "support_digest": token("support"), "tmux": {
+            "generation": "fixture", "process": {"pid": 42, "birth": 1},
+            "socket_digest": token("socket"), "executable_sha256": token("tmux"),
+            "executable_version": "tmux 3.8", "server_version": "3.8",
+        },
         "macos_version": "fixture", "macos_build": "fixture", "agent": agent,
         "readiness": {"result": "provider_readiness", **dict.fromkeys(PROVIDERS, "ready")},
     }
@@ -895,8 +951,10 @@ def fixture():
         sample(event)["history"][claude["session"]]["title_digest"] = title
     sample("rename_relaunch")["app"]["process"] = 4
     for event in ("stop", "natural_exit"):
+        sample(event)["operations"][claude["runtime"]].pop("pane")
         sample(event)["history"][claude["session"]].update(
             observation="confirmed_exited", stop_status="stopped")
+    sample("natural_exit")["operations"][codex["runtime"]].pop("pane")
     sample("natural_exit")["history"][codex["session"]].update(
         observation="confirmed_exited", stop_status=None)
     for event in REPAIR_EVENTS:
@@ -950,8 +1008,13 @@ def self_test():
             pass
         else:
             raise AssertionError("Accepted an executable changed after process start")
+        endpoint = directory / "tmux.sock"
+        socket_metadata = os.stat_result((stat.S_IFSOCK | 0o600, 1, 1, 1, os.getuid(), 0, 0, 0, 0, 0))
+        lstat = Path.lstat
         with patch(__name__ + ".W1Record") as record_type, \
                 patch(__name__ + ".process") as live_process, \
+                patch(__name__ + ".socket.socket") as connection, \
+                patch.object(Path, "lstat", lambda path: socket_metadata if path == endpoint else lstat(path)), \
                 patch(__name__ + ".tmux_command", return_value="42|1|generation|3.8"), \
                 patch(__name__ + ".command", return_value="tmux 3.8"), \
                 patch(__name__ + ".health", return_value=42), \
@@ -960,9 +1023,14 @@ def self_test():
             lab.tmux = str(tmux)
             lab.state = directory
             lab.host = directory / "host-agent"
+            lab.host.write_bytes(b"fixture W1 agent")
+            host_identity = {"pid": 42, "birth": lab.host.stat().st_ctime_ns // 1000 + 1}
             lab.manifest = path
             lab.loaded_pid.return_value = 42
-            live_process.return_value = (lab.host, {"pid": 42})
+            connection.return_value.__enter__.return_value.getsockopt.return_value = 42
+            live_process.side_effect = [(lab.host, host_identity), (lab.host, host_identity),
+                                        (tmux, {"pid": 42, "birth": birth + 1}),
+                                        (tmux, {"pid": 42, "birth": birth + 1})]
             assert w1_sample(path, "w1_launch")["tmux"]["executable_sha256"] == sha256(tmux)
     assert validate_events(record, digest, captures, observations)["w3_additional_provider_starts"] == {
         "claude_code": 0, "codex": 0,
@@ -975,6 +1043,8 @@ def self_test():
         (Fail, lambda c, o: c["w1_before_open"].update(captured_ns=c["setup"]["captured_ns"])),
         (Fail, lambda c, o: c["setup"]["installed"]["app"].update(bundle={})),
         (Fail, lambda c, o: c["setup"]["installed"]["agent"].update(helper_sha256="b" * 64)),
+        (Fail, lambda c, o: c["codex_open"]["installed"]["tmux"].update(socket_digest=token("replacement"))),
+        (Fail, lambda c, o: c["codex_open"]["installed"]["app"].update(process=5)),
         (Fail, lambda c, o: c["w1_open"]["w1"].update(operation_set=token("extra start"))),
         (Fail, lambda c, o: o["events"]["w1_refusal"].update(attached_views=["unexpected"])),
         (Fail, lambda c, o: o["events"]["claude_code_open"].update(view=o["events"]["relaunch"]["view"])),
