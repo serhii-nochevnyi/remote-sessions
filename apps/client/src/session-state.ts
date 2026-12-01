@@ -145,6 +145,24 @@ export function verifiedSavedTab(
   }
 }
 
+export function savedInventoryRuntime(tab: SavedTab, inventory: Inventory | null) {
+  const runtime = inventory?.runtimes.find(row => row.runtime_id === tab.runtimeId);
+  if (!inventory?.sourceId && runtime && (tab.sessionId === null || tab.sessionId === runtime.session_id)) return runtime;
+}
+
+export function verifiedLabSavedTab(
+  tab: SavedTab,
+  inventory: Inventory | null,
+  exposure?: CreateExposure,
+  approved?: SessionIdentity,
+): ReturnType<typeof verifiedSavedTab> {
+  const runtime = savedInventoryRuntime(tab, inventory);
+  if (!inventory || !runtime || runtime.exited || !runtime.pane_id || !runtime.pane_pid) return;
+  if (exposure && (exposure.state !== "presented" || exposure.runtimeId !== tab.runtimeId)) return;
+  const identity = exposure ?? approved ?? (runtime.origin === "legacy" ? { sessionId: runtime.session_id, operationId: null } : undefined);
+  if (identity && inventoryMatches(runtime, identity)) return { runtime, inventory, identity };
+}
+
 export interface BoundTerminal {
   readonly identity: InventoryIdentity;
   readonly terminal: TerminalScope;
@@ -256,6 +274,16 @@ function matchesPane(runtime: RuntimeInfo, terminal: TerminalScope) {
     runtime.pane_pid === terminal.target.pid && !runtime.exited;
 }
 
+function observesPane(runtime: RuntimeInfo, bound: BoundTerminal) {
+  return matchesPane(runtime, bound.terminal) &&
+    (inventoryMatches(runtime, bound.identity) || missingCatalogMetadata(runtime, bound));
+}
+
+function missingCatalogMetadata(runtime: RuntimeInfo, bound: BoundTerminal) {
+  return bound.identity.operationId !== null && bound.identity.workspaceId !== null &&
+    runtime.origin === "unverified" && runtime.operation_id === null && runtime.workspace_id === null;
+}
+
 export function mountedTerminal(
   id: string,
   inventory: Inventory | null,
@@ -264,6 +292,7 @@ export function mountedTerminal(
   closed: boolean,
   state: TerminalBindingState = "bound",
   reconnect = false,
+  ready = true,
 ): MountedTerminal {
   if (closed || state === "changed") return { mode: "missing" };
   if (bound && expected && !sameSessionIdentity(bound.identity, expected)) return { mode: "missing" };
@@ -276,7 +305,7 @@ export function mountedTerminal(
     const retained = { key: bound.mountKey, outputOnly: bound };
     if (inventory && runtime && inventoryMatches(runtime, bound.identity) && runtime.pane_id === bound.terminal.target.pane) {
       if (runtime.exited && inventory.agent_pid === bound.identity.agentPid) return { ...retained, mode: "completed" };
-      if (expected && matchesPane(runtime, bound.terminal)) {
+      if (ready && expected && matchesPane(runtime, bound.terminal)) {
         const reconnectIntent: TerminalAttachmentIntent = {
           mode: inventory.agent_pid === bound.identity.agentPid ? "live" : "rollover",
           identity: { ...bound.identity, agentPid: inventory.agent_pid }, runtime, reconnect: true,
@@ -289,9 +318,10 @@ export function mountedTerminal(
   if (bound && state === "completed") return { mode: "completed", key: bound.mountKey, outputOnly: bound };
   if (state === "ended") return { mode: "exited" };
   if (bound && (state === "draining" || (state === "bound" && runtime?.exited))) {
+    const samePane = runtime && runtime.pane_id === bound.terminal.target.pane &&
+      (runtime.pane_pid === bound.terminal.target.pid || runtime.exited);
     if (!inventory || (inventory.agent_pid === bound.identity.agentPid && (runtime
-      ? inventoryMatches(runtime, bound.identity) && runtime.pane_id === bound.terminal.target.pane &&
-        (runtime.pane_pid === bound.terminal.target.pid || runtime.exited)
+      ? samePane && (inventoryMatches(runtime, bound.identity) || (state === "draining" && missingCatalogMetadata(runtime, bound)))
       : state === "draining"))) {
       return { mode: "draining", key: bound.mountKey, outputOnly: bound };
     }
@@ -299,15 +329,19 @@ export function mountedTerminal(
   }
   if (inventory && !runtime) return { mode: "missing" };
   if (runtime?.exited) return { mode: "exited" };
+  if (!ready) {
+    if (bound && state === "bound" && inventory?.agent_pid === bound.identity.agentPid && runtime && observesPane(runtime, bound)) {
+      return { mode: "observe", key: bound.mountKey, observation: bound };
+    }
+    return { mode: inventory ? "pending" : "offline" };
+  }
   if (!expected) return { mode: inventory ? "pending" : "offline" };
   if (!inventory || !runtime) return bound ? { mode: "pending", key: bound.mountKey } : { mode: "offline" };
   if (!runtime.pane_id || !runtime.pane_pid) return { mode: "missing" };
   const verified = inventoryMatches(runtime, expected);
   const rollover = bound !== null && bound.identity.agentPid !== inventory.agent_pid;
   if (!verified) {
-    if (bound && state === "bound" && !rollover && matchesPane(runtime, bound.terminal) &&
-        bound.identity.operationId !== null && bound.identity.workspaceId !== null &&
-        runtime.origin === "unverified" && runtime.operation_id === null && runtime.workspace_id === null) {
+    if (bound && state === "bound" && !rollover && observesPane(runtime, bound)) {
       return { mode: "observe", key: bound.mountKey, observation: bound };
     }
     return { mode: "pending" };
@@ -331,13 +365,14 @@ export function terminalPanel(
   record: TerminalRecord | undefined,
   closed: boolean,
   selection: number,
+  ready = true,
 ): MountedTerminal {
   if (closed || record?.state === "closed" || !views.open.includes(id)) return { mode: "missing" };
   const reconnectFrom = record?.reconnectFrom;
   const reconnect = reconnectFrom !== undefined && record?.attempt === selection && views.active === id;
   const current = reconnect ? record : cancelTerminalReconnect(record);
   let mounted = mountedTerminal(id, inventory, expected, current?.binding ?? null, false,
-    current?.state === "closed" ? undefined : current?.state, reconnect);
+    current?.state === "closed" ? undefined : current?.state, reconnect, ready);
   if (reconnectFrom && reconnect && (record?.state === "bound" || record?.state === "proved") &&
       (mounted.mode === "rollover" || mounted.mode === "observe" || !mounted.key)) {
     mounted = { mode: "view-closed", key: reconnectFrom.mountKey };
@@ -362,11 +397,17 @@ export function restoredTerminalPanel(
   verified: ReturnType<typeof verifiedSavedTab>,
   record: TerminalRecord | undefined,
   selection: number,
+  observedInventory = verified?.inventory ?? null,
+  ready = true,
 ): MountedTerminal {
   const id = tab.runtimeId;
-  if (views.active !== id || !views.open.includes(id)) return { mode: "inactive" };
-  if (!verified || tab.sessionId !== verified.identity.sessionId || id !== verified.runtime.runtime_id) return { mode: "missing" };
-  const mounted = terminalPanel(views, id, verified.inventory, verified.identity, record, false, selection);
+  if (!views.open.includes(id)) return { mode: "inactive" };
+  const bound = record?.binding;
+  if (bound && (tab.sessionId !== bound.identity.sessionId || id !== bound.terminal.target.runtime_id)) return { mode: "missing" };
+  const exact = verified && tab.sessionId === verified.identity.sessionId && id === verified.runtime.runtime_id ? verified : undefined;
+  if (!exact && !bound) return { mode: views.active === id ? "missing" : "inactive" };
+  const mounted = terminalPanel(views, id, exact?.inventory ?? observedInventory, exact?.identity ?? bound?.identity,
+    record, false, selection, ready && exact !== undefined);
   if (!mounted.intent) return mounted;
   return { ...mounted, intent: { ...mounted.intent, restoredSelection: selection } };
 }
@@ -382,10 +423,10 @@ export function beginRestoredControl(mounted: MountedTerminal, observer: BoundTe
 export type RestoredControl = NonNullable<ReturnType<typeof beginRestoredControl>>;
 
 export function withRestoredControl(mounted: MountedTerminal, control: RestoredControl | undefined): MountedTerminal {
-  if (!control) return mounted;
+  if (!control || !mounted.intent) return mounted;
   const { intent } = mounted;
   const current = beginRestoredControl(mounted, control.observer);
-  if (!intent || !current || current.selection !== control.selection || !sameRuntime(current.runtime, control.runtime)) return { mode: "pending" };
+  if (!current || current.selection !== control.selection || !sameRuntime(current.runtime, control.runtime)) return { mode: "pending" };
   return { ...mounted, intent: { ...intent, controlFrom: control.observer } };
 }
 
@@ -400,7 +441,7 @@ export function cancelTerminalReconnect(record: TerminalRecord | undefined): Ter
   return record;
 }
 
-export function refreshTerminalRecord(record: TerminalRecord, inventory: Inventory | null): TerminalRecord {
+export function refreshTerminalRecord(record: TerminalRecord, inventory: Inventory | null, history?: SessionHistoryRow): TerminalRecord {
   if (!record.binding) return record;
   const { binding, reconnectFrom } = record;
   if (inventory?.sourceId !== binding.identity.historySourceId) inventory = null;
@@ -410,10 +451,21 @@ export function refreshTerminalRecord(record: TerminalRecord, inventory: Invento
   }
   if (reconnectFrom && (!row || !inventoryMatches(row, binding.identity) ||
       (record.state === "proved" && (row.exited || inventory?.agent_pid !== binding.identity.agentPid)))) {
-    return { binding: reconnectFrom, state: "view-closed", attempt: record.attempt };
+    const retained = { binding: reconnectFrom, state: "view-closed" as const, attempt: record.attempt };
+    return history ? refreshTerminalRecord(retained, inventory, history) : retained;
   }
-  if (!inventory) return record;
-  const state = inventoryBindingState(binding, record.state, inventory);
+  let state = inventory ? inventoryBindingState(binding, record.state, inventory) : record.state;
+  const { identity, terminal } = binding;
+  if (history?.observation === "confirmed_exited" && history.session_id === identity.sessionId &&
+      history.runtime_id === terminal.target.runtime_id && history.operation_id === identity.operationId &&
+      history.workspace_id === identity.workspaceId && history.source_id === (identity.historySourceId ?? null)) {
+    if (reconnectFrom) {
+      return refreshTerminalRecord({ binding: reconnectFrom, state: "view-closed", attempt: record.attempt }, inventory, history);
+    }
+    if (state === "view-closed") state = "completed";
+    if (state === "bound" && (!inventory || (inventory.agent_pid === identity.agentPid &&
+        (!row || (!inventoryConflicts(row, identity, binding) && observesPane(row, binding)))))) state = "draining";
+  }
   if (state === record.state) return record;
   return state === "draining" ? { ...record, state } : { binding, state, attempt: record.attempt };
 }
@@ -441,6 +493,7 @@ export function updateTerminalRecord(
     return { binding, state: record.state, attempt };
   }
   if (reconnectFrom && (state === "retired" || state === "view-closed" || state === "ended")) return cancelTerminalReconnect(record);
+  if ((state === "view-closed" || state === "completed") && record?.binding !== binding) return;
   return { binding, state, attempt };
 }
 
@@ -789,14 +842,16 @@ export function confirmMountedWriter(
         operation_id: identity.operationId, workspace_id: identity.workspaceId,
       });
     } catch (error) {
-      if (!scope.owns(terminal.view_id) || updateMountedStream(stream) === "stale") return;
+      if (!scope.owns(terminal.view_id)) return;
+      const access = updateMountedStream(stream);
+      if (access === "stale") return;
       const deadline = performance.now() + terminalDrainTimeout;
       // @security: This candidate stays disarmed even if inventory enrichment or a writable sample returns.
       refused = true;
       scope.setInputEligible(false);
       stream.revokeMutations();
       if (restored) {
-        scope.retire({ error });
+        if (access === "attached") scope.retire({ error });
         return;
       }
       const hasMountedObservation = () => current().observation === binding;
@@ -1067,11 +1122,13 @@ export async function runMountedTerminalStream(stream: MountedStream) {
         scope.retire();
         return;
       }
-      const { size } = routing.status.committed;
-      if (!sameSize(sink.resize(size), size)) throw Error("Розміри відображення не збігаються");
-      await stream.acknowledgeInitialGrid(routing.status);
-      if (!active()) return;
-      confirmation.acknowledgeRestoredGrid();
+      if (stream.access() === "attached") {
+        const { size } = routing.status.committed;
+        if (!sameSize(sink.resize(size), size)) throw Error("Розміри відображення не збігаються");
+        await stream.acknowledgeInitialGrid(routing.status);
+        if (!active()) return;
+        confirmation.acknowledgeRestoredGrid();
+      }
     }
     while (active()) {
       if (confirmation.recovery) {

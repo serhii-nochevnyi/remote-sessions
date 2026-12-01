@@ -7,8 +7,8 @@ import type { FullscreenExitFocus } from "./TerminalToolbar";
 import { CreateSessionDialog } from "./CreateSessionDialog";
 import { SessionTabs } from "./SessionTabs";
 import { beginTerminalReconnect, cancelTerminalReconnect, canRestoreTerminalFocus, explicitTerminalOpen, historyRuntime, historyWorkspaceGroups, inventoryOpen, moveView, openView,
-  refreshTerminalRecord, requiresTerminalReopen, restoredTerminalPanel, restoreFullscreenExitFocus, sameRuntime, terminalPanel, updateTerminalRecord,
-  selectW1History, verifiedSavedTab, viewAvailability, w1HistoryInventory } from "./session-state.ts";
+  refreshTerminalRecord, requiresTerminalReopen, restoredTerminalPanel, restoreFullscreenExitFocus, sameRuntime, savedInventoryRuntime, terminalPanel,
+  updateTerminalRecord, selectW1History, verifiedLabSavedTab, verifiedSavedTab, viewAvailability, w1HistoryInventory } from "./session-state.ts";
 import type { BoundTerminal, MountedTerminal, SessionViews, TerminalBindingState, TerminalFocusTarget, TerminalRecord, W1HistoryIntent } from "./session-state.ts";
 import { createdRuntime, PresentationStore, savedTab, zoomFont, zoomShortcut } from "./presentation-preferences.ts";
 import type { ZoomAction } from "./presentation-preferences.ts";
@@ -41,6 +41,11 @@ type ServiceAction = keyof typeof serviceCommands;
 function serviceReady(status: LocalServiceStatus | null): boolean {
   return status?.setup === "lab" || (status?.setup === "complete" && status.agent_ready &&
     status.tmux_binary_ready && status.tmux_server_ready && status.catalog_ready && status.issue === null);
+}
+
+function catalogOnlyFault(status: LocalServiceStatus | null): boolean {
+  return status?.setup === "complete" && status.issue === "catalog_blocked" &&
+    status.agent_ready && status.tmux_binary_ready && status.tmux_server_ready && !status.catalog_ready;
 }
 
 const unknownWorkspace = "Робоча папка недоступна";
@@ -212,14 +217,17 @@ export default function App() {
   const [serviceAction, setServiceAction] = useState<ServiceAction | null>(null);
   const [serviceFault, setServiceFault] = useState(false);
   const [serviceResult, setServiceResult] = useState("");
-  const serviceRequest = useRef<{ readonly background: boolean } | null>(null);
+  const serviceRequest = useRef<{ readonly action: ServiceAction; readonly background: boolean } | null>(null);
   const canCreate = localDesktop && serviceReady(services) && serviceAction !== "setup" && serviceAction !== "repair";
+  const canObserveInventory = canCreate || (localDesktop && catalogOnlyFault(services));
+  const actionsReady = useCallback(() => localDesktop && serviceReady(currentServices.current) &&
+    (!serviceRequest.current || serviceRequest.current.action === "check"), [localDesktop]);
   const inspectServices = useCallback(async (action: ServiceAction, background = false) => {
     const allowed = recoveryActions(currentServices.current);
     if ((action === "setup" && !allowed.setup) ||
         (action === "repair" && (!allowed.repair || createDialogActive.current))) return;
     if (serviceRequest.current && (background || !serviceRequest.current.background)) return;
-    const request = { background };
+    const request = { action, background };
     serviceRequest.current = request;
     providerRequest.current = request;
     if (!background) {
@@ -266,10 +274,10 @@ export default function App() {
     };
   }, [localDesktop, inspectServices]);
   useEffect(() => {
-    if (!canCreate || services?.setup !== "complete") return;
+    if (!canObserveInventory || services?.setup !== "complete") return;
     const timer = setInterval(() => void inspectServices("check", true), 5000);
     return () => clearInterval(timer);
-  }, [canCreate, services?.setup, inspectServices]);
+  }, [canObserveInventory, services?.setup, inspectServices]);
   const [store] = useState(() => new PresentationStore());
   const [preferences, setPreferences] = useState(store.current);
   const { views, fontSize, expanded } = preferences;
@@ -314,11 +322,11 @@ export default function App() {
       });
       for (const [id, record] of attachmentsRef.current) {
         const identity = record.binding?.identity;
-        if (!identity?.historySourceId) continue;
+        if (!identity) continue;
         const row = current.get(identity.sessionId);
-        const intent = row && selectW1History(row).intent;
-        const owner = intent ? w1HistoryInventory(row, intent) : null;
-        const next = refreshTerminalRecord(record, owner);
+        const intent = identity.historySourceId && row ? selectW1History(row).intent : undefined;
+        const owner = identity.historySourceId ? (intent ? w1HistoryInventory(row, intent) : null) : inventoryRef.current;
+        const next = refreshTerminalRecord(record, owner, row);
         if (next !== record) updateAttachment(id, next);
       }
       setHistory({ rows, fault: null });
@@ -360,7 +368,7 @@ export default function App() {
   const liveScope = useRef<{ runtimeId: string; epoch: number } | null>(null);
   const fullscreenFocus = useRef<FullscreenFocusIntent | null>(null);
   const [inventoryOnline, setOnline] = useState(false);
-  const online = canCreate && inventoryOnline;
+  const online = canObserveInventory && inventoryOnline;
   const [agentPid, setAgentPid] = useState(0);
   const [message, setMessage] = useState(isTauri() ? "Підключення до Mac…" : "Для живих сесій відкрийте десктопний застосунок.");
   const [notice, setNotice] = useState("Локальні сесії · процеси працюють незалежно від вкладок.");
@@ -382,39 +390,52 @@ export default function App() {
   const activeRuntime = online ? runtimes.find(runtime => runtime.runtime_id === activeId) : undefined;
   const expected = activeId ? preferences.exposures?.find(record => record.runtimeId === activeId) ?? external.get(activeId) : undefined;
   const savedOperation = !expected && activeRuntime
-    ? `${activeRuntime.runtime_id}:${activeRuntime.origin}:${activeRuntime.operation_id ?? ""}` : null;
+    ? `${activeRuntime.runtime_id}:${activeRuntime.session_id}:${activeRuntime.origin}:${activeRuntime.operation_id ?? ""}` : null;
   const inventory = online ? { agent_pid: agentPid, runtimes } : null;
-  const restoredPanel = useCallback((id: string, record: TerminalRecord | undefined): MountedTerminal => {
-    const value = store.current;
-    const tab = savedTab(value, id);
-    const row = tab.sessionId ? historyCurrent.current?.get(tab.sessionId) : undefined;
-    if (row?.runtime_id === id && row.observation === "confirmed_exited") return { mode: "exited" };
-    const verified = verifiedSavedTab(tab, historyCurrent.current, inventoryRef.current, store.exposure(id));
-    return restoredTerminalPanel(value.views, tab, verified, record, selectionRevision.current);
+  const verifyRestored = useCallback((id: string, observed: Inventory | null) => {
+    const tab = savedTab(store.current, id);
+    const exposure = store.exposure(id);
+    return currentServices.current?.setup === "lab"
+      ? verifiedLabSavedTab(tab, observed, exposure, externalRef.current.get(id))
+      : verifiedSavedTab(tab, historyCurrent.current, observed, exposure);
   }, [store]);
+  const panelFor = useCallback((id: string, record: TerminalRecord | undefined): MountedTerminal => {
+    const { views } = store.current;
+    const ready = actionsReady();
+    const canObserve = ready || catalogOnlyFault(currentServices.current);
+    const observed = canObserve ? inventoryRef.current : null;
+    const exposure = store.exposure(id);
+    const w1 = w1IntentsRef.current.get(id);
+    const selected = selectionRevision.current;
+    const restoring = store.isRestored(id);
+    const tab = savedTab(store.current, id);
+    const expected = w1 ?? exposure ?? externalRef.current.get(id);
+    const sessionId = restoring ? tab.sessionId : expected?.sessionId;
+    const row = sessionId ? historyCurrent.current?.get(sessionId) : undefined;
+    const mounted = restoring
+      ? restoredTerminalPanel(views, tab, canObserve ? verifyRestored(id, observed) : undefined, record, selected, observed, ready)
+      : terminalPanel(views, id, w1 && canObserve ? w1HistoryInventory(row, w1) : observed, expected,
+        record, exposure?.state === "closed", selected, ready);
+    if (row?.runtime_id === id && row.observation === "confirmed_exited" && !mounted.outputOnly) return { mode: "exited" };
+    return mounted;
+  }, [actionsReady, store, verifyRestored]);
   useEffect(() => {
+    if (!canCreate) return;
     const before = store.current;
     for (const id of before.views.open) {
+      if (!installed && id !== before.views.active) continue;
       if (!store.isRestored(id)) continue;
       const tab = savedTab(before, id);
       if (tab.sessionId !== null) continue;
-      const verified = verifiedSavedTab(tab, historyCurrent.current, inventoryRef.current, store.exposure(id));
+      const verified = verifyRestored(id, inventoryRef.current);
       if (verified) store.remember(verified.runtime);
     }
     if (store.current !== before) setPreferences(store.current);
-  }, [history, online, runtimes, agentPid, preferences, store]);
+  }, [canCreate, installed, history, online, runtimes, agentPid, preferences, external, store, verifyRestored]);
   const panels = views.open.map(id => {
-    const exposure = preferences.exposures?.find(record => record.runtimeId === id);
     const attachment = attachments.get(id);
     const previousBinding = attachment?.binding ?? null;
-    const w1 = w1Intents.get(id);
-    const mounted: MountedTerminal = historyForView(id)?.stop_operation?.status === "stopped" ? { mode: "exited" }
-      : store.isRestored(id) ? restoredPanel(id, attachment) : w1
-      ? terminalPanel(views, id, w1HistoryInventory(historyCurrent.current?.get(w1.sessionId), w1), w1,
-        attachment, false, selectionRevision.current)
-      : terminalPanel(views, id, inventory, exposure ?? external.get(id),
-        attachment, exposure?.state === "closed", selectionRevision.current);
-    return { id, mounted, previousBinding, attempt: attachment?.attempt ?? 0 };
+    return { id, mounted: panelFor(id, attachment), previousBinding, attempt: attachment?.attempt ?? 0 };
   });
   const activePanel = panels.find(panel => panel.id === activeId);
   const terminalKey = activePanel?.mounted.key;
@@ -423,9 +444,10 @@ export default function App() {
   function availability(id: string) {
     if (historyForView(id)?.observation === "confirmed_exited") return "exited";
     if (store.isRestored(id)) {
-      const tab = savedTab(preferences, id);
-      return verifiedSavedTab(tab, historyCurrent.current, inventory, store.exposure(id)) ? "live"
-        : history.rows === null && !history.fault ? "offline" : "missing";
+      const mode = panels.find(panel => panel.id === id)?.mounted.mode;
+      if (mode === "draining" || mode === "completed") return "exited";
+      return mode === "observe" || (canCreate && verifyRestored(id, inventory)) ? "live"
+        : (installed ? history.rows === null && !history.fault : !online) ? "offline" : "missing";
     }
     const w1 = w1Intents.get(id);
     if (w1) {
@@ -435,7 +457,7 @@ export default function App() {
     return viewAvailability(online ? runtimes : null, id,
       preferences.exposures?.find(record => record.runtimeId === id)?.operationId ?? external.get(id)?.operationId ?? undefined);
   }
-  const connection = online ? agentPid : 0;
+  const connection = canCreate && online ? agentPid : 0;
   // @invariant: A newer DOM focus choice revokes terminal focus while AppKit still settles the exit.
   const cancelTerminalFocusRestore = useCallback(() => {
     if (fullscreenFocus.current) fullscreenFocus.current.keepTerminal = false;
@@ -457,17 +479,8 @@ export default function App() {
   const currentAttachment = useCallback((id: string, previous: BoundTerminal | null, attempt: number): MountedTerminal => {
     const record = attachmentsRef.current.get(id);
     if ((record?.binding ?? null) !== previous || (record?.attempt ?? 0) !== attempt) return { mode: "missing" };
-    if (store.isRestored(id)) return restoredPanel(id, record);
-    const w1 = w1IntentsRef.current.get(id);
-    if (w1) return terminalPanel(store.current.views, id,
-      w1HistoryInventory(historyCurrent.current?.get(w1.sessionId), w1), w1, record, false, selectionRevision.current);
-    const exposure = store.exposure(id);
-    const expected = exposure ?? externalRef.current.get(id);
-    const saved = expected && historyCurrent.current?.get(expected.sessionId);
-    if (saved?.runtime_id === id && saved.stop_operation?.status === "stopped") return { mode: "exited" };
-    return terminalPanel(store.current.views, id, inventoryRef.current, expected,
-      record, exposure?.state === "closed", selectionRevision.current);
-  }, [restoredPanel, store]);
+    return panelFor(id, record);
+  }, [panelFor]);
   const reconnectCurrentTerminal = useCallback((id: string, binding: BoundTerminal, attempt: number) => {
     const next = beginTerminalReconnect(currentAttachment(id, binding, attempt), binding, selectionRevision.current + 1);
     if (!next) return;
@@ -519,7 +532,7 @@ export default function App() {
     return true;
   }, [store, updateAttachment]);
   useEffect(() => {
-    if (!canCreate) {
+    if (!canObserveInventory) {
       publishInventory(++inventorySequence.current, null);
       return;
     }
@@ -539,7 +552,7 @@ export default function App() {
     }
     void refresh();
     return () => { disposed = true; clearTimeout(timer); };
-  }, [canCreate, publishInventory]);
+  }, [canObserveInventory, publishInventory]);
   const focusTerminal = useCallback(() => {
     cancelTerminalFocusRestore();
     (panel.current?.querySelector<HTMLTextAreaElement>(".xterm-helper-textarea") ?? panel.current)?.focus();
@@ -638,16 +651,19 @@ export default function App() {
   useEffect(() => {
     if (!canCreate || createOpen || !connection) return;
     let disposed = false;
+    const selection = selectionRevision.current;
     function restoreSaved(status: CreateStatus | null) {
       if (!store.refresh()) {
         setNotice("Не вдалося прочитати збережені вкладки. Повторіть відкриття з попередніх спроб.");
         return false;
       }
       setPreferences(store.current);
-      for (const id of store.current.views.open) {
+      const { active, open } = store.current.views;
+      const ids = installed ? open : active && selection === selectionRevision.current ? [active] : [];
+      for (const id of ids) {
         const exposure = store.exposure(id);
         if (exposure?.state === "presented") continue;
-        const observed = inventoryRef.current?.runtimes.find(runtime => runtime.runtime_id === id);
+        const observed = savedInventoryRuntime(savedTab(store.current, id), inventoryRef.current);
         if (!observed) continue;
         const decision = inventoryOpen(status, observed, exposure, "saved");
         if (decision === "inventory") approveExternal(observed);
@@ -657,7 +673,7 @@ export default function App() {
     }
     restoreSaved(null);
     void localClient.createStatus().catch(() => null).then(status => {
-      if (disposed || createDialogActive.current || !restoreSaved(status)) return;
+      if (disposed || !actionsReady() || createDialogActive.current || !restoreSaved(status)) return;
       for (const operation of status && !status.issue ? status.operations : []) {
         const result = operation.disposition;
         if (!operation.presented &&
@@ -675,13 +691,14 @@ export default function App() {
       if (!disposed && !createDialogActive.current) setNotice("Не вдалося відновити записи створення.");
     });
     return () => { disposed = true; };
-  }, [canCreate, connection, createOpen, showCreated, store, approveExternal, savedOperation]);
+  }, [actionsReady, canCreate, connection, createOpen, installed, showCreated, store, approveExternal, savedOperation]);
   useEffect(() => {
     if (!canCreate || !connection) return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     async function reconcile() {
       for (const exposure of store.unsettled()) {
+        if (!actionsReady()) break;
         if (!store.unsettled().includes(exposure)) continue;
         try {
           const status = await localClient.acknowledgeCreate(exposure.reference);
@@ -703,10 +720,17 @@ export default function App() {
     }
     void reconcile();
     return () => { disposed = true; clearTimeout(timer); };
-  }, [canCreate, connection, installed, refreshHistory, store]);
+  }, [actionsReady, canCreate, connection, installed, refreshHistory, store]);
+  useLayoutEffect(() => {
+    if (!canCreate && createDialogActive.current) {
+      dialogRevision.current++;
+      createDialogActive.current = false;
+      setCreateOpen(false);
+    }
+  }, [canCreate]);
   function changeDialog(open: boolean) {
     if (open) {
-      if (!canCreate || actionCurrent.current) return;
+      if (!actionsReady() || actionCurrent.current) return;
       cancelTerminalFocusRestore();
       if (fullscreenFocus.current) fullscreenFocus.current.target = null;
     }
@@ -724,14 +748,14 @@ export default function App() {
     };
   }
   async function openCreated(operation: LocalCreate) {
-    if (!canCreate) return false;
+    if (!actionsReady()) return false;
     if (installed) void refreshHistory();
     const selection = advanceSelection();
     const dialog = dialogRevision.current;
     const runtime = createdRuntime(operation);
     if (!runtime) return false;
     const status = await localClient.createStatus(operation.reference);
-    if (dialog !== dialogRevision.current || selection !== selectionRevision.current) return false;
+    if (!actionsReady() || dialog !== dialogRevision.current || selection !== selectionRevision.current) return false;
     const [current] = status.operations;
     const observed = current && createdRuntime(current);
     if (status.issue || status.operations.length !== 1 || !current || current.reference !== operation.reference ||
@@ -744,12 +768,12 @@ export default function App() {
     return opened;
   }
   async function select(id: string, fromHistory?: SessionHistoryRow) {
-    if (!canCreate) return;
+    if (!actionsReady()) return;
     cancelTerminalFocusRestore();
     const selection = advanceSelection();
     const sample = fromHistory ? ++inventorySequence.current : 0;
     const sampled = fromHistory ? await localClient.inventory().catch(() => null) : inventoryRef.current;
-    if (selection !== selectionRevision.current) return;
+    if (!actionsReady() || selection !== selectionRevision.current) return;
     if (fromHistory && !publishInventory(sample, sampled)) return;
     const runtime = sampled?.runtimes.find(entry => entry.runtime_id === id);
     if (fromHistory) {
@@ -766,7 +790,7 @@ export default function App() {
     }
     const status = canCreate && (exposure || (!fromHistory && runtime.origin !== "legacy"))
       ? await localClient.createStatus(exposure?.reference).catch(() => null) : null;
-    if (selection !== selectionRevision.current) return;
+    if (!actionsReady() || selection !== selectionRevision.current) return;
     const current = inventoryRef.current;
     const latest = current?.runtimes.find(entry => entry.runtime_id === id);
     if (!latest || current?.agent_pid !== sampled?.agent_pid || !sameRuntime(latest, runtime)) return;
@@ -798,10 +822,11 @@ export default function App() {
     if (retry && latestRecord?.state === "retired") updateAttachment(id, { ...latestRecord, attempt: selection });
   }
   async function selectHistory(sessionId: string) {
+    if (!actionsReady()) return;
     cancelTerminalFocusRestore();
     const selection = advanceSelection();
     const current = await refreshHistory();
-    if (selection !== selectionRevision.current) return;
+    if (!actionsReady() || selection !== selectionRevision.current) return;
     const row = current?.get(sessionId);
     if (!row?.runtime_id || row.observation !== "running") return;
     const id = row.runtime_id;
@@ -874,7 +899,7 @@ export default function App() {
     setSessionAction(null);
   }
   function openSessionAction(kind: SessionAction["kind"], row: DesktopSessionHistoryRow, trigger: HTMLButtonElement) {
-    if (actionCurrent.current || createDialogActive.current || menuSession !== row.session_id) return;
+    if (!actionsReady() || actionCurrent.current || createDialogActive.current || menuSession !== row.session_id) return;
     const current = historyCurrent.current?.get(row.session_id);
     if (!current) return;
     const base = { row: current, trigger, fallback: sidebar.current, selection: selectionRevision.current };
@@ -897,12 +922,21 @@ export default function App() {
   function patchHistoryRow(sessionId: string, patch: (row: DesktopSessionHistoryRow) => DesktopSessionHistoryRow) {
     const current = historyCurrent.current;
     const row = current?.get(sessionId);
-    if (current && row) historyCurrent.current = new Map(current).set(sessionId, patch(row));
+    if (current && row) {
+      const updated = patch(row);
+      historyCurrent.current = new Map(current).set(sessionId, updated);
+      const id = updated.runtime_id;
+      const record = id ? attachmentsRef.current.get(id) : undefined;
+      if (id && record && updated.observation === "confirmed_exited") {
+        const next = refreshTerminalRecord(record, inventoryRef.current, updated);
+        if (next !== record) updateAttachment(id, next);
+      }
+    }
     setHistory(previous => ({ ...previous, rows: previous.rows?.map(row => row.session_id === sessionId ? patch(row) : row) ?? null }));
   }
   async function renameSession(action: SessionAction, title: string, revision: number): Promise<RenameFeedback | undefined> {
     const current = () => actionCurrent.current === action && action.selection === selectionRevision.current;
-    if (!current()) return;
+    if (!current() || !actionsReady() || !historyCurrent.current?.has(action.row.session_id)) return;
     try {
       const reply = await localClient.renameSession(action.row.session_id, crypto.randomUUID(), revision, title);
       if (!current()) {
@@ -944,7 +978,7 @@ export default function App() {
       current && sameRuntime(current, action.runtime);
   }
   useLayoutEffect(() => {
-    if (sessionAction?.kind === "stop" && (!canCreate || !currentStopTarget(sessionAction))) {
+    if (sessionAction && (!canCreate || (sessionAction.kind === "stop" && !currentStopTarget(sessionAction)))) {
       dismissSessionAction(sessionAction);
       setNotice("Стан процесу змінився. Перевірте історію сесій.");
     }
@@ -955,6 +989,7 @@ export default function App() {
     });
   });
   async function readStop(operation: StopIdentity, submit: boolean) {
+    if (submit && !actionsReady()) return;
     const { session_id, runtime_id, mutation_id } = operation;
     if (statusReads.current.has(mutation_id)) return;
     statusReads.current.add(mutation_id);
@@ -985,7 +1020,7 @@ export default function App() {
   }
   async function confirmStop(action: SessionAction) {
     if (action.kind !== "stop" || actionCurrent.current !== action) return;
-    if (canCreate && currentStopTarget(action)) {
+    if (actionsReady() && currentStopTarget(action)) {
       const sample = ++inventorySequence.current;
       const [rows, inventoryVerified] = await Promise.all([
         refreshHistory(),
@@ -995,7 +1030,7 @@ export default function App() {
         ),
       ]);
       if (actionCurrent.current !== action) return;
-      if (rows && inventoryVerified && currentStopTarget(action)) {
+      if (actionsReady() && rows && inventoryVerified && currentStopTarget(action)) {
         dismissSessionAction(action);
         void readStop(action.operation, true);
         return;
@@ -1097,8 +1132,8 @@ export default function App() {
                 <div style={{ minWidth: 0 }}><strong>{historyTitle(row)}</strong>
                   <small>{historyProvider(row)} · {row.workspace_label ?? unknownWorkspace}</small>
                   <small>{row.stop_operation?.status === "stopped" ? "Процес зупинено." : historyStatus[status]}</small>
-                  {available && <button aria-label={`Відкрити ${historyTitle(row)}`} onClick={() => void selectHistory(row.session_id)}>Відкрити</button>}
-                  {!history.fault && <details open={menuOpen} onKeyDown={event => {
+                  {canCreate && available && <button aria-label={`Відкрити ${historyTitle(row)}`} onClick={() => void selectHistory(row.session_id)}>Відкрити</button>}
+                  {canCreate && !history.fault && <details open={menuOpen} onKeyDown={event => {
                     if (event.key === "Escape" && menuOpen) {
                       event.preventDefault();
                       setMenuSession(null);
@@ -1127,7 +1162,7 @@ export default function App() {
           </section>)}
         </div> : <>
           {runtimes.length === 0 && <p className="sidebar-note">{online ? "Поки немає запущених сесій." : "Список з’явиться після підключення."}</p>}
-          {runtimes.map(runtime => <button className="session-row" key={runtime.runtime_id} disabled={!online} aria-current={views.active === runtime.runtime_id ? "true" : undefined} onClick={() => void select(runtime.runtime_id)}>
+          {runtimes.map(runtime => <button className="session-row" key={runtime.runtime_id} disabled={!canCreate || !online} aria-current={views.active === runtime.runtime_id ? "true" : undefined} onClick={() => void select(runtime.runtime_id)}>
             <span className="session-icon" aria-hidden="true">›_</span><span><strong>{runtimeTitle(runtime)}</strong><small>{runtime.exited ? "Завершена" : online ? "Працює" : "Стан невідомий"}</small></span>
           </button>)}
         </>}
@@ -1172,7 +1207,7 @@ export default function App() {
                 fontSize={fontSize} mounted={mounted} previousBinding={previousBinding} attempt={attempt}
                 currentAttachment={currentAttachment} onBinding={onBinding} onReconnectClosed={reconnectClosedTerminal} />
               {!mounted.key && id === activeId && <div className="empty-state">
-                <h2>{exited ? "Сесія завершена" : history.rows === null && !history.fault && store.isRestored(id)
+                <h2>{exited ? "Сесія завершена" : installed && history.rows === null && !history.fault && store.isRestored(id)
                   ? "Завантажуємо історію сесій…" : mounted.mode === "offline" ? "Агент недоступний"
                   : mounted.mode === "pending" ? "Перевіряємо запис сесії" : "Сесію не підтверджено"}</h2>
                 <p>{exited ? "Процес завершився. Створіть нову сесію для нового запуску."
@@ -1192,7 +1227,7 @@ export default function App() {
             </> : <h2>Виберіть вкладку або сесію зі списку</h2> : history.rows !== null && !history.fault ? <>
               <h2>Ще немає сесій</h2>
               <p>Створіть локальну сесію, щоб почати роботу. Вона залишиться в історії після завершення процесу.</p>
-              <button onClick={() => changeDialog(true)}>Створити локальну сесію</button>
+              {canCreate && <button onClick={() => changeDialog(true)}>Створити локальну сесію</button>}
             </> : <h2>{history.fault ? "Історія сесій недоступна" : "Завантажуємо історію сесій…"}</h2> : <>
               <h2>Відкрий сесію зі списку</h2>
               <p>{isTauri() ? "Наявні сесії можна переглядати у вкладках." : "Браузерний перегляд не має доступу до локальних процесів."}</p>
@@ -1204,7 +1239,7 @@ export default function App() {
         <footer><span>{serviceResult || (showServicePanel ? "Локальні служби" : message)}</span></footer>
       </main>
     </div><div className="notice" role="status">{closeFault?.message ?? notice}</div>
-    {createOpen && <CreateSessionDialog onDismiss={() => changeDialog(false)} onOpen={openCreated}
+    {createOpen && canCreate && <CreateSessionDialog onDismiss={() => changeDialog(false)} onOpen={openCreated}
       captureSubmission={captureSubmission} returnFocus={createButton} connection={connection} />}
     {sessionAction && <SessionActionDialog action={sessionAction} onDismiss={() => dismissSessionAction(sessionAction)}
       onRename={(title, revision) => renameSession(sessionAction, title, revision)} onStop={() => confirmStop(sessionAction)} />}
