@@ -10,7 +10,7 @@ import type { CreateExposure } from "./presentation-preferences.ts";
 import { acceptMountedRenderer, acknowledgeInitialTerminalGrid, adoptCurrentTerminal, attachCurrentTerminal, beginRestoredControl, beginTerminalReconnect, cancelTerminalReconnect,
   canRestoreTerminalFocus, closeView, confirmMountedWriter, demoSessions, focusAfterClose, explicitClosedReconnect,
   explicitTerminalOpen, historyRuntime, historyWorkspaceGroups, inventoryOpen, makeRefusedWriterReconnect, mountedTerminal, mountedTerminalEffect, mountedTerminalEntry, moveView, openView, parseScaffoldStatus,
-  refreshTerminalRecord, restoredTerminalPanel, restoreFullscreenExitFocus, runMountedTerminalStream, selectW1History, tabKey, tabStop, terminalPanel, terminalProofOnly,
+  confirmTerminalStop, refreshTerminalRecord, restoredTerminalPanel, restoreFullscreenExitFocus, runMountedTerminalStream, selectW1History, tabKey, tabStop, terminalPanel, terminalProofOnly,
   terminalStreamAccess, TerminalAttachmentIdentityError, updateMountedStream, updateTerminalRecord, verifiedLabSavedTab, verifiedSavedTab,
   w1HistoryInventory, withRestoredControl } from "./session-state.ts";
 import type { ActiveTerminalEffect, AttachmentMode, BoundTerminal, MountedTerminal, RestoredControl, SessionViews, TerminalBindingState, TerminalRecord } from "./session-state.ts";
@@ -172,6 +172,10 @@ test("only the verified pane can keep a mounted view during metadata loss and re
   const pending = mountedTerminal("A", inventory(fallback), expected, null, false);
   const observing = mountedTerminal("A", inventory(fallback), expected, bound, false);
   const restored = mountedTerminal("A", inventory(), expected, bound, false);
+  const omitted = mountedTerminal("A", { agent_pid: 12, runtimes: [] }, expected, bound, false);
+  assert.equal(omitted.key, live.key);
+  assert.equal(terminalStreamAccess(omitted, bound, "ordinary", true), "retaining");
+  assert.equal(omitted.intent, undefined);
   assert.equal(live.mode, "live");
   assert.equal(pending.mode, "pending");
   assert.equal(observing.mode, "observe");
@@ -185,7 +189,7 @@ test("only the verified pane can keep a mounted view during metadata loss and re
   assert.deepEqual([pending.key, observing.key, restored.key], [undefined, live.key, live.key]);
   assert.equal(mountedTerminal("A", null, expected, bound, false).key, live.key);
   for (const replaced of [
-    { agent_pid: 12, runtimes: [] }, inventory({ ...fallback, pane_pid: 43 }), inventory({ ...fallback, pane_id: "%3" }),
+    inventory({ ...fallback, pane_pid: 43 }), inventory({ ...fallback, pane_id: "%3" }),
     inventory({ ...fallback, session_id: "another" }), inventory({ ...runtime, operation_id: "another" }),
   ]) {
     assert.equal(mountedTerminal("A", replaced, expected, bound, false).mode, "missing");
@@ -615,6 +619,16 @@ function mountedNativeFixture(t: TestContext, row = nativeRuntime, restored?: {
     publishHistory(row: SessionHistoryRow) {
       restored?.history.set(row.session_id, row);
       if (record) record = refreshTerminalRecord(record, latest, row);
+      syncMountedEffect?.();
+      return selected();
+    },
+    loseHistory() {
+      restored?.history.clear();
+      syncMountedEffect?.();
+      return selected();
+    },
+    confirmStop(original: BoundTerminal, operation: Parameters<typeof confirmTerminalStop>[2]) {
+      if (record) record = confirmTerminalStop(record, original, operation);
       syncMountedEffect?.();
       return selected();
     },
@@ -1423,7 +1437,7 @@ test("warm observation drops queued mutations and preserves an uncertain predece
 });
 
 for (const boundary of [
-  "missing", "session", "operation", "workspace", "pane", "pid", "agent", "epoch", "generation", "process",
+  "deadline", "session", "operation", "workspace", "pane", "pid", "agent", "epoch", "generation", "process",
   "proof", "typed closure", "close",
 ] as const) {
   test(`warm observation retires on ${boundary}`, async t => {
@@ -1438,7 +1452,7 @@ for (const boundary of [
     first.resolve(nativeData([65]));
     await parked.entered;
     const conflicts = {
-      missing: null, session: { ...degradedRuntime, session_id: secondTab },
+      deadline: null, session: { ...degradedRuntime, session_id: secondTab },
       operation: { ...nativeRuntime, operation_id: secondTab }, workspace: { ...nativeRuntime, workspace_id: secondTab },
       pane: { ...degradedRuntime, pane_id: "%3" }, pid: { ...degradedRuntime, pane_pid: 43 },
       agent: degradedRuntime,
@@ -1452,8 +1466,17 @@ for (const boundary of [
       parked.resolve(nativeData([66], nativeAttachment(firstView, agent, target)));
     }
     else {
+      if (boundary === "deadline") {
+        t.mock.timers.enable({ apis: ["setTimeout"] });
+        const retained = await fixture.refreshMounted(null);
+        assert.equal(retained.observation, mounted.binding);
+        assert.equal(retained.intent, undefined);
+        assert.equal(fixture.state(), "bound");
+        t.mock.timers.tick(10_000);
+        assert.equal(fixture.state(), "retired");
+      }
       if (boundary === "close") { fixture.close(); mounted.update(); }
-      else await fixture.refreshMounted(conflicts[boundary], boundary === "agent" ? 13 : 12);
+      else if (boundary !== "deadline") await fixture.refreshMounted(conflicts[boundary], boundary === "agent" ? 13 : 12);
       parked.resolve(nativeData([66], nativeAttachment(firstView)));
     }
     await stream;
@@ -2446,13 +2469,19 @@ test("unbound, retired or uncorroborated exited rows cannot drain or invoke atta
   for (const sample of [
     inventory({ ...exited, pane_id: "%3" }), inventory({ ...exited, pane_pid: 43 }),
     inventory({ ...exited, session_id: secondTab }), inventory({ ...exited, workspace_id: secondTab }),
-    inventory({ ...exited, origin: "unverified", workspace_id: null, operation_id: null }), inventory(exited, 13),
+    inventory(exited, 13),
   ]) {
     const mounted = mountedTerminal(runtimeId, sample, expected, exact, false);
     assert.equal(mounted.key, undefined);
     assert.equal(mounted.intent, undefined);
     assert.equal(mounted.outputOnly, undefined);
   }
+  const { pane_id, ...withoutPane } = exited;
+  assert.equal(pane_id, exact.terminal.target.pane);
+  const incomplete = mountedTerminal(runtimeId, inventory(withoutPane), expected, exact, false);
+  assert.equal(incomplete.awaitingEvidence, true);
+  assert.equal(incomplete.intent, undefined);
+  assert.equal(incomplete.outputOnly, undefined);
   assert.equal(mountedTerminal(runtimeId, inventory(exited), expected, exact, false, "retired").key, undefined);
   assert.equal(fixture.counts("terminal_attach").length, 0);
 });
@@ -2583,7 +2612,7 @@ for (const order of ["history first", "inventory first"] as const) {
       assert.equal((await fixture.refreshMounted({ ...inventoryExit, operation_id: null, workspace_id: null })).mode, "draining");
       assert.equal((await fixture.refreshMounted(inventoryExit)).mode, "draining");
     } else {
-      assert.equal((await fixture.refreshMounted(inventoryExit)).mode, "draining");
+      assert.equal((await fixture.refreshMounted({ ...inventoryExit, operation_id: null, workspace_id: null })).mode, "draining");
       assert.equal(fixture.publishHistory(historyExit).mode, "draining");
     }
     assert.equal(mounted.scope.canWrite, false);
@@ -2602,6 +2631,118 @@ for (const order of ["history first", "inventory first"] as const) {
     assert.equal(await fixture.connect(), undefined);
     assert.equal(fixture.counts("terminal_attach").length, withControl ? 2 : 1);
     assert.deepEqual(mutatingCommands(fixture).map(call => call.command), withControl ? ["terminal_acknowledge_grid"] : []);
+  });
+}
+
+test("a conflicting pane retires the reader during a degraded inventory-first drain", async t => {
+  const fixture = mountedNativeFixture(t);
+  await fixture.publish(nativeRuntime);
+  const mounted = await connectFixture(fixture, "ordinary");
+  const live = fixture.park("terminal_read");
+  const tail = fixture.park("terminal_read");
+  const stream = mounted.run();
+  await live.entered;
+  live.resolve(nativeData([65]));
+  await tail.entered;
+  const exited = { ...degradedRuntime, exited: true, pane_pid: null };
+  assert.equal((await fixture.refreshMounted(exited)).outputOnly, mounted.binding);
+  await attemptMutations(mounted);
+  assert.equal((await fixture.refreshMounted({ ...exited, pane_id: "%3" })).key, undefined);
+  tail.resolve(nativeData([66]));
+  await stream;
+  assert.equal(fixture.state(), "changed");
+  assert.deepEqual(mounted.frames, [[65]]);
+  assert.equal(mounted.disposals(), 1);
+  assert.equal(fixture.counts("terminal_attach").length, 1);
+  assert.equal(fixture.counts("terminal_detach").length, 1);
+  assert.deepEqual(mutatingCommands(fixture), []);
+});
+
+for (const confirmation of ["before EOF", "after EOF"] as const) {
+  test(`an omitted Runtime keeps its reader for confirmed Stop ${confirmation}`, async t => {
+    const fixture = mountedNativeFixture(t);
+    await fixture.publish(nativeRuntime);
+    const mounted = await connectFixture(fixture, "ordinary");
+    const live = fixture.park("terminal_read");
+    const tail = fixture.park("terminal_read");
+    const eof = fixture.park("terminal_read");
+    const stream = mounted.run();
+    await live.entered;
+    live.resolve(nativeData([65]));
+    await tail.entered;
+
+    const retained = await fixture.refreshMounted(null);
+    assert.equal(retained.key, mounted.binding.mountKey);
+    assert.equal(retained.observation, mounted.binding);
+    assert.equal(fixture.state(), "bound");
+    assert.equal(await fixture.connect(), undefined);
+    await attemptMutations(mounted);
+    const operation = { session_id: nativeRuntime.session_id, runtime_id: runtimeId, mutation_id: fixtureId(88) };
+    assert.equal(fixture.confirmStop({ ...mounted.binding }, operation).mode, "observe");
+    assert.equal(fixture.confirmStop(mounted.binding, { ...operation, runtime_id: secondTab }).mode, "observe");
+    if (confirmation === "before EOF") {
+      assert.equal(fixture.confirmStop(mounted.binding, operation).outputOnly, mounted.binding);
+    }
+    tail.resolve(nativeData([66], nativeAttachment(firstView)));
+    await eof.entered;
+    eof.resolve(nativeClosure({ reason: "eof" }));
+    await stream;
+    if (confirmation === "after EOF") {
+      assert.equal(fixture.state(), "view-closed");
+      assert.equal(fixture.confirmStop(mounted.binding, operation).mode, "completed");
+    }
+    assert.equal(fixture.state(), "completed");
+    assert.equal(await fixture.connect(), undefined);
+    assert.equal(mounted.disposals(), 0);
+    assert.deepEqual(mounted.frames, [[65], [66]]);
+    assert.equal(fixture.counts("terminal_read").length, 3);
+    assert.equal(fixture.counts("terminal_attach").length, 1);
+    assert.deepEqual(mutatingCommands(fixture), []);
+  });
+}
+
+for (const failure of ["loss of owner proof", "a conflicting epoch"] as const) {
+  test(`W3 History loss keeps the W1 reader until ${failure}`, { timeout: 5000 }, async t => {
+    const fixture = restoredFixture(t, w1History);
+    // W3 reports a separate agent for the same Runtime ID.
+    await fixture.publish(nativeRuntime, 12);
+    const reply = nativeAttachment(firstView);
+    const opening = await fixture.beginAttach("observer", reply);
+    opening.status.resolve(reply.status);
+    const mounted = await opening.connected;
+    assert.ok(mounted);
+    assert.equal(mounted.binding.identity.agentPid, 62);
+    assert.equal(mounted.binding.identity.historySourceId, leasedHistorySource);
+
+    const first = fixture.park("terminal_read");
+    const corroborated = fixture.park("terminal_read");
+    const last = fixture.park("terminal_read");
+    const stream = mounted.run();
+    await first.entered;
+    first.resolve(nativeData([65]));
+    await corroborated.entered;
+    const retained = fixture.loseHistory();
+    assert.equal(retained.observation, mounted.binding);
+    assert.equal(retained.key, mounted.binding.mountKey);
+    assert.equal(await fixture.connect(), undefined);
+    assert.equal(fixture.requestControl(), false);
+    await attemptMutations(mounted);
+
+    corroborated.resolve(nativeData([66], reply));
+    await last.entered;
+    assert.equal(mounted.scope.active, true);
+    if (failure === "loss of owner proof") {
+      last.reject(Error("Original owner unavailable"));
+    } else {
+      last.resolve(nativeData([67], nativeAttachment(firstView, restartedAgent)));
+    }
+    await stream;
+    assert.equal(fixture.state(), failure === "loss of owner proof" ? "retired" : "changed");
+    assert.deepEqual(mounted.frames, [[65], [66]]);
+    assert.deepEqual(fixture.counts("terminal_read"), Array.from({ length: 3 }, () => ({ viewId: firstView })));
+    assert.equal(fixture.counts("terminal_attach").length, 1);
+    assert.equal(fixture.counts("terminal_detach").length, 1);
+    assert.deepEqual(mutatingCommands(fixture), []);
   });
 }
 
@@ -2653,7 +2794,9 @@ test("catalog-only observation ends without the same agent and pane and keeps re
   const record = { binding: bound, state: "bound" as const, attempt: 0 };
   const selected = (observed: Inventory | null) => restoredTerminalPanel(views, tab, undefined, record, 0, observed, false);
   assert.equal(selected(current).observation, bound);
-  for (const observed of [null, { agent_pid: 12, runtimes: [] }, inventory(fallback, 13),
+  assert.equal(selected(null).observation, bound);
+  assert.equal(selected({ agent_pid: 12, runtimes: [] }).awaitingEvidence, true);
+  for (const observed of [inventory(fallback, 13),
     inventory({ ...fallback, pane_pid: 43 }), inventory({ ...fallback, pane_id: "%3" }),
     inventory({ ...fallback, session_id: "another" })]) {
     assert.equal(selected(observed).key, undefined);

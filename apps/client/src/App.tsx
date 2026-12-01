@@ -7,7 +7,7 @@ import type { FullscreenExitFocus } from "./TerminalToolbar";
 import { CreateSessionDialog } from "./CreateSessionDialog";
 import { SessionTabs } from "./SessionTabs";
 import { beginTerminalReconnect, cancelTerminalReconnect, canRestoreTerminalFocus, explicitTerminalOpen, historyRuntime, historyWorkspaceGroups, inventoryOpen, moveView, openView,
-  refreshTerminalRecord, requiresTerminalReopen, restoredTerminalPanel, restoreFullscreenExitFocus, sameRuntime, savedInventoryRuntime, terminalPanel,
+  confirmTerminalStop, refreshTerminalRecord, requiresTerminalReopen, restoredTerminalPanel, restoreFullscreenExitFocus, sameRuntime, savedInventoryRuntime, terminalPanel,
   updateTerminalRecord, selectW1History, verifiedLabSavedTab, verifiedSavedTab, viewAvailability, w1HistoryInventory } from "./session-state.ts";
 import type { BoundTerminal, MountedTerminal, SessionViews, TerminalBindingState, TerminalFocusTarget, TerminalRecord, W1HistoryIntent } from "./session-state.ts";
 import { createdRuntime, PresentationStore, savedTab, zoomFont, zoomShortcut } from "./presentation-preferences.ts";
@@ -209,6 +209,7 @@ export default function App() {
   const actionCurrent = useRef<SessionAction | null>(null);
   const [pendingStops, setPendingStops] = useState<ReadonlyMap<string, StopIdentity>>(() => new Map());
   const statusReads = useRef(new Set<string>());
+  const stopBindings = useRef(new Map<string, BoundTerminal>());
   const localDesktop = isTauri() && navigator.userAgent.includes("Macintosh");
   const [services, setServices] = useState<LocalServiceStatus | null>(null);
   const [providers, setProviders] = useState<ProviderReadiness | null>(null);
@@ -313,6 +314,9 @@ export default function App() {
       const rows = loaded.map(row => row.origin === "enrolled_w1" ? { ...row, ...selectW1History(row).row } : row);
       const current = new Map(rows.map(row => [row.session_id, row]));
       historyCurrent.current = current;
+      for (const row of rows) {
+        if (row.stop_operation?.status === "stopped") stopBindings.current.delete(row.stop_operation.operation.mutation_id);
+      }
       setPendingStops(previous => {
         const resolved = [...previous.keys()].filter(id => current.get(id)?.stop_operation?.status === "stopped");
         if (!resolved.length) return previous;
@@ -320,12 +324,12 @@ export default function App() {
         resolved.forEach(id => next.delete(id));
         return next;
       });
+      const originalRows = new Map(loaded.map(row => [row.session_id, row]));
       for (const [id, record] of attachmentsRef.current) {
         const identity = record.binding?.identity;
         if (!identity) continue;
-        const row = current.get(identity.sessionId);
-        const intent = identity.historySourceId && row ? selectW1History(row).intent : undefined;
-        const owner = identity.historySourceId ? (intent ? w1HistoryInventory(row, intent) : null) : inventoryRef.current;
+        const row = originalRows.get(identity.sessionId);
+        const owner = identity.historySourceId ? row?.original_owner ?? null : inventoryRef.current;
         const next = refreshTerminalRecord(record, owner, row);
         if (next !== record) updateAttachment(id, next);
       }
@@ -381,11 +385,6 @@ export default function App() {
     return w1Intents.get(id)?.sessionId ?? preferences.exposures?.find(record => record.runtimeId === id)?.sessionId ??
       saved.sessionId ?? remembered.current.get(id)?.session_id;
   }
-  function historyForView(id: string) {
-    const sessionId = sessionForView(id);
-    const row = sessionId ? historyBySession.get(sessionId) : undefined;
-    return row?.runtime_id === id ? row : undefined;
-  }
   const activeSessionId = activeId ? sessionForView(activeId) : undefined;
   const activeRuntime = online ? runtimes.find(runtime => runtime.runtime_id === activeId) : undefined;
   const expected = activeId ? preferences.exposures?.find(record => record.runtimeId === activeId) ?? external.get(activeId) : undefined;
@@ -416,7 +415,7 @@ export default function App() {
       ? restoredTerminalPanel(views, tab, canObserve ? verifyRestored(id, observed) : undefined, record, selected, observed, ready)
       : terminalPanel(views, id, w1 && canObserve ? w1HistoryInventory(row, w1) : observed, expected,
         record, exposure?.state === "closed", selected, ready);
-    if (row?.runtime_id === id && row.observation === "confirmed_exited" && !mounted.outputOnly) return { mode: "exited" };
+    if (!record?.binding && row?.runtime_id === id && row.observation === "confirmed_exited" && !mounted.outputOnly) return { mode: "exited" };
     return mounted;
   }, [actionsReady, store, verifyRestored]);
   useEffect(() => {
@@ -442,10 +441,11 @@ export default function App() {
   const terminalEpoch = activePanel?.previousBinding?.identity.agentPid ?? agentPid;
 
   function availability(id: string) {
-    if (historyForView(id)?.observation === "confirmed_exited") return "exited";
+    const mounted = panels.find(panel => panel.id === id)?.mounted;
+    const mode = mounted?.mode;
+    if (mode === "draining" || mode === "completed" || mode === "exited") return "exited";
+    if (mounted?.awaitingEvidence) return "missing";
     if (store.isRestored(id)) {
-      const mode = panels.find(panel => panel.id === id)?.mounted.mode;
-      if (mode === "draining" || mode === "completed") return "exited";
       return mode === "observe" || (canCreate && verifyRestored(id, inventory)) ? "live"
         : (installed ? history.rows === null && !history.fault : !online) ? "offline" : "missing";
     }
@@ -925,12 +925,6 @@ export default function App() {
     if (current && row) {
       const updated = patch(row);
       historyCurrent.current = new Map(current).set(sessionId, updated);
-      const id = updated.runtime_id;
-      const record = id ? attachmentsRef.current.get(id) : undefined;
-      if (id && record && updated.observation === "confirmed_exited") {
-        const next = refreshTerminalRecord(record, inventoryRef.current, updated);
-        if (next !== record) updateAttachment(id, next);
-      }
     }
     setHistory(previous => ({ ...previous, rows: previous.rows?.map(row => row.session_id === sessionId ? patch(row) : row) ?? null }));
   }
@@ -992,11 +986,19 @@ export default function App() {
     if (submit && !actionsReady()) return;
     const { session_id, runtime_id, mutation_id } = operation;
     if (statusReads.current.has(mutation_id)) return;
+    if (submit) {
+      const binding = attachmentsRef.current.get(runtime_id)?.binding;
+      if (binding && !binding.identity.historySourceId && binding.identity.agentPid === inventoryRef.current?.agent_pid) {
+        stopBindings.current.set(mutation_id, binding);
+      }
+    }
+    const original = stopBindings.current.get(mutation_id);
     statusReads.current.add(mutation_id);
     setPendingStops(previous => new Map(previous).set(session_id, operation));
     try {
       const result = await (submit ? localClient.stopSession(operation) : localClient.stopStatus(operation)).catch(() => null);
       if (!result || result.result === "blocked" || result.status === "unconfirmed") return;
+      stopBindings.current.delete(mutation_id);
       setPendingStops(previous => {
         if (previous.get(session_id)?.mutation_id !== mutation_id) return previous;
         const next = new Map(previous);
@@ -1005,7 +1007,12 @@ export default function App() {
       });
       const status = result.status;
       if (status === "stopped" || status === "already_exited") {
-        patchHistoryRow(session_id, row => row.runtime_id === runtime_id ? {
+        const record = attachmentsRef.current.get(runtime_id);
+        if (record && original) {
+          const next = confirmTerminalStop(record, original, result.operation);
+          if (next !== record) updateAttachment(runtime_id, next);
+        }
+        patchHistoryRow(session_id, row => row.source_id === null && row.runtime_id === runtime_id ? {
           ...row, observation: "confirmed_exited", can_stop: false,
           stop_operation: status === "stopped" ? { operation, status } : row.stop_operation,
         } : row);
@@ -1199,7 +1206,7 @@ export default function App() {
               focusTerminal();
             }} onReturnFocus={activeId ? focusTerminal : focusSidebar} onFullscreenExit={captureFullscreenFocus} />
           {panels.map(({ id, mounted, previousBinding, attempt }) => {
-            const exited = mounted.mode === "exited" || historyForView(id)?.observation === "confirmed_exited";
+            const exited = mounted.mode === "exited";
             return <section key={id} ref={id === activeId ? panel : undefined}
               id={`panel-${id}`} tabIndex={-1} hidden={id !== activeId} className={id === activeId ? "session-panel" : undefined}
               role="tabpanel" aria-labelledby={`tab-${id}`}>

@@ -170,6 +170,10 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
         setStatus("Процес завершився · читаємо останній вивід…");
         return;
       }
+      if (current().awaitingEvidence) {
+        setStatus("Перевіряємо стан сесії · режим перегляду…");
+        return;
+      }
       if (!routing || !scope.viewId) return;
       const paste = scope.pasteMessage;
       const deliveryIssue = delivery.inputIssue;
@@ -188,7 +192,7 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
     const resize = mountedResize({
       owns: terminal => binding !== undefined && sameTerminal(binding.terminal, terminal) &&
         scope.owns(terminal.view_id) && access() !== "stale",
-      canWrite: () => scope.canWrite,
+      canWrite: () => access() === "attached" && scope.canWrite,
       ordered: () => routing,
       invoke: localClient.resize,
       scheduleLayout: () => { frame = requestAnimationFrame(layout); },
@@ -327,7 +331,7 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
     updateEligibility.current = () => {
       if (binding) {
         const access = updateMountedStream(streamEligibility, confirmation);
-        if (access === "draining" || access === "observing") {
+        if (access === "draining" || access === "observing" || access === "retaining") {
           clearTimeout(controlTimeout);
           report();
         }
