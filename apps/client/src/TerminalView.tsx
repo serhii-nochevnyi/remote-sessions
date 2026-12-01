@@ -84,7 +84,10 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
     releaseObserver(heldObserver.current);
   }, [releaseObserver]);
   useLayoutEffect(() => {
-    if (control && (!controlled.intent?.controlFrom || !delivery.mayRestore)) {
+    const binding = activeEffect.current?.binding;
+    const observingControl = binding?.restoredControl &&
+      (controlled.observation === binding || controlled.outputOnly === binding);
+    if (control && !observingControl && (!controlled.intent?.controlFrom || !delivery.mayRestore)) {
       releaseObserver(control.observer);
       setControl(undefined);
     }
@@ -324,7 +327,10 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
     updateEligibility.current = () => {
       if (binding) {
         const access = updateMountedStream(streamEligibility, confirmation);
-        if (access === "draining" || access === "observing") report();
+        if (access === "draining" || access === "observing") {
+          clearTimeout(controlTimeout);
+          report();
+        }
       } else if (desiredTerminalMode(currentIntent(), attachmentMode, delivery.mayRestore) !== attachmentMode) {
         scope.setInputEligible(false);
         scope.retire();
@@ -386,7 +392,7 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
         routing = ordered;
         confirmation = confirmMountedWriter(candidate, attachmentMode, current, () => delivery.mayRestore,
           streamEligibility, report, localClient);
-        if (upgrade) controlTimeout = setTimeout(() => {
+        if (upgrade && access() === "attached") controlTimeout = setTimeout(() => {
           scope.retire({ error: Error("Агент не підтвердив керування") });
         }, 10_000);
         await runMountedTerminalStream({
@@ -433,7 +439,7 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
             void resize.propose();
           },
           eof(state) {
-            if (!upgrade) retained = onBinding(candidate.binding, state, candidate.binding, attempt);
+            retained = onBinding(candidate.binding, state, candidate.binding, attempt);
           },
           closed() { failure = "stream_closed"; },
         });
