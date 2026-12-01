@@ -677,13 +677,16 @@ export async function attachCurrentTerminal(
       observer: true,
       ...(identity.historySourceId ? { historyTarget: { session_id: identity.sessionId } } : {}),
     };
+  } else if (intent.controlFrom) {
+    const { terminal, identity: observer } = intent.controlFrom;
+    options = { observerUpgrade: {
+      restoration: { previous: terminal, agent_pid: observer.agentPid,
+        session_id: observer.sessionId, operation_id: observer.operationId },
+      owner: observer.historySourceId ? { kind: "history", source_id: observer.historySourceId } : { kind: "local" },
+    } };
   } else if (previous) {
-    const restoration = { previous: previous.terminal, agent_pid: identity.agentPid,
-      session_id: identity.sessionId, operation_id: identity.operationId };
-    options = intent.controlFrom ? { observerUpgrade: {
-      restoration,
-      owner: identity.historySourceId ? { kind: "history", source_id: identity.historySourceId } : { kind: "local" },
-    } } : { restoration };
+    options = { restoration: { previous: previous.terminal, agent_pid: identity.agentPid,
+      session_id: identity.sessionId, operation_id: identity.operationId } };
   }
   const attachment = await client.attach(runtimeId, options).catch((error: unknown) => {
     if (stillCurrent()) throw error;

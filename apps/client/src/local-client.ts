@@ -88,7 +88,19 @@ export interface TerminalInventoryBinding {
 export type TerminalAttachOptions = {
   readonly observer: true;
   readonly historyTarget?: { readonly session_id: string };
-} | { readonly restoration: TerminalRestoration } | { readonly observerUpgrade: TerminalObserverUpgrade };
+  readonly restoration?: never;
+  readonly observerUpgrade?: never;
+} | {
+  readonly restoration: TerminalRestoration;
+  readonly observer?: never;
+  readonly historyTarget?: never;
+  readonly observerUpgrade?: never;
+} | {
+  readonly observerUpgrade: TerminalObserverUpgrade;
+  readonly observer?: never;
+  readonly historyTarget?: never;
+  readonly restoration?: never;
+};
 export interface CommittedGeometry {
   readonly size: TerminalSize;
   readonly revision: number;

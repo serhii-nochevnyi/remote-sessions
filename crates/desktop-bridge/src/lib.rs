@@ -2871,11 +2871,13 @@ impl DesktopBridge {
                     self.directory()? == &observer.directory && self.tmux_path()? == &observer.tmux,
                     "Terminal observer owner changed"
                 );
+                source.current(&self.views.lock().unwrap())?;
                 let current = inventory(&observer.views, &observer.directory).await?;
                 restoration.check_inventory(TerminalInventoryBinding::current(
                     &observer.terminal,
                     &current,
                 )?)?;
+                source.current(&self.views.lock().unwrap())?;
                 status_reply(&observer)
                     .await
                     .map_err(StatusFailure::into_error)?;
@@ -2900,7 +2902,7 @@ impl DesktopBridge {
         terminal: TerminalView,
         expected: TerminalInventoryBinding,
     ) -> Result<()> {
-        self.confirm_writer_with(
+        let (view, renew_only) = self.confirm_writer_with(
             terminal,
             expected,
             async |view, restored| {
@@ -2952,7 +2954,9 @@ impl DesktopBridge {
                 writer.check_grid(status.committed, grid.size)
             },
         )
-        .await
+        .await?;
+        start_control_loop(&view, renew_only);
+        Ok(())
     }
 
     async fn confirm_writer_with(
@@ -2961,7 +2965,7 @@ impl DesktopBridge {
         expected: TerminalInventoryBinding,
         corroborate: impl AsyncFnOnce(&View, Option<&RestoredWriter>) -> Result<()>,
         corroborate_grant: impl AsyncFnOnce(&View, &RestoredWriter, ResizeEpoch) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<(Arc<View>, bool)> {
         let generation = self.generation.load(Ordering::SeqCst);
         let (view, expires, restored, observer) = {
             let mut views = self.views.lock().unwrap();
@@ -3003,8 +3007,7 @@ impl DesktopBridge {
             proof?;
             self.confirm_upgrade_control(&view, expected, writer, expires, corroborate_grant)
                 .await?;
-            start_control_loop(&view, true);
-            return Ok(());
+            return Ok((view, true));
         }
         proof?;
         {
@@ -3037,11 +3040,8 @@ impl DesktopBridge {
                 granted && !view.closed(),
                 "Fresh terminal control unavailable"
             );
-            start_control_loop(&view, true);
-        } else {
-            start_control(&view);
         }
-        Ok(())
+        Ok((view, restored.is_some()))
     }
 
     async fn confirm_upgrade_control(
@@ -3053,8 +3053,7 @@ impl DesktopBridge {
         corroborate_grant: impl AsyncFnOnce(&View, &RestoredWriter, ResizeEpoch) -> Result<()>,
     ) -> Result<()> {
         let mut control = view.control.lock().await;
-        let observer = self
-            .views
+        self.views
             .lock()
             .unwrap()
             .check_upgrade_writer(view, expected, writer)?;
@@ -3083,8 +3082,13 @@ impl DesktopBridge {
             }
             _ => None,
         };
-        let proof = match grant {
-            Some((token, epoch))
+        let current = self
+            .views
+            .lock()
+            .unwrap()
+            .check_upgrade_writer(view, expected, writer);
+        let proof = match (&current, grant) {
+            (Ok(observer), Some((token, epoch)))
                 if !token.is_nil()
                     && !epoch.owner.is_nil()
                     && epoch.agent == view.terminal.agent_epoch =>
@@ -3100,7 +3104,7 @@ impl DesktopBridge {
             }
             _ => Err(anyhow::anyhow!("Fresh terminal control unavailable")),
         };
-        let admitted = {
+        let admitted = current.and_then(|_| {
             let mut views = self.views.lock().unwrap();
             views
                 .check_upgrade_writer(view, expected, writer)
@@ -3120,7 +3124,7 @@ impl DesktopBridge {
                     views.publish_control(id, &control);
                     Ok(())
                 })
-        };
+        });
         drop(control);
         if admitted.is_err()
             && let Some((token, _)) = grant
@@ -4437,6 +4441,25 @@ mod tests {
             assert!(matches!(request, Request::List {}));
             Self::reply(peer, Response::Runtimes { runtimes });
         }
+
+        async fn probe_local_upgrade(&self, observer: &View, agent_pid: u32, runtime: Runtime) {
+            self.reply_inventory(agent_pid, vec![runtime]).await;
+            let (peer, request) = self.receive().await;
+            assert!(
+                matches!(request, Request::TerminalStatus { terminal } if terminal == observer.terminal)
+            );
+            let status = observer.output.lock().await.status.clone();
+            Self::reply(peer, Response::TerminalStatus { status });
+            let (peer, request) = self.receive().await;
+            assert!(matches!(request, Request::OpenTerminal { runtime_id, view_id }
+                if runtime_id == observer.terminal.target.runtime_id && view_id != observer.terminal.view_id));
+            Self::reply(
+                peer,
+                Response::Error {
+                    message: "Probe only".into(),
+                },
+            );
+        }
     }
 
     #[cfg(debug_assertions)]
@@ -4992,6 +5015,10 @@ mod tests {
             .upgrade_observer(&runtime_id, upgrade(Uuid::new_v4()))
             .await;
         assert!(wrong.err().unwrap().to_string().contains("owner changed"));
+        let mut local_claim = upgrade(source_id);
+        local_claim.owner = TerminalObserverOwner::Local;
+        let wrong = ipc.bridge.upgrade_observer(&runtime_id, local_claim).await;
+        assert!(wrong.err().unwrap().to_string().contains("owner changed"));
         let mut wrong_session = upgrade(source_id);
         wrong_session.restoration.session_id = Uuid::new_v4();
         assert!(
@@ -5161,6 +5188,7 @@ mod tests {
             owner: TerminalObserverOwner::Local,
         };
         let runtime_id = ipc.target.runtime_id.to_string();
+        let (unregistered, _unregistered_output) = ipc.attach();
         let (retired, _output) = ipc.attach();
         {
             let mut views = ipc.bridge.views.lock().unwrap();
@@ -5177,7 +5205,12 @@ mod tests {
         };
         let mut wrong_scope = upgrade_from(&observer);
         wrong_scope.restoration.previous.agent_epoch = Uuid::new_v4();
-        for upgrade in [upgrade_from(&retired), wrong_owner, wrong_scope] {
+        for upgrade in [
+            upgrade_from(&unregistered),
+            upgrade_from(&retired),
+            wrong_owner,
+            wrong_scope,
+        ] {
             assert!(
                 ipc.bridge
                     .upgrade_observer(&runtime_id, upgrade)
@@ -5193,6 +5226,7 @@ mod tests {
                     .is_empty()
             );
         }
+        ipc.bridge.detach(&unregistered.terminal.view_id.to_string());
         ipc.no_request().await;
 
         let (other_candidate, _output) = ipc.attach();
@@ -5222,6 +5256,40 @@ mod tests {
                 .to_string()
                 .contains("not corroborated")
         );
+        let (stale, ()) = tokio::join!(
+            ipc.bridge.upgrade_observer(&runtime_id, upgrade_from(&observer)),
+            async {
+                let (peer, request) = ipc.receive().await;
+                assert!(matches!(request, Request::Health {}));
+                PasteIpc::reply(
+                    peer,
+                    Response::Health {
+                        agent_pid: expected.agent_pid,
+                        remote_execution_enabled: false,
+                    },
+                );
+                let (peer, request) = ipc.receive().await;
+                assert!(matches!(request, Request::List {}));
+                ipc.bridge.views.lock().unwrap().observers.insert(
+                    observer.terminal.view_id,
+                    Arc::new(ObserverSource::Local),
+                );
+                PasteIpc::reply(
+                    peer,
+                    Response::Runtimes {
+                        runtimes: vec![runtime.clone()],
+                    },
+                );
+            }
+        );
+        assert!(
+            stale
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("observer is no longer current")
+        );
+        ipc.no_request().await;
         {
             let views = ipc.bridge.views.lock().unwrap();
             assert!(
@@ -5238,31 +5306,7 @@ mod tests {
         let (current, ()) = tokio::join!(
             ipc.bridge
                 .upgrade_observer(&runtime_id, upgrade_from(&observer)),
-            async {
-                ipc.reply_inventory(expected.agent_pid, vec![runtime.clone()])
-                    .await;
-                let (peer, request) = ipc.receive().await;
-                assert!(
-                    matches!(request, Request::TerminalStatus { terminal } if terminal == observer.terminal)
-                );
-                PasteIpc::reply(
-                    peer,
-                    Response::TerminalStatus {
-                        status: status.clone(),
-                    },
-                );
-                let (peer, request) = ipc.receive().await;
-                assert!(
-                    matches!(request, Request::OpenTerminal { runtime_id, view_id }
-                    if runtime_id == ipc.target.runtime_id && view_id != observer.terminal.view_id)
-                );
-                PasteIpc::reply(
-                    peer,
-                    Response::Error {
-                        message: "Probe only".into(),
-                    },
-                );
-            }
+            ipc.probe_local_upgrade(&observer, expected.agent_pid, runtime.clone())
         );
         assert!(current.is_err());
         assert!(
@@ -5387,6 +5431,7 @@ mod tests {
                         writer.check_grid(current, size)
                     },
                     async |_, writer, granted_epoch| {
+                        assert!(!replace_during_grant, "Stale upgrade reached grid proof");
                         assert_eq!(granted_epoch, epoch);
                         writer.check_grid(proof.committed, size)
                     },
@@ -5395,7 +5440,8 @@ mod tests {
             assert!(
                 confirm(proof.committed, false)
                     .await
-                    .unwrap_err()
+                    .err()
+                    .unwrap()
                     .to_string()
                     .contains("grid acknowledgement")
             );
@@ -5424,7 +5470,8 @@ mod tests {
             assert!(
                 confirm(changed_grid, false)
                     .await
-                    .unwrap_err()
+                    .err()
+                    .unwrap()
                     .to_string()
                     .contains("Terminal grid changed")
             );
@@ -5549,6 +5596,10 @@ mod tests {
                     );
                 });
             assert!(matches!(resized.unwrap(), ResizeResult::Busy { .. }));
+            let (confirmed, renew_only) = result.unwrap();
+            assert!(Arc::ptr_eq(&confirmed, &candidate));
+            assert!(renew_only);
+            let renewal = start_control_loop(&confirmed, renew_only);
             let (peer, request) = ipc.receive().await;
             assert!(matches!(request, Request::Renew { token: current, .. } if current == token));
             PasteIpc::reply(
@@ -5558,6 +5609,7 @@ mod tests {
                 },
             );
             ipc.release(token).await;
+            renewal.await.unwrap();
             ipc.no_request().await;
             assert!(candidate.control.lock().await.lease.is_none());
             assert!(confirm(proof.committed, false).await.is_err());
@@ -5574,17 +5626,14 @@ mod tests {
             assert_eq!(live.data, b"still live");
             assert!(!live.closed && !live.writable && live.paste_incarnation.is_none());
             assert!(Arc::ptr_eq(&ipc.bridge.view(&wire_id).unwrap(), &candidate));
-            let (_, recovered) = ipc
-                .bridge
-                .admit_observer_upgrade(&runtime_id, upgrade_from(&candidate))
-                .unwrap();
-            {
-                let views = ipc.bridge.views.lock().unwrap();
-                assert!(Arc::ptr_eq(
-                    &recovered.current(&views).unwrap(),
-                    &candidate
-                ));
-            }
+            let (recovered, ()) = tokio::join!(
+                ipc.bridge.upgrade_observer(&runtime_id, upgrade_from(&candidate)),
+                ipc.probe_local_upgrade(&candidate, expected.agent_pid, runtime.clone())
+            );
+            assert_eq!(
+                recovered.err().unwrap().to_string(),
+                "Attachment not authorized"
+            );
 
             candidate.output.lock().await.refresh_at = Instant::now();
             let (read, ()) = tokio::join!(ipc.bridge.read(&wire_id), async {
