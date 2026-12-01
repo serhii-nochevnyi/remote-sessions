@@ -154,7 +154,6 @@ def validate_bundle(app: Path, overlay: Path) -> None:
 
 def self_test() -> None:
     with tempfile.TemporaryDirectory(prefix="rs-installed-self-test-") as scratch:
-        # macOS may spell TMPDIR through /var while resolve() returns /private/var.
         directory = Path(scratch).resolve(strict=True)
         helper = directory / "compiled-host-agent"
         helper.write_bytes(b"locked host build fixture\n")

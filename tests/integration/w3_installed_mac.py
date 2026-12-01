@@ -199,7 +199,6 @@ def ipc(endpoint, request):
     with socket.socket(socket.AF_UNIX) as stream:
         stream.settimeout(4)
         stream.connect(str(endpoint))
-        # Darwin SOL_LOCAL / LOCAL_PEERPID
         pid = stream.getsockopt(0, 2)
         stream.sendall(json.dumps(request).encode() + b"\n")
         with stream.makefile("rb") as response:
