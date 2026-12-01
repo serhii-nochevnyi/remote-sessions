@@ -1022,7 +1022,7 @@ export default function App() {
     }}>Перевірити знову</button>}
     {diagnostics.actions.repair && <button disabled={serviceAction !== null || createOpen} onClick={() => void inspectServices("repair")}>Відновити агент</button>}
   </div>;
-  const groups = historyWorkspaceGroups(diagnostics.rows);
+  const groups = historyWorkspaceGroups(history.rows ?? []);
   return <div ref={app} className={`app${localDesktop ? " desktop" : ""}${activeId ? " has-session" : ""}${expanded && activeId && !showServicePanel ? " expanded" : ""}`}
     onPointerDownCapture={event => {
       const intent = fullscreenFocus.current;

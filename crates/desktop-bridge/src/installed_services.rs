@@ -1415,17 +1415,23 @@ impl InstalledServices {
         status.agent_ready = agent.is_some();
         let server_ready = status.qualify_tmux_server(server.ok(), state.tmux);
         let path = machine.catalog_path(scope);
-        let catalog_intact = path
-            .as_ref()
-            .ok()
-            .and_then(|path| CatalogIdentity::read(path).ok())
-            .is_some_and(|identity| record.catalog.as_ref() == Some(&identity));
+        let catalog_matches_record = || {
+            path.as_ref()
+                .ok()
+                .and_then(|path| CatalogIdentity::read(path).ok())
+                .is_some_and(|identity| record.catalog.as_ref() == Some(&identity))
+        };
+        let catalog_intact;
         if let Some(identity) = agent {
-            match catalog_ready(machine, scope, identity).await {
+            let readiness = catalog_ready(machine, scope, identity).await;
+            catalog_intact = catalog_matches_record();
+            match readiness {
                 Ok(()) if catalog_intact => status.catalog_ready = true,
                 Ok(()) => status.catalog_issue = Some(ProductIssue::CatalogUnsafe),
                 Err(issue) => status.catalog_issue = Some(issue),
             }
+        } else {
+            catalog_intact = catalog_matches_record();
         }
         let setup_tmux = if state.tmux == Job::Absent {
             exists(&scope.run().join("tmux.sock")).is_ok_and(|present| !present)
@@ -2096,6 +2102,7 @@ mod tests {
         binary_version: Option<&'static str>,
         withhold_registration_proof: bool,
         fault_catalog_probe: bool,
+        clear_catalog_journal_on_probe: Option<PathBuf>,
         agent_without_health: bool,
         tmux: Option<Tmux>,
         agent_task: Option<JoinHandle<()>>,
@@ -2340,10 +2347,17 @@ mod tests {
         }
 
         async fn catalog_probe(&self, stream: &mut UnixStream) -> Result<ProductResponse> {
-            if self.observations.lock().unwrap().fault_catalog_probe {
-                return Ok(ProductResponse::Blocked {
-                    issue: ProductIssue::CatalogUnavailable,
-                });
+            let journal = {
+                let mut observed = self.observations.lock().unwrap();
+                if observed.fault_catalog_probe {
+                    return Ok(ProductResponse::Blocked {
+                        issue: ProductIssue::CatalogUnavailable,
+                    });
+                }
+                observed.clear_catalog_journal_on_probe.take()
+            };
+            if let Some(journal) = journal {
+                fs::remove_file(journal)?;
             }
             catalog_readiness_on(stream).await
         }
@@ -2833,6 +2847,19 @@ exec {} "${{args[@]}}"
             .fault_catalog_probe = false;
         record = fixture.setup().await;
         assert_eq!(fixture.machine.bootstrap_entries(), bootstraps);
+
+        let journal = fixture.scope.catalog().join("catalog.sqlite3-journal");
+        fs::write(&journal, b"in-flight catalog write")
+            .expect("stage transient SQLite journal");
+        fixture
+            .machine
+            .observations
+            .lock()
+            .unwrap()
+            .clear_catalog_journal_on_probe = Some(journal.clone());
+        let after_catalog_write = fixture.bridge.service_status().await;
+        assert!(after_catalog_write.catalog_ready && after_catalog_write.can_repair);
+        assert!(!journal.exists());
 
         fixture
             .machine
