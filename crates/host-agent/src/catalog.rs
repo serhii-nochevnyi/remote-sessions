@@ -778,8 +778,8 @@ pub(crate) enum LegacyHistoryProof {
     },
     W1 {
         source_id: Uuid,
-        source: W1Source,
-        attempt: AttemptIdentity,
+        source: Box<W1Source>,
+        attempt: Box<AttemptIdentity>,
         terminal: TerminalTarget,
     },
 }
@@ -1910,7 +1910,8 @@ impl Catalog {
         };
         let proof = serde_json::from_str::<LegacyHistoryProof>(&saved)
             .map_err(|_| ProductIssue::CatalogUnavailable)?;
-        if !matches!(proof, LegacyHistoryProof::W1 { source: stored, .. } if &stored == source) {
+        if !matches!(proof, LegacyHistoryProof::W1 { source: stored, .. } if stored.as_ref() == source)
+        {
             return Err(ProductIssue::CreateConflict);
         }
         let count: i64 = self
