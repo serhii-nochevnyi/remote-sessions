@@ -1,14 +1,17 @@
 use crate::{
     model::{
-        DesktopSessionRequest, HISTORY_PAGE_LIMIT, HistoryObservation, HistoryOrigin,
-        LaunchOutcome, ProductIssue, ProductRequest, ProductResponse, ProviderProfile,
-        SessionHistoryRow, TerminalTarget, WorkspaceDisplay, tmux_name,
+        DesktopSessionResponse, HISTORY_PAGE_LIMIT, HistoryObservation, HistoryOrigin, HistoryStop,
+        HistoryStopStatus, LaunchOutcome, ProductIssue, ProductRequest, ProductResponse,
+        ProviderProfile, RenameRejection, SessionHistoryRow, StopIdentity, StopStatus,
+        TerminalTarget, WorkspaceDisplay, tmux_name,
     },
     product_launch::{PreparedLaunch, ServiceProfiles, WorkspaceIdentity, resolve_workspace},
 };
 use anyhow::{Context, Result as AnyResult, ensure};
 use nix::{libc, unistd::geteuid};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
@@ -32,7 +35,7 @@ use std::{
 };
 
 const APPLICATION_ID: i32 = 0x5253_4341;
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 const BUSY_TIMEOUT_MS: u32 = 100;
 const PRODUCT_TIMEOUT: Duration = Duration::from_secs(2);
 const DB: &str = "catalog.sqlite3";
@@ -108,6 +111,19 @@ const LEGACY_HISTORY_SCHEMA: &str = "CREATE TABLE legacy_history (
     confirmed_exit INTEGER,
     CHECK (confirmed_exit IS NULL OR confirmed_exit > 0)
 ) STRICT";
+const TITLE_REVISION_COLUMN: &str =
+    "title_revision INTEGER NOT NULL DEFAULT 0 CHECK (title_revision BETWEEN 0 AND 4294967295)";
+const TITLE_MUTATION_COLUMN: &str = "display_name_mutation_id TEXT";
+const STOP_SCHEMA: &str = "CREATE TABLE stop_operations (
+    mutation_id TEXT PRIMARY KEY NOT NULL,
+    session_id TEXT NOT NULL,
+    runtime_id TEXT NOT NULL,
+    witness TEXT,
+    disposition TEXT NOT NULL CHECK (disposition IN ('armed', 'settled', 'witnessed', 'stopped', 'not_stopped', 'refused', 'already_exited', 'conflict')),
+    CHECK (witness IS NOT NULL OR disposition IN ('refused', 'already_exited', 'conflict'))
+) STRICT";
+const STOP_RUNTIME_INDEX: &str = "CREATE UNIQUE INDEX stop_runtime ON stop_operations (runtime_id)
+    WHERE disposition IN ('armed', 'settled', 'witnessed', 'stopped')";
 
 type CatalogResult<T> = Result<T, ProductIssue>;
 type Identity = (u64, u64);
@@ -413,6 +429,7 @@ pub(crate) fn provision(dir: &Path) -> CatalogResult<()> {
     migrate_to_v2(&transaction)?;
     migrate_to_v3(&transaction)?;
     migrate_to_v4(&transaction)?;
+    migrate_to_v5(&transaction)?;
     validate_schema(&transaction, SCHEMA_VERSION)?;
     transaction.commit().map_err(database_error)?;
 
@@ -488,6 +505,12 @@ fn validate_schema(connection: &Connection, version: i32) -> CatalogResult<()> {
         .map_err(database_error)?
         .collect::<rusqlite::Result<_>>()
         .map_err(database_error)?;
+    let columns = format!("{TITLE_REVISION_COLUMN}, {TITLE_MUTATION_COLUMN}");
+    let session_v5 = SESSION_V4_SCHEMA.replace(") STRICT", &format!(", {columns}) STRICT"));
+    let legacy_v5 = LEGACY_HISTORY_SCHEMA.replace(
+        "confirmed_exit INTEGER,",
+        &format!("confirmed_exit INTEGER, {columns},"),
+    );
     let mut expected = vec![("catalog_meta", META_SCHEMA)];
     if version >= 1 {
         expected.push(("workspaces", WORKSPACE_SCHEMA));
@@ -505,7 +528,9 @@ fn validate_schema(connection: &Connection, version: i32) -> CatalogResult<()> {
             ),
             (
                 "sessions",
-                if version >= 4 {
+                if version >= 5 {
+                    &session_v5
+                } else if version == 4 {
                     SESSION_V4_SCHEMA
                 } else {
                     SESSION_SCHEMA
@@ -517,7 +542,20 @@ fn validate_schema(connection: &Connection, version: i32) -> CatalogResult<()> {
         expected.push(("diagnostic_creates", DIAGNOSTIC_SCHEMA));
     }
     if version >= 4 {
-        expected.push(("legacy_history", LEGACY_HISTORY_SCHEMA));
+        expected.push((
+            "legacy_history",
+            if version == 4 {
+                LEGACY_HISTORY_SCHEMA
+            } else {
+                &legacy_v5
+            },
+        ));
+    }
+    if version >= 5 {
+        expected.extend([
+            ("stop_operations", STOP_SCHEMA),
+            ("stop_runtime", STOP_RUNTIME_INDEX),
+        ]);
     }
     expected.sort_unstable_by_key(|(name, _)| *name);
     if !actual
@@ -572,13 +610,49 @@ fn migrate_to_v4(connection: &Connection) -> CatalogResult<()> {
         .map_err(database_error)
 }
 
+fn migrate_to_v5(connection: &Connection) -> CatalogResult<()> {
+    for table in ["sessions", "legacy_history"] {
+        connection
+            .execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {TITLE_REVISION_COLUMN};
+             ALTER TABLE {table} ADD COLUMN {TITLE_MUTATION_COLUMN};"
+            ))
+            .map_err(database_error)?;
+    }
+    connection
+        .execute_batch(STOP_SCHEMA)
+        .map_err(database_error)?;
+    connection
+        .execute_batch(STOP_RUNTIME_INDEX)
+        .map_err(database_error)?;
+    connection
+        .pragma_update(None, "user_version", 5)
+        .map_err(database_error)
+}
+
+#[cfg(any(test, debug_assertions))]
+fn fixture_downgrade_v5(connection: &Connection) -> CatalogResult<()> {
+    validate_schema(connection, 5)?;
+    connection
+        .execute_batch(
+            "DROP TABLE stop_operations;
+         ALTER TABLE sessions DROP COLUMN display_name_mutation_id;
+         ALTER TABLE sessions DROP COLUMN title_revision;
+         ALTER TABLE legacy_history DROP COLUMN display_name_mutation_id;
+         ALTER TABLE legacy_history DROP COLUMN title_revision;
+         PRAGMA user_version = 4;",
+        )
+        .map_err(database_error)?;
+    validate_schema(connection, 4)
+}
+
 #[cfg(debug_assertions)]
 pub(crate) fn fixture_restore_v3(dir: &Path) -> CatalogResult<()> {
     let mut connection = connect(dir)?;
     let tx = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(database_error)?;
-    validate_schema(&tx, 4)?;
+    fixture_downgrade_v5(&tx)?;
     tx.execute_batch(
         "DROP TABLE legacy_history; ALTER TABLE sessions DROP COLUMN display_name;
         ALTER TABLE runtime_attempts DROP COLUMN confirmed_exit; PRAGMA user_version = 3;",
@@ -717,10 +791,117 @@ struct ConfirmedExit {
     observed_at: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StopWitness {
+    pub agent_epoch: Uuid,
+    pub generation: ServerGeneration,
+    pub terminal: TerminalTarget,
+    pub attempt: Option<AttemptIdentity>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopDisposition {
+    Armed,
+    Settled,
+    Witnessed,
+    Stopped,
+    NotStopped,
+    Refused,
+    AlreadyExited,
+    Conflict,
+}
+
+impl StopDisposition {
+    fn as_sql(self) -> &'static str {
+        match self {
+            Self::Armed => "armed",
+            Self::Settled => "settled",
+            Self::Witnessed => "witnessed",
+            Self::Stopped => "stopped",
+            Self::NotStopped => "not_stopped",
+            Self::Refused => "refused",
+            Self::AlreadyExited => "already_exited",
+            Self::Conflict => "conflict",
+        }
+    }
+
+    pub(crate) fn status(self) -> StopStatus {
+        match self {
+            Self::Armed | Self::Settled | Self::Witnessed => StopStatus::Unconfirmed,
+            Self::Stopped => StopStatus::Stopped,
+            Self::NotStopped => StopStatus::NotStopped,
+            Self::Refused => StopStatus::Refused,
+            Self::AlreadyExited => StopStatus::AlreadyExited,
+            Self::Conflict => StopStatus::Conflict,
+        }
+    }
+}
+
+pub(crate) struct StopRecord {
+    pub operation: StopIdentity,
+    pub witness: Option<StopWitness>,
+    pub disposition: StopDisposition,
+}
+
+fn read_stop(record: &rusqlite::Row<'_>) -> rusqlite::Result<StopRecord> {
+    let disposition = match record.get::<_, String>(4)?.as_str() {
+        "armed" => StopDisposition::Armed,
+        "settled" => StopDisposition::Settled,
+        "witnessed" => StopDisposition::Witnessed,
+        "stopped" => StopDisposition::Stopped,
+        "not_stopped" => StopDisposition::NotStopped,
+        "refused" => StopDisposition::Refused,
+        "already_exited" => StopDisposition::AlreadyExited,
+        "conflict" => StopDisposition::Conflict,
+        _ => return Err(invalid(4, io::Error::other("invalid Stop disposition"))),
+    };
+    Ok(StopRecord {
+        operation: StopIdentity {
+            mutation_id: uuid(record, 0)?,
+            session_id: uuid(record, 1)?,
+            runtime_id: uuid(record, 2)?,
+        },
+        witness: record
+            .get::<_, Option<String>>(3)?
+            .map(|witness| serde_json::from_str(&witness).map_err(|error| invalid(3, error)))
+            .transpose()?,
+        disposition,
+    })
+}
+
 pub(crate) struct HistoryRecord {
     pub row: SessionHistoryRow,
     pub operation: Option<Operation>,
     pub legacy: Option<LegacyHistoryProof>,
+}
+
+impl HistoryRecord {
+    pub(crate) fn matches_stop(&self, witness: &StopWitness) -> bool {
+        let terminal = &witness.terminal;
+        if self.row.runtime_id != Some(terminal.runtime_id)
+            || witness.generation.token != terminal.generation
+            || terminal.generation.is_nil()
+            || witness.agent_epoch.is_nil()
+        {
+            return false;
+        }
+        if let Some(attempt) = self
+            .operation
+            .as_ref()
+            .and_then(Operation::launched_identity)
+        {
+            return witness.attempt.as_ref() == Some(&attempt)
+                && attempt.generation == witness.generation
+                && attempt.pane.session == terminal.session
+                && attempt.pane.window == terminal.window
+                && attempt.pane.pane == terminal.pane
+                && attempt.pane.pid == terminal.pid;
+        }
+        witness.attempt.is_none()
+            && matches!(&self.legacy, Some(LegacyHistoryProof::Local { generation, terminal: stored })
+            if *generation == witness.generation && stored == terminal)
+    }
 }
 
 pub(crate) struct HistoryPage {
@@ -736,6 +917,15 @@ fn safe_history_text(text: Option<String>) -> Option<String> {
                 ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
             })
     })
+}
+
+fn valid_title(title: &str) -> bool {
+    !title.is_empty()
+        && title.len() <= 480
+        && title.chars().count() <= 120
+        && !title.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
 }
 
 pub(crate) fn history_workspace_label(locator: &str) -> Option<String> {
@@ -990,7 +1180,11 @@ impl Catalog {
             if version < 3 {
                 migrate_to_v3(&transaction)?;
             }
-            migrate_to_v4(&transaction)?;
+            if version < 4 {
+                migrate_to_v4(&transaction)?;
+            }
+            validate_schema(&transaction, 4)?;
+            migrate_to_v5(&transaction)?;
             validate_schema(&transaction, SCHEMA_VERSION)?;
             transaction.commit().map_err(database_error)?;
         }
@@ -1319,6 +1513,180 @@ impl Catalog {
             .ok_or(ProductIssue::WorkspaceUnknown)
     }
 
+    pub(crate) fn rename_session(
+        &mut self,
+        session_id: Uuid,
+        mutation_id: Uuid,
+        expected: u32,
+        display_name: String,
+    ) -> CatalogResult<DesktopSessionResponse> {
+        if session_id.is_nil() || mutation_id.is_nil() {
+            return Err(ProductIssue::InvalidRequest);
+        }
+        let title = display_name.trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}');
+        if !valid_title(title) || display_name.chars().any(char::is_control) {
+            return Ok(DesktopSessionResponse::RenameRejected {
+                reason: RenameRejection::InvalidTitle,
+            });
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(database_error)?;
+        let session = session_id.to_string();
+        let mutation = mutation_id.to_string();
+        let current = tx.query_row(
+            "SELECT 'sessions', display_name, title_revision, display_name_mutation_id FROM sessions WHERE id = ?1
+             UNION ALL
+             SELECT 'legacy_history', display_name, title_revision, display_name_mutation_id FROM legacy_history WHERE session_id = ?1",
+            [&session],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?,
+                row.get::<_, u32>(2)?, row.get::<_, Option<String>>(3)?)),
+        ).optional().map_err(database_error)?;
+        let Some((table, saved_title, revision, last_mutation)) = current else {
+            return Ok(DesktopSessionResponse::RenameRejected {
+                reason: RenameRejection::SessionUnknown,
+            });
+        };
+        let conflict = || DesktopSessionResponse::TitleConflict {
+            session_id,
+            display_name: safe_history_text(saved_title.clone()),
+            title_revision: revision,
+        };
+        let renamed = |title_revision| DesktopSessionResponse::Renamed {
+            session_id,
+            display_name: title.to_owned(),
+            title_revision,
+        };
+        if last_mutation.as_deref() == Some(mutation.as_str()) {
+            return Ok(
+                if expected.checked_add(1) == Some(revision)
+                    && saved_title.as_deref() == Some(title)
+                {
+                    renamed(revision)
+                } else {
+                    conflict()
+                },
+            );
+        }
+        let Some(next_revision) = revision.checked_add(1).filter(|_| revision == expected) else {
+            return Ok(conflict());
+        };
+        let used = tx
+            .query_row(
+                "SELECT 1 FROM sessions WHERE display_name_mutation_id = ?1
+             UNION ALL SELECT 1 FROM legacy_history WHERE display_name_mutation_id = ?1 LIMIT 1",
+                [&mutation],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(database_error)?
+            .is_some();
+        if used {
+            return Ok(conflict());
+        }
+        let sql = match table.as_str() {
+            "sessions" => "UPDATE sessions SET display_name = ?1, title_revision = ?2, display_name_mutation_id = ?3
+                WHERE id = ?4 AND title_revision = ?5",
+            "legacy_history" => "UPDATE legacy_history SET display_name = ?1, title_revision = ?2, display_name_mutation_id = ?3
+                WHERE session_id = ?4 AND title_revision = ?5",
+            _ => return Err(ProductIssue::CatalogUnavailable),
+        };
+        if tx
+            .execute(
+                sql,
+                params![title, next_revision, mutation, session, expected],
+            )
+            .map_err(database_error)?
+            != 1
+        {
+            return Ok(conflict());
+        }
+        tx.commit().map_err(database_error)?;
+        Ok(renamed(next_revision))
+    }
+
+    pub(crate) fn stop_record(&self, mutation_id: Uuid) -> CatalogResult<Option<StopRecord>> {
+        self.connection.query_row(
+            "SELECT mutation_id, session_id, runtime_id, witness, disposition FROM stop_operations WHERE mutation_id = ?1",
+            [mutation_id.to_string()], read_stop,
+        ).optional().map_err(database_error)
+    }
+
+    pub(crate) fn record_stop(
+        &self,
+        operation: StopIdentity,
+        witness: Option<StopWitness>,
+        disposition: StopDisposition,
+    ) -> CatalogResult<bool> {
+        let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)
+            .map_err(database_error)?;
+        if let Some(witness) = &witness {
+            let current = self.history_exact(operation.session_id)?;
+            if !matches!(current, Some(record) if record.matches_stop(witness)
+                && record.row.observation != HistoryObservation::ConfirmedExited)
+            {
+                return Ok(false);
+            }
+        }
+        let inserted = tx.execute(
+            "INSERT INTO stop_operations (mutation_id, session_id, runtime_id, witness, disposition)
+             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
+            params![operation.mutation_id.to_string(), operation.session_id.to_string(),
+                operation.runtime_id.to_string(), witness.as_ref().map(json).transpose()?,
+                disposition.as_sql()],
+        ).map_err(database_error)?;
+        tx.commit().map_err(database_error)?;
+        Ok(inserted == 1)
+    }
+
+    pub(crate) fn advance_stop(
+        &self,
+        operation: StopIdentity,
+        from: StopDisposition,
+        to: StopDisposition,
+    ) -> CatalogResult<bool> {
+        self.connection
+            .execute(
+                "UPDATE stop_operations SET disposition = ?1 WHERE mutation_id = ?2
+             AND session_id = ?3 AND runtime_id = ?4 AND disposition = ?5",
+                params![
+                    to.as_sql(),
+                    operation.mutation_id.to_string(),
+                    operation.session_id.to_string(),
+                    operation.runtime_id.to_string(),
+                    from.as_sql()
+                ],
+            )
+            .map(|changed| changed == 1)
+            .map_err(database_error)
+    }
+
+    fn history_query(comparison: &str) -> String {
+        format!(
+            "SELECT s.id, a.id, s.workspace_id, w.locator, s.display_name, a.confirmed_exit,
+                NULL, NULL, NULL, NULL, NULL, s.title_revision
+             FROM sessions s LEFT JOIN runtime_attempts a ON a.session_id = s.id
+                LEFT JOIN workspaces w ON w.id = s.workspace_id WHERE s.id {comparison} ?1
+             UNION ALL
+             SELECT session_id, runtime_id, workspace_id, NULL, display_name, NULL,
+                workspace_label, profile, proof, confirmed_exit, origin, title_revision
+             FROM legacy_history WHERE session_id {comparison} ?1
+             ORDER BY 1 LIMIT ?2",
+        )
+    }
+
+    pub(crate) fn history_exact(&self, session_id: Uuid) -> CatalogResult<Option<HistoryRecord>> {
+        self.connection
+            .query_row(
+                &Self::history_query("="),
+                params![session_id.to_string(), 1],
+                |record| self.history_record(record),
+            )
+            .optional()
+            .map_err(database_error)
+    }
+
     pub(crate) fn history(&self, cursor: Option<&str>) -> CatalogResult<HistoryPage> {
         let after = match cursor {
             None => String::new(),
@@ -1332,17 +1700,7 @@ impl Catalog {
         };
         let mut statement = self
             .connection
-            .prepare(
-                "SELECT s.id, a.id, s.workspace_id, w.locator, s.display_name, a.confirmed_exit,
-                    NULL, NULL, NULL, NULL, NULL
-               FROM sessions s LEFT JOIN runtime_attempts a ON a.session_id = s.id
-                    LEFT JOIN workspaces w ON w.id = s.workspace_id WHERE s.id > ?1
-             UNION ALL
-             SELECT session_id, runtime_id, workspace_id, NULL, display_name, NULL,
-                    workspace_label, profile, proof, confirmed_exit, origin
-               FROM legacy_history WHERE session_id > ?1
-             ORDER BY 1 LIMIT ?2",
-            )
+            .prepare(&Self::history_query(">"))
             .map_err(database_error)?;
         let mut records = statement
             .query(params![after, HISTORY_PAGE_LIMIT as i64 + 1])
@@ -1380,6 +1738,9 @@ impl Catalog {
             runtime_id,
             workspace_id,
             display_name,
+            title_revision: record.get(11)?,
+            can_stop: false,
+            stop_operation: None,
             workspace_label: None,
             provider: None,
             operation_id: None,
@@ -1471,11 +1832,33 @@ impl Catalog {
             }
             (operation, None)
         };
-        Ok(HistoryRecord {
+        let mut history = HistoryRecord {
             row,
             operation,
             legacy,
-        })
+        };
+        if let Some(runtime_id) = runtime_id
+            && let Some(stop) = self.connection.query_row(
+                "SELECT mutation_id, session_id, runtime_id, witness, disposition FROM stop_operations
+                 WHERE runtime_id = ?1 AND session_id = ?2 AND disposition IN ('armed', 'settled', 'witnessed', 'stopped')",
+                params![runtime_id.to_string(), session_id.to_string()], read_stop,
+            ).optional()?
+        {
+            if stop.operation.mutation_id.is_nil()
+                || !stop.witness.as_ref().is_some_and(|witness| history.matches_stop(witness))
+            {
+                return Err(invalid(1, io::Error::other("Stop witness changed")));
+            }
+            let status = if stop.disposition == StopDisposition::Stopped {
+                history.row.observation = HistoryObservation::ConfirmedExited;
+                HistoryStopStatus::Stopped
+            } else {
+                history.row.observation = HistoryObservation::Unavailable;
+                HistoryStopStatus::Unconfirmed
+            };
+            history.row.stop_operation = Some(HistoryStop { operation: stop.operation, status });
+        }
+        Ok(history)
     }
 
     pub(crate) fn confirm_history_exit(
@@ -1641,7 +2024,7 @@ impl Catalog {
     ) -> CatalogResult<bool> {
         self.connection.execute(
             "UPDATE legacy_history SET proof = ?1
-             WHERE session_id = ?2 AND proof = ?3 AND origin = 'legacy_managed' AND confirmed_exit IS NULL",
+             WHERE session_id = ?2 AND proof IN (?3, ?1) AND origin = 'legacy_managed' AND confirmed_exit IS NULL",
             params![json(stamped)?, id.to_string(), json(old)?],
         ).map(|changed| changed == 1).map_err(database_error)
     }
@@ -1858,17 +2241,6 @@ impl CatalogLane {
         })
         .await
         .unwrap_or_else(|issue| ProductResponse::Blocked { issue })
-    }
-
-    pub(crate) async fn history(
-        &self,
-        request: DesktopSessionRequest,
-    ) -> CatalogResult<HistoryPage> {
-        match request {
-            DesktopSessionRequest::History { cursor } => {
-                self.run(move |db, _| db.history(cursor.as_deref())).await
-            }
-        }
     }
 
     pub(crate) async fn run<T: Send + 'static>(
@@ -2261,6 +2633,7 @@ mod tests {
             .unwrap();
         drop(opened);
         let mut reader = connect(&dir).unwrap();
+        fixture_downgrade_v5(&reader).unwrap();
         reader
             .execute_batch(
                 "DROP TABLE legacy_history; DROP TABLE diagnostic_creates; DROP TABLE create_operations;
@@ -2289,6 +2662,11 @@ mod tests {
 
     #[test]
     fn w1_create_v2_migration_rolls_back_and_preserves_populated_operations() {
+        w3_history_migration();
+    }
+
+    #[test]
+    fn w3_rename_session_catalog_migration() {
         w3_history_migration();
     }
 
@@ -2334,6 +2712,7 @@ mod tests {
         drop(opened);
 
         let mut reader = connect(&dir).unwrap();
+        fixture_downgrade_v5(&reader).unwrap();
         reader
             .execute_batch(
                 "DROP TABLE legacy_history; ALTER TABLE sessions DROP COLUMN display_name;
@@ -2359,23 +2738,60 @@ mod tests {
         assert_eq!(Catalog::open(&dir).err(), Some(ProductIssue::CatalogBusy));
         snapshot.rollback().unwrap();
         assert_eq!(fs::read(dir.join(DB)).unwrap(), prior);
+        migrate_to_v4(&reader).unwrap();
+        validate_schema(&reader, 4).unwrap();
+        reader
+            .execute(
+                "UPDATE sessions SET display_name = 'v4 title' WHERE id = ?1",
+                [session_id.to_string()],
+            )
+            .unwrap();
+        let legacy_session = Uuid::new_v4();
+        let legacy_runtime = Uuid::new_v4();
+        let legacy = LegacyHistoryProof::Local {
+            generation: operation.generation,
+            terminal: TerminalTarget {
+                runtime_id: legacy_runtime,
+                generation: operation.generation.token,
+                session: "$1".into(),
+                window: "@1".into(),
+                pane: "%1".into(),
+                pid: 19,
+                process_start: 31,
+            },
+        };
+        reader.execute(
+            "INSERT INTO legacy_history (session_id, runtime_id, display_name, origin, proof, confirmed_exit)
+             VALUES (?1, ?2, 'v4 legacy title', 'legacy_managed', ?3, 10)",
+            params![legacy_session.to_string(), legacy_runtime.to_string(), json(&legacy).unwrap()],
+        ).unwrap();
         drop(reader);
 
         for _ in 0..2 {
             let db = open_fixture(&dir).unwrap();
-            assert_eq!(pragma::<i32>(&db.connection, "user_version").unwrap(), 4);
-            validate_schema(&db.connection, 4).unwrap();
+            assert_eq!(
+                pragma::<i32>(&db.connection, "user_version").unwrap(),
+                SCHEMA_VERSION
+            );
+            validate_schema(&db.connection, SCHEMA_VERSION).unwrap();
             assert_eq!(db.provision_id, provision);
             assert_eq!((db.files.db, db.files.record, db.lock.identity), files);
             let page = db.history(None).unwrap();
-            assert_eq!(page.rows.len(), 1);
-            let row = &page.rows[0].row;
+            assert_eq!(page.rows.len(), 2);
+            let row = &page
+                .rows
+                .iter()
+                .find(|record| record.row.session_id == session_id)
+                .unwrap()
+                .row;
             assert_eq!(
                 (row.session_id, row.runtime_id, row.workspace_id),
                 (session_id, Some(runtime_id), Some(saved.workspace_id))
             );
             assert_eq!(row.observation, HistoryObservation::Unavailable);
-            assert!(row.display_name.is_none() && row.operation_id.is_none());
+            assert_eq!(row.display_name.as_deref(), Some("v4 title"));
+            assert_eq!(row.title_revision, 0);
+            assert!(row.operation_id.is_none() && row.stop_operation.is_none() && !row.can_stop);
             assert_eq!(
                 db.workspace(saved.workspace_id).unwrap(),
                 (locator.clone(), identity.clone())
@@ -2389,9 +2805,20 @@ mod tests {
                 std::slice::from_ref(&operation.target)
             );
             assert!(db.diagnostic(runtime_id, session_id).unwrap().is_none());
+            let legacy_record = db.history_exact(legacy_session).unwrap().unwrap();
+            assert_eq!(legacy_record.legacy.as_ref(), Some(&legacy));
+            assert_eq!(
+                legacy_record.row.display_name.as_deref(),
+                Some("v4 legacy title")
+            );
+            assert_eq!(legacy_record.row.title_revision, 0);
+            assert_eq!(
+                legacy_record.row.observation,
+                HistoryObservation::ConfirmedExited
+            );
         }
         let mut db = open_fixture(&dir).unwrap();
-        let mut expected = vec![session_id];
+        let mut expected = vec![session_id, legacy_session];
         for _ in 0..HISTORY_PAGE_LIMIT {
             let session_id = Uuid::new_v4();
             let runtime_id = Uuid::new_v4();
@@ -2413,7 +2840,7 @@ mod tests {
         assert_eq!(first.rows.len(), HISTORY_PAGE_LIMIT);
         let cursor = first.next_cursor.as_deref().expect("another page");
         let last = db.history(Some(cursor)).unwrap();
-        assert_eq!(last.rows.len(), 1);
+        assert_eq!(last.rows.len(), 2);
         assert!(last.next_cursor.is_none());
         expected.sort_unstable();
         assert_eq!(
@@ -2438,6 +2865,7 @@ mod tests {
         let provision = opened.provision_id;
         drop(opened);
         let reader = connect(&dir).unwrap();
+        fixture_downgrade_v5(&reader).unwrap();
         reader
             .execute_batch(
                 "DROP TABLE legacy_history; DROP TABLE diagnostic_creates; DROP TABLE create_operations;
@@ -2449,10 +2877,10 @@ mod tests {
         drop(reader);
         let reopened = open_fixture(&dir).unwrap();
         assert_eq!(reopened.provision_id, provision);
-        validate_schema(&reopened.connection, 4).unwrap();
+        validate_schema(&reopened.connection, SCHEMA_VERSION).unwrap();
         assert_eq!(
             pragma::<i32>(&reopened.connection, "user_version").unwrap(),
-            4
+            SCHEMA_VERSION
         );
     }
 }

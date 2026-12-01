@@ -7,10 +7,429 @@ pub mod product_launch;
 #[cfg(test)]
 mod w1_create_tests {
     include!("w1_create_tests.rs");
+    use crate::model::{
+        DesktopSessionRequest, DesktopSessionResponse, HistoryObservation, RenameRejection,
+        SessionHistoryRow, StopIdentity, StopStatus,
+    };
+
+    async fn desktop(fixture: &Fixture, request: DesktopSessionRequest) -> DesktopSessionResponse {
+        let reply = product_request(&fixture.root, &ProductRequest::DesktopSession { request })
+            .await
+            .unwrap();
+        let ProductResponse::DesktopSession { response } = reply else {
+            panic!("desktop product request failed: {reply:?}");
+        };
+        response
+    }
+
+    async fn session_history(fixture: &Fixture) -> Vec<SessionHistoryRow> {
+        let DesktopSessionResponse::History {
+            rows,
+            next_cursor: None,
+        } = desktop(fixture, DesktopSessionRequest::History { cursor: None }).await
+        else {
+            panic!("expected a complete history page");
+        };
+        rows
+    }
+
+    fn legacy_fixture(fixture: &Fixture, slot: u32) -> (Uuid, Uuid, String) {
+        let (session, runtime) = (Uuid::new_v4(), Uuid::new_v4());
+        let name = tmux_name(session, runtime);
+        fixture.set(
+            &format!("{name}.pane"),
+            format!("${slot}|@{slot}|%{slot}|{}\n", std::process::id()),
+        );
+        fixture.set(&format!("{name}.dead"), "0\n");
+        let names = fs::read_to_string(fixture.root.join("names")).unwrap_or_default();
+        fixture.set("names", format!("{names}{name}\n"));
+        (session, runtime, name)
+    }
+
+    #[tokio::test]
+    async fn w3_rename_session() {
+        let fixture = Fixture::new();
+        let (_master, _slave, tty) = observation_pty();
+        fixture.birth_device(&tty);
+        let job = fixture.serve(fixture.lane().await).await;
+        let workspace = fixture.register().await;
+        let CreateState::Confirmed {
+            outcome,
+            current: PaneLiveness::Live,
+            ..
+        } = fixture.call(&create(Uuid::new_v4(), workspace, None)).await
+        else {
+            panic!("fixture did not settle its launch");
+        };
+        let session_id = outcome.runtime.session_id;
+        let (legacy, _, _) = legacy_fixture(&fixture, 9);
+        let rows = session_history(&fixture).await;
+        assert_eq!(rows.len(), 2);
+        let original = rows
+            .iter()
+            .find(|row| row.session_id == session_id)
+            .unwrap()
+            .clone();
+        let legacy_original = rows
+            .iter()
+            .find(|row| row.session_id == legacy)
+            .unwrap()
+            .clone();
+        assert_eq!(original.title_revision, 0);
+        assert_eq!(legacy_original.title_revision, 0);
+
+        let rename = |id, mutation_id, expected_title_revision, display_name| {
+            DesktopSessionRequest::Rename {
+                session_id: id,
+                mutation_id,
+                expected_title_revision,
+                display_name,
+            }
+        };
+        let mutation = Uuid::new_v4();
+        let long = "🧪".repeat(120);
+        let renamed = DesktopSessionResponse::Renamed {
+            session_id,
+            display_name: long.clone(),
+            title_revision: 1,
+        };
+        assert_eq!(
+            desktop(
+                &fixture,
+                rename(session_id, mutation, 0, format!(" \u{feff}{long} "))
+            )
+            .await,
+            renamed
+        );
+        assert_eq!(
+            desktop(&fixture, rename(session_id, mutation, 0, long.clone())).await,
+            renamed
+        );
+        assert_eq!(
+            desktop(&fixture, rename(session_id, mutation, 0, "Other".into())).await,
+            DesktopSessionResponse::TitleConflict {
+                session_id,
+                display_name: Some(long.clone()),
+                title_revision: 1
+            }
+        );
+        assert_eq!(
+            desktop(&fixture, rename(legacy, mutation, 0, "Other".into())).await,
+            DesktopSessionResponse::TitleConflict {
+                session_id: legacy,
+                display_name: None,
+                title_revision: 0
+            }
+        );
+        for invalid in [
+            " ".into(),
+            "\u{feff}".into(),
+            "x\n".into(),
+            "a".repeat(121),
+            "🧪".repeat(121),
+        ] {
+            assert_eq!(
+                desktop(&fixture, rename(session_id, Uuid::new_v4(), 1, invalid)).await,
+                DesktopSessionResponse::RenameRejected {
+                    reason: RenameRejection::InvalidTitle
+                }
+            );
+        }
+        assert_eq!(
+            desktop(
+                &fixture,
+                rename(Uuid::new_v4(), Uuid::new_v4(), 0, "Other".into())
+            )
+            .await,
+            DesktopSessionResponse::RenameRejected {
+                reason: RenameRejection::SessionUnknown
+            }
+        );
+        let final_name = "Наступна назва";
+        assert_eq!(
+            desktop(
+                &fixture,
+                rename(session_id, Uuid::new_v4(), 1, final_name.into())
+            )
+            .await,
+            DesktopSessionResponse::Renamed {
+                session_id,
+                display_name: final_name.into(),
+                title_revision: 2
+            }
+        );
+        assert_eq!(
+            desktop(&fixture, rename(session_id, mutation, 0, long)).await,
+            DesktopSessionResponse::TitleConflict {
+                session_id,
+                display_name: Some(final_name.into()),
+                title_revision: 2
+            }
+        );
+        let job = fixture.restart(job).await;
+        let rows = session_history(&fixture).await;
+        assert!(rows.contains(&SessionHistoryRow {
+            display_name: Some(final_name.into()),
+            title_revision: 2,
+            ..original
+        }));
+        assert!(rows.contains(&legacy_original));
+        assert_eq!(
+            desktop(
+                &fixture,
+                rename(legacy, Uuid::new_v4(), 0, "Збережена сесія".into())
+            )
+            .await,
+            DesktopSessionResponse::Renamed {
+                session_id: legacy,
+                display_name: "Збережена сесія".into(),
+                title_revision: 1
+            }
+        );
+        let job = fixture.restart(job).await;
+        assert!(
+            session_history(&fixture)
+                .await
+                .contains(&SessionHistoryRow {
+                    display_name: Some("Збережена сесія".into()),
+                    title_revision: 1,
+                    ..legacy_original
+                })
+        );
+        assert_eq!(fixture.dispatches(), 1);
+        stop(job).await;
+    }
+
+    #[tokio::test]
+    async fn w3_stop() {
+        let fixture = Fixture::new();
+        let tmux = TMUX
+            .replace(
+                "if test -f names; then cat names; fi\n      if test -p capacity-gate",
+                r#"if test "${10-}" = '#{session_id}|#{session_name}'; then
+        test ! -f stop-followup-unavailable || exit 1
+        for name in $(cat names); do
+          printf '%s|%s\n' "$(cut -d '|' -f 1 "$name.pane")" "$name"
+        done
+        exit 0
+      fi
+      if test -f names; then cat names; fi
+      if test -p capacity-gate"#,
+            )
+            .replace(
+                "if test -f reject-stop; then exit 0; fi",
+                r#"if test -f reject-stop; then
+            if test "$#" -eq 10; then printf '%s\n' "$9" | awk '{print "rs-rejected-" $6}'; fi
+            exit 0
+          fi
+          if test -f stop-intact; then exit 0; fi"#,
+            )
+            .replace(
+                r#"printf '%s\n' "$9" | awk '{print $6}' ;;"#,
+                r#"test ! -f stop-witness-lost || exit 1
+          printf '%s\n' "$9" | awk '{print $6}' ;;"#,
+            );
+        tests::fixture_program(&fixture.root.join("tmux"), &tmux);
+        let (_master, _slave, tty) = observation_pty();
+        fixture.birth_device(&tty);
+        let lane = fixture.lane().await;
+        let job = fixture.serve(lane.clone()).await;
+        let workspace = fixture.register().await;
+        let CreateState::Confirmed {
+            outcome,
+            current: PaneLiveness::Live,
+            ..
+        } = fixture.call(&create(Uuid::new_v4(), workspace, None)).await
+        else {
+            panic!("fixture did not settle its launch");
+        };
+        let (session, runtime, target) = (
+            outcome.runtime.session_id,
+            outcome.runtime.runtime_id,
+            outcome.runtime.tmux_name,
+        );
+        let (other_session, other_runtime, other_target) = legacy_fixture(&fixture, 8);
+        let rows = session_history(&fixture).await;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.can_stop));
+        lane.run(move |db, _| {
+            let proof = db.history_exact(other_session)?.unwrap().legacy.unwrap();
+            let catalog::LegacyHistoryProof::Local {
+                generation,
+                terminal,
+            } = &proof
+            else {
+                panic!("expected local legacy history");
+            };
+            let unstamped = catalog::LegacyHistoryProof::Local {
+                generation: catalog::ServerGeneration {
+                    token: Uuid::nil(),
+                    ..*generation
+                },
+                terminal: model::TerminalTarget {
+                    generation: Uuid::nil(),
+                    ..terminal.clone()
+                },
+            };
+            assert!(db.stamp_legacy_history(other_session, &unstamped, &proof)?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        drop(lane);
+        assert!(matches!(
+            desktop(
+                &fixture,
+                DesktopSessionRequest::Rename {
+                    session_id: session,
+                    mutation_id: Uuid::new_v4(),
+                    expected_title_revision: 0,
+                    display_name: "Target".into(),
+                }
+            )
+            .await,
+            DesktopSessionResponse::Renamed { .. }
+        ));
+        let identity = |session_id, runtime_id| StopIdentity {
+            session_id,
+            runtime_id,
+            mutation_id: Uuid::new_v4(),
+        };
+        let check = async |operation: StopIdentity, submit, status| {
+            let StopIdentity {
+                session_id,
+                runtime_id: expected_runtime_id,
+                mutation_id,
+            } = operation;
+            let request = if submit {
+                DesktopSessionRequest::Stop {
+                    session_id,
+                    expected_runtime_id,
+                    mutation_id,
+                }
+            } else {
+                DesktopSessionRequest::StopStatus {
+                    session_id,
+                    expected_runtime_id,
+                    mutation_id,
+                }
+            };
+            assert_eq!(
+                desktop(&fixture, request).await,
+                DesktopSessionResponse::Stop { operation, status }
+            );
+        };
+        let wrong_runtime = identity(session, other_runtime);
+        check(wrong_runtime, true, StopStatus::Refused).await;
+        let changed_pane = identity(session, runtime);
+        let pane_file = format!("{target}.pane");
+        let pane = fs::read(fixture.root.join(&pane_file)).unwrap();
+        fixture.set(&pane_file, format!("$1|@1|%7|{}\n", std::process::id()));
+        check(changed_pane, true, StopStatus::Refused).await;
+        fixture.set(&pane_file, pane);
+        check(changed_pane, true, StopStatus::Refused).await;
+
+        let refused = identity(session, runtime);
+        fixture.set("reject-stop", "");
+        check(refused, true, StopStatus::Refused).await;
+        fs::remove_file(fixture.root.join("reject-stop")).unwrap();
+        check(refused, false, StopStatus::Refused).await;
+        let intact = identity(session, runtime);
+        fixture.set("stop-intact", "");
+        check(intact, true, StopStatus::NotStopped).await;
+        fs::remove_file(fixture.root.join("stop-intact")).unwrap();
+        assert!(!fixture.root.join("stopped").exists());
+
+        let accepted = identity(session, runtime);
+        fixture.set("stop-followup-unavailable", "");
+        check(accepted, true, StopStatus::Unconfirmed).await;
+        let pending = session_history(&fixture)
+            .await
+            .into_iter()
+            .find(|row| row.session_id == session)
+            .unwrap();
+        assert_eq!(pending.observation, HistoryObservation::Unavailable);
+        assert_eq!(pending.stop_operation.unwrap().operation, accepted);
+        assert!(!pending.can_stop);
+        let concurrent = identity(session, runtime);
+        check(concurrent, true, StopStatus::Conflict).await;
+        check(
+            StopIdentity {
+                runtime_id: other_runtime,
+                ..accepted
+            },
+            false,
+            StopStatus::Conflict,
+        )
+        .await;
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("names")).unwrap(),
+            format!("{other_target}\n")
+        );
+
+        let job = fixture.restart(job).await;
+        fs::remove_file(fixture.root.join("stop-followup-unavailable")).unwrap();
+        fixture.set("replacement-server", "");
+        check(accepted, false, StopStatus::Unconfirmed).await;
+        fs::remove_file(fixture.root.join("replacement-server")).unwrap();
+        let rows = session_history(&fixture).await;
+        assert!(rows.iter().any(|row| {
+            row.session_id == session
+                && row.stop_operation.is_some_and(|stop| {
+                    stop.operation == accepted && stop.status == model::HistoryStopStatus::Stopped
+                })
+        }));
+        check(accepted, false, StopStatus::Stopped).await;
+        check(accepted, true, StopStatus::Stopped).await;
+        check(identity(session, runtime), true, StopStatus::AlreadyExited).await;
+        check(concurrent, true, StopStatus::Conflict).await;
+        let rows = session_history(&fixture).await;
+        assert_eq!(rows.len(), 2);
+        let stopped = rows.iter().find(|row| row.session_id == session).unwrap();
+        assert_eq!(stopped.runtime_id, Some(runtime));
+        assert_eq!(stopped.operation_id, outcome.runtime.operation_id);
+        assert_eq!(stopped.observation, HistoryObservation::ConfirmedExited);
+        assert_eq!(stopped.display_name.as_deref(), Some("Target"));
+        assert_eq!(
+            stopped.stop_operation,
+            Some(model::HistoryStop {
+                operation: accepted,
+                status: model::HistoryStopStatus::Stopped
+            })
+        );
+        assert!(rows.iter().any(|row| row.session_id == other_session
+            && row.runtime_id == Some(other_runtime)
+            && row.observation == HistoryObservation::Running
+            && row.can_stop));
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("stopped")).unwrap(),
+            format!("{target}\n")
+        );
+
+        let uncertain = identity(other_session, other_runtime);
+        fixture.set("stop-witness-lost", "");
+        check(uncertain, true, StopStatus::Unconfirmed).await;
+        fs::remove_file(fixture.root.join("stop-witness-lost")).unwrap();
+        let job = fixture.restart(job).await;
+        check(uncertain, false, StopStatus::Unconfirmed).await;
+        check(uncertain, true, StopStatus::Unconfirmed).await;
+        let rows = session_history(&fixture).await;
+        assert!(rows.iter().any(|row| {
+            row.session_id == other_session
+                && row.observation == HistoryObservation::Unavailable
+                && row
+                    .stop_operation
+                    .is_some_and(|stop| stop.operation == uncertain)
+        }));
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("stopped")).unwrap(),
+            format!("{target}\n{other_target}\n")
+        );
+        stop(job).await;
+    }
 
     #[tokio::test]
     async fn w3_history_lifecycle() {
-        use crate::model::{DesktopSessionRequest, DesktopSessionResponse, HistoryObservation};
         let fixture = Fixture::new();
         let (_master, _slave, tty) = observation_pty();
         fixture.birth_device(&tty);
@@ -131,6 +550,9 @@ mod w1_create_tests {
                 workspace_id: Some(operation.workspace_id),
                 workspace_label: None,
                 display_name: None,
+                title_revision: 0,
+                can_stop: false,
+                stop_operation: None,
                 provider: Some(operation.profile),
                 operation_id: Some(operation.id),
                 origin: model::HistoryOrigin::EnrolledW1,
@@ -1303,6 +1725,9 @@ pub mod w1_history {
                     workspace_label: catalog::history_workspace_label(&operation.locator),
                     provider: Some(operation.profile),
                     display_name: None,
+                    title_revision: 0,
+                    can_stop: false,
+                    stop_operation: None,
                     operation_id: Some(attempt.operation_id),
                     origin: HistoryOrigin::EnrolledW1,
                     observation: HistoryObservation::Running,
