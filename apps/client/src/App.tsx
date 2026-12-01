@@ -13,14 +13,16 @@ import type { BoundTerminal, MountedTerminal, SessionViews, TerminalBindingState
 import { createdRuntime, PresentationStore, savedTab, zoomFont, zoomShortcut } from "./presentation-preferences.ts";
 import type { ZoomAction } from "./presentation-preferences.ts";
 import { localClient, runtimeTitle, TerminalDelivery, validSessionTitle, workspaceIssueText } from "./local-client";
-import type { CreateStatus, DesktopSessionHistoryRow, Inventory, LocalCreate, RuntimeInfo, SessionHistoryRow, StopIdentity } from "./local-client";
+import type { CreateStatus, DesktopSessionHistoryRow, Inventory, LocalCreate, ProviderReadiness, RuntimeInfo, SessionHistoryRow, StopIdentity } from "./local-client";
+import { localDiagnostics, recoveryActions, sessionDiagnostic } from "./local-product.ts";
+import type { LocalServiceStatus } from "./local-product.ts";
 import "./App.css";
 
 const serviceIssues = {
   bundle_unavailable: "Ресурси локальних служб недоступні. Відкрийте встановлений Remote Sessions і повторіть перевірку.",
   tmux_required: "Потрібен tmux 3.8. Установіть його в стандартний каталог або ~/.local/bin і повторіть перевірку.",
   state_unsafe: "Не вдалося підтвердити локальні файли служб. Перевірте доступ до папок Application Support і LaunchAgents та повторіть перевірку.",
-  setup_incomplete: "Налаштування локальних служб не завершено. Повторіть налаштування або перевірку.",
+  setup_incomplete: "Налаштування локальних служб не завершено.",
   label_occupied: "Не вдалося підтвердити реєстрацію локальних служб. Перевірте стан служб і повторіть перевірку.",
   catalog_blocked: "Сховище сесій недоступне. Перевірте доступ до локального сховища й повторіть перевірку.",
   tmux_unavailable: "Виділений tmux не готовий. Повторіть перевірку його стану.",
@@ -28,17 +30,6 @@ const serviceIssues = {
   repair_unverified: "Не вдалося підтвердити відновлення агента. Повторіть перевірку стану локальних служб.",
   action_busy: "Локальні служби вже налаштовуються. Дочекайтеся завершення й повторіть перевірку.",
 } as const;
-
-interface LocalServiceStatus {
-  readonly setup: "lab" | "required" | "incomplete" | "complete" | "blocked";
-  readonly agent_ready: boolean;
-  readonly tmux_binary_ready: boolean;
-  readonly tmux_server_version: string | null;
-  readonly catalog_ready: boolean;
-  readonly can_setup: boolean;
-  readonly can_repair: boolean;
-  readonly issue: keyof typeof serviceIssues | null;
-}
 
 const serviceCommands = {
   check: "local_service_status",
@@ -49,7 +40,7 @@ type ServiceAction = keyof typeof serviceCommands;
 
 function serviceReady(status: LocalServiceStatus | null): boolean {
   return status?.setup === "lab" || (status?.setup === "complete" && status.agent_ready &&
-    status.tmux_binary_ready && status.tmux_server_version !== null && status.catalog_ready && status.issue === null);
+    status.tmux_binary_ready && status.tmux_server_ready && status.catalog_ready && status.issue === null);
 }
 
 const unknownWorkspace = "Робоча папка недоступна";
@@ -215,22 +206,31 @@ export default function App() {
   const statusReads = useRef(new Set<string>());
   const localDesktop = isTauri() && navigator.userAgent.includes("Macintosh");
   const [services, setServices] = useState<LocalServiceStatus | null>(null);
+  const [providers, setProviders] = useState<ProviderReadiness | null>(null);
+  const currentServices = useRef<LocalServiceStatus | null>(null);
+  const providerRequest = useRef<object | null>(null);
   const [serviceAction, setServiceAction] = useState<ServiceAction | null>(null);
   const [serviceFault, setServiceFault] = useState(false);
   const [serviceResult, setServiceResult] = useState("");
   const serviceRequest = useRef<{ readonly background: boolean } | null>(null);
   const canCreate = localDesktop && serviceReady(services) && serviceAction !== "setup" && serviceAction !== "repair";
   const inspectServices = useCallback(async (action: ServiceAction, background = false) => {
+    const allowed = recoveryActions(currentServices.current);
+    if ((action === "setup" && !allowed.setup) ||
+        (action === "repair" && (!allowed.repair || createDialogActive.current))) return;
     if (serviceRequest.current && (background || !serviceRequest.current.background)) return;
     const request = { background };
     serviceRequest.current = request;
+    providerRequest.current = request;
     if (!background) {
       setServiceAction(action);
       setServiceResult("");
+      setProviders(null);
     }
     try {
       const status = await invoke<LocalServiceStatus>(serviceCommands[action]);
       if (serviceRequest.current !== request) return;
+      currentServices.current = status;
       setServices(status);
       setServiceFault(false);
       if (action !== "check" && serviceReady(status)) {
@@ -240,6 +240,7 @@ export default function App() {
       }
     } catch {
       if (serviceRequest.current !== request) return;
+      currentServices.current = null;
       setServices(null);
       setServiceFault(true);
       setServiceResult("");
@@ -249,9 +250,20 @@ export default function App() {
         if (!background) setServiceAction(null);
       }
     }
+    if (providerRequest.current !== request) return;
+    if (currentServices.current?.setup === "lab") {
+      setProviders(null);
+      return;
+    }
+    const readiness = await localClient.providerReadiness().catch(() => null);
+    if (providerRequest.current === request) setProviders(readiness);
   }, []);
   useEffect(() => {
     if (localDesktop) void inspectServices("check");
+    return () => {
+      serviceRequest.current = null;
+      providerRequest.current = null;
+    };
   }, [localDesktop, inspectServices]);
   useEffect(() => {
     if (!canCreate || services?.setup !== "complete") return;
@@ -1009,6 +1021,8 @@ export default function App() {
     event.stopPropagation();
     zoom(action);
   }
+  const diagnostics = localDiagnostics(services, providers, history,
+    installed && services?.agent_ready === true && services.catalog_ready);
   const showServicePanel = installed && !canCreate && !activeId;
   const serviceMessage = serviceAction === "setup" ? "Налаштовуємо локальні служби…"
     : serviceAction === "repair" ? "Відновлюємо локальний агент…"
@@ -1017,10 +1031,13 @@ export default function App() {
     : services?.issue ? serviceIssues[services.issue]
     : serviceResult;
   const serviceControls = (setup: boolean) => <div className="terminal-controls" style={{ justifyContent: setup ? "center" : undefined }}>
-    {setup && services?.can_setup && <button style={{ background: "var(--active)", color: "var(--accent)", maxWidth: "100%", overflowWrap: "anywhere" }}
+    {diagnostics.actions.setup && <button style={{ background: "var(--active)", color: "var(--accent)", maxWidth: "100%", overflowWrap: "anywhere" }}
       disabled={serviceAction !== null} onClick={() => void inspectServices("setup")}>Налаштувати локальні служби</button>}
-    <button disabled={serviceAction !== null} onClick={() => { void inspectServices("check"); if (installed) void refreshHistory(); }}>Перевірити знову</button>
-    {services?.can_repair && <button disabled={serviceAction !== null || createOpen} onClick={() => void inspectServices("repair")}>Відновити агент</button>}
+    {diagnostics.actions.recheck && <button disabled={serviceAction !== null} onClick={() => {
+      void inspectServices("check");
+      if (diagnostics.actions.historyRecheck) void refreshHistory();
+    }}>Перевірити знову</button>}
+    {diagnostics.actions.repair && <button disabled={serviceAction !== null || createOpen} onClick={() => void inspectServices("repair")}>Відновити агент</button>}
   </div>;
   const groups = historyWorkspaceGroups(history.rows ?? []);
   return <div ref={app} className={`app${localDesktop ? " desktop" : ""}${activeId ? " has-session" : ""}${expanded && activeId && !showServicePanel ? " expanded" : ""}`}
@@ -1045,10 +1062,15 @@ export default function App() {
           <strong>Цей Mac</strong>
           {installed ? <>
             <small>Агент · {services?.agent_ready ? "Працює" : services?.setup === "required" ? "Потрібне налаштування" : services ? "Недоступний" : "Перевіряємо"}</small>
-            <small>{services?.tmux_server_version ? `Готовий · tmux ${services.tmux_server_version}` : services?.tmux_binary_ready ? "Виділений tmux · Не готовий" : "tmux 3.8 · Не підтверджено"}</small>
+            <small>Виділений tmux · {diagnostics.tmux.ready ? "Готовий" : "Не готовий"}
+              {diagnostics.tmux.binary && ` · виконуваний файл ${diagnostics.tmux.binary}`}
+              {diagnostics.tmux.server && ` · сервер ${diagnostics.tmux.server}`}
+              {diagnostics.tmux.mismatch && " · Версії не збігаються"}</small>
+            <small>Claude Code · {diagnostics.providers.claude_code}</small>
+            <small>Codex · {diagnostics.providers.codex}</small>
             {services?.agent_ready && <small>Сховище сесій · {services.catalog_ready ? "Готове" : "Недоступне"}</small>}
             {!showServicePanel && <>
-              {serviceAction === "check" && <small role="status">{serviceMessage}</small>}
+              {serviceMessage && <small role="status">{serviceMessage}</small>}
               {serviceControls(false)}
             </>}
           </> : <small>{online ? "Локальне керування" : "Очікуємо агента"}</small>}
@@ -1065,9 +1087,8 @@ export default function App() {
             {group.rows.map(saved => {
               const row = historyBySession.get(saved.session_id);
               if (!row) return null;
-              const available = !history.fault && (row.origin === "enrolled_w1"
+              const { available, status } = sessionDiagnostic(row, history.fault, row.origin === "enrolled_w1"
                 ? Boolean(selectW1History(row).intent) : Boolean(historyRuntime(row, inventory)));
-              const status = row.observation === "confirmed_exited" ? row.observation : available ? "running" : "unavailable";
               const stop = row.stop_operation?.status === "stopped" ? undefined :
                 row.stop_operation?.operation ?? pendingStops.get(row.session_id);
               const menuOpen = menuSession === row.session_id;

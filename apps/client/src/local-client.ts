@@ -1102,7 +1102,34 @@ async function invokeFullscreen(action: "read" | "enter" | "exit" | "cancelExit"
   return result;
 }
 
+const providerAvailability = ["ready", "missing", "not_executable", "interpreter_unavailable"] as const;
+type ProviderAvailability = typeof providerAvailability[number];
+export interface ProviderReadiness {
+  readonly claude_code: ProviderAvailability;
+  readonly codex: ProviderAvailability;
+}
+
+export function parseProviderReadiness(value: unknown): ProviderReadiness | null {
+  const reply = record(value);
+  if (reply.result === "blocked") {
+    expectKeys(reply, "result", "issue");
+    parseWorkspaceIssue(reply);
+    return null;
+  }
+  expectKeys(reply, "result", "claude_code", "codex");
+  const availability = (value: unknown) => {
+    const status = providerAvailability.find(status => status === value);
+    if (!status) throw Error("Некоректний стан провайдера");
+    return status;
+  };
+  if (reply.result !== "provider_readiness") throw Error("Некоректна відповідь агента");
+  return { claude_code: availability(reply.claude_code), codex: availability(reply.codex) };
+}
+
 export const localClient = {
+  providerReadiness: async () => parseProviderReadiness(await invoke<unknown>("local_session_product", {
+    request: { op: "provider_readiness" },
+  })),
   inventory: async () => parseInventory(await invoke<unknown>("local_inventory")),
   history: () => readSessionHistory(readHistoryPage),
   renameSession: async (session_id: string, mutation_id: string, expected_title_revision: number, display_name: string) =>

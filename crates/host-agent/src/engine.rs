@@ -2554,6 +2554,7 @@ impl Engine {
         request: DesktopSessionRequest,
     ) -> DesktopSessionResponse {
         let response = match request {
+            DesktopSessionRequest::ProviderReadiness {} => catalog.provider_readiness().await,
             DesktopSessionRequest::History { cursor } => {
                 return self.desktop_history(catalog, cursor).await;
             }

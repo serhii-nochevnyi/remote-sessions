@@ -395,6 +395,7 @@ pub enum ProductRequest {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DesktopSessionRequest {
+    ProviderReadiness {},
     History {
         cursor: Option<String>,
     },
@@ -416,11 +417,24 @@ pub enum DesktopSessionRequest {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderAvailability {
+    Ready,
+    Missing,
+    NotExecutable,
+    InterpreterUnavailable,
+}
+
 pub const HISTORY_PAGE_LIMIT: usize = 16;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DesktopSessionResponse {
+    ProviderReadiness {
+        claude_code: ProviderAvailability,
+        codex: ProviderAvailability,
+    },
     History {
         rows: Vec<SessionHistoryRow>,
         next_cursor: Option<String>,
