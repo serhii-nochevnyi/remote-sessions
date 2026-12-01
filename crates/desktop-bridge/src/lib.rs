@@ -267,7 +267,10 @@ pub struct TerminalObserverUpgrade {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum TerminalObserverOwner {
     Local,
-    History { source_id: Uuid },
+    History {
+        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+        source_id: Uuid,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
