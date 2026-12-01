@@ -329,6 +329,11 @@ export function parseSessionHistory(value: unknown): SessionHistoryPage {
     }
     const session_id = scopeId(row.session_id);
     const runtime_id = nullableId(row.runtime_id);
+    const title_revision = integer(row.title_revision, 0, 0xffff_ffff);
+    const display_name = historyLabel(row.display_name);
+    if (title_revision > 0 && (display_name === null || !validSessionTitle(display_name))) {
+      throw Error("Некоректна збережена назва сесії");
+    }
     let stop_operation: DesktopSessionHistoryRow["stop_operation"] = null;
     if (row.stop_operation !== null) {
       const stop = record(row.stop_operation);
@@ -368,9 +373,8 @@ export function parseSessionHistory(value: unknown): SessionHistoryPage {
     return {
       session_id, runtime_id,
       workspace_id: nullableId(row.workspace_id), workspace_label: historyLabel(row.workspace_label),
-      display_name: historyLabel(row.display_name), operation_id: nullableId(row.operation_id),
-      origin, observation, provider, source_id, original_owner, can_stop, stop_operation,
-      title_revision: integer(row.title_revision, 0, 0xffff_ffff),
+      display_name, operation_id: nullableId(row.operation_id),
+      origin, observation, provider, source_id, original_owner, can_stop, stop_operation, title_revision,
     };
   });
   return { result: "history", rows, next_cursor: cursor };

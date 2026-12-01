@@ -92,13 +92,13 @@ function SessionActionDialog({ action, onDismiss, onRename, onStop }: {
   readonly action: SessionAction;
   readonly onDismiss: () => void;
   readonly onRename: (title: string, revision: number) => Promise<RenameFeedback | undefined>;
-  readonly onStop: () => void;
+  readonly onStop: () => Promise<void>;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const initialFocus = useRef<HTMLInputElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   const submitting = useRef(false);
-  const [saving, setSaving] = useState(false);
+  const [working, setWorking] = useState(false);
   const [feedback, setFeedback] = useState<RenameFeedback>();
   const [revision, setRevision] = useState(action.row.title_revision);
   const title = historyTitle(action.row);
@@ -121,22 +121,29 @@ function SessionActionDialog({ action, onDismiss, onRename, onStop }: {
     };
   }, [action]);
 
-  async function save() {
+  async function submit() {
     if (submitting.current || feedback?.refreshRequired) return;
-    if (!validSessionTitle(draft)) {
+    if (rename && !validSessionTitle(draft)) {
       setFeedback({ message: invalidTitle });
       return;
     }
     submitting.current = true;
-    setSaving(true);
+    if (!rename || document.activeElement?.matches('button[type="submit"]')) {
+      (rename ? initialFocus.current : cancel.current)?.focus();
+    }
+    setWorking(true);
     setFeedback(undefined);
     try {
+      if (!rename) {
+        await onStop();
+        return;
+      }
       const next = await onRename(draft.trim(), revision);
       if (next?.revision !== undefined) setRevision(next.revision);
       setFeedback(next);
     } finally {
       submitting.current = false;
-      setSaving(false);
+      setWorking(false);
     }
   }
 
@@ -157,10 +164,10 @@ function SessionActionDialog({ action, onDismiss, onRename, onStop }: {
     style={{ color: "inherit", background: "var(--surface)", border: "1px solid var(--border)",
       borderRadius: 12, padding: 24, width: "min(34rem, calc(100vw - 32px))", boxSizing: "border-box", overflowWrap: "anywhere" }}>
     <h2 id="session-action-title" style={{ marginTop: 0 }}>{rename ? "Перейменувати сесію" : `Зупинити «${title}»?`}</h2>
-    <form onSubmit={event => { event.preventDefault(); if (rename) void save(); else onStop(); }}>
+    <form onSubmit={event => { event.preventDefault(); void submit(); }}>
       {rename ? <>
         <label htmlFor="rename-session-title">Назва сесії</label>
-        <input ref={initialFocus} id="rename-session-title" type="text" value={draft} readOnly={saving}
+        <input ref={initialFocus} id="rename-session-title" type="text" value={draft} readOnly={working}
           style={{ display: "block", width: "100%", boxSizing: "border-box" }}
           onChange={event => {
             if (submitting.current) return;
@@ -168,11 +175,14 @@ function SessionActionDialog({ action, onDismiss, onRename, onStop }: {
             if (!feedback?.refreshRequired) setFeedback(undefined);
           }} />
         {feedback && <p role="alert">{feedback.message}</p>}
-      </> : <p id="stop-description">Буде зупинено лише поточний перевірений процес. Запис сесії залишиться в історії; закриття вкладки процес не зупиняє.</p>}
+      </> : <>
+        <p id="stop-description">Буде зупинено лише поточний перевірений процес. Запис сесії залишиться в історії; закриття вкладки процес не зупиняє.</p>
+        {working && <p role="status">Перевіряємо поточний процес…</p>}
+      </>}
       <div className="terminal-controls" style={{ marginTop: 16, flexWrap: "wrap" }}>
         {cancelButton}
-        {rename ? <button type="submit" disabled={saving || feedback?.refreshRequired}>Зберегти</button>
-          : <button type="submit" style={{ color: "light-dark(#a12626, #f2a5a5)" }}>Зупинити процес</button>}
+        {rename ? <button type="submit" disabled={working || feedback?.refreshRequired}>Зберегти</button>
+          : <button type="submit" disabled={working} style={{ color: "light-dark(#a12626, #f2a5a5)" }}>Зупинити процес</button>}
       </div>
     </form>
   </dialog>;
@@ -797,7 +807,8 @@ export default function App() {
     if (id !== activeId) setViews(value => openView(value, id, value.open));
   }
   function title(id: string) {
-    const saved = historyForView(id);
+    const sessionId = sessionForView(id);
+    const saved = sessionId && historyBySession.get(sessionId);
     if (saved) return historyTitle(saved);
     const known = remembered.current.get(id);
     return known ? runtimeTitle(known) : `Сесія · ${id.slice(0, 6)}`;
@@ -925,15 +936,28 @@ export default function App() {
       void refreshHistory();
     }
   }
-  function confirmStop(action: SessionAction) {
+  async function confirmStop(action: SessionAction) {
     if (action.kind !== "stop" || actionCurrent.current !== action) return;
-    const current = canCreate && currentStopTarget(action);
-    dismissSessionAction(action);
-    if (!current) {
-      setNotice("Стан процесу змінився. Перевірте історію сесій.");
-      return;
+    if (canCreate && currentStopTarget(action)) {
+      const sample = ++inventorySequence.current;
+      const [rows, inventoryVerified] = await Promise.all([
+        refreshHistory(),
+        localClient.inventory().then(
+          latest => actionCurrent.current === action && publishInventory(sample, latest),
+          () => false,
+        ),
+      ]);
+      if (actionCurrent.current !== action) return;
+      if (rows && inventoryVerified && currentStopTarget(action)) {
+        dismissSessionAction(action);
+        void readStop(action.operation, true);
+        return;
+      }
     }
-    void readStop(action.operation, true);
+    if (actionCurrent.current === action) {
+      dismissSessionAction(action);
+      setNotice("Стан процесу змінився. Перевірте історію сесій.");
+    }
   }
   function zoom(action: ZoomAction) {
     updatePreferences(value => {
@@ -1017,7 +1041,7 @@ export default function App() {
                 <span className="session-icon" aria-hidden="true">›_</span>
                 <div style={{ minWidth: 0 }}><strong>{historyTitle(row)}</strong>
                   <small>{historyProvider(row)} · {row.workspace_label ?? unknownWorkspace}</small>
-                  <small>{historyStatus[status]}</small>
+                  <small>{row.stop_operation?.status === "stopped" ? "Процес зупинено." : historyStatus[status]}</small>
                   {available && <button aria-label={`Відкрити ${historyTitle(row)}`} onClick={() => void selectHistory(row.session_id)}>Відкрити</button>}
                   {!history.fault && <details open={menuOpen} onKeyDown={event => {
                     if (event.key === "Escape" && menuOpen) {

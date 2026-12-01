@@ -23,12 +23,15 @@ test("history decodes persisted title revisions and keeps the Stop identity sepa
   };
   const completed = { ...pending, observation: "confirmed_exited",
     stop_operation: { ...pending.stop_operation, status: "stopped" } };
+  const migrated = { ...running, display_name: "a".repeat(121), title_revision: 0 };
   const page = (row: unknown) => ({ result: "history", rows: [row], next_cursor: null });
   assert.deepEqual(parseSessionHistory(page(running)), page(running));
   assert.deepEqual(parseSessionHistory(page(pending)), page(pending));
   assert.deepEqual(parseSessionHistory(page(completed)), page(completed));
+  assert.deepEqual(parseSessionHistory(page(migrated)), page(migrated));
   for (const invalid of [
     { ...running, title_revision: -1 }, { ...running, title_revision: undefined }, { ...running, extra: true },
+    { ...running, display_name: null }, { ...migrated, title_revision: 1 },
     { ...pending, can_stop: true }, { ...pending, observation: "running" }, { ...pending, runtime_id: mutation },
     { ...pending, stop_operation: { ...pending.stop_operation, status: "stopped" } },
     { ...pending, stop_operation: { ...pending.stop_operation, operation: { ...pending.stop_operation.operation, pane_id: "%1" } } },

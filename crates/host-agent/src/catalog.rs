@@ -1523,7 +1523,7 @@ impl Catalog {
         if session_id.is_nil() || mutation_id.is_nil() {
             return Err(ProductIssue::InvalidRequest);
         }
-        let title = display_name.trim();
+        let title = display_name.trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}');
         if !valid_title(title) || display_name.chars().any(char::is_control) {
             return Ok(DesktopSessionResponse::RenameRejected {
                 reason: RenameRejection::InvalidTitle,
@@ -2024,7 +2024,7 @@ impl Catalog {
     ) -> CatalogResult<bool> {
         self.connection.execute(
             "UPDATE legacy_history SET proof = ?1
-             WHERE session_id = ?2 AND proof = ?3 AND origin = 'legacy_managed' AND confirmed_exit IS NULL",
+             WHERE session_id = ?2 AND proof IN (?3, ?1) AND origin = 'legacy_managed' AND confirmed_exit IS NULL",
             params![json(stamped)?, id.to_string(), json(old)?],
         ).map(|changed| changed == 1).map_err(database_error)
     }

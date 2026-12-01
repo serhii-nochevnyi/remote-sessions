@@ -96,7 +96,7 @@ mod w1_create_tests {
         assert_eq!(
             desktop(
                 &fixture,
-                rename(session_id, mutation, 0, format!(" {long} "))
+                rename(session_id, mutation, 0, format!(" \u{feff}{long} "))
             )
             .await,
             renamed
@@ -121,7 +121,13 @@ mod w1_create_tests {
                 title_revision: 0
             }
         );
-        for invalid in [" ".into(), "x\n".into(), "a".repeat(121), "🧪".repeat(121)] {
+        for invalid in [
+            " ".into(),
+            "\u{feff}".into(),
+            "x\n".into(),
+            "a".repeat(121),
+            "🧪".repeat(121),
+        ] {
             assert_eq!(
                 desktop(&fixture, rename(session_id, Uuid::new_v4(), 1, invalid)).await,
                 DesktopSessionResponse::RenameRejected {
@@ -226,7 +232,8 @@ mod w1_create_tests {
         tests::fixture_program(&fixture.root.join("tmux"), &tmux);
         let (_master, _slave, tty) = observation_pty();
         fixture.birth_device(&tty);
-        let job = fixture.serve(fixture.lane().await).await;
+        let lane = fixture.lane().await;
+        let job = fixture.serve(lane.clone()).await;
         let workspace = fixture.register().await;
         let CreateState::Confirmed {
             outcome,
@@ -245,6 +252,31 @@ mod w1_create_tests {
         let rows = session_history(&fixture).await;
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|row| row.can_stop));
+        lane.run(move |db, _| {
+            let proof = db.history_exact(other_session)?.unwrap().legacy.unwrap();
+            let catalog::LegacyHistoryProof::Local {
+                generation,
+                terminal,
+            } = &proof
+            else {
+                panic!("expected local legacy history");
+            };
+            let unstamped = catalog::LegacyHistoryProof::Local {
+                generation: catalog::ServerGeneration {
+                    token: Uuid::nil(),
+                    ..*generation
+                },
+                terminal: model::TerminalTarget {
+                    generation: Uuid::nil(),
+                    ..terminal.clone()
+                },
+            };
+            assert!(db.stamp_legacy_history(other_session, &unstamped, &proof)?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        drop(lane);
         assert!(matches!(
             desktop(
                 &fixture,
@@ -340,6 +372,13 @@ mod w1_create_tests {
         fixture.set("replacement-server", "");
         check(accepted, false, StopStatus::Unconfirmed).await;
         fs::remove_file(fixture.root.join("replacement-server")).unwrap();
+        let rows = session_history(&fixture).await;
+        assert!(rows.iter().any(|row| {
+            row.session_id == session
+                && row.stop_operation.is_some_and(|stop| {
+                    stop.operation == accepted && stop.status == model::HistoryStopStatus::Stopped
+                })
+        }));
         check(accepted, false, StopStatus::Stopped).await;
         check(accepted, true, StopStatus::Stopped).await;
         check(identity(session, runtime), true, StopStatus::AlreadyExited).await;
