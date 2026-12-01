@@ -4576,7 +4576,6 @@ mod tests {
             );
             ipc.no_request().await;
 
-            // The fixture supplies the completed grid observation used by native confirmation.
             {
                 let mut output = candidate.output.lock().await;
                 output.renderer_id = Some(Uuid::new_v4());
