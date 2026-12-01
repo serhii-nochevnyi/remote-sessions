@@ -9,9 +9,10 @@ mod desktop {
         Attachment, Chunk, CreateSubmission, DesktopBridge, DesktopSessionRequest,
         DesktopSessionResponse, GeometryEvent, GridAcknowledgement, HistoryTarget, Inventory,
         LocalCreateStatus, PasteAction, PasteResult, ProductIssue, ProviderProfile, ResizeEpoch,
-        ResizeResult, TerminalInputError, TerminalInventoryBinding, TerminalRestoration,
-        TerminalSize, TerminalStatus, TerminalView, WorkspaceReadiness, WorkspaceSelection,
-        encode_local_observation, encode_renderer_observation, installed_services::ServiceStatus,
+        ResizeResult, TerminalInputError, TerminalInventoryBinding, TerminalObserverUpgrade,
+        TerminalRestoration, TerminalSize, TerminalStatus, TerminalView, WorkspaceReadiness,
+        WorkspaceSelection, encode_local_observation, encode_renderer_observation,
+        installed_services::ServiceStatus,
     };
     use tauri::{AppHandle, Manager, State, WebviewWindow, async_runtime, menu::MenuItem};
     use tauri_plugin_dialog::{DialogExt, FilePath};
@@ -656,11 +657,12 @@ mod desktop {
         runtime_id: String,
         observer: Option<bool>,
         restoration: Option<TerminalRestoration>,
+        observer_upgrade: Option<TerminalObserverUpgrade>,
         history_target: Option<HistoryTarget>,
         bridge: State<'_, DesktopBridge>,
     ) -> Result<Attachment, String> {
         if let Some(target) = history_target {
-            if observer != Some(true) || restoration.is_some() {
+            if observer != Some(true) || restoration.is_some() || observer_upgrade.is_some() {
                 return Err("History attachment requires observer mode".into());
             }
             return bridge
@@ -668,11 +670,12 @@ mod desktop {
                 .await
                 .map_err(|error| error.to_string());
         }
-        match (observer.unwrap_or(false), restoration) {
-            (true, None) => bridge.attach_observer(&runtime_id).await,
-            (false, Some(expected)) => bridge.restore_attachment(&runtime_id, expected).await,
-            (false, None) => bridge.prepare_attachment(&runtime_id).await,
-            (true, Some(_)) => return Err("Observer attachment cannot restore control".into()),
+        match (observer.unwrap_or(false), restoration, observer_upgrade) {
+            (true, None, None) => bridge.attach_observer(&runtime_id).await,
+            (false, Some(expected), None) => bridge.restore_attachment(&runtime_id, expected).await,
+            (false, None, Some(upgrade)) => bridge.upgrade_observer(&runtime_id, upgrade).await,
+            (false, None, None) => bridge.prepare_attachment(&runtime_id).await,
+            _ => return Err("Conflicting terminal attachment intents".into()),
         }
         .map_err(|error| error.to_string())
     }

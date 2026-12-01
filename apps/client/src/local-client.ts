@@ -75,6 +75,10 @@ export interface TerminalRestoration {
   readonly session_id: string;
   readonly operation_id: string | null;
 }
+interface TerminalObserverUpgrade {
+  readonly restoration: TerminalRestoration;
+  readonly owner: { readonly kind: "local" } | { readonly kind: "history"; readonly source_id: string };
+}
 export interface TerminalInventoryBinding {
   readonly agent_pid: number;
   readonly session_id: string;
@@ -84,7 +88,7 @@ export interface TerminalInventoryBinding {
 export type TerminalAttachOptions = {
   readonly observer: true;
   readonly historyTarget?: { readonly session_id: string };
-} | { readonly restoration: TerminalRestoration };
+} | { readonly restoration: TerminalRestoration } | { readonly observerUpgrade: TerminalObserverUpgrade };
 export interface CommittedGeometry {
   readonly size: TerminalSize;
   readonly revision: number;
@@ -1126,6 +1130,16 @@ export function parseProviderReadiness(value: unknown): ProviderReadiness | null
   return { claude_code: availability(reply.claude_code), codex: availability(reply.codex) };
 }
 
+const observerHandoffs = new Map<string, { observer: string; releaseRequested: boolean }>();
+
+async function finishObserverHandoff(candidate: string) {
+  const handoff = observerHandoffs.get(candidate);
+  observerHandoffs.delete(candidate);
+  if (handoff?.releaseRequested) {
+    await localClient.detach(handoff.observer).catch(() => undefined);
+  }
+}
+
 export const localClient = {
   providerReadiness: async () => parseProviderReadiness(await invoke<unknown>("local_session_product", {
     request: { op: "provider_readiness" },
@@ -1169,8 +1183,15 @@ export const localClient = {
     parseCreateStatus(await invoke<unknown>("local_create_status", { reference, presented: true })),
   attach: async (runtimeId: string, options?: TerminalAttachOptions) =>
     parseLiveAttachment(await invoke<unknown>("terminal_attach", { runtimeId, ...options })),
+  retainObserverForConfirmation(observer: string, candidate: string) {
+    observerHandoffs.set(candidate, { observer, releaseRequested: false });
+  },
   confirmWriter: async (terminal: TerminalScope, expected: TerminalInventoryBinding) => {
-    await invoke<void>("terminal_confirm_writer", { terminal, expected });
+    try {
+      await invoke<void>("terminal_confirm_writer", { terminal, expected });
+    } finally {
+      await finishObserverHandoff(terminal.view_id);
+    }
   },
   read: async (viewId: string) => parseChunk(await invoke<unknown>("terminal_read", { viewId })),
   terminalStatus: async (viewId: string): Promise<TerminalStatus> =>
@@ -1195,8 +1216,19 @@ export const localClient = {
     parsePasteResult(await invoke("terminal_paste_commit", { ...gesture, bytes })),
   pasteAck: async (gesture: PasteGesture, receipt: string) =>
     parsePasteResult(await invoke("terminal_paste_ack", { ...gesture, receipt })),
-  detach: async (viewId: string, failure?: TerminalStreamFailure) => {
-    await invoke("terminal_detach", { viewId, failure });
+  detach: async (viewId: string, failure?: TerminalStreamFailure): Promise<void> => {
+    // @contract: Keep the old native observer registered until its adopted candidate settles.
+    const handoff = failure === undefined &&
+      [...observerHandoffs.values()].find(({ observer }) => observer === viewId);
+    if (handoff) {
+      handoff.releaseRequested = true;
+      return;
+    }
+    try {
+      await invoke("terminal_detach", { viewId, failure });
+    } finally {
+      await finishObserverHandoff(viewId);
+    }
   },
 };
 export function runtimeTitle(runtime: RuntimeInfo): string {
