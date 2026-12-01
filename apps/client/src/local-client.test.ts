@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { localClient, parseInventory, parseAttachment, parseChunk, parseCreateSubmission, parseSessionHistory,
+import { localClient, parseInventory, parseAttachment, parseChunk, parseCreateSubmission, parseSessionHistory, parseProviderReadiness,
   TerminalDelivery, TerminalViewScope, validSessionTitle } from "./local-client.ts";
 import type { GeometryEvent, TerminalStatus } from "./local-client.ts";
 import { OrderedGeometry } from "./terminal-geometry.ts";
@@ -550,4 +550,17 @@ test("read-only verification preserves output and drops queued input until a new
   assert.equal(canWrite(), false);
   await scope.send(Uint8Array.of(5));
   assert.equal(sent.length, 2);
+});
+
+test("W3 provider readiness boundary", () => {
+  const reply = { result: "provider_readiness", claude_code: "ready", codex: "missing" };
+  assert.deepEqual(parseProviderReadiness(reply), { claude_code: "ready", codex: "missing" });
+  assert.equal(parseProviderReadiness({ result: "blocked", issue: "catalog_unavailable" }), null);
+  for (const invalid of [
+    { ...reply, path: "/some/provider" },
+    { ...reply, codex: undefined },
+    { ...reply, codex: "unknown" },
+    { ...reply, result: "history" },
+    { result: "blocked", issue: "unknown" },
+  ]) assert.throws(() => parseProviderReadiness(invalid));
 });

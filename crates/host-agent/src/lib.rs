@@ -2122,7 +2122,10 @@ pub fn find_executable(name: &str) -> Option<PathBuf> {
 #[cfg(target_os = "macos")]
 pub mod installed {
     use super::*;
-    pub use crate::catalog::installed_catalog_identity;
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub use crate::catalog::set_catalog_meta_provision_fixture;
+    pub use crate::catalog::{installed_catalog_identity, validate_unrecorded_installed_catalog};
     use crate::model::{
         InstalledAgentIdentity, InstalledAgentMessage, InstalledAgentReply, InstalledAgentRequest,
         LocalFileIdentity,
@@ -2539,6 +2542,59 @@ mod tests {
         assert!(read_frame(&mut oversized, 4).await.is_err());
         let mut partial = &b"{}"[..];
         assert!(read_frame(&mut partial, 10).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn w3_provider_readiness() {
+        use crate::model::{DesktopSessionRequest, DesktopSessionResponse, ProviderAvailability};
+
+        let temp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let run = temp.path().canonicalize().unwrap();
+        let marker = run.join("provider-invoked");
+        fixture_program(
+            &run.join("claude"),
+            &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        );
+        let catalog = run.join("absent-catalog");
+        let guard = Arc::new(AgentLock::acquire(&run).unwrap());
+        let lane = start_catalog_worker(
+            &guard,
+            move || Ok(catalog),
+            ServiceProfiles::new(Some(run.as_os_str())),
+        );
+        let engine = Engine::new("/unused/tmux".into(), run.join("tmux.sock"));
+        let creations = Mutex::new(());
+        let expected = ProductResponse::DesktopSession {
+            response: DesktopSessionResponse::ProviderReadiness {
+                claude_code: ProviderAvailability::Ready,
+                codex: ProviderAvailability::Missing,
+            },
+        };
+        let request = ProductRequest::DesktopSession {
+            request: DesktopSessionRequest::ProviderReadiness {},
+        };
+        let encoded = serde_json::to_vec(&ProductEnvelope { product: request }).unwrap();
+        let reply = dispatch(&encoded, &engine, &creations, Some(&lane))
+            .await
+            .unwrap();
+        let reply: ProductEnvelope<ProductResponse> = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(reply.product, expected);
+
+        let invalid = br#"{"product":{"op":"desktop_session","request":{"op":"provider_readiness","path":"/tmp"}}}"#;
+        let reply = dispatch(invalid, &engine, &creations, Some(&lane))
+            .await
+            .unwrap();
+        let reply: ProductEnvelope<ProductResponse> = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(
+            reply.product,
+            ProductResponse::Blocked {
+                issue: ProductIssue::InvalidRequest
+            }
+        );
+        assert!(!marker.exists());
     }
 
     #[tokio::test]

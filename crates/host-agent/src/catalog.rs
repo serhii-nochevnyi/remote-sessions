@@ -236,6 +236,10 @@ struct CatalogLock {
 
 impl CatalogLock {
     fn acquire(dir: &Path, initializing: bool) -> CatalogResult<Self> {
+        Self::open(dir, initializing, true)
+    }
+
+    fn open(dir: &Path, initializing: bool, writable: bool) -> CatalogResult<Self> {
         let identity = private_directory(dir)?;
         let path = dir.join(LOCK);
         if !initializing {
@@ -243,7 +247,7 @@ impl CatalogLock {
         }
         let file = file_options()
             .read(true)
-            .write(true)
+            .write(writable)
             .create_new(initializing)
             .open(path)
             .map_err(|error| match error.kind() {
@@ -387,7 +391,110 @@ pub fn installed_catalog_identity(
     inspect().map_err(|issue| anyhow::anyhow!("catalog identity unavailable ({issue:?})"))
 }
 
+#[cfg(target_os = "macos")]
+pub fn validate_unrecorded_installed_catalog(
+    dir: &Path,
+) -> AnyResult<([crate::model::LocalFileIdentity; 3], Uuid)> {
+    let validate = || -> CatalogResult<_> {
+        let lock = CatalogLock::open(dir, false, false)?;
+        let files = CatalogFiles::inspect(dir)?;
+        files.verify(dir)?;
+        let provision = files.provision_id(dir)?;
+        let path = dir.join(DB);
+        let mut file = file_options()
+            .read(true)
+            .open(&path)
+            .map_err(storage_error)?;
+        let before = file.metadata().map_err(storage_error)?;
+        let mut header = [0; 20];
+        file.read_exact(&mut header).map_err(storage_error)?;
+        if private_file(&before)? != files.db
+            || &header[..16] != b"SQLite format 3\0"
+            || header[18..20] != [1, 1]
+        {
+            return Err(ProductIssue::CatalogUnsafe);
+        }
+        let mut db = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(database_error)?;
+        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;")
+            .map_err(database_error)?;
+        let snapshot = db.transaction().map_err(database_error)?;
+        let version = pragma::<i32>(&snapshot, "user_version")?;
+        if !matches!(version, 3 | 4 | SCHEMA_VERSION)
+            || pragma::<i32>(&snapshot, "application_id")? != APPLICATION_ID
+            || pragma::<String>(&snapshot, "journal_mode")? != "delete"
+        {
+            return Err(ProductIssue::CatalogUnsupported);
+        }
+        validate_schema(&snapshot, version)?;
+        let internal: String = snapshot
+            .query_row(
+                "SELECT provision FROM catalog_meta WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(database_error)?;
+        if Uuid::try_parse(&internal).ok() != Some(provision) {
+            return Err(ProductIssue::CatalogUnsafe);
+        }
+        let integrity: String = snapshot
+            .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+            .map_err(database_error)?;
+        if integrity != "ok" {
+            return Err(ProductIssue::CatalogUnavailable);
+        }
+        snapshot.commit().map_err(database_error)?;
+        db.close().map_err(|(_, error)| database_error(error))?;
+        lock.validate()?;
+        files.verify(dir)?;
+        let after = fs::symlink_metadata(&path).map_err(storage_error)?;
+        let fingerprint = |meta: &fs::Metadata| {
+            (
+                meta.len(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+            )
+        };
+        if private_file(&after)? != files.db
+            || fingerprint(&before) != fingerprint(&after)
+            || files.provision_id(dir)? != provision
+        {
+            return Err(ProductIssue::CatalogUnsafe);
+        }
+        require_no_sidecars(dir)?;
+        Ok((
+            [lock.identity, files.db, files.record]
+                .map(|(device, inode)| crate::model::LocalFileIdentity { device, inode }),
+            provision,
+        ))
+    };
+    validate().map_err(|issue| anyhow::anyhow!("catalog adoption blocked ({issue:?})"))
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+pub fn set_catalog_meta_provision_fixture(dir: &Path, provision: Uuid) -> AnyResult<()> {
+    let db = connect(dir).map_err(|issue| anyhow::anyhow!("{issue:?}"))?;
+    ensure!(
+        db.execute(
+            "UPDATE catalog_meta SET provision = ?1 WHERE singleton = 1",
+            [provision.to_string()]
+        )? == 1,
+        "Expected one catalog metadata row"
+    );
+    db.close().map_err(|(_, error)| error)?;
+    Ok(())
+}
+
 pub(crate) fn provision(dir: &Path) -> CatalogResult<()> {
+    provision_version(dir, SCHEMA_VERSION)
+}
+
+fn provision_version(dir: &Path, version: i32) -> CatalogResult<()> {
     if absent(dir)? {
         DirBuilder::new()
             .mode(0o700)
@@ -428,9 +535,13 @@ pub(crate) fn provision(dir: &Path) -> CatalogResult<()> {
     migrate_to_v1(&transaction)?;
     migrate_to_v2(&transaction)?;
     migrate_to_v3(&transaction)?;
-    migrate_to_v4(&transaction)?;
-    migrate_to_v5(&transaction)?;
-    validate_schema(&transaction, SCHEMA_VERSION)?;
+    if version >= 4 {
+        migrate_to_v4(&transaction)?;
+    }
+    if version >= 5 {
+        migrate_to_v5(&transaction)?;
+    }
+    validate_schema(&transaction, version)?;
     transaction.commit().map_err(database_error)?;
 
     let mut record = file_options()
@@ -2243,6 +2354,22 @@ impl CatalogLane {
         .unwrap_or_else(|issue| ProductResponse::Blocked { issue })
     }
 
+    pub(crate) async fn provider_readiness(&self) -> CatalogResult<DesktopSessionResponse> {
+        let (reply, response) = oneshot::channel();
+        self.enqueue(
+            Box::new(move |_, profiles| {
+                if !reply.is_closed() {
+                    let _ = reply.send(Ok(DesktopSessionResponse::ProviderReadiness {
+                        claude_code: profiles.readiness(ProviderProfile::ClaudeCode),
+                        codex: profiles.readiness(ProviderProfile::Codex),
+                    }));
+                }
+            }),
+            response,
+        )
+        .await
+    }
+
     pub(crate) async fn run<T: Send + 'static>(
         &self,
         action: impl FnOnce(&mut Catalog, &ServiceProfiles) -> CatalogResult<T> + Send + 'static,
@@ -2292,6 +2419,14 @@ impl CatalogLane {
                 let _ = reply.send(result);
             },
         );
+        self.enqueue(job, response).await
+    }
+
+    async fn enqueue<T>(
+        &self,
+        job: Job,
+        response: oneshot::Receiver<CatalogResult<T>>,
+    ) -> CatalogResult<T> {
         match self.jobs.try_send(job) {
             Ok(()) => match tokio::time::timeout(PRODUCT_TIMEOUT, response).await {
                 Ok(Ok(response)) => response,
@@ -2316,6 +2451,54 @@ mod tests {
         let dir = temp.path().canonicalize().unwrap().join("catalog");
         provision(&dir).unwrap();
         (temp, dir)
+    }
+
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    fn catalog_snapshot(dir: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+        let mut files: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), fs::read(entry.path()).unwrap())
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    #[test]
+    fn w3_unrecorded_installed_catalog_rejects_internal_uuid_mismatch() {
+        let (_temp, dir) = fixture();
+        let original = installed_catalog_identity(&dir).unwrap();
+        assert_eq!(
+            validate_unrecorded_installed_catalog(&dir).unwrap(),
+            original
+        );
+        let provision = fs::read(dir.join(RECORD)).unwrap();
+        set_catalog_meta_provision_fixture(&dir, Uuid::new_v4()).unwrap();
+        assert_eq!(installed_catalog_identity(&dir).unwrap(), original);
+        assert_eq!(fs::read(dir.join(RECORD)).unwrap(), provision);
+        let before = catalog_snapshot(&dir);
+        assert!(validate_unrecorded_installed_catalog(&dir).is_err());
+        assert_eq!(catalog_snapshot(&dir), before);
+    }
+
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    #[test]
+    fn w3_unrecorded_installed_catalog_accepts_supported_schema_versions() {
+        for version in [3, 4, SCHEMA_VERSION] {
+            let temp = tempfile::tempdir_in("/tmp").unwrap();
+            let dir = temp.path().canonicalize().unwrap().join("catalog");
+            provision_version(&dir, version).unwrap();
+            let expected = installed_catalog_identity(&dir).unwrap();
+            let before = catalog_snapshot(&dir);
+            assert_eq!(
+                validate_unrecorded_installed_catalog(&dir).unwrap(),
+                expected
+            );
+            assert_eq!(catalog_snapshot(&dir), before);
+        }
     }
 
     #[test]

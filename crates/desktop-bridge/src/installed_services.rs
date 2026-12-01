@@ -75,7 +75,9 @@ pub struct ServiceStatus {
     pub setup: SetupState,
     pub agent_ready: bool,
     pub tmux_binary_ready: bool,
-    pub tmux_server_version: Option<&'static str>,
+    pub tmux_binary_version: Option<String>,
+    pub tmux_server_ready: bool,
+    pub tmux_server_version: Option<String>,
     pub catalog_ready: bool,
     pub catalog_issue: Option<ProductIssue>,
     pub can_setup: bool,
@@ -93,6 +95,8 @@ impl ServiceStatus {
             setup,
             agent_ready: false,
             tmux_binary_ready: false,
+            tmux_binary_version: None,
+            tmux_server_ready: false,
             tmux_server_version: None,
             catalog_ready: false,
             catalog_issue: None,
@@ -102,11 +106,24 @@ impl ServiceStatus {
         }
     }
 
+    fn observe_tmux(&mut self, binary: Option<String>, server: Option<&(String, TmuxServer)>) {
+        self.tmux_binary_version = binary;
+        self.tmux_binary_ready = self.tmux_binary_version.as_deref() == Some(TMUX_VERSION);
+        self.tmux_server_version = server.map(|(version, _)| version.clone());
+    }
+
+    fn qualify_tmux_server(&mut self, server: Option<(String, TmuxServer)>, job: Job) -> bool {
+        self.tmux_server_ready = server.is_some_and(|(version, server)| {
+            version == TMUX_VERSION && job == Job::Loaded(Some(server.pid))
+        });
+        self.tmux_server_ready
+    }
+
     pub(crate) fn ready(&self) -> bool {
         self.setup == SetupState::Complete
             && self.agent_ready
             && self.tmux_binary_ready
-            && self.tmux_server_version.is_some()
+            && self.tmux_server_ready
             && self.catalog_ready
             && self.issue.is_none()
     }
@@ -691,6 +708,13 @@ trait Machine: Sync {
         product_catalog_directory(&scope.catalog())
     }
 
+    fn catalog_probe(
+        &self,
+        stream: &mut UnixStream,
+    ) -> impl Future<Output = Result<ProductResponse>> + Send {
+        catalog_readiness_on(stream)
+    }
+
     fn launchd_listener(&self, stream: &UnixStream) -> Result<()> {
         ensure!(
             stream.peer_cred()?.uid() == 0,
@@ -838,11 +862,37 @@ async fn diagnose(machine: &impl Machine, scope: &Scope, label: &str) {
     );
 }
 
-async fn check_tmux_binary(machine: &impl Machine, scope: &Scope, path: &Path) -> Result<()> {
-    executable_identity(path, scope.uid)?;
+fn observed_tmux_version(version: &str) -> Result<String> {
+    ensure!(
+        !version.is_empty()
+            && version.len() <= 32
+            && version.as_bytes()[0].is_ascii_digit()
+            && version
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b".-+".contains(&byte)),
+        "Unrecognized tmux version"
+    );
+    Ok(version.to_owned())
+}
+
+async fn tmux_binary_version(machine: &impl Machine, scope: &Scope, path: &Path) -> Result<String> {
+    let identity = executable_identity(path, scope.uid)?;
     let output = machine.run(path, &[OsStr::new("-V")], scope).await?;
     ensure!(
-        output_text(&output)?.trim() == "tmux 3.8",
+        executable_identity(path, scope.uid)? == identity,
+        "tmux executable changed"
+    );
+    observed_tmux_version(
+        output_text(&output)?
+            .trim()
+            .strip_prefix("tmux ")
+            .context("Missing tmux version")?,
+    )
+}
+
+async fn check_tmux_binary(machine: &impl Machine, scope: &Scope, path: &Path) -> Result<()> {
+    ensure!(
+        tmux_binary_version(machine, scope, path).await? == TMUX_VERSION,
         "Expected tmux 3.8"
     );
     Ok(())
@@ -865,13 +915,21 @@ async fn check_owned_tmux_binary(
     check_tmux_binary(machine, scope, &intent.tmux).await
 }
 
-async fn find_tmux(machine: &impl Machine, scope: &Scope) -> Result<PathBuf> {
+async fn find_tmux(
+    machine: &impl Machine,
+    scope: &Scope,
+    observed: &mut Option<String>,
+) -> Result<PathBuf> {
     timeout(COMMAND_TIMEOUT + PROBE_TIMEOUT, async {
         for dir in std::env::split_paths(&scope.path()) {
             if let Ok(path) = dir.join("tmux").canonicalize()
-                && check_tmux_binary(machine, scope, &path).await.is_ok()
+                && let Ok(version) = tmux_binary_version(machine, scope, &path).await
             {
-                return Ok(path);
+                if version == TMUX_VERSION {
+                    *observed = Some(version);
+                    return Ok(path);
+                }
+                observed.get_or_insert(version);
             }
         }
         bail!("Qualified tmux 3.8 unavailable")
@@ -889,6 +947,16 @@ struct TmuxServer {
 }
 
 async fn tmux_server(machine: &impl Machine, scope: &Scope, intent: &Intent) -> Result<TmuxServer> {
+    let (version, server) = observe_tmux_server(machine, scope, intent).await?;
+    ensure!(version == TMUX_VERSION, "Expected dedicated tmux 3.8");
+    Ok(server)
+}
+
+async fn observe_tmux_server(
+    machine: &impl Machine,
+    scope: &Scope,
+    intent: &Intent,
+) -> Result<(String, TmuxServer)> {
     check_owned_tmux(scope, intent)?;
     let socket = scope.run().join("tmux.sock");
     private_socket(&socket, scope.uid, &[0o600, 0o700])?;
@@ -920,17 +988,25 @@ async fn tmux_server(machine: &impl Machine, scope: &Scope, intent: &Intent) -> 
             scope,
         )
         .await?;
-    let fields: Vec<_> = output_text(&output)?.trim_end().split('|').collect();
-    let [version, process, start, generation] = fields.as_slice() else {
-        bail!("Unrecognized dedicated tmux observation");
-    };
     ensure!(
-        *version == TMUX_VERSION
-            && process.parse::<u32>()? == pid
-            && file_identity(&fs::symlink_metadata(&socket)?) == identity
+        file_identity(&fs::symlink_metadata(&socket)?) == identity
             && machine.process(pid)? == observed,
         "Dedicated tmux instance changed"
     );
+    parse_tmux_server(output_text(&output)?, pid, observed.birth, identity)
+}
+
+fn parse_tmux_server(
+    output: &str,
+    pid: u32,
+    birth: u64,
+    socket: LocalFileIdentity,
+) -> Result<(String, TmuxServer)> {
+    let fields: Vec<_> = output.trim_end().split('|').collect();
+    let [version, process, start, generation] = fields.as_slice() else {
+        bail!("Unrecognized dedicated tmux observation");
+    };
+    ensure!(process.parse::<u32>()? == pid, "Dedicated tmux PID changed");
     let start = start.parse::<u64>()?;
     ensure!(start > 0, "Missing dedicated tmux start time");
     let generation = if generation.is_empty() {
@@ -938,13 +1014,16 @@ async fn tmux_server(machine: &impl Machine, scope: &Scope, intent: &Intent) -> 
     } else {
         Some(Uuid::parse_str(generation)?)
     };
-    Ok(TmuxServer {
-        pid,
-        start,
-        generation,
-        birth: observed.birth,
-        socket: identity,
-    })
+    Ok((
+        observed_tmux_version(version)?,
+        TmuxServer {
+            pid,
+            start,
+            generation,
+            birth,
+            socket,
+        },
+    ))
 }
 
 fn kernel_pid(stream: &UnixStream, uid: u32) -> Result<u32> {
@@ -1056,6 +1135,26 @@ async fn prove_agent(
     observe_agent(machine, scope, intent, Some(registration)).await
 }
 
+async fn registration_agent(
+    machine: &impl Machine,
+    scope: &Scope,
+    intent: &Intent,
+    job: Job,
+) -> Result<Option<InstalledAgentIdentity>> {
+    if job == Job::Absent {
+        require_agent_vacant(machine, scope, intent).await?;
+        return Ok(None);
+    }
+    let Job::Loaded(Some(pid)) = job else {
+        bail!("Agent job has no corroborated PID");
+    };
+    let observed = observe_agent(machine, scope, intent, None).await?.identity;
+    ensure!(observed.pid == pid, "Agent is outside the fixed job");
+    let proved = prove_agent(machine, scope, intent).await?.identity;
+    ensure!(proved == observed, "Agent registration changed");
+    Ok(Some(proved))
+}
+
 async fn connect_to_instance(
     machine: &impl Machine,
     scope: &Scope,
@@ -1077,7 +1176,7 @@ async fn catalog_ready(
 ) -> std::result::Result<(), ProductIssue> {
     let probe = async {
         let mut stream = connect_to_instance(machine, scope, agent).await?;
-        catalog_readiness_on(&mut stream).await
+        machine.catalog_probe(&mut stream).await
     };
     match timeout(PROBE_TIMEOUT, probe).await {
         Ok(Ok(ProductResponse::Ready {})) => Ok(()),
@@ -1243,10 +1342,17 @@ impl InstalledServices {
                     );
                 }
                 let mut status = ServiceStatus::empty(SetupState::Required, None);
-                status.tmux_binary_ready = find_tmux(machine, scope).await.is_ok();
-                status.can_setup = status.tmux_binary_ready;
+                status.tmux_binary_ready =
+                    find_tmux(machine, scope, &mut status.tmux_binary_version)
+                        .await
+                        .is_ok();
+                status.can_setup = status.tmux_binary_ready && self.bundle_assets().is_ok();
                 if !status.can_setup {
-                    status.issue = Some(ServiceIssue::TmuxRequired);
+                    status.issue = Some(if status.tmux_binary_ready {
+                        ServiceIssue::StateUnsafe
+                    } else {
+                        ServiceIssue::TmuxRequired
+                    });
                 }
                 status
             }
@@ -1282,42 +1388,87 @@ impl InstalledServices {
             },
             None,
         );
-        let (binary, server, agent) = tokio::join!(
-            check_owned_tmux_binary(machine, scope, intent),
-            tmux_server(machine, scope, intent),
-            observe_agent(machine, scope, intent, None),
+        let (binary, server, state) = tokio::join!(
+            async {
+                check_owned_tmux(scope, intent)?;
+                tmux_binary_version(machine, scope, &intent.tmux).await
+            },
+            observe_tmux_server(machine, scope, intent),
+            jobs(machine, scope),
         );
-        status.tmux_binary_ready = binary.is_ok();
-        status.tmux_server_version = server.is_ok().then_some(TMUX_VERSION);
-        status.agent_ready = agent.is_ok();
-        let catalog_response = if let Ok(agent) = agent {
-            let identity = agent.identity;
-            drop(agent);
-            Some(catalog_ready(machine, scope, identity).await)
-        } else {
-            None
+        status.observe_tmux(binary.ok(), server.as_ref().ok());
+        let registration = async {
+            let state = state?;
+            let agent = registration_agent(machine, scope, intent, state.agent).await?;
+            ensure!(
+                agent.is_none() || agent_definition,
+                "Missing owned agent definition"
+            );
+            Ok::<_, anyhow::Error>((state, agent))
+        }
+        .await;
+        let Ok((state, agent)) = registration else {
+            status.setup = SetupState::Blocked;
+            status.issue = Some(ServiceIssue::LabelOccupied);
+            return Ok(status);
         };
-        let catalog = CatalogIdentity::read(&scope.catalog()).ok();
-        let catalog_intact = catalog.is_some() && record.catalog == catalog;
-        if let Some(response) = catalog_response {
-            match response {
+        status.agent_ready = agent.is_some();
+        let server_ready = status.qualify_tmux_server(server.ok(), state.tmux);
+        let path = machine.catalog_path(scope);
+        let catalog_intact = path
+            .as_ref()
+            .ok()
+            .and_then(|path| CatalogIdentity::read(path).ok())
+            .is_some_and(|identity| record.catalog.as_ref() == Some(&identity));
+        if let Some(identity) = agent {
+            match catalog_ready(machine, scope, identity).await {
                 Ok(()) if catalog_intact => status.catalog_ready = true,
                 Ok(()) => status.catalog_issue = Some(ProductIssue::CatalogUnsafe),
                 Err(issue) => status.catalog_issue = Some(issue),
             }
         }
-        status.can_setup = !record.complete && status.tmux_binary_ready;
-        status.can_repair = catalog_intact
+        let setup_tmux = if state.tmux == Job::Absent {
+            exists(&scope.run().join("tmux.sock")).is_ok_and(|present| !present)
+        } else {
+            tmux_definition && record.catalog.is_some() && server_ready
+        };
+        let mut catalog_blocked = false;
+        let setup_catalog = if agent.is_some() {
+            catalog_blocked = !status.catalog_ready;
+            status.catalog_ready
+        } else if record.catalog.is_some() {
+            catalog_blocked = !catalog_intact;
+            catalog_intact
+        } else if !record.complete && status.tmux_binary_ready && setup_tmux {
+            catalog_blocked = unrecorded_catalog(machine, scope, intent).await.is_err();
+            !catalog_blocked
+        } else {
+            false
+        };
+        status.can_setup =
+            !record.complete && status.tmux_binary_ready && setup_tmux && setup_catalog;
+        if catalog_intact
             && agent_definition
             && tmux_definition
             && status.tmux_binary_ready
-            && status.tmux_server_version.is_some()
-            && (status.agent_ready || health_vacant(scope).await.is_ok());
+            && server_ready
+        {
+            status.can_repair = match agent {
+                Some(identity) => {
+                    status.catalog_ready && managed_runtimes(machine, scope, identity).await.is_ok()
+                }
+                None => true,
+            };
+        }
         status.issue = if !record.complete {
-            Some(ServiceIssue::SetupIncomplete)
+            Some(if catalog_blocked {
+                ServiceIssue::CatalogBlocked
+            } else {
+                ServiceIssue::SetupIncomplete
+            })
         } else if !status.tmux_binary_ready {
             Some(ServiceIssue::TmuxRequired)
-        } else if status.tmux_server_version.is_none() {
+        } else if !server_ready {
             Some(ServiceIssue::TmuxUnavailable)
         } else if !status.agent_ready {
             Some(ServiceIssue::AgentUnavailable)
@@ -1376,7 +1527,7 @@ impl InstalledServices {
         status
     }
 
-    fn prepare(&self, scope: &Scope, tmux: PathBuf) -> Result<Record> {
+    fn bundle_assets(&self) -> Result<(Vec<u8>, Vec<u8>)> {
         let sources = self.resources()?;
         let asset = |name: &str, limit, is_executable: bool| -> Result<Vec<u8>> {
             let (bytes, _) = read_file(&sources.join(name), limit, |meta| {
@@ -1385,8 +1536,14 @@ impl InstalledServices {
             ensure!(!bytes.is_empty(), "Empty bundle resource");
             Ok(bytes)
         };
-        let helper = asset("host-agent", HELPER_LIMIT, true)?;
-        let config = asset("tmux.conf", RECORD_LIMIT, false)?;
+        Ok((
+            asset("host-agent", HELPER_LIMIT, true)?,
+            asset("tmux.conf", RECORD_LIMIT, false)?,
+        ))
+    }
+
+    fn prepare(&self, scope: &Scope, tmux: PathBuf) -> Result<Record> {
+        let (helper, config) = self.bundle_assets()?;
         let helper_digest = digest(&helper)?;
         let config_digest = digest(&config)?;
         let helpers = scope.root().join("helpers");
@@ -1448,7 +1605,7 @@ impl InstalledServices {
             )
             .map_err(fault(ServiceIssue::LabelOccupied))?;
             Some(
-                find_tmux(machine, scope)
+                find_tmux(machine, scope, &mut None)
                     .await
                     .map_err(fault(ServiceIssue::TmuxRequired))?,
             )
@@ -1484,19 +1641,30 @@ impl InstalledServices {
             .map_err(fault(ServiceIssue::StateUnsafe))?;
         let has_tmux = definition_exists(scope, TMUX, &record.intent.tmux_definition)
             .map_err(fault(ServiceIssue::StateUnsafe))?;
-        if state.agent != Job::Absent {
+        let agent = registration_agent(machine, scope, &record.intent, state.agent)
+            .await
+            .map_err(fault(ServiceIssue::LabelOccupied))?;
+        if let Some(identity) = agent {
             require(
                 has_agent && record.catalog.is_some(),
                 "No installed agent definition",
             )
             .map_err(fault(ServiceIssue::LabelOccupied))?;
-            prove_agent(machine, scope, &record.intent)
+            let path = machine
+                .catalog_path(scope)
+                .map_err(fault(ServiceIssue::CatalogBlocked))?;
+            require(
+                record.catalog.as_ref()
+                    == Some(
+                        &CatalogIdentity::read(&path)
+                            .map_err(fault(ServiceIssue::CatalogBlocked))?,
+                    ),
+                "Owned catalog changed",
+            )
+            .map_err(fault(ServiceIssue::CatalogBlocked))?;
+            catalog_ready(machine, scope, identity)
                 .await
-                .map_err(fault(ServiceIssue::LabelOccupied))?;
-        } else {
-            require_agent_vacant(machine, scope, &record.intent)
-                .await
-                .map_err(fault(ServiceIssue::LabelOccupied))?;
+                .map_err(|issue| (ServiceIssue::CatalogBlocked, anyhow::anyhow!("{issue:?}")))?;
         }
         if state.tmux != Job::Absent {
             require(
@@ -1602,7 +1770,10 @@ impl InstalledServices {
             );
             return Ok(());
         }
-        if !exists(&path)? {
+        let (path, adopted) = unrecorded_catalog(machine, scope, &record.intent).await?;
+        let identity = if let Some(identity) = adopted {
+            identity
+        } else {
             let helper = helper_path(scope, &record.intent.helper.digest);
             let output = machine
                 .run(
@@ -1616,8 +1787,10 @@ impl InstalledServices {
                 )
                 .await?;
             output_text(&output)?;
-        }
-        record.catalog = Some(CatalogIdentity::read(&path)?);
+            CatalogIdentity::read(&path)?
+        };
+        require_catalog_vacancy(machine, scope, &record.intent).await?;
+        record.catalog = Some(identity);
         save_record(scope, record, true)
     }
 
@@ -1667,11 +1840,10 @@ impl InstalledServices {
         .map_err(fault(ServiceIssue::RepairUnverified))?;
 
         let (previous, live) = if state.agent != Job::Absent {
-            let observation = observe_agent(machine, scope, intent, None)
+            let previous = registration_agent(machine, scope, intent, state.agent)
                 .await
+                .and_then(|identity| identity.context("Missing live agent"))
                 .map_err(fault(ServiceIssue::RepairUnverified))?;
-            let previous = observation.identity;
-            drop(observation);
             let (catalog_result, runtimes) = tokio::join!(
                 catalog_ready(machine, scope, previous),
                 managed_runtimes(machine, scope, previous),
@@ -1770,6 +1942,40 @@ fn require_vacant(state: &Jobs) -> Result<()> {
     Ok(())
 }
 
+async fn require_catalog_vacancy(
+    machine: &impl Machine,
+    scope: &Scope,
+    intent: &Intent,
+) -> Result<()> {
+    require_agent_vacant(machine, scope, intent).await?;
+    require_vacant(&jobs(machine, scope).await?)?;
+    ensure!(
+        !exists(&scope.run().join("tmux.sock"))?,
+        "Unexpected dedicated tmux socket"
+    );
+    Ok(())
+}
+
+async fn unrecorded_catalog(
+    machine: &impl Machine,
+    scope: &Scope,
+    intent: &Intent,
+) -> Result<(PathBuf, Option<CatalogIdentity>)> {
+    require_catalog_vacancy(machine, scope, intent).await?;
+    let path = machine.catalog_path(scope)?;
+    let identity = if exists(&path)? {
+        let catalog = path.clone();
+        let (files, provision) = tokio::task::spawn_blocking(move || {
+            remote_sessions_host::installed::validate_unrecorded_installed_catalog(&catalog)
+        })
+        .await??;
+        Some(CatalogIdentity { files, provision })
+    } else {
+        None
+    };
+    Ok((path, identity))
+}
+
 async fn require_agent_vacant(
     machine: &impl Machine,
     scope: &Scope,
@@ -1796,6 +2002,20 @@ async fn health_vacant(scope: &Scope) -> Result<()> {
 }
 
 fn fresh_paths(scope: &Scope) -> Result<()> {
+    scope.parents(false)?;
+    for path in [
+        scope.home.clone(),
+        scope.home.join("Library"),
+        scope.parent(),
+        scope.root(),
+    ] {
+        if exists(&path)? {
+            ensure!(
+                fs::symlink_metadata(&path)?.dev() == scope.internal_device,
+                "Setup path is outside the internal volume"
+            );
+        }
+    }
     for path in [
         scope.definition(AGENT),
         scope.definition(TMUX),
@@ -1873,6 +2093,10 @@ mod tests {
     struct Recorded {
         commands: Vec<Vec<OsString>>,
         withhold_tmux: bool,
+        binary_version: Option<&'static str>,
+        withhold_registration_proof: bool,
+        fault_catalog_probe: bool,
+        agent_without_health: bool,
         tmux: Option<Tmux>,
         agent_task: Option<JoinHandle<()>>,
         agent: Option<InstalledAgentIdentity>,
@@ -2005,7 +2229,9 @@ mod tests {
                         if let Some(tmux) = &state.tmux {
                             list.push_str(&format!("{}\t0\t{TMUX}\n", tmux.0.id()));
                         }
-                        if let Some(agent) = state.agent {
+                        if state.agent_without_health {
+                            list.push_str(&format!("{}\t0\t{AGENT}\n", std::process::id()));
+                        } else if let Some(agent) = state.agent {
                             list.push_str(&format!("{}\t0\t{AGENT}\n", agent.pid));
                         }
                         Ok(out(list, true))
@@ -2062,11 +2288,14 @@ mod tests {
                 return Ok(out("", true));
             }
             if argv == [OsStr::new("-V")] {
-                let ready = !self.observations.lock().unwrap().withhold_tmux;
+                let observed = self.observations.lock().unwrap();
                 ensure!(
-                    program == self.tmux_wrapper && ready,
+                    program == self.tmux_wrapper && !observed.withhold_tmux,
                     "Fixture tmux unavailable"
                 );
+                if let Some(version) = observed.binary_version {
+                    return Ok(out(format!("tmux {version}\n"), true));
+                }
             }
             System.run(program, argv, scope).await
         }
@@ -2110,7 +2339,24 @@ mod tests {
                 .context("No recorded agent working directory")
         }
 
+        async fn catalog_probe(&self, stream: &mut UnixStream) -> Result<ProductResponse> {
+            if self.observations.lock().unwrap().fault_catalog_probe {
+                return Ok(ProductResponse::Blocked {
+                    issue: ProductIssue::CatalogUnavailable,
+                });
+            }
+            catalog_readiness_on(stream).await
+        }
+
         fn launchd_listener(&self, stream: &UnixStream) -> Result<()> {
+            ensure!(
+                !self
+                    .observations
+                    .lock()
+                    .unwrap()
+                    .withhold_registration_proof,
+                "Fixture registration listener unverified"
+            );
             assert_eq!(stream.peer_cred()?.uid(), account()?.0);
             Ok(())
         }
@@ -2382,12 +2628,7 @@ exec {} "${{args[@]}}"
         let before = fs::read(fixture.scope.record()).unwrap();
         let relaunched = Fixture::bridge_for(&fixture.scope, &fixture.machine);
         assert!(relaunched.service_status().await.ready());
-        assert!(
-            fixture.machine.entries()[commands..]
-                .iter()
-                .all(|argv| argv[0] == record.intent.tmux.as_os_str()
-                    && (argv[1] == "-V" || argv[4] == "display-message"))
-        );
+        assert_observational_commands(&fixture.machine.entries()[commands..], &record.intent.tmux);
         assert_eq!(fs::read(fixture.scope.record()).unwrap(), before);
         Fixture::open(&relaunched, &runtime).await;
 
@@ -2397,13 +2638,333 @@ exec {} "${{args[@]}}"
         let retained_time = fs::metadata(&retained).unwrap().modified().unwrap();
         let blocked = relaunched.service_status().await;
         assert!(blocked.agent_ready && blocked.tmux_binary_ready);
-        assert_eq!(blocked.tmux_server_version, Some(TMUX_VERSION));
+        assert_eq!(blocked.tmux_server_version.as_deref(), Some(TMUX_VERSION));
         assert!(!blocked.catalog_ready && !blocked.ready());
         assert_eq!(blocked.issue, Some(ServiceIssue::CatalogBlocked));
         assert!(!database.exists());
         assert_eq!(
             fs::metadata(retained).unwrap().modified().unwrap(),
             retained_time
+        );
+    }
+
+    fn assert_observational_commands(entries: &[Vec<OsString>], tmux: &Path) {
+        assert!(
+            entries.iter().all(|argv| {
+                if argv[0] == LAUNCHCTL {
+                    matches!(
+                        argv[1].to_str(),
+                        Some("managername" | "manageruid" | "list")
+                    )
+                } else {
+                    argv[0] == tmux.as_os_str()
+                        && (argv[1] == "-V"
+                            || argv.get(4).is_some_and(|arg| arg == "display-message")
+                            || argv.iter().any(|arg| {
+                                arg == "list-sessions"
+                                    || arg == "list-panes"
+                                    || arg == "show-options"
+                            }))
+                }
+            }),
+            "{entries:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn w3_tmux_binary_and_server_versions_are_independent() {
+        let fixture = Fixture::new(false);
+        fixture.machine.observations.lock().unwrap().binary_version = Some("3.7");
+        let binary = tmux_binary_version(
+            &fixture.machine,
+            &fixture.scope,
+            &fixture.machine.tmux_wrapper,
+        )
+        .await
+        .unwrap();
+        let socket = LocalFileIdentity {
+            device: 1,
+            inode: 2,
+        };
+        for (binary, server, binary_ready, server_ready) in [
+            (binary.as_str(), "3.8", false, true),
+            ("3.8", "3.7", true, false),
+        ] {
+            let server_observation =
+                parse_tmux_server(&format!("{server}|42|12|"), 42, 3, socket).unwrap();
+            let mut status = ServiceStatus::empty(SetupState::Complete, None);
+            status.agent_ready = true;
+            status.catalog_ready = true;
+            status.observe_tmux(Some(binary.to_owned()), Some(&server_observation));
+            status.qualify_tmux_server(Some(server_observation), Job::Loaded(Some(42)));
+            assert_eq!(status.tmux_binary_version.as_deref(), Some(binary));
+            assert_eq!(status.tmux_server_version.as_deref(), Some(server));
+            assert_eq!(status.tmux_binary_ready, binary_ready);
+            assert_eq!(status.tmux_server_ready, server_ready);
+            assert!(!status.ready());
+        }
+    }
+
+    fn catalog_snapshot(scope: &Scope) -> Option<Vec<(OsString, Vec<u8>)>> {
+        let catalog = scope.catalog();
+        if !catalog.exists() {
+            return None;
+        }
+        let mut files: Vec<_> = fs::read_dir(catalog)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), fs::read(entry.path()).unwrap())
+            })
+            .collect();
+        files.sort();
+        Some(files)
+    }
+
+    async fn observe_unchanged(fixture: &Fixture, record: &Record) -> ServiceStatus {
+        let before = fs::read(fixture.scope.record()).unwrap();
+        let catalog = catalog_snapshot(&fixture.scope);
+        let commands = fixture.machine.entries().len();
+        let status = fixture.bridge.service_status().await;
+        assert_eq!(
+            read_record(&fixture.scope).unwrap().unwrap().catalog,
+            record.catalog
+        );
+        assert_eq!(fs::read(fixture.scope.record()).unwrap(), before);
+        assert_eq!(catalog_snapshot(&fixture.scope), catalog);
+        assert_observational_commands(&fixture.machine.entries()[commands..], &record.intent.tmux);
+        status
+    }
+
+    async fn stage_incomplete(fixture: &Fixture) -> Record {
+        let tmux = find_tmux(&fixture.machine, &fixture.scope, &mut None)
+            .await
+            .unwrap();
+        fixture.scope.prepare_root().unwrap();
+        let _lock = setup_lock(&fixture.scope).unwrap();
+        fixture
+            .bridge
+            .installed
+            .as_ref()
+            .unwrap()
+            .prepare(&fixture.scope, tmux)
+            .unwrap()
+    }
+
+    async fn assert_setup_refused(fixture: &Fixture, issue: ServiceIssue) {
+        let record = fs::read(fixture.scope.record()).unwrap();
+        let catalog = catalog_snapshot(&fixture.scope);
+        let commands = fixture.machine.entries().len();
+        assert_eq!(fixture.bridge.setup_services().await.issue, Some(issue));
+        assert_eq!(fs::read(fixture.scope.record()).unwrap(), record);
+        assert_eq!(catalog_snapshot(&fixture.scope), catalog);
+        assert!(fixture.machine.entries()[commands..].iter().all(|argv| {
+            !argv
+                .iter()
+                .any(|arg| arg == "catalog-init" || arg == "bootstrap")
+        }));
+    }
+
+    async fn vacate_agent(fixture: &Fixture, record: &Record) {
+        let task = {
+            let mut observed = fixture.machine.observations.lock().unwrap();
+            observed.agent = None;
+            observed.agent_task.take().unwrap()
+        };
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let registration = startup_socket(&fixture.scope.run(), record.intent.registration);
+        fs::remove_file(registration).unwrap();
+        let health = fixture.scope.run().join("agent.sock");
+        if health.exists() {
+            fs::remove_file(health).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn w3_agent_registration_capabilities() {
+        use remote_sessions_host::installed::set_catalog_meta_provision_fixture;
+
+        let fixture = Fixture::new(false);
+        assert!(fixture.bridge.service_status().await.can_setup);
+        let mut record = fixture.setup().await;
+        assert!(observe_unchanged(&fixture, &record).await.can_repair);
+        let bootstraps = fixture.machine.bootstrap_entries();
+        assert!(fixture.bridge.repair_agent().await.ready());
+        assert_eq!(fixture.machine.observations.lock().unwrap().restarts, 1);
+        assert_eq!(fixture.machine.bootstrap_entries(), bootstraps);
+        fixture.machine.observations.lock().unwrap().binary_version = Some("3.7");
+        let mismatch = observe_unchanged(&fixture, &record).await;
+        assert_eq!(mismatch.tmux_binary_version.as_deref(), Some("3.7"));
+        assert_eq!(mismatch.tmux_server_version.as_deref(), Some(TMUX_VERSION));
+        assert!(!mismatch.ready() && !mismatch.can_repair);
+        fixture.machine.observations.lock().unwrap().binary_version = None;
+        record.complete = false;
+        save_record(&fixture.scope, &record, true).unwrap();
+        let incomplete = observe_unchanged(&fixture, &record).await;
+        assert!(incomplete.can_setup && incomplete.can_repair);
+        fixture
+            .machine
+            .observations
+            .lock()
+            .unwrap()
+            .fault_catalog_probe = true;
+        let faulted = observe_unchanged(&fixture, &record).await;
+        assert!(
+            faulted.agent_ready
+                && !faulted.catalog_ready
+                && !faulted.can_setup
+                && !faulted.can_repair
+        );
+        assert_eq!(
+            record.catalog,
+            Some(CatalogIdentity::read(&fixture.scope.catalog()).unwrap())
+        );
+        assert!(
+            prove_agent(&fixture.machine, &fixture.scope, &record.intent)
+                .await
+                .is_ok()
+        );
+        fixture
+            .machine
+            .observations
+            .lock()
+            .unwrap()
+            .fault_catalog_probe = false;
+        record = fixture.setup().await;
+        assert_eq!(fixture.machine.bootstrap_entries(), bootstraps);
+
+        fixture
+            .machine
+            .observations
+            .lock()
+            .unwrap()
+            .withhold_registration_proof = true;
+        let live = observe_agent(&fixture.machine, &fixture.scope, &record.intent, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            jobs(&fixture.machine, &fixture.scope).await.unwrap().agent,
+            Job::Loaded(Some(live.identity.pid))
+        );
+        drop(live);
+        let ambiguous = observe_unchanged(&fixture, &record).await;
+        assert_eq!(ambiguous.issue, Some(ServiceIssue::LabelOccupied));
+        assert!(!ambiguous.can_setup && !ambiguous.can_repair);
+        fixture
+            .machine
+            .observations
+            .lock()
+            .unwrap()
+            .withhold_registration_proof = false;
+
+        for complete in [true, false] {
+            vacate_agent(&fixture, &record).await;
+            record.complete = complete;
+            save_record(&fixture.scope, &record, true).unwrap();
+            fixture
+                .machine
+                .observations
+                .lock()
+                .unwrap()
+                .agent_without_health = true;
+            let ambiguous = observe_unchanged(&fixture, &record).await;
+            assert_eq!(ambiguous.issue, Some(ServiceIssue::LabelOccupied));
+            assert!(!ambiguous.can_setup && !ambiguous.can_repair);
+            fixture
+                .machine
+                .observations
+                .lock()
+                .unwrap()
+                .agent_without_health = false;
+            assert!(observe_unchanged(&fixture, &record).await.can_repair);
+            let bootstraps = fixture.machine.bootstrap_entries().len();
+            assert!(fixture.bridge.repair_agent().await.ready());
+            let entries = fixture.machine.bootstrap_entries();
+            assert_eq!(entries.len(), bootstraps + 1);
+            assert_eq!(
+                entries.last().unwrap().last().unwrap(),
+                fixture.scope.definition(AGENT).as_os_str()
+            );
+            record = read_record(&fixture.scope).unwrap().unwrap();
+            assert!(record.complete);
+        }
+
+        let valid = Fixture::new(false);
+        let pending = stage_incomplete(&valid).await;
+        let path = valid.scope.catalog();
+        provision_fixture(&path).unwrap();
+        let original = CatalogIdentity::read(&path).unwrap();
+        let lock_path = path.join("catalog.lock");
+        let lock = File::open(&lock_path).unwrap();
+        lock.try_lock().unwrap();
+        assert!(!observe_unchanged(&valid, &pending).await.can_setup);
+        assert_setup_refused(&valid, ServiceIssue::CatalogBlocked).await;
+        drop(lock);
+        let parked = valid.scope.root().join("retained-lock");
+        fs::rename(&lock_path, &parked).unwrap();
+        assert!(!observe_unchanged(&valid, &pending).await.can_setup);
+        assert_setup_refused(&valid, ServiceIssue::CatalogBlocked).await;
+        assert!(!lock_path.exists());
+        fs::rename(parked, lock_path).unwrap();
+        assert!(observe_unchanged(&valid, &pending).await.can_setup);
+        let completed = valid.setup().await;
+        assert_eq!(completed.catalog, Some(original));
+        assert!(completed.complete);
+        assert!(
+            !valid
+                .machine
+                .entries()
+                .iter()
+                .flatten()
+                .any(|arg| arg == "catalog-init")
+        );
+
+        let mismatch = Fixture::new(false);
+        let pending = stage_incomplete(&mismatch).await;
+        let path = mismatch.scope.catalog();
+        provision_fixture(&path).unwrap();
+        let original = CatalogIdentity::read(&path).unwrap();
+        let provision = fs::read(path.join("catalog.provision")).unwrap();
+        set_catalog_meta_provision_fixture(&path, Uuid::new_v4()).unwrap();
+        let database = fs::read(path.join("catalog.sqlite3")).unwrap();
+        assert_eq!(&database[..16], b"SQLite format 3\0");
+        assert_eq!(&database[18..20], &[1, 1]);
+        assert_eq!(fs::read(path.join("catalog.provision")).unwrap(), provision);
+        assert_eq!(CatalogIdentity::read(&path).unwrap(), original);
+        for suffix in ["journal", "wal", "shm"] {
+            assert!(!path.join(format!("catalog.sqlite3-{suffix}")).exists());
+        }
+        assert!(!observe_unchanged(&mismatch, &pending).await.can_setup);
+        assert_setup_refused(&mismatch, ServiceIssue::CatalogBlocked).await;
+
+        let occupied = Fixture::new(false);
+        let pending = stage_incomplete(&occupied).await;
+        provision_fixture(&occupied.scope.catalog()).unwrap();
+        occupied
+            .machine
+            .observations
+            .lock()
+            .unwrap()
+            .agent_without_health = true;
+        assert!(!observe_unchanged(&occupied, &pending).await.can_setup);
+        assert_setup_refused(&occupied, ServiceIssue::LabelOccupied).await;
+
+        let absent = Fixture::new(false);
+        let pending = stage_incomplete(&absent).await;
+        assert!(observe_unchanged(&absent, &pending).await.can_setup);
+        assert!(!absent.scope.catalog().exists());
+        let completed = absent.setup().await;
+        assert!(completed.complete && completed.catalog.is_some());
+        assert_eq!(
+            absent
+                .machine
+                .entries()
+                .iter()
+                .flatten()
+                .filter(|arg| *arg == "catalog-init")
+                .count(),
+            1
         );
     }
 
