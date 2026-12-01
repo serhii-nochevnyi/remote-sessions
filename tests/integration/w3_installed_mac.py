@@ -1,0 +1,1146 @@
+#!/usr/bin/env python3
+"""Capture and grade build-bound evidence from a disposable logged-in Mac."""
+import argparse
+import copy
+import ctypes
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import pwd
+import re
+import socket
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from contextlib import closing
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from build_installed_mac import (APP, IDENTIFIER, bundle_identity, command, private_path,
+                                 sha256, write_private)
+from runtime_lab import W1Record
+
+
+APP_PATH = Path("/Applications") / APP
+LABELS = [IDENTIFIER + ".host-agent", IDENTIFIER + ".tmux"]
+PROVIDERS = ("claude_code", "codex")
+EVENTS = (
+    "w1_launch", "setup", "w1_before_open", "w1_open", "w1_refusal", "w1_resumed",
+    "claude_code_create", "codex_create", "view_reopen", "before_quit", "relaunch",
+    "fresh_control", "claude_code_open", "codex_open", "repair_unavailable", "repair",
+    "rename", "rename_relaunch", "stop", "natural_exit",
+)
+REPAIR_EVENTS = ("repair_unavailable", "repair")
+W1_EVENTS = {"w1_launch", "setup", "w1_before_open", "w1_open", "w1_refusal", "w1_resumed"}
+GUI_FIELDS = {
+    "w1_launch": ("view",),
+    "setup": ("ordinary", "setup_completed", "enrolled"),
+    "w1_before_open": ("ordinary",),
+    "w1_open": ("view", "history_open", "read_only", "non_model", "diagnostics"),
+    "w1_refusal": ("history_retained", "unavailable", "attach_refused", "attached_views"),
+    "claude_code_create": ("view", "non_model"),
+    "codex_create": ("view", "non_model"),
+    "view_reopen": ("provider", "previous_view", "view", "closed"),
+    "before_quit": ("order", "selected", "views", "ordinary_quit"),
+    "relaunch": ("ordinary", "order", "selected", "attached", "view", "read_only"),
+    "fresh_control": ("previous_view", "view", "host_granted"),
+    "claude_code_open": ("view", "history_open"),
+    "codex_open": ("view", "history_open"),
+    "repair_unavailable": ("unavailable", "unrelated_tmux"),
+    "repair": ("registration_verified", "unrelated_tmux"),
+    "rename": ("provider", "title_digest"),
+    "rename_relaunch": ("ordinary", "title_digest"),
+    "stop": ("confirmed", "history_retained"),
+    "natural_exit": ("confirmed", "history_retained"),
+}
+DIAGNOSTICS = {
+    "agent": "ready", "tmux": "3.8", "claude_code": "ready", "codex": "ready",
+    "runtime": "running", "control": "read_only",
+}
+
+
+class Hold(ValueError):
+    """Required observation is unavailable."""
+
+
+class Fail(ValueError):
+    """Available evidence contradicts the acceptance contract."""
+
+
+def require(condition, reason):
+    if not condition:
+        raise Fail(reason)
+
+
+def field(record, key):
+    if key not in record or record[key] is None:
+        raise Hold(f"Missing observation field {key}")
+    return record[key]
+
+
+def token(value):
+    data = json.dumps(value, sort_keys=True).encode()
+    return hashlib.sha256(data).hexdigest()
+
+
+def hex_id(value, size=64):
+    return isinstance(value, str) and re.fullmatch(rf"[0-9a-f]{{{size}}}", value)
+
+
+def identifier(value):
+    try:
+        return isinstance(value, str) and str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def load(path):
+    return json.loads(private_path(path, existing=True).read_bytes())
+
+
+def producer(path, expected):
+    path = private_path(path, existing=True)
+    data = path.read_bytes()
+    require(hex_id(expected) and hashlib.sha256(data).hexdigest() == expected,
+            "Producer digest mismatch")
+    record = json.loads(data)
+    validate_producer(record)
+    return record
+
+
+def validate_producer(record):
+    require(field(record, "schema") == 1 and identifier(field(record, "run_id"))
+            and type(field(record, "completed_ns")) is int
+            and 0 < record["completed_ns"] <= time.time_ns(), "Invalid producer record")
+    for value in (field(field(record, "source"), name) for name in ("revision", "tree")):
+        require(hex_id(value, 40) or hex_id(value), "Invalid clean source identity")
+    bundle = field(record, "bundle")
+    require(field(bundle, "bundle_id") == IDENTIFIER, "Unexpected producer bundle ID")
+    for name in ("app_sha256", "binary_sha256", "resources_sha256", "helper_sha256"):
+        require(hex_id(field(bundle, name)), "Invalid producer artifact digest")
+    for name in ("macos_version", "macos_build", "rustc", "cargo", "node", "npm", "host_agent"):
+        require(isinstance(field(field(record, "versions"), name), str), "Invalid producer version")
+
+
+class ProcBsdInfo(ctypes.Structure):
+    """Darwin proc_bsdinfo layout used by the native installed-service probe."""
+
+    _fields_ = [
+        ("flags", ctypes.c_uint32), ("status", ctypes.c_uint32),
+        ("xstatus", ctypes.c_uint32), ("pid", ctypes.c_uint32), ("ppid", ctypes.c_uint32),
+        ("uid", ctypes.c_uint32), ("other_ids", ctypes.c_uint32 * 6),
+        ("comm", ctypes.c_char * 16), ("name", ctypes.c_char * 32),
+        ("tty_and_groups", ctypes.c_uint32 * 6),
+        ("start_seconds", ctypes.c_uint64), ("start_microseconds", ctypes.c_uint64),
+    ]
+
+
+def process(pid):
+    """Get the executable from the kernel and check process birth around the lookup."""
+    library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    library.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+                                    ctypes.c_void_p, ctypes.c_int]
+    library.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+
+    def birth():
+        info = ProcBsdInfo()
+        size = ctypes.sizeof(info)
+        if library.proc_pidinfo(pid, 3, 0, ctypes.byref(info), size) != size:
+            raise Hold("OS did not provide the process birth")
+        require(info.pid == pid and info.uid == os.getuid()
+                and info.start_seconds > 0, "Process identity changed")
+        return info.start_seconds * 1_000_000 + info.start_microseconds
+
+    before = birth()
+    buffer = ctypes.create_string_buffer(4096)
+    if library.proc_pidpath(pid, buffer, len(buffer)) <= 0:
+        raise Hold("OS did not provide the live executable path")
+    path = Path(os.fsdecode(buffer.value))
+    require(path.is_absolute() and birth() == before, "Process identity changed")
+    return path, {"pid": pid, "birth": before, "path_digest": token(str(path))}
+
+
+def app_sample(record):
+    binary = APP_PATH / "Contents/MacOS" / field(record["bundle"], "executable")
+    require(binary.parent == APP_PATH / "Contents/MacOS", "Invalid bundle executable")
+    candidates = command("/bin/ps", "-axww", "-o", "pid=,comm=").splitlines()
+    matches = []
+    for candidate in candidates:
+        fields = candidate.strip().split(maxsplit=1)
+        if len(fields) != 2 or Path(fields[1]).name != binary.name:
+            continue
+        pid = fields[0]
+        if not pid.isdecimal():
+            continue
+        try:
+            path, identity = process(int(pid))
+        except Hold:
+            continue
+        if path == binary:
+            matches.append(identity)
+    if len(matches) != 1:
+        raise Hold("Expected one live process from the installed bundle")
+    actual = bundle_identity(APP_PATH)
+    require(actual == record["bundle"], "Observed bundle differs from producer")
+    require(process(matches[0]["pid"]) == (binary, matches[0]), "Installed app process changed")
+    return {"location": str(APP_PATH), "process": matches[0], "bundle": actual}
+
+
+def ipc(endpoint, request):
+    metadata = endpoint.lstat()
+    require(stat.S_ISSOCK(metadata.st_mode) and metadata.st_uid == os.getuid(),
+            "Unexpected local socket identity")
+    with socket.socket(socket.AF_UNIX) as stream:
+        stream.settimeout(4)
+        stream.connect(str(endpoint))
+        # Darwin SOL_LOCAL / LOCAL_PEERPID
+        pid = stream.getsockopt(0, 2)
+        stream.sendall(json.dumps(request).encode() + b"\n")
+        with stream.makefile("rb") as response:
+            line = response.readline(1_048_577)
+        if not line.endswith(b"\n") or len(line) > 1_048_576:
+            raise Hold("Typed agent response unavailable")
+    return pid, json.loads(line)
+
+
+def health(run):
+    pid, reply = ipc(run / "agent.sock", {"op": "health"})
+    require(reply == {"result": "health", "agent_pid": pid, "remote_execution_enabled": False}
+            and pid > 0, "Typed health disagrees with the OS peer")
+    return pid
+
+
+def launch_job(label, pid):
+    output = command("/bin/launchctl", "print", f"gui/{os.getuid()}/{label}")
+    require(re.findall(r"^\s*pid = (\d+)\s*$", output, re.MULTILINE) == [str(pid)],
+            "Loaded job PID disagrees with the process witness")
+
+
+def definition(label, pid):
+    launch_job(label, pid)
+    path, identity = process(pid)
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    with (home / "Library/LaunchAgents" / f"{label}.plist").open("rb") as stream:
+        plist = plistlib.load(stream)
+    require(plist["Label"] == label and plist["ProgramArguments"][0] == str(path),
+            "Loaded process disagrees with the service definition")
+    return path, identity, plist
+
+
+def agent_sample(run, record):
+    pid = health(run)
+    path, identity, plist = definition(LABELS[0], pid)
+    expected = record["bundle"]["helper_sha256"]
+    require(path == run.parent / "helpers" / f"host-agent-{expected}"
+            and sha256(path) == expected, "Loaded helper differs from the packaged helper")
+    request = {"installed": {"op": "identify"}}
+    peer, reply = ipc(run / "agent.sock", request)
+    installed = reply["installed"]
+    require(installed["result"] == "identity" and installed["identity"]["pid"] == pid
+            and peer == pid, "Installed identity disagrees with typed health")
+    proof = installed["identity"]
+    endpoint = run / ("p" + uuid.UUID(proof["registration"]).hex[:20])
+    _, checked = ipc(endpoint, request)
+    require(checked == reply and proof["birth"] == identity["birth"]
+            and process(pid) == (path, identity), "Live registration changed")
+    for name, file in (("support", run.parent), ("run", run), ("helper", path)):
+        metadata = file.stat()
+        require(proof[name] == {"device": metadata.st_dev, "inode": metadata.st_ino},
+                "Registration file identity changed")
+    return {**identity, "birth": proof["birth"], "registration": proof["registration"],
+            "instance": proof["instance"], "helper_sha256": expected,
+            "tmux_file": proof["tmux"]}, plist["EnvironmentVariables"]
+
+
+def tmux_command(tmux, run, *args):
+    return command(tmux, "-N", "-S", run / "tmux.sock", *args)
+
+
+def tmux_sample(tmux, run):
+    pid, started, generation, version = tmux_command(
+        tmux, run, "display-message", "-p",
+        "#{pid}|#{start_time}|#{@rs_create_generation}|#{version}"
+    ).split("|")
+    require(pid.isdecimal() and started.isdecimal(), "Missing dedicated tmux server identity")
+    executable_version = command(tmux, "-V")
+    require(executable_version == "tmux 3.8" and version == "3.8",
+            "Dedicated tmux executable or private server differs from 3.8")
+    return {"pid": int(pid), "generation": token([int(pid), int(started), generation]),
+            "executable_version": executable_version, "server_version": version,
+            "executable_sha256": sha256(tmux)}
+
+
+def operations(catalog, run, tmux, environment=None):
+    """Read the complete managed operation set and corroborate live managed panes."""
+    db = catalog / "catalog.sqlite3"
+    metadata = db.lstat()
+    require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.getuid()
+            and stat.S_IMODE(metadata.st_mode) == 0o600, "Unexpected catalog identity")
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=4)) as connection:
+        rows = connection.execute(
+            "SELECT o.key, o.id, o.stage, o.profile, s.workspace_id, s.id, a.id, "
+            "a.policy, a.generation, o.outcome, a.nonce FROM create_operations o JOIN runtime_attempts a "
+            "ON o.runtime_id=a.id JOIN sessions s ON s.id=a.session_id ORDER BY o.key"
+        ).fetchall()
+    peer, inventory = ipc(run / "agent.sock", {"op": "list"})
+    require(inventory["result"] == "runtimes" and peer == health(run), "Inventory peer changed")
+    live = {row["runtime_id"]: row for row in inventory["runtimes"] if not row["exited"]}
+    clients = {}
+    for line in tmux_command(tmux, run, "list-clients", "-F",
+                             "#{session_id}|#{client_pid}").splitlines():
+        target, pid = line.split("|")
+        _, client = process(int(pid))
+        clients.setdefault(target, []).append(client)
+    observed = {}
+    versions = {}
+    for key, op, stage, profile, workspace, session, runtime, policy, generation, outcome, nonce in rows:
+        profile = json.loads(profile)
+        if stage != "finished" or "Launched" not in json.loads(outcome):
+            continue
+        identities = [key, op, workspace, session, runtime]
+        require(all(map(identifier, identities)) and profile in PROVIDERS, "Invalid managed launch identity")
+        item = observed[runtime] = dict(zip(
+            ("key", "operation", "workspace", "session", "runtime"), identities))
+        server = json.loads(generation)
+        item.update(provider=profile, generation=token([server["pid"], server["start"], server["token"]]))
+        pane = live.get(runtime)
+        if pane:
+            require(pane["origin"] == "managed" and pane["operation_id"] == op
+                    and pane["session_id"] == session, "Inventory disagrees with managed operation")
+            server_pid, server_start, generation_id, sid, wid, pane_id, pid, dead, stamp = tmux_command(
+                tmux, run, "display-message", "-p", "-t", pane["pane_id"],
+                "#{pid}|#{start_time}|#{@rs_create_generation}|#{session_id}|#{window_id}|"
+                "#{pane_id}|#{pane_pid}|#{pane_dead}|#{@rs_create_nonce}"
+            ).split("|")
+            require(pid.isdecimal() and int(pid) == pane["pane_pid"] and dead == "0"
+                    and pane_id == pane["pane_id"]
+                    and [int(server_pid), int(server_start), generation_id]
+                    == [server["pid"], server["start"], server["token"]]
+                    and stamp.split(":") == [nonce, sid, wid, pane_id, pid],
+                    "Live tmux pane disagrees with managed inventory")
+            _, witness = process(int(pid))
+            item["pane"] = {**witness, "session": sid, "window": wid, "pane": pane_id}
+            item["clients"] = sorted(clients.get(sid, []), key=lambda client: client["pid"])
+            if environment is not None and profile not in versions:
+                prepared = json.loads(policy)
+                executable = Path(prepared["executable"])
+                meta = executable.stat()
+                require([meta.st_dev, meta.st_ino] == prepared["executable_identity"],
+                        "Provider executable changed since launch")
+                displayed = subprocess.check_output(
+                    [executable, "--version"], env={**environment, "PATH": prepared["path"]},
+                    cwd="/", text=True, timeout=10,
+                ).strip()
+                version = re.fullmatch(r"(?:codex-cli )?(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)(?: \(Claude Code\))?", displayed)
+                if not version:
+                    raise Hold("Provider version unavailable in the recorded service environment")
+                versions[profile] = version[1]
+    return {"operation_set": token(rows), "operations": observed, "provider_versions": versions,
+            "client_count": sum(map(len, clients.values()))}
+
+
+def desktop(run, request):
+    peer, reply = ipc(run / "agent.sock", {
+        "product": {"op": "desktop_session", "request": request},
+    })
+    require(peer == health(run) and reply["product"]["result"] == "desktop_session",
+            "Desktop response did not come from the installed agent")
+    return reply["product"]["response"]
+
+
+def history(run):
+    rows = {}
+    cursor = None
+    for _ in range(8):
+        result = desktop(run, {"op": "history", "cursor": cursor})
+        require(result["result"] == "history", "Unexpected typed history result")
+        for row in result["rows"]:
+            rows[row["session_id"]] = {
+                name: row[name] for name in (
+                    "runtime_id", "origin", "operation_id", "observation", "title_revision",
+                    "source_id", "original_owner",
+                )
+            }
+            rows[row["session_id"]]["title_digest"] = token(row["display_name"])
+            stop = row["stop_operation"]
+            rows[row["session_id"]]["stop_status"] = stop["status"] if stop else None
+        cursor = result["next_cursor"]
+        if cursor is None:
+            return rows
+    raise Hold("History exceeds the disposable acceptance scope")
+
+
+def installed_run():
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    return home / "Library/Application Support" / IDENTIFIER / "run"
+
+
+def installed_sample(event, record):
+    run = installed_run()
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    if event == "repair_unavailable":
+        try:
+            health(run)
+        except (FileNotFoundError, ConnectionError, TimeoutError):
+            pass
+        else:
+            raise Fail("Agent remained reachable during the unavailable sample")
+    metadata = run.lstat()
+    length = len(os.fsencode(run.resolve(strict=True)))
+    require(stat.S_ISDIR(metadata.st_mode) and metadata.st_uid == os.getuid()
+            and stat.S_IMODE(metadata.st_mode) == 0o700 and length <= 80,
+            "Installed run path violates the private layout")
+    with (home / "Library/LaunchAgents" / f"{LABELS[1]}.plist").open("rb") as stream:
+        tmux = Path(plistlib.load(stream)["ProgramArguments"][0])
+    server = tmux_sample(tmux, run)
+    definition(LABELS[1], server["pid"])
+    observed = {
+        "app": app_sample(record), "labels": LABELS, "run_mode": "0700",
+        "run_length": length, "support_digest": token(str(run.parent.resolve())),
+        "run_digest": token(str(run.resolve())), "tmux": server,
+        "macos_version": command("/usr/bin/sw_vers", "-productVersion"),
+        "macos_build": command("/usr/bin/sw_vers", "-buildVersion"),
+    }
+    if event == "repair_unavailable":
+        return observed
+    agent, environment = agent_sample(run, record)
+    tmux_meta = tmux.stat()
+    require(agent["tmux_file"] == {"device": tmux_meta.st_dev, "inode": tmux_meta.st_ino},
+            "Dedicated tmux differs from the registered executable")
+    return {**observed, "agent": agent, "history": history(run),
+            "readiness": desktop(run, {"op": "provider_readiness"}),
+            **operations(run.parent / "catalog", run, tmux, environment)}
+
+
+def w1_sample(manifest, event):
+    lab = W1Record(private_path(manifest, existing=True))
+    pid = lab.loaded_pid("agent")
+    path, identity = process(pid)
+    require(path == lab.host, "W1 peer executable changed")
+    result = {"source_digest": sha256(lab.manifest), "peer": identity}
+    result["tmux"] = tmux_sample(lab.tmux, lab.state)
+    require(result["tmux"]["pid"] == lab.loaded_pid("tmux"), "W1 dedicated tmux changed")
+    if event == "w1_refusal":
+        try:
+            health(lab.state)
+        except (ConnectionError, TimeoutError):
+            clients = tmux_command(lab.tmux, lab.state, "list-clients", "-F", "#{client_pid}")
+            result["client_count"] = len(clients.splitlines())
+            return result
+        raise Fail("W1 peer remained reachable during refusal")
+    require(health(lab.state) == pid, "W1 health peer changed")
+    return {**result, **operations(lab.catalog, lab.state, lab.tmux)}
+
+
+def terminal_samples(run, sample, status_path):
+    """Correlate native View IDs with the original host and the observed pane."""
+    statuses = load(status_path)
+    if not isinstance(statuses, list) or not statuses:
+        raise Hold("Missing native terminal status")
+    verified = {}
+    for status in statuses:
+        terminal = field(status, "terminal")
+        view_id = field(terminal, "view_id")
+        target = field(terminal, "target")
+        runtime = field(target, "runtime_id")
+        row = field(sample["operations"], runtime)
+        pane = field(row, "pane")
+        require(identifier(view_id) and runtime not in verified
+                and all(field(target, name) == pane[name] for name in ("session", "window", "pane", "pid"))
+                and field(target, "process_start") == pane["birth"],
+                "Native View target did not match the live managed pane")
+        peer, reply = ipc(run / "agent.sock", {"op": "terminal_status", "terminal": terminal})
+        require(peer == health(run) and reply["result"] == "terminal_status"
+                and reply["status"]["terminal"] == terminal,
+                "The original host did not corroborate the native View")
+        verified[runtime] = {
+            "view": view_id, "client": one_view(row),
+            "owner_epoch": reply["status"]["epoch"] is not None,
+        }
+    return verified
+
+
+def capture(event, record, digest, manifest, status_path=None):
+    if sys.platform != "darwin" or os.getuid() == 0:
+        raise Hold("Requires a logged-in macOS user")
+    if Path("/dev/console").stat().st_uid != os.getuid():
+        raise Hold("User does not own the active macOS console")
+    if event == "w1_launch":
+        require(not os.path.lexists(installed_run()), "W3 run state already exists before the W1 launch")
+    sample = {"event": event, "run_id": record["run_id"], "producer_sha256": digest}
+    if event == "repair_unavailable":
+        sample["installed"] = installed_sample(event, record)
+    if event in W1_EVENTS or event in REPAIR_EVENTS:
+        if manifest is None:
+            raise Hold("Missing private W1 source record")
+        original = w1_sample(manifest, event)
+        if event in REPAIR_EVENTS:
+            sample["unrelated_tmux"] = original["tmux"]
+        else:
+            sample["w1"] = original
+    if event not in ("w1_launch", "repair_unavailable"):
+        sample["installed"] = installed_sample(event, record)
+    if "view" in GUI_FIELDS.get(event, ()) or event == "before_quit":
+        if status_path is None:
+            raise Hold(f"Missing native View status for {event}")
+        if event in ("w1_launch", "w1_open"):
+            selected = sample["w1"]
+            run = W1Record(private_path(manifest, existing=True)).state
+        else:
+            selected = sample["installed"]
+            run = installed_run()
+        sample["views"] = terminal_samples(run, selected, status_path)
+    return {**sample, "captured_ns": time.time_ns()}
+
+
+def live_provider(sample, provider=None):
+    rows = [row for row in field(sample, "operations").values()
+            if provider is None or row["provider"] == provider]
+    require(len(rows) == 1, "Expected exactly one managed launch in the provider leg")
+    field(rows[0], "pane")
+    return rows[0]
+
+
+def pair(row):
+    return [row["session"], row["runtime"]]
+
+
+def same_runtime(before, after):
+    require({k: v for k, v in before.items() if k != "clients"}
+            == {k: v for k, v in after.items() if k != "clients"},
+            "Managed operation or live Runtime witness changed")
+
+
+def one_view(row):
+    clients = field(row, "clients")
+    require(len(clients) == 1, "Expected exactly one live tmux client for this View")
+    return clients[0]
+
+
+def fresh_view(gui, seen):
+    view = field(gui, "view")
+    require(identifier(view) and view not in seen, "View ID is invalid or reused")
+    seen.add(view)
+    return view
+
+
+def checked_view(capture, row, expected, *, owner=None):
+    observed = field(field(capture, "views"), row["runtime"])
+    require(field(observed, "view") == expected and field(observed, "client") == one_view(row),
+            "GUI View ID did not match the native status and client capture")
+    if owner is not None:
+        require(field(observed, "owner_epoch") is owner, "Host owner epoch did not match View state")
+
+
+def history_row(sample, row):
+    history_rows = field(sample, "history")
+    require(row["session"] in history_rows, "Durable Session history row is absent")
+    observed = history_rows[row["session"]]
+    require([row["runtime"], row["operation"]] ==
+            [field(observed, "runtime_id"), field(observed, "operation_id")],
+            "History points to a different Runtime or operation")
+    return observed
+
+
+def true_fields(data, *names):
+    for name in names:
+        require(field(data, name) is True, f"Observed {name} did not meet acceptance")
+
+
+def validate_events(record, digest, captures, observations):
+    require(field(observations, "run_id") == record["run_id"]
+            and field(observations, "producer_sha256") == digest, "Stale observation run or producer digest")
+    gui = field(observations, "events")
+    previous = record["completed_ns"]
+    for event in EVENTS:
+        captured = field(captures, event)
+        require(field(captured, "event") == event and field(captured, "run_id") == record["run_id"]
+                and field(captured, "producer_sha256") == digest, f"Stale {event} capture")
+        timestamp = field(captured, "captured_ns")
+        require(type(timestamp) is int and previous < timestamp <= time.time_ns(),
+                f"Out-of-order {event} capture")
+        previous = timestamp
+        if event in GUI_FIELDS:
+            observation = field(gui, event)
+            for name in GUI_FIELDS[event]:
+                field(observation, name)
+        if event != "w1_launch":
+            sample = field(captured, "installed")
+            app = field(sample, "app")
+            require(field(app, "bundle") == record["bundle"] and field(app, "location") == str(APP_PATH)
+                    and field(sample, "labels") == LABELS and field(sample, "run_mode") == "0700"
+                    and 0 < field(sample, "run_length") <= 80,
+                    f"Installed layout or artifact mismatch at {event}")
+            for name in ("macos_version", "macos_build"):
+                require(field(sample, name) == record["versions"][name], "macOS version changed")
+            if event != "repair_unavailable":
+                agent = field(sample, "agent")
+                require(field(agent, "helper_sha256") == record["bundle"]["helper_sha256"]
+                        and identifier(field(agent, "registration"))
+                        and identifier(field(agent, "instance")), "Unverified agent identity")
+    samples = {event: captures[event]["installed"] for event in EVENTS[1:]}
+    setup = samples["setup"]
+    for name, sample in samples.items():
+        for key in ("run_digest", "support_digest"):
+            require(field(sample, key) == field(setup, key), "Installed support or run path changed")
+        if name != "repair_unavailable":
+            require(field(sample["agent"], "registration") == setup["agent"]["registration"],
+                    "Installed registration changed")
+
+    true_fields(gui["setup"], "ordinary", "setup_completed", "enrolled")
+    require(gui["w1_open"]["diagnostics"] == DIAGNOSTICS, "Five diagnostic categories were not confirmed")
+    for event in ("setup", "before_quit", "relaunch"):
+        readiness = field(samples[event], "readiness")
+        require(readiness == {"result": "provider_readiness", **dict.fromkeys(PROVIDERS, "ready")},
+                "Typed provider readiness did not confirm both providers")
+    true_fields(gui["w1_before_open"], "ordinary")
+    require(setup["app"]["process"] != samples["w1_before_open"]["app"]["process"],
+            "W1 continuity did not cross an installed app relaunch")
+
+    seen = set()
+    fresh_view(gui["w1_launch"], seen)
+    w1 = field(captures["w1_launch"], "w1")
+    original = live_provider(w1)
+    original_client = one_view(original)
+    checked_view(captures["w1_launch"], original, gui["w1_launch"]["view"])
+    for event in ("setup", "w1_before_open", "w1_open", "w1_refusal", "w1_resumed"):
+        current = field(captures[event], "w1")
+        require(field(current, "source_digest") == field(w1, "source_digest")
+                and field(current, "peer") == field(w1, "peer"), "Original W1 source or peer changed")
+        require(field(current, "tmux") == field(w1, "tmux"), "W1 dedicated server changed")
+        if event != "w1_refusal":
+            same_runtime(original, live_provider(current))
+            require(field(current, "operation_set") == field(w1, "operation_set"),
+                    "W1 operation set changed")
+        else:
+            require(field(current, "client_count") == 0, "Unavailable W1 Open attached a tmux client")
+        require(field(samples[event], "operation_set") == field(setup, "operation_set")
+                and not field(samples[event], "operations"),
+                "W3 managed launch occurred during W1 continuity")
+    require(not field(live_provider(captures["w1_before_open"]["w1"]), "clients"),
+            "Old W1 View did not detach")
+    require(one_view(live_provider(captures["w1_open"]["w1"])) != original_client
+            and field(samples["w1_open"], "client_count") == 0,
+            "W1 Open reused the original attachment or used the W3 service")
+    opened = history_row(samples["w1_open"], original)
+    refused = history_row(samples["w1_refusal"], original)
+    require(opened["origin"] == refused["origin"] == "enrolled_w1"
+            and field(opened, "source_id") == field(refused, "source_id")
+            and opened["observation"] == "running" and refused["observation"] == "unavailable"
+            and field(field(opened, "original_owner"), "agent_pid") == w1["peer"]["pid"],
+            "W1 history did not corroborate the original peer and refusal")
+    owner = opened["original_owner"]
+    require([owner[name] for name in ("session_id", "runtime_id", "operation_id", "workspace_id")]
+            == [original[name] for name in ("session", "runtime", "operation", "workspace")],
+            "Original W1 owner reported a different operation or Session")
+    true_fields(gui["w1_open"], "history_open", "read_only", "non_model")
+    fresh_view(gui["w1_open"], seen)
+    checked_view(captures["w1_open"], live_provider(captures["w1_open"]["w1"]),
+                 gui["w1_open"]["view"], owner=False)
+    true_fields(gui["w1_refusal"], "history_retained", "unavailable", "attach_refused")
+    require(gui["w1_refusal"]["attached_views"] == [], "Unavailable W1 Open attached a View")
+    require(not field(live_provider(captures["w1_resumed"]["w1"]), "clients"),
+            "A W1 attachment remained after the unavailable Open")
+
+    before_quit = samples["before_quit"]
+    launched = {}
+    for provider_name in PROVIDERS:
+        event = provider_name + "_create"
+        launched[provider_name] = live_provider(samples[event], provider_name)
+        one_view(launched[provider_name])
+        true_fields(gui[event], "non_model")
+        fresh_view(gui[event], seen)
+        checked_view(captures[event], launched[provider_name], gui[event]["view"])
+        same_runtime(launched[provider_name], live_provider(before_quit, provider_name))
+        field(field(before_quit, "provider_versions"), provider_name)
+    claude, codex = (launched[name] for name in PROVIDERS)
+    require(claude["workspace"] != codex["workspace"] and claude["session"] != codex["session"]
+            and claude["runtime"] != codex["runtime"], "Provider launches did not use distinct workspaces and identities")
+    require(len(field(before_quit, "operations")) == len(PROVIDERS),
+            "Unexpected managed launches in disposable W3 state")
+
+    reopened = gui["view_reopen"]
+    require(reopened["provider"] in PROVIDERS, "Unknown reopened provider")
+    require(reopened["previous_view"] == gui[reopened["provider"] + "_create"]["view"],
+            "Close/reopen did not refer to the original View")
+    true_fields(reopened, "closed")
+    fresh_view(reopened, seen)
+    reopened_runtime = live_provider(samples["view_reopen"], reopened["provider"])
+    same_runtime(launched[reopened["provider"]], reopened_runtime)
+    checked_view(captures["view_reopen"], reopened_runtime, reopened["view"])
+    require(one_view(reopened_runtime) != one_view(launched[reopened["provider"]]),
+            "Reopen did not attach a new client")
+
+    saved, restored = gui["before_quit"], gui["relaunch"]
+    true_fields(saved, "ordinary_quit")
+    require(sorted(saved["order"]) == sorted(row["session"] for row in launched.values())
+            and set(saved["views"]) == set(PROVIDERS), "Saved tab identities are incomplete")
+    for name in PROVIDERS:
+        expected_view = reopened["view"] if name == reopened["provider"] else gui[name + "_create"]["view"]
+        require(saved["views"][name] == expected_view, "Pre-quit View did not match the observed tab")
+        checked_view(captures["before_quit"], live_provider(before_quit, name), expected_view)
+    true_fields(restored, "ordinary", "read_only")
+    require(restored["order"] == saved["order"] and restored["selected"] == saved["selected"]
+            and saved["selected"] in saved["order"] and restored["attached"] == [saved["selected"]],
+            "Tab order, selection or selected-only attachment changed")
+    require(before_quit["app"]["process"] != samples["relaunch"]["app"]["process"],
+            "Installed app process did not change on relaunch")
+    restored_view = fresh_view(restored, seen)
+    selected = next(name for name, row in launched.items() if row["session"] == saved["selected"])
+    selected_runtime = live_provider(samples["relaunch"], selected)
+    selected_client = one_view(selected_runtime)
+    checked_view(captures["relaunch"], selected_runtime, restored_view, owner=False)
+    other = next(name for name in PROVIDERS if name != selected)
+    require(not field(live_provider(samples["relaunch"], other), "clients"),
+            "Unselected restored tab attached")
+    control = gui["fresh_control"]
+    true_fields(control, "host_granted")
+    require(control["previous_view"] == restored_view
+            and one_view(live_provider(samples["fresh_control"], selected)) != selected_client,
+            "Fresh control did not replace the selected read-only View")
+    fresh_view(control, seen)
+    checked_view(captures["fresh_control"], live_provider(samples["fresh_control"], selected),
+                 control["view"], owner=True)
+
+    open_events = ("claude_code_open", "codex_open")
+    for event in ("relaunch", "fresh_control", *open_events):
+        sample = samples[event]
+        require(field(sample, "operation_set") == field(before_quit, "operation_set")
+                and field(sample, "provider_versions") == field(before_quit, "provider_versions"),
+                "Managed launch records or versions changed across relaunch and Open")
+        for name in PROVIDERS:
+            same_runtime(live_provider(before_quit, name), live_provider(sample, name))
+    for name, event in zip(PROVIDERS, open_events):
+        true_fields(gui[event], "history_open")
+        fresh_view(gui[event], seen)
+        row = live_provider(samples[event], name)
+        client = one_view(row)
+        checked_view(captures[event], row, gui[event]["view"])
+        prior_clients = (live_provider(samples[previous_event], name)["clients"]
+                         for previous_event in ("before_quit", "relaunch", "fresh_control"))
+        require(all(client not in clients for clients in prior_clients),
+                "Durable history Open reused a previous attachment")
+        require(history_row(samples[event], row)["observation"] == "running",
+                "Durable history Open did not confirm a running Runtime")
+
+    true_fields(gui["repair_unavailable"], "unavailable", "unrelated_tmux")
+    true_fields(gui["repair"], "registration_verified", "unrelated_tmux")
+    require(all(field(captures[event], "unrelated_tmux") == field(w1, "tmux")
+                for event in REPAIR_EVENTS), "Unrelated W1 tmux control did not survive repair")
+    prior = samples["codex_open"]
+    repaired = samples["repair"]
+    require(prior["agent"]["birth"] != repaired["agent"]["birth"]
+            and prior["agent"]["instance"] != repaired["agent"]["instance"],
+            "Repair did not produce a new agent process birth and instance")
+    require(prior["tmux"] == samples["repair_unavailable"]["tmux"] == repaired["tmux"]
+            and prior["operation_set"] == repaired["operation_set"],
+            "Repair changed the dedicated tmux generation or managed launch records")
+    for name in PROVIDERS:
+        same_runtime(live_provider(prior, name), live_provider(repaired, name))
+
+    rename = gui["rename"]
+    require(rename["provider"] in PROVIDERS and hex_id(rename["title_digest"]), "Invalid renamed Session witness")
+    row = launched[rename["provider"]]
+    peer = next(item for item in launched.values() if item != row)
+    true_fields(gui["rename_relaunch"], "ordinary")
+    require(samples["rename"]["app"]["process"] != samples["rename_relaunch"]["app"]["process"],
+            "Rename persistence was not observed across app relaunch")
+    require(history_row(repaired, row)["title_digest"] != rename["title_digest"],
+            "Rename did not change the stored title")
+    for event in ("rename", "rename_relaunch"):
+        require(history_row(samples[event], row)["title_digest"] == rename["title_digest"]
+                == gui["rename_relaunch"]["title_digest"], "Renamed title did not persist")
+    true_fields(gui["stop"], "confirmed", "history_retained")
+    stopped = history_row(samples["stop"], row)
+    require(stopped["observation"] == "confirmed_exited" and stopped["stop_status"] == "stopped",
+            "Typed history did not confirm the exact stopped Runtime")
+    same_runtime(peer, live_provider(samples["stop"], peer["provider"]))
+    true_fields(gui["natural_exit"], "confirmed", "history_retained")
+    exited = history_row(samples["natural_exit"], peer)
+    require(exited["observation"] == "confirmed_exited" and exited["stop_status"] is None
+            and history_row(samples["natural_exit"], row)["stop_status"] == "stopped",
+            "Natural exit or retained Stop history was not confirmed")
+
+    return {"w1_pair": pair(original), "w1_additional_provider_starts": 0,
+            "w3_pairs": {name: pair(row) for name, row in launched.items()},
+            "w3_additional_provider_starts": dict.fromkeys(PROVIDERS, 0)}
+
+
+def fixture():
+    """Synthetic positives exist only to exercise the grader."""
+    record = {
+        "schema": 1, "completed_ns": time.time_ns() - 10_000_000_000, "run_id": str(uuid.uuid4()),
+        "source": dict.fromkeys(("revision", "tree"), "a" * 40),
+        "bundle": {"bundle_id": IDENTIFIER, **dict.fromkeys(
+            ("app_sha256", "binary_sha256", "resources_sha256", "helper_sha256"), "a" * 64)},
+        "versions": dict.fromkeys(("macos_version", "macos_build", "rustc", "cargo",
+                                    "node", "npm", "host_agent"), "fixture"),
+    }
+    digest = token(record)
+
+    def uid():
+        return str(uuid.uuid4())
+
+    def runtime(provider):
+        return {**{field: uid() for field in ("key", "operation", "workspace", "session", "runtime")},
+                "provider": provider, "pane": uid(), "clients": [uid()]}
+
+    def row(runtime, **overrides):
+        return {"runtime_id": runtime["runtime"], "operation_id": runtime["operation"],
+                "observation": "running", "title_digest": token(None), **overrides}
+
+    w1, claude, codex = runtime("codex"), runtime("claude_code"), runtime("codex")
+    runtimes = {item["runtime"]: item for item in (claude, codex)}
+    agent = {"registration": uid(), "instance": uid(), "birth": 1, "helper_sha256": "a" * 64}
+    layout = {
+        "app": {"location": str(APP_PATH), "bundle": record["bundle"], "process": 1},
+        "labels": LABELS, "run_mode": "0700", "run_length": 70, "run_digest": token("run"),
+        "support_digest": token("support"), "tmux": {"generation": "fixture"},
+        "macos_version": "fixture", "macos_build": "fixture", "agent": agent,
+        "readiness": {"result": "provider_readiness", **dict.fromkeys(PROVIDERS, "ready")},
+    }
+    w1_layout = {"source_digest": token("source"), "peer": {"pid": 42}, "tmux": "fixture",
+                 "operation_set": token("w1 operations"), "operations": {w1["runtime"]: w1}}
+    captures = {}
+    gui = {}
+    for index, event in enumerate(EVENTS):
+        capture = {"event": event, "run_id": record["run_id"], "producer_sha256": digest,
+                   "captured_ns": record["completed_ns"] + index + 1}
+        if event in W1_EVENTS:
+            capture["w1"] = copy.deepcopy(w1_layout)
+        if event != "w1_launch":
+            sample = capture["installed"] = copy.deepcopy(layout)
+            sample["app"]["process"] = 1 if event == "setup" else 2
+            active = ({} if event in W1_EVENTS else {claude["runtime"]: claude}
+                      if event == "claude_code_create" else runtimes)
+            sample["operations"] = copy.deepcopy(active)
+            sample["client_count"] = 0
+            sample["operation_set"] = token(list(active))
+            sample["provider_versions"] = dict.fromkeys(PROVIDERS, "1.2.3")
+            sample["history"] = {item["session"]: row(item) for item in active.values()}
+        if event in GUI_FIELDS:
+            gui[event] = dict.fromkeys(GUI_FIELDS[event], True)
+            if "view" in gui[event]:
+                gui[event]["view"] = uid()
+        captures[event] = capture
+
+    def sample(event):
+        return captures[event]["installed"]
+
+    def clients(event, item, values):
+        sample(event)["operations"][item["runtime"]]["clients"] = values
+
+    for event in ("w1_before_open", "w1_resumed"):
+        captures[event]["w1"]["operations"][w1["runtime"]]["clients"] = []
+    captures["w1_refusal"]["w1"]["client_count"] = 0
+    captures["w1_open"]["w1"]["operations"][w1["runtime"]]["clients"] = [uid()]
+    source_id = uid()
+    for event, status in (("w1_open", "running"), ("w1_refusal", "unavailable")):
+        sample(event)["history"][w1["session"]] = row(
+            w1, origin="enrolled_w1", source_id=source_id, observation=status, original_owner={
+                "agent_pid": 42, "session_id": w1["session"], "runtime_id": w1["runtime"],
+                "operation_id": w1["operation"], "workspace_id": w1["workspace"],
+            })
+    gui["w1_open"]["diagnostics"] = DIAGNOSTICS
+    gui["w1_refusal"]["attached_views"] = []
+    gui["view_reopen"].update(provider="codex", previous_view=gui["codex_create"]["view"])
+    reopened_client = [uid()]
+    clients("view_reopen", codex, reopened_client)
+    clients("before_quit", codex, reopened_client)
+    order = [claude["session"], codex["session"]]
+    gui["before_quit"].update(order=order, selected=order[1],
+                              views={"claude_code": gui["claude_code_create"]["view"],
+                                     "codex": gui["view_reopen"]["view"]})
+    gui["relaunch"].update(order=order, selected=order[1], attached=[order[1]])
+    gui["fresh_control"]["previous_view"] = gui["relaunch"]["view"]
+    for event in EVENTS[EVENTS.index("relaunch"):]:
+        sample(event)["app"]["process"] = 3
+    for event in ("relaunch", "fresh_control"):
+        clients(event, claude, [])
+        clients(event, codex, [uid()])
+    clients("claude_code_open", claude, [uid()])
+    clients("codex_open", codex, [uid()])
+    for event in EVENTS[EVENTS.index("repair"):]:
+        sample(event)["agent"].update(birth=2, instance=record["run_id"])
+    title = token("sample title")
+    gui["rename"].update(provider="claude_code", title_digest=title)
+    gui["rename_relaunch"]["title_digest"] = title
+    for event in ("rename", "rename_relaunch"):
+        sample(event)["history"][claude["session"]]["title_digest"] = title
+    sample("rename_relaunch")["app"]["process"] = 4
+    for event in ("stop", "natural_exit"):
+        sample(event)["history"][claude["session"]].update(
+            observation="confirmed_exited", stop_status="stopped")
+    sample("natural_exit")["history"][codex["session"]].update(
+        observation="confirmed_exited", stop_status=None)
+    for event in REPAIR_EVENTS:
+        captures[event]["unrelated_tmux"] = w1_layout["tmux"]
+    view_targets = {
+        "w1_launch": [(w1, gui["w1_launch"]["view"], False)],
+        "w1_open": [(w1, gui["w1_open"]["view"], False)],
+        "claude_code_create": [(claude, gui["claude_code_create"]["view"], False)],
+        "codex_create": [(codex, gui["codex_create"]["view"], False)],
+        "view_reopen": [(codex, gui["view_reopen"]["view"], False)],
+        "before_quit": [(item, gui["before_quit"]["views"][item["provider"]], False)
+                        for item in (claude, codex)],
+        "relaunch": [(codex, gui["relaunch"]["view"], False)],
+        "fresh_control": [(codex, gui["fresh_control"]["view"], True)],
+        "claude_code_open": [(claude, gui["claude_code_open"]["view"], False)],
+        "codex_open": [(codex, gui["codex_open"]["view"], False)],
+    }
+    for event, views in view_targets.items():
+        leg = "w1" if event in W1_EVENTS else "installed"
+        captures[event]["views"] = {
+            item["runtime"]: {"view": view, "owner_epoch": owner,
+                              "client": captures[event][leg]["operations"][item["runtime"]]["clients"][0]}
+            for item, view, owner in views
+        }
+    return record, digest, captures, {"run_id": record["run_id"], "producer_sha256": digest, "events": gui}
+
+
+def self_test():
+    record, digest, captures, observations = fixture()
+    validate_producer(record)
+    with tempfile.TemporaryDirectory(prefix="rs-w3-evidence-fixture-") as directory:
+        path = Path(directory).resolve() / "producer.json"
+        expected = write_private(path, record)
+        assert producer(path, expected) == record
+        try:
+            producer(path, "0" * 64)
+        except Fail:
+            pass
+        else:
+            raise AssertionError("Accepted an unbound producer record")
+    assert validate_events(record, digest, captures, observations)["w3_additional_provider_starts"] == {
+        "claude_code": 0, "codex": 0,
+    }
+    changes = (
+        (Fail, lambda c, o: o.update(run_id=str(uuid.uuid4()))),
+        (Hold, lambda c, o: c.pop("w1_launch")),
+        (Hold, lambda c, o: o["events"].pop("codex_open")),
+        (Hold, lambda c, o: c.pop("claude_code_open")),
+        (Fail, lambda c, o: c["w1_before_open"].update(captured_ns=c["setup"]["captured_ns"])),
+        (Fail, lambda c, o: c["setup"]["installed"]["app"].update(bundle={})),
+        (Fail, lambda c, o: c["setup"]["installed"]["agent"].update(helper_sha256="b" * 64)),
+        (Fail, lambda c, o: c["w1_open"]["w1"].update(operation_set=token("extra start"))),
+        (Fail, lambda c, o: o["events"]["w1_refusal"].update(attached_views=["unexpected"])),
+        (Fail, lambda c, o: o["events"]["claude_code_open"].update(view=o["events"]["relaunch"]["view"])),
+        (Fail, lambda c, o: c["codex_open"]["installed"].update(operation_set=token("extra start"))),
+        (Hold, lambda c, o: c["codex_open"]["installed"].pop("operation_set")),
+    )
+    for expected, mutate in changes:
+        mutated_captures, mutated_observations = copy.deepcopy((captures, observations))
+        mutate(mutated_captures, mutated_observations)
+        try:
+            validate_events(record, digest, mutated_captures, mutated_observations)
+        except expected:
+            continue
+        raise AssertionError(f"Expected {expected.__name__} for negative fixture")
+
+    for event, leg, provider in (("w1_open", "w1", "codex"), ("codex_open", "installed", "codex"),
+                                 ("claude_code_open", "installed", "claude_code")):
+        for field_name in ("session", "runtime", "pane"):
+            changed = copy.deepcopy(captures)
+            live_provider(changed[event][leg], provider)[field_name] = str(uuid.uuid4())
+            try:
+                validate_events(record, digest, changed, observations)
+            except Fail:
+                continue
+            raise AssertionError(f"Accepted a changed {event} {field_name}")
+    print("W3 installed evidence self-test: PASS")
+
+
+def describe_native():
+    print("""Use a clean checkout and a private evidence directory outside it (0700).
+Retain the producer SHA-256 independently. Use a disposable logged-in macOS
+account and application installation, tmux 3.8, and both real provider CLIs.
+Open the app from Finder without lab overrides. Use non-model interaction only.
+
+For each event, capture its live witnesses in order with:
+  python3 tests/integration/w3_installed_mac.py --capture-native EVENT \\
+    --build-record "$PRIVATE_DIR/w3-build.json" \\
+    --build-record-sha256 "$W3_BUILD_RECORD_SHA256" \\
+    --report "$PRIVATE_DIR/EVENT.json"
+
+Add --w1-source "$PRIVATE_DIR/w1-source.json" to each event from w1_launch
+through w1_resumed. Use the same copied original lab record for enrollment
+and capture. Supply it again for repair_unavailable and repair so the
+original W1 server serves as the unrelated tmux control. For events with a
+View, including before_quit, also pass --terminal-status "$PRIVATE_DIR/status.json".
+The private file contains an array of the observed native terminal status
+objects for the event (both Views for before_quit). Use approved native
+observation tooling that preserves the exact installed build. If the
+installed build cannot supply these observations, record HOLD.
+The captures read typed health, OS process paths and birth,
+launchd registration, artifact digests, dedicated tmux and the managed
+catalog and pane metadata. Each capture requires a fresh 0600 output file.
+Capture the GUI fields below separately from observed app/native results.
+
+w1_launch          In the W1 app create one real provider Session via Create.
+                   Capture its settled operation with its original View alive.
+                   Quit W1 normally and leave both original services running.
+setup              In the installed app run normal Setup once and enroll the W1
+                   record via Sessions > Add W1 sessions to history. Quit.
+w1_before_open     Relaunch W3 from Finder. Capture before Open.
+w1_open            Choose Open on the W1 history row. Observe a fresh read-only
+                   View and the five diagnostic categories. Exercise only
+                   non-model interaction. Close that View.
+w1_refusal         Verify the owned W1 agent PID, birth and executable against
+                   w1_launch before suspending it. Keep a cleanup trap that
+                   rechecks identity before resuming that same agent. Recheck
+                   the saved row and try Open. Capture retained history,
+                   unavailable status and refusal while the peer is suspended.
+w1_resumed         Resume the same W1 agent and capture the detached Runtime.
+claude_code_create Create a Claude Code Session in an approved workspace.
+codex_create       Create a Codex Session in a different approved workspace.
+view_reopen        Close and reopen one View and capture its replacement.
+before_quit        Arrange the two tabs and select one. Capture, then quit normally.
+relaunch           Relaunch from Finder and observe order, selection and
+                   selected-only read-only attachment.
+fresh_control      Request fresh control of the selected restored Session and
+                   capture the granted replacement View.
+claude_code_open   Close restored tabs, then choose Claude Code's durable
+                   history Open. Capture the fresh View and unchanged Runtime.
+codex_open         Choose Codex's durable history Open and capture separately.
+repair_unavailable Capture the unavailable agent during Repair, with the
+                   dedicated server and independent tmux control still usable.
+repair             Capture the verified new agent registration and both
+                   original live Runtimes. Recheck unrelated tmux control.
+rename             Rename one Session and capture its new title digest.
+rename_relaunch    Quit, relaunch from Finder, and check its saved title.
+stop               Confirm Stop of that Runtime and check its retained history
+                   and the other original live Runtime.
+natural_exit       Exit the other provider normally with no model request.
+                   Capture its retained history. Leave the app/services up
+                   for the intake to independently recheck the final state.
+
+Save w3-observations.json with the producer's run_id and producer_sha256,
+and an events object keyed by the event names below. Include only observed
+fields. A missing native View ID or an unavailable GUI/service witness is
+HOLD. View fields are the UUIDs from the actual native attachment/status,
+never UUIDs generated by the operator. 'order', 'selected' and 'attached'
+refer to Session IDs; 'views' maps providers to the last pre-quit View IDs.
+'title_digest' is SHA-256 of the UTF-8 Python json.dumps(title, sort_keys=True)
+representation. Keep titles, terminal contents, provider credentials and
+workspace paths out of the report. Boolean fields represent observed results.
+""")
+    for event, fields in GUI_FIELDS.items():
+        print(f"  {event:<19} {', '.join(fields)}")
+    print(f"  diagnostics values: {json.dumps(DIAGNOSTICS, sort_keys=True)}")
+    print("""
+Grade the run using the private observations plus same-directory event captures:
+  python3 tests/integration/w3_installed_mac.py \\
+    --build-record "$PRIVATE_DIR/w3-build.json" \\
+    --build-record-sha256 "$W3_BUILD_RECORD_SHA256" \\
+    --observations "$PRIVATE_DIR/w3-observations.json" \\
+    --report "$PRIVATE_DIR/w3-report.json"
+""")
+
+
+def redact(value, salt, name=None):
+    """Preserve correlations without publishing operational IDs or process metadata."""
+    if isinstance(value, dict):
+        return {token([salt, key]) if identifier(key) else key: redact(item, salt, key)
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [redact(item, salt, name) for item in value]
+    if identifier(value) or name in {"pid", "agent_pid", "pane_pid", "birth", "inode", "device"}:
+        return token([salt, value])
+    if isinstance(value, str) and re.fullmatch(r"[$@%]\d+", value):
+        return token([salt, value])
+    return value
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--self-test", action="store_true")
+    modes.add_argument("--describe-native", action="store_true")
+    modes.add_argument("--capture-native", choices=EVENTS)
+    parser.add_argument("--build-record", type=Path)
+    parser.add_argument("--build-record-sha256")
+    parser.add_argument("--observations", type=Path)
+    parser.add_argument("--report", type=Path)
+    parser.add_argument("--w1-source", type=Path)
+    parser.add_argument("--terminal-status", type=Path)
+    args = parser.parse_args()
+    if args.self_test or args.describe_native:
+        if any((args.build_record, args.build_record_sha256, args.observations, args.report, args.w1_source, args.terminal_status)):
+            parser.error("Use --self-test or --describe-native on its own")
+        (self_test if args.self_test else describe_native)()
+        return 0
+    if (not args.report or (args.capture_native and args.observations)
+            or ((args.w1_source or args.terminal_status) and not args.capture_native)):
+        parser.error("Specify a fresh --report and use --w1-source / --terminal-status only for capture")
+    try:
+        private_path(args.report)
+    except (OSError, ValueError):
+        print("W3 installed evidence: HOLD (fresh private report path unavailable)")
+        return 2
+
+    result = {"schema": 1, "outcome": "HOLD", "tested_build": None,
+              "evidence_publication_revision": None, "events": None, "lifecycle": None,
+              "hold": [], "fail": []}
+    try:
+        if not args.build_record or not args.build_record_sha256:
+            raise Hold("Missing build record or independently retained producer digest")
+        record = producer(args.build_record, args.build_record_sha256)
+        digest = args.build_record_sha256
+        result["tested_build"] = {"producer_sha256": digest, **record}
+        if args.capture_native:
+            write_private(args.report, capture(
+                args.capture_native, record, digest, args.w1_source, args.terminal_status))
+            print(f"W3 native capture recorded for {args.capture_native}")
+            return 0
+        if not args.observations:
+            raise Hold("Missing private GUI observations")
+        path = private_path(args.observations, existing=True)
+        observations = load(path)
+        captures = {}
+        for event in EVENTS:
+            try:
+                captures[event] = load(path.parent / f"{event}.json")
+            except FileNotFoundError:
+                result["hold"].append(f"Missing native capture for {event}")
+        if result["hold"]:
+            raise Hold("Incomplete ordered installed lifecycle")
+        lifecycle = validate_events(record, digest, captures, observations)
+        live = capture("natural_exit", record, digest, None)["installed"]
+        saved = captures["natural_exit"]["installed"]
+        require(live == saved, "Current installed app, service or final history differs from the final capture")
+        events = [{**captures[event], "gui": {
+            name: observations["events"][event][name] for name in GUI_FIELDS.get(event, ())
+        }} for event in EVENTS]
+        result["events"] = redact(events, digest)
+        result["lifecycle"] = redact(lifecycle, digest)
+        result["outcome"] = "PASS"
+    except Fail as error:
+        result["fail"].append(str(error))
+        result["outcome"] = "FAIL"
+    except Hold as error:
+        result["hold"].append(str(error))
+    except (OSError, subprocess.SubprocessError, sqlite3.Error):
+        result["hold"].append(f"Private input or live macOS witness unavailable ({args.capture_native or 'intake'})")
+    except (KeyError, ValueError, TypeError, AttributeError):
+        result["hold"].append(f"Incomplete or invalid evidence record ({args.capture_native or 'intake'})")
+
+    if not args.capture_native:
+        try:
+            write_private(args.report, result)
+        except (OSError, ValueError):
+            print("W3 installed evidence: HOLD (private report could not be written)")
+            return 2
+    print(f"W3 installed evidence: {result['outcome']}")
+    for reason in result["hold"] + result["fail"]:
+        print(reason)
+    return {"PASS": 0, "FAIL": 1, "HOLD": 2}[result["outcome"]]
+
+
+if __name__ == "__main__":
+    sys.exit(main())
