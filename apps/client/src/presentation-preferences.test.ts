@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { localClient, selectCreatedRuntime } from "./local-client.ts";
-import type { LocalCreate } from "./local-client.ts";
-import { loadPresentation, parsePresentation, PresentationStore, savePresentation, zoomFont, zoomShortcut } from "./presentation-preferences.ts";
-import { moveView, viewAvailability } from "./session-state.ts";
+import type { LocalCreate, RuntimeInfo, SessionHistoryRow } from "./local-client.ts";
+import { loadPresentation, parsePresentation, PresentationStore, savedTab, savePresentation, zoomFont, zoomShortcut } from "./presentation-preferences.ts";
+import { moveView, verifiedSavedTab, viewAvailability } from "./session-state.ts";
 
 const a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const c = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 const defaults = { views: { open: [], active: null }, fontSize: 14, expanded: false };
 const record = { version: 1, open: [c, a, b], active: b, fontSize: 18, expanded: true };
+const unresolved = (...ids: string[]) => ids.map(runtimeId => ({ runtimeId, sessionId: null }));
 
 test("the actual reordered tabs and selection survive relaunch and delayed inventory", () => {
   const saved = new Map<string, string>();
@@ -24,7 +25,9 @@ test("the actual reordered tabs and selection survive relaunch and delayed inven
     fullscreen: true, writer: "lease", stream: [1, 2, 3], pending: c,
   };
   savePresentation(presentation, storage);
-  assert.deepEqual([...saved.values()].map(value => JSON.parse(value)), [record]);
+  assert.deepEqual([...saved.values()].map(value => JSON.parse(value)), [{
+    ...record, version: 3, open: unresolved(c, a, b), exposures: [],
+  }]);
 
   const restored = loadPresentation(storage);
   assert.deepEqual(restored, { views: { open: [c, a, b], active: b }, fontSize: 18, expanded: true });
@@ -40,6 +43,63 @@ test("the actual reordered tabs and selection survive relaunch and delayed inven
   const laterInventory = [{ runtime_id: a, exited: true }, { runtime_id: b, exited: false }];
   assert.deepEqual(restored.views.open.map(id => viewAvailability(laterInventory, id)), ["missing", "exited", "live"]);
   assert.deepEqual(loadPresentation(storage), restored);
+});
+
+test("W3 saved tab migration", () => {
+  const activeSession = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const otherSession = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const activeRuntime: RuntimeInfo = { runtime_id: b, session_id: activeSession, operation_id: c, workspace_id: a,
+    origin: "managed", pane_id: "%2", pane_pid: 42, exited: false, command: "codex", width: 80, height: 24 };
+  const otherRuntime: RuntimeInfo = { ...activeRuntime, runtime_id: c, session_id: otherSession, pane_id: "%1", pane_pid: 41 };
+  const running: SessionHistoryRow = { session_id: activeSession, runtime_id: b, operation_id: c, workspace_id: a,
+    workspace_label: "Project", display_name: "Saved session", provider: "codex", origin: "managed",
+    observation: "running", source_id: null, original_owner: null };
+  const other = { ...running, session_id: otherSession, runtime_id: c };
+  const rows = new Map([[activeSession, running], [otherSession, other]]);
+  const inventory = { agent_pid: 12, runtimes: [activeRuntime, otherRuntime] };
+  const exposure = { reference: b, runtimeId: b, sessionId: activeSession, operationId: c, state: "presented" as const };
+  for (const legacy of [record, { ...record, version: 2, exposures: [exposure] }]) {
+    let saved = JSON.stringify(legacy);
+    const storage = { getItem: () => saved, setItem: (_: string, value: string) => { saved = value; } };
+    const store = new PresentationStore(storage);
+    assert.deepEqual(store.current.views, { open: [c, a, b], active: b });
+    assert.ok(store.current.views.open.every(id => store.isRestored(id)));
+    assert.equal(store.current.fontSize, 18);
+    assert.equal(store.current.expanded, true);
+    const pending = savedTab(store.current, b);
+    assert.deepEqual(pending, { runtimeId: b, sessionId: null });
+    assert.equal(verifiedSavedTab(pending, rows, null), undefined);
+    assert.equal(verifiedSavedTab(pending, null, inventory), undefined);
+    assert.equal(verifiedSavedTab(pending, rows, { ...inventory,
+      runtimes: [{ ...activeRuntime, session_id: otherSession }, otherRuntime] }), undefined);
+    assert.equal(verifiedSavedTab(pending, rows, inventory, { ...exposure, operationId: a }), undefined);
+
+    for (const id of store.current.views.open) {
+      const verified = verifiedSavedTab(savedTab(store.current, id), rows, inventory, store.exposure(id));
+      if (verified) store.remember(verified.runtime);
+    }
+    const v3 = { ...record, version: 3, open: [{ runtimeId: c, sessionId: otherSession },
+      { runtimeId: a, sessionId: null }, { runtimeId: b, sessionId: activeSession }],
+      active: activeSession, exposures: "exposures" in legacy ? [exposure] : [] };
+    assert.deepEqual(JSON.parse(saved), v3);
+    const relaunched = new PresentationStore(storage);
+    assert.deepEqual(relaunched.current, store.current);
+    assert.equal(verifiedSavedTab(savedTab(relaunched.current, b), new Map([[otherSession,
+      { ...running, session_id: otherSession }]]), { ...inventory, runtimes: [
+      { ...activeRuntime, session_id: otherSession },
+    ] }), undefined);
+    assert.equal(parsePresentation({ ...v3, open: [...v3.open, v3.open[0]] }), undefined);
+    assert.equal(parsePresentation({ ...v3, open: [...v3.open, { runtimeId: b, sessionId: c }] }), undefined);
+    assert.equal(parsePresentation({ ...v3, open: [...v3.open, { runtimeId: activeSession, sessionId: otherSession }] }), undefined);
+    for (const state of ["closed", "unresolved"]) {
+      for (const version of [2, 3]) {
+        const closed = { ...(version === 2 ? record : v3), version, exposures: [{ ...exposure, state }] };
+        assert.deepEqual(loadPresentation({ getItem: () => JSON.stringify(closed) }).views, { open: [c, a], active: null });
+      }
+      const unrelated = { ...v3, exposures: [{ ...exposure, sessionId: otherSession, state }] };
+      assert.deepEqual(loadPresentation({ getItem: () => JSON.stringify(unrelated) }).views, store.current.views);
+    }
+  }
 });
 
 test("create recovery preserves saved order and a null selection", () => {
@@ -219,7 +279,7 @@ test("first submit and first recovery write before exposure and suppress both re
     const [exposure] = store.unsettled();
     assert.ok(exposure);
     checkFallback = () => {
-      assert.equal(fixture.saved().version, 2);
+      assert.equal(fixture.saved().version, 3);
       assert.deepEqual(fixture.saved().exposures, [exposure]);
       assert.equal(exposure.state, "unresolved");
     };
@@ -228,7 +288,7 @@ test("first submit and first recovery write before exposure and suppress both re
     fixture.rejectWrites(true);
     assert.equal(store.close(b), "closed-unsaved");
     assert.deepEqual({ ...store.current.views }, originalViews);
-    assert.deepEqual(fixture.saved().open, [c, a, b]);
+    assert.deepEqual(fixture.saved().open, [...unresolved(c, a), { runtimeId: b, sessionId: b }]);
     hostAcknowledgeFails = false;
     const late = await localClient.acknowledgeCreate(exposure.reference);
     assert.equal(store.settle(exposure, late), "ignored");
@@ -317,7 +377,7 @@ test("first exposure retains a newer selection, including an explicit return to 
     store.update(value => ({ ...value, views: { ...value.views, active } }));
     assert.equal(store.expose(created, "submit", true).result, "opened");
     assert.deepEqual(store.current.views, { open: [c, a, b], active });
-    assert.deepEqual(fixture.saved().open, [c, a, b]);
+    assert.deepEqual(fixture.saved().open, [...unresolved(c, a), { runtimeId: b, sessionId: b }]);
     assert.equal(fixture.saved().active, active);
   }
   const fixture = presentationFixture();

@@ -6,14 +6,14 @@ import { TerminalToolbar } from "./TerminalToolbar";
 import type { FullscreenExitFocus } from "./TerminalToolbar";
 import { CreateSessionDialog } from "./CreateSessionDialog";
 import { SessionTabs } from "./SessionTabs";
-import { beginTerminalReconnect, cancelTerminalReconnect, canRestoreTerminalFocus, explicitTerminalOpen, historyRuntime, historyWorkspaceGroups, inventoryOpen, moveView, openView,
-  refreshTerminalRecord, requiresTerminalReopen, restoreFullscreenExitFocus, sameRuntime, terminalPanel, updateTerminalRecord,
-  selectW1History, viewAvailability, w1HistoryInventory } from "./session-state.ts";
+import { beginTerminalReconnect, cancelTerminalReconnect, canRestoreTerminalFocus, explicitTerminalOpen, historyRuntime, historyWorkspaceGroups, moveView, openView,
+  refreshTerminalRecord, requiresTerminalReopen, restoredTerminalPanel, restoreFullscreenExitFocus, sameRuntime, terminalPanel, updateTerminalRecord,
+  selectW1History, verifiedSavedTab, viewAvailability, w1HistoryInventory } from "./session-state.ts";
 import type { BoundTerminal, MountedTerminal, SessionViews, TerminalBindingState, TerminalFocusTarget, TerminalRecord, W1HistoryIntent } from "./session-state.ts";
-import { createdRuntime, PresentationStore, zoomFont, zoomShortcut } from "./presentation-preferences.ts";
+import { createdRuntime, PresentationStore, savedTab, zoomFont, zoomShortcut } from "./presentation-preferences.ts";
 import type { ZoomAction } from "./presentation-preferences.ts";
 import { localClient, runtimeTitle, TerminalDelivery, validSessionTitle, workspaceIssueText } from "./local-client";
-import type { CreateStatus, DesktopSessionHistoryRow, Inventory, LocalCreate, RuntimeInfo, SessionHistoryRow, StopIdentity } from "./local-client";
+import type { DesktopSessionHistoryRow, Inventory, LocalCreate, RuntimeInfo, SessionHistoryRow, StopIdentity } from "./local-client";
 import "./App.css";
 
 const serviceIssues = {
@@ -352,25 +352,45 @@ export default function App() {
   const [closeFault, setCloseFault] = useState<{ runtimeId: string; message: string } | null>(null);
   const activeId = views.active;
   const historyBySession = new Map(history.rows?.map(row => [row.session_id, row]));
-  const savedByRuntime = new Map(history.rows?.flatMap(row => row.runtime_id ? [[row.runtime_id, row] as const] : []));
   function sessionForView(id: string) {
+    const saved = savedTab(preferences, id);
+    if (store.isRestored(id)) return saved.sessionId;
     return w1Intents.get(id)?.sessionId ?? preferences.exposures?.find(record => record.runtimeId === id)?.sessionId ??
-      remembered.current.get(id)?.session_id ?? savedByRuntime.get(id)?.session_id;
+      saved.sessionId ?? remembered.current.get(id)?.session_id;
   }
   function historyForView(id: string) {
-    const saved = savedByRuntime.get(id);
-    return saved?.session_id === sessionForView(id) ? saved : undefined;
+    const sessionId = sessionForView(id);
+    const row = sessionId ? historyBySession.get(sessionId) : undefined;
+    return row?.runtime_id === id ? row : undefined;
   }
   const activeSessionId = activeId ? sessionForView(activeId) : undefined;
-  const activeRuntime = online ? runtimes.find(runtime => runtime.runtime_id === activeId) : undefined;
-  const expected = activeId ? preferences.exposures?.find(record => record.runtimeId === activeId) ?? external.get(activeId) : undefined;
   const inventory = online ? { agent_pid: agentPid, runtimes } : null;
+  const restoredPanel = useCallback((id: string, record: TerminalRecord | undefined): MountedTerminal => {
+    const value = store.current;
+    const tab = savedTab(value, id);
+    const row = tab.sessionId ? historyCurrent.current?.get(tab.sessionId) : undefined;
+    if (row?.runtime_id === id && row.observation === "confirmed_exited") return { mode: "exited" };
+    const verified = verifiedSavedTab(tab, historyCurrent.current, inventoryRef.current, store.exposure(id));
+    return restoredTerminalPanel(value.views, tab, verified, record, selectionRevision.current);
+  }, [store]);
+  useEffect(() => {
+    const before = store.current;
+    for (const id of before.views.open) {
+      if (!store.isRestored(id)) continue;
+      const tab = savedTab(before, id);
+      if (tab.sessionId !== null) continue;
+      const verified = verifiedSavedTab(tab, historyCurrent.current, inventoryRef.current, store.exposure(id));
+      if (verified) store.remember(verified.runtime);
+    }
+    if (store.current !== before) setPreferences(store.current);
+  }, [history, online, runtimes, agentPid, preferences, store]);
   const panels = views.open.map(id => {
     const exposure = preferences.exposures?.find(record => record.runtimeId === id);
     const attachment = attachments.get(id);
     const previousBinding = attachment?.binding ?? null;
     const w1 = w1Intents.get(id);
-    const mounted: MountedTerminal = historyForView(id)?.stop_operation?.status === "stopped" ? { mode: "exited" } : w1
+    const mounted: MountedTerminal = store.isRestored(id) ? restoredPanel(id, attachment)
+      : historyForView(id)?.stop_operation?.status === "stopped" ? { mode: "exited" } : w1
       ? terminalPanel(views, id, w1HistoryInventory(historyCurrent.current?.get(w1.sessionId), w1), w1,
         attachment, false, selectionRevision.current)
       : terminalPanel(views, id, inventory, exposure ?? external.get(id),
@@ -383,6 +403,11 @@ export default function App() {
 
   function availability(id: string) {
     if (historyForView(id)?.observation === "confirmed_exited") return "exited";
+    if (store.isRestored(id)) {
+      const tab = savedTab(preferences, id);
+      return verifiedSavedTab(tab, historyCurrent.current, inventory, store.exposure(id)) ? "live"
+        : history.rows === null && !history.fault ? "offline" : "missing";
+    }
     const w1 = w1Intents.get(id);
     if (w1) {
       const row = historyCurrent.current?.get(w1.sessionId);
@@ -413,6 +438,7 @@ export default function App() {
   const currentAttachment = useCallback((id: string, previous: BoundTerminal | null, attempt: number): MountedTerminal => {
     const record = attachmentsRef.current.get(id);
     if ((record?.binding ?? null) !== previous || (record?.attempt ?? 0) !== attempt) return { mode: "missing" };
+    if (store.isRestored(id)) return restoredPanel(id, record);
     const w1 = w1IntentsRef.current.get(id);
     if (w1) return terminalPanel(store.current.views, id,
       w1HistoryInventory(historyCurrent.current?.get(w1.sessionId), w1), w1, record, false, selectionRevision.current);
@@ -422,7 +448,7 @@ export default function App() {
     if (saved?.runtime_id === id && saved.stop_operation?.status === "stopped") return { mode: "exited" };
     return terminalPanel(store.current.views, id, inventoryRef.current, expected,
       record, exposure?.state === "closed", selectionRevision.current);
-  }, [store]);
+  }, [restoredPanel, store]);
   const reconnectCurrentTerminal = useCallback((id: string, binding: BoundTerminal, attempt: number) => {
     const next = beginTerminalReconnect(currentAttachment(id, binding, attempt), binding, selectionRevision.current + 1);
     if (!next) return;
@@ -556,7 +582,7 @@ export default function App() {
     });
     return () => cancelAnimationFrame(frame);
   }, [activeId, terminalKey, createOpen, sessionAction, focusTerminal]);
-  const showCreated = useCallback((operation: LocalCreate, source: "submit" | "recovery" | "user" | "saved", preserveActive = false) => {
+  const showCreated = useCallback((operation: LocalCreate, source: "submit" | "recovery" | "user", preserveActive = false) => {
     const runtime = createdRuntime(operation);
     if (!runtime) return false;
     const observed = inventoryRef.current?.runtimes.find(item => item.runtime_id === runtime.runtime_id);
@@ -590,32 +616,16 @@ export default function App() {
     externalRef.current = next;
     setExternal(next);
   }, []);
-  const savedOperation = !expected && activeRuntime
-    ? `${activeRuntime.runtime_id}:${activeRuntime.origin}:${activeRuntime.operation_id ?? ""}` : null;
   useEffect(() => {
     if (!canCreate || createOpen || !connection) return;
     let disposed = false;
-    function restoreSaved(status: CreateStatus | null) {
+    void localClient.createStatus().catch(() => null).then(status => {
+      if (disposed || createDialogActive.current) return;
       if (!store.refresh()) {
         setNotice("Не вдалося прочитати збережені вкладки. Повторіть відкриття з попередніх спроб.");
-        return false;
+        return;
       }
       setPreferences(store.current);
-      const saved = store.current.views.open;
-      for (const id of saved) {
-        const exposure = store.exposure(id);
-        if (exposure?.state === "presented") continue;
-        const observed = inventoryRef.current?.runtimes.find(runtime => runtime.runtime_id === id);
-        if (!observed) continue;
-        const decision = inventoryOpen(status, observed, exposure, "saved");
-        if (decision === "inventory") approveExternal(observed);
-        else if (decision !== "blocked") showCreated(decision, "saved");
-      }
-      return true;
-    }
-    restoreSaved(null);
-    void localClient.createStatus().catch(() => null).then(status => {
-      if (disposed || createDialogActive.current || !restoreSaved(status)) return;
       for (const operation of status && !status.issue ? status.operations : []) {
         const result = operation.disposition;
         if (!operation.presented &&
@@ -633,7 +643,7 @@ export default function App() {
       if (!disposed && !createDialogActive.current) setNotice("Не вдалося відновити записи створення.");
     });
     return () => { disposed = true; };
-  }, [canCreate, connection, createOpen, showCreated, store, approveExternal, savedOperation]);
+  }, [canCreate, connection, createOpen, showCreated, store]);
   useEffect(() => {
     if (!canCreate || !connection) return;
     let disposed = false;
@@ -749,7 +759,8 @@ export default function App() {
       approveExternal(latest);
       if (latestRecord?.state === "closed") updateAttachment(id, null);
       focusRuntime.current = id;
-      setViews(value => openView(value, id, [id]));
+      store.open(latest);
+      setPreferences(store.current);
     }
     if (retry && latestRecord?.state === "view-closed") reconnectClosedTerminal(id, latestRecord.binding, latestRecord.attempt);
     if (retry && latestRecord?.state === "retired") updateAttachment(id, { ...latestRecord, attempt: selection });
@@ -767,7 +778,8 @@ export default function App() {
       return;
     }
     const { intent } = selectW1History(row);
-    if (!intent || !store.refresh()) return;
+    const observed = intent && w1HistoryInventory(row, intent)?.runtimes[0];
+    if (!intent || !observed || !store.refresh()) return;
     const record = attachmentsRef.current.get(id);
     if (record?.binding && record.binding.identity.historySourceId !== intent.historySourceId) return;
     const next = new Map(w1IntentsRef.current).set(id, intent);
@@ -775,7 +787,8 @@ export default function App() {
     setW1Intents(next);
     if (record?.state === "closed") updateAttachment(id, null);
     focusRuntime.current = id;
-    setViews(value => openView(value, id, [id]));
+    store.open(observed);
+    setPreferences(store.current);
     if (record?.state === "view-closed") reconnectCurrentTerminal(id, record.binding, record.attempt);
     if (record?.state === "retired") updateAttachment(id, { ...record, attempt: selection });
   }
@@ -802,16 +815,17 @@ export default function App() {
   }
   function activateTab(id: string) {
     cancelTerminalFocusRestore();
-    advanceSelection();
     focusRuntime.current = null;
-    if (id !== activeId) setViews(value => openView(value, id, value.open));
+    if (id === activeId) return;
+    advanceSelection();
+    setViews(value => openView(value, id, value.open));
   }
   function title(id: string) {
-    const sessionId = sessionForView(id);
-    const saved = sessionId && historyBySession.get(sessionId);
+    const saved = historyForView(id);
     if (saved) return historyTitle(saved);
     const known = remembered.current.get(id);
-    return known ? runtimeTitle(known) : `Сесія · ${id.slice(0, 6)}`;
+    return known && (!store.isRestored(id) || known.session_id === sessionForView(id))
+      ? runtimeTitle(known) : `Сесія · ${id.slice(0, 6)}`;
   }
   function tabTitle(id: string) {
     const status = availability(id);
@@ -974,8 +988,7 @@ export default function App() {
     event.stopPropagation();
     zoom(action);
   }
-  const showServicePanel = installed && !canCreate && !(activeId &&
-    (w1Intents.has(activeId) || historyForView(activeId)?.observation === "confirmed_exited"));
+  const showServicePanel = installed && !canCreate && !activeId;
   const serviceMessage = serviceAction === "setup" ? "Налаштовуємо локальні служби…"
     : serviceAction === "repair" ? "Відновлюємо локальний агент…"
     : serviceAction === "check" ? "Перевіряємо локальні служби…"
@@ -1076,7 +1089,7 @@ export default function App() {
             <span className="session-icon" aria-hidden="true">›_</span><span><strong>{runtimeTitle(runtime)}</strong><small>{runtime.exited ? "Завершена" : online ? "Працює" : "Стан невідомий"}</small></span>
           </button>)}
         </>}
-        <p className="sidebar-note">Закриття вкладки не зупиняє процес. Натисніть у терміналі, щоб вводити команди.</p>
+        <p className="sidebar-note">Закриття вкладки не зупиняє процес. Для вводу потрібне підтверджене керування.</p>
       </aside>
       <main className="main">
         <SessionTabs views={views} title={tabTitle} onFocusTab={() => {
@@ -1117,11 +1130,16 @@ export default function App() {
                 fontSize={fontSize} mounted={mounted} previousBinding={previousBinding} attempt={attempt}
                 currentAttachment={currentAttachment} onBinding={onBinding} onReconnectClosed={reconnectClosedTerminal} />
               {!mounted.key && id === activeId && <div className="empty-state">
-                <h2>{exited ? "Сесія завершена" : mounted.mode === "offline" ? "Агент недоступний"
+                <h2>{exited ? "Сесія завершена" : history.rows === null && !history.fault && store.isRestored(id)
+                  ? "Завантажуємо історію сесій…" : mounted.mode === "offline" ? "Агент недоступний"
                   : mounted.mode === "pending" ? "Перевіряємо запис сесії" : "Сесію не підтверджено"}</h2>
                 <p>{exited ? "Процес завершився. Створіть нову сесію для нового запуску."
                   : mounted.mode === "offline" ? "Вкладка збережена. Оновимо стан після підключення."
                   : "Вкладка збережена. Стан сесії оновиться, якщо вона з’явиться у списку."}</p>
+                {installed && !canCreate && !exited && <>
+                  {serviceMessage && <p role="status">{serviceMessage}</p>}
+                  {serviceControls(services?.setup === "required")}
+                </>}
               </div>}
             </section>;
           })}
