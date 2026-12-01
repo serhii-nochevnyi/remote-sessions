@@ -48,6 +48,7 @@ pub struct Engine {
     tmux: PathBuf,
     socket: PathBuf,
     agent_epoch: Uuid,
+    pub(crate) stops: crate::StopAdmission,
     ownership: Arc<Mutex<crate::ownership::Ownership>>,
     lanes: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<ResizeLane>>>>,
     historical_views: Mutex<HashMap<Uuid, IssuedHistoricalView>>,
@@ -55,6 +56,8 @@ pub struct Engine {
     resize_fixture_target: Option<TerminalTarget>,
     #[cfg(test)]
     paste_test: PasteTest,
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) stop_after_arm: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 }
 
 #[derive(Default)]
@@ -1586,6 +1589,7 @@ impl Engine {
             tmux,
             socket,
             agent_epoch: Uuid::new_v4(),
+            stops: crate::StopAdmission::default(),
             ownership: Arc::default(),
             lanes: Mutex::default(),
             historical_views: Mutex::default(),
@@ -1593,6 +1597,8 @@ impl Engine {
             resize_fixture_target: None,
             #[cfg(test)]
             paste_test: PasteTest::default(),
+            #[cfg(all(test, target_os = "macos"))]
+            stop_after_arm: None,
         }
     }
 
@@ -2580,6 +2586,11 @@ impl Engine {
                 expected_runtime_id,
                 mutation_id,
             } => {
+                let Some(_admitted) = self.stops.admit() else {
+                    return DesktopSessionResponse::Blocked {
+                        issue: ProductIssue::PendingUnavailable,
+                    };
+                };
                 let operation = StopIdentity {
                     session_id,
                     runtime_id: expected_runtime_id,
@@ -6253,6 +6264,12 @@ impl Engine {
             return Ok(disposition.status());
         }
 
+        #[cfg(all(test, target_os = "macos"))]
+        if let Some((armed, proceed)) = &self.stop_after_arm {
+            armed.notify_one();
+            proceed.notified().await;
+        }
+
         self.owners().revoke(operation.runtime_id);
         let Ok(reply) = self
             .command(&["if-shell", "-F", "-t", pane, &guard, &branch, &otherwise])
@@ -6291,15 +6308,16 @@ impl Engine {
         saved: StopRecord,
     ) -> Result<StopStatus, ProductIssue> {
         let prior = saved.disposition;
+        // @invariant: Reconciliation requires a completed command response before sampling the Runtime.
         if !matches!(prior, StopDisposition::Witnessed | StopDisposition::Settled) {
-            return Ok(saved.disposition.status());
+            return Ok(prior.status());
         }
         let witness = saved.witness.ok_or(ProductIssue::CatalogUnavailable)?;
         let operation = saved.operation;
         let current = catalog
             .run(move |db, _| db.history_exact(operation.session_id))
             .await?;
-        if !current.is_some_and(|record| record.matches_stop(&witness)) {
+        if !current.is_some_and(|record| record.matches_stop(operation, &witness)) {
             return Ok(StopStatus::Unconfirmed);
         }
         let name = tmux_name(operation.session_id, operation.runtime_id);

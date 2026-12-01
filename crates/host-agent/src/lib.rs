@@ -200,8 +200,7 @@ mod w1_create_tests {
         stop(job).await;
     }
 
-    #[tokio::test]
-    async fn w3_stop() {
+    fn stop_fixture() -> Fixture {
         let fixture = Fixture::new();
         let tmux = TMUX
             .replace(
@@ -222,7 +221,9 @@ mod w1_create_tests {
             if test "$#" -eq 10; then printf '%s\n' "$9" | awk '{print "rs-rejected-" $6}'; fi
             exit 0
           fi
-          if test -f stop-intact; then exit 0; fi"#,
+          if test -f stop-intact; then exit 0; fi
+          printf '%s\n' "$name" >> stop-dispatched
+          test ! -f stop-reply-lost-before-effect || exit 1"#,
             )
             .replace(
                 r#"printf '%s\n' "$9" | awk '{print $6}' ;;"#,
@@ -230,8 +231,35 @@ mod w1_create_tests {
           printf '%s\n' "$9" | awk '{print $6}' ;;"#,
             );
         tests::fixture_program(&fixture.root.join("tmux"), &tmux);
-        let (_master, _slave, tty) = observation_pty();
+        let tty = fs::read_to_string(fixture.root.join("tty")).unwrap();
         fixture.birth_device(&tty);
+        fixture
+    }
+
+    fn stop_request(operation: StopIdentity, submit: bool) -> DesktopSessionRequest {
+        let StopIdentity {
+            session_id,
+            runtime_id: expected_runtime_id,
+            mutation_id,
+        } = operation;
+        if submit {
+            DesktopSessionRequest::Stop {
+                session_id,
+                expected_runtime_id,
+                mutation_id,
+            }
+        } else {
+            DesktopSessionRequest::StopStatus {
+                session_id,
+                expected_runtime_id,
+                mutation_id,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn w3_stop() {
+        let fixture = stop_fixture();
         let lane = fixture.lane().await;
         let job = fixture.serve(lane.clone()).await;
         let workspace = fixture.register().await;
@@ -296,26 +324,8 @@ mod w1_create_tests {
             mutation_id: Uuid::new_v4(),
         };
         let check = async |operation: StopIdentity, submit, status| {
-            let StopIdentity {
-                session_id,
-                runtime_id: expected_runtime_id,
-                mutation_id,
-            } = operation;
-            let request = if submit {
-                DesktopSessionRequest::Stop {
-                    session_id,
-                    expected_runtime_id,
-                    mutation_id,
-                }
-            } else {
-                DesktopSessionRequest::StopStatus {
-                    session_id,
-                    expected_runtime_id,
-                    mutation_id,
-                }
-            };
             assert_eq!(
-                desktop(&fixture, request).await,
+                desktop(&fixture, stop_request(operation, submit)).await,
                 DesktopSessionResponse::Stop { operation, status }
             );
         };
@@ -326,7 +336,7 @@ mod w1_create_tests {
         let pane = fs::read(fixture.root.join(&pane_file)).unwrap();
         fixture.set(&pane_file, format!("$1|@1|%7|{}\n", std::process::id()));
         check(changed_pane, true, StopStatus::Refused).await;
-        fixture.set(&pane_file, pane);
+        fixture.set(&pane_file, &pane);
         check(changed_pane, true, StopStatus::Refused).await;
 
         let refused = identity(session, runtime);
@@ -336,7 +346,30 @@ mod w1_create_tests {
         check(refused, false, StopStatus::Refused).await;
         let intact = identity(session, runtime);
         fixture.set("stop-intact", "");
-        check(intact, true, StopStatus::NotStopped).await;
+        fixture.set("stop-followup-unavailable", "");
+        check(intact, true, StopStatus::Unconfirmed).await;
+        fs::remove_file(fixture.root.join("stop-followup-unavailable")).unwrap();
+        fixture.set(&pane_file, format!("$1|@1|%7|{}\n", std::process::id()));
+        assert!(session_history(&fixture).await.iter().any(|row| {
+            row.session_id == session
+                && row.runtime_id == Some(runtime)
+                && row.stop_operation
+                    == Some(model::HistoryStop {
+                        operation: intact,
+                        status: model::HistoryStopStatus::Unconfirmed,
+                    })
+                && row.observation == HistoryObservation::Unavailable
+                && !row.can_stop
+        }));
+        fixture.set(&pane_file, pane);
+        assert!(session_history(&fixture).await.iter().any(|row| {
+            row.session_id == session
+                && row.runtime_id == Some(runtime)
+                && row.stop_operation.is_none()
+                && row.observation == HistoryObservation::Running
+                && row.can_stop
+        }));
+        check(intact, false, StopStatus::NotStopped).await;
         fs::remove_file(fixture.root.join("stop-intact")).unwrap();
         assert!(!fixture.root.join("stopped").exists());
 
@@ -424,6 +457,218 @@ mod w1_create_tests {
         assert_eq!(
             fs::read_to_string(fixture.root.join("stopped")).unwrap(),
             format!("{target}\n{other_target}\n")
+        );
+        stop(job).await;
+        #[cfg(target_os = "macos")]
+        {
+            stop_during_repair(false).await;
+            stop_during_repair(true).await;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn stop_during_repair(reply_lost_before_effect: bool) {
+        use crate::model::{
+            InstalledAgentIdentity, InstalledAgentMessage, InstalledAgentReply,
+            InstalledAgentRequest, LocalFileIdentity,
+        };
+        use tokio::sync::Notify;
+
+        let fixture = stop_fixture();
+        let armed = Arc::new(Notify::new());
+        let proceed = Arc::new(Notify::new());
+        let mut engine = fixture.engine();
+        engine.stop_after_arm = Some((armed.clone(), proceed.clone()));
+        let file = LocalFileIdentity {
+            device: 1,
+            inode: 1,
+        };
+        let identity = InstalledAgentIdentity {
+            registration: Uuid::new_v4(),
+            instance: Uuid::new_v4(),
+            pid: std::process::id(),
+            birth: 1,
+            support: file,
+            run: file,
+            helper: file,
+            tmux: file,
+        };
+        let check_in = installed::CheckIn::new(
+            UnixListener::bind(fixture.root.join("check-in.sock")).unwrap(),
+            identity,
+        );
+        let lane = fixture.lane().await;
+        let mut job = FixtureServer(tokio::spawn(serve_local_with_check_in(
+            engine,
+            Arc::new(AgentLock::acquire(&fixture.root).unwrap()),
+            Some(lane.clone()),
+            Some(Arc::new(check_in)),
+        )));
+        fixture.wait_listening(&job).await;
+        let workspace = fixture.register().await;
+        let CreateState::Confirmed { outcome, .. } =
+            fixture.call(&create(Uuid::new_v4(), workspace, None)).await
+        else {
+            panic!("fixture did not settle its launch");
+        };
+        let runtime = outcome.runtime;
+        let operation = StopIdentity {
+            session_id: runtime.session_id,
+            runtime_id: runtime.runtime_id,
+            mutation_id: Uuid::new_v4(),
+        };
+        let dispatch_log = fixture.root.join("stop-dispatched");
+        let killed = fixture.root.join("stopped");
+        if reply_lost_before_effect {
+            fixture.set("stop-reply-lost-before-effect", "");
+        } else {
+            fixture.set("stop-followup-unavailable", "");
+        }
+        let stop_submission = ProductRequest::DesktopSession {
+            request: stop_request(operation, true),
+        };
+        let submit = product_request(&fixture.root, &stop_submission);
+        tokio::pin!(submit);
+        tokio::select! {
+            result = &mut submit => panic!("Stop returned before its journal pause: {result:?}"),
+            result = tokio::time::timeout(IO_TIMEOUT, armed.notified()) => result.unwrap(),
+        }
+        let disposition = || async {
+            lane.run(move |db, _| Ok(db.stop_record(operation.mutation_id)?.unwrap().disposition))
+                .await
+                .unwrap()
+        };
+        assert_eq!(disposition().await, catalog::StopDisposition::Armed);
+        assert!(!dispatch_log.exists());
+
+        let mut peer = connect_agent(&fixture.root).await.unwrap();
+        let identified: InstalledAgentMessage<InstalledAgentReply> = exchange_on_ref(
+            &mut peer,
+            &InstalledAgentMessage {
+                installed: InstalledAgentRequest::Identify {},
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(identified.installed, InstalledAgentReply::Identity { identity: observed } if observed == identity)
+        );
+        let restarting: InstalledAgentMessage<InstalledAgentReply> = exchange_on_ref(
+            &mut peer,
+            &InstalledAgentMessage {
+                installed: InstalledAgentRequest::Restart { identity },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(restarting.installed, InstalledAgentReply::Restarting { identity: observed } if observed == identity)
+        );
+        let later = StopIdentity {
+            mutation_id: Uuid::new_v4(),
+            ..operation
+        };
+        assert_eq!(
+            desktop(&fixture, stop_request(later, true)).await,
+            DesktopSessionResponse::Blocked {
+                issue: ProductIssue::PendingUnavailable
+            },
+        );
+        assert!(!job.0.is_finished());
+        assert_eq!(disposition().await, catalog::StopDisposition::Armed);
+        assert!(!dispatch_log.exists());
+        proceed.notify_one();
+        tokio::time::timeout(IO_TIMEOUT, &mut job.0)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            disposition().await,
+            if reply_lost_before_effect {
+                catalog::StopDisposition::Armed
+            } else {
+                catalog::StopDisposition::Witnessed
+            }
+        );
+        drop(lane);
+        fixture.wait_restart_released().await;
+        let job = fixture.serve(fixture.lane().await).await;
+
+        if reply_lost_before_effect {
+            fs::remove_file(fixture.root.join("stop-reply-lost-before-effect")).unwrap();
+        } else {
+            fs::remove_file(fixture.root.join("stop-followup-unavailable")).unwrap();
+            fixture.set("replacement-server", "");
+        }
+        let history = || async {
+            let rows = session_history(&fixture).await;
+            let [row] = rows.as_slice() else {
+                panic!("expected the original History row")
+            };
+            assert_eq!(row.session_id, operation.session_id);
+            assert_eq!(row.runtime_id, Some(operation.runtime_id));
+            assert_eq!(row.operation_id, runtime.operation_id);
+            assert!(!row.can_stop);
+            row.clone()
+        };
+        let pending = history().await;
+        assert_eq!(pending.observation, HistoryObservation::Unavailable);
+        assert_eq!(
+            pending.stop_operation,
+            Some(model::HistoryStop {
+                operation,
+                status: model::HistoryStopStatus::Unconfirmed
+            })
+        );
+        if reply_lost_before_effect {
+            assert_eq!(
+                desktop(&fixture, stop_request(operation, true)).await,
+                DesktopSessionResponse::Stop {
+                    operation,
+                    status: StopStatus::Unconfirmed
+                },
+            );
+            assert_eq!(
+                desktop(&fixture, stop_request(later, true)).await,
+                DesktopSessionResponse::Stop {
+                    operation: later,
+                    status: StopStatus::Conflict
+                },
+            );
+            assert_eq!(history().await, pending);
+            let Response::Runtimes { runtimes } =
+                request(&fixture.root, &Request::List {}).await.unwrap()
+            else {
+                panic!("expected live Runtime inventory");
+            };
+            assert!(runtimes.iter().any(|current| {
+                current.session_id == runtime.session_id
+                    && current.runtime_id == runtime.runtime_id
+                    && current.operation_id == runtime.operation_id
+                    && current.pane_id == runtime.pane_id
+                    && !current.exited
+            }));
+            assert!(!killed.exists());
+        } else {
+            fs::remove_file(fixture.root.join("replacement-server")).unwrap();
+            let settled = history().await;
+            assert_eq!(settled.observation, HistoryObservation::ConfirmedExited);
+            assert_eq!(
+                settled.stop_operation,
+                Some(model::HistoryStop {
+                    operation,
+                    status: model::HistoryStopStatus::Stopped
+                })
+            );
+            assert_eq!(
+                fs::read_to_string(killed).unwrap(),
+                format!("{}\n", runtime.tmux_name)
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(dispatch_log).unwrap(),
+            format!("{}\n", runtime.tmux_name)
         );
         stop(job).await;
     }
@@ -704,13 +949,16 @@ use std::{
     fs::{self, File, OpenOptions},
     os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
-    sync::{Mutex, Semaphore},
+    sync::{Mutex, RwLock, RwLockReadGuard, Semaphore},
     task::JoinSet,
 };
 
@@ -2018,6 +2266,25 @@ async fn serve_local(
     .await
 }
 
+#[derive(Default)]
+pub(crate) struct StopAdmission {
+    closed: AtomicBool,
+    active: RwLock<()>,
+}
+
+impl StopAdmission {
+    pub(crate) fn admit(&self) -> Option<RwLockReadGuard<'_, ()>> {
+        // @invariant: Register the reader before checking admission so Repair can drain accepted Stops.
+        let guard = self.active.try_read().ok()?;
+        (!self.closed.load(Ordering::Acquire)).then_some(guard)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn close(&self) -> bool {
+        !self.closed.swap(true, Ordering::AcqRel)
+    }
+}
+
 async fn serve_local_with_check_in(
     engine: Engine,
     guard: Arc<AgentLock>,
@@ -2063,7 +2330,7 @@ async fn serve_local_with_check_in(
                             && (_registration_socket || installed::is_request(&bytes))
                         {
                             return check_in
-                                .respond(&mut stream, &bytes, _registration_socket, &creations, &shutdown)
+                                .respond(&mut stream, &bytes, _registration_socket, &creations, &engine.stops, &shutdown)
                                 .await;
                         }
                         dispatch(&bytes, &engine, &creations, catalog.as_ref()).await
@@ -2135,7 +2402,6 @@ pub mod installed {
         ffi::{CStr, CString, OsStr},
         io,
         os::{fd::FromRawFd, unix::ffi::OsStrExt},
-        sync::atomic::{AtomicBool, Ordering},
     };
     use uuid::Uuid;
 
@@ -2322,12 +2588,8 @@ pub mod installed {
             ServiceProfiles::new(Some(&service_path)),
         );
         listener.set_nonblocking(true)?;
-        let check_in = CheckIn {
-            listener: UnixListener::from_std(listener)?,
-            identity,
-            restarting: AtomicBool::new(false),
-            lose_restart_reply,
-        };
+        let mut check_in = CheckIn::new(UnixListener::from_std(listener)?, identity);
+        check_in.lose_restart_reply = lose_restart_reply;
         serve_local_with_check_in(
             Engine::new(tmux, run.join("tmux.sock")),
             guard,
@@ -2340,12 +2602,20 @@ pub mod installed {
     pub(super) struct CheckIn {
         pub(super) listener: UnixListener,
         identity: InstalledAgentIdentity,
-        restarting: AtomicBool,
         #[cfg(debug_assertions)]
         lose_restart_reply: bool,
     }
 
     impl CheckIn {
+        pub(super) fn new(listener: UnixListener, identity: InstalledAgentIdentity) -> Self {
+            Self {
+                listener,
+                identity,
+                #[cfg(debug_assertions)]
+                lose_restart_reply: false,
+            }
+        }
+
         pub(super) fn activate(
             run: &Path,
             catalog: &Path,
@@ -2428,9 +2698,9 @@ pub mod installed {
                 "Launchd registration socket is not private"
             );
             listener.set_nonblocking(true)?;
-            Ok(Self {
-                listener: UnixListener::from_std(listener)?,
-                identity: InstalledAgentIdentity {
+            Ok(Self::new(
+                UnixListener::from_std(listener)?,
+                InstalledAgentIdentity {
                     registration,
                     instance: Uuid::new_v4(),
                     pid,
@@ -2440,10 +2710,7 @@ pub mod installed {
                     helper: file_identity(&helper),
                     tmux: file_identity(&tmux_identity),
                 },
-                restarting: AtomicBool::new(false),
-                #[cfg(debug_assertions)]
-                lose_restart_reply: false,
-            })
+            ))
         }
 
         pub(super) async fn respond(
@@ -2452,6 +2719,7 @@ pub mod installed {
             bytes: &[u8],
             registration_socket: bool,
             creations: &Mutex<()>,
+            stops: &StopAdmission,
             shutdown: &tokio::sync::Notify,
         ) -> Result<Vec<u8>> {
             use InstalledAgentReply as Reply;
@@ -2491,7 +2759,7 @@ pub mod installed {
             } else {
                 None
             };
-            let restart = creation_guard.is_some() && !self.restarting.swap(true, Ordering::AcqRel);
+            let restart = creation_guard.is_some() && stops.close();
             let reply = if restart {
                 Reply::Restarting { identity }
             } else {
@@ -2506,6 +2774,7 @@ pub mod installed {
                 let _ = tokio::time::timeout(IO_TIMEOUT, stream.write_all(&frame)).await;
             }
             if restart {
+                let _settled = stops.active.write().await;
                 shutdown.notify_one();
                 // @invariant: Hold the creation lock until agent shutdown cancels this connection.
                 std::future::pending::<()>().await;
