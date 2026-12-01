@@ -19,6 +19,7 @@ import tempfile
 import time
 import uuid
 from contextlib import closing
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
@@ -398,7 +399,10 @@ def installed_sample(event, record):
     with (home / "Library/LaunchAgents" / f"{LABELS[1]}.plist").open("rb") as stream:
         tmux = Path(plistlib.load(stream)["ProgramArguments"][0])
     server = tmux_sample(tmux, run)
-    definition(LABELS[1], server["pid"])
+    loaded_tmux, _, tmux_definition = definition(LABELS[1], server["pid"])
+    require(loaded_tmux == tmux
+            and tmux_definition["ProgramArguments"][1:4] == ["-D", "-S", str(run / "tmux.sock")],
+            "Loaded tmux does not match the dedicated executable and socket")
     observed = {
         "app": app_sample(record), "labels": LABELS, "run_mode": "0700",
         "run_length": length, "support_digest": token(str(run.parent.resolve())),
@@ -419,22 +423,23 @@ def installed_sample(event, record):
 
 def w1_sample(manifest, event):
     lab = W1Record(private_path(manifest, existing=True))
+    tmux = Path(lab.tmux)
     pid = lab.loaded_pid("agent")
     path, identity = process(pid)
     require(path == lab.host, "W1 peer executable changed")
     result = {"source_digest": sha256(lab.manifest), "peer": identity}
-    result["tmux"] = tmux_sample(lab.tmux, lab.state)
+    result["tmux"] = tmux_sample(tmux, lab.state)
     require(result["tmux"]["pid"] == lab.loaded_pid("tmux"), "W1 dedicated tmux changed")
     if event == "w1_refusal":
         try:
             health(lab.state)
         except (ConnectionError, TimeoutError):
-            clients = tmux_command(lab.tmux, lab.state, "list-clients", "-F", "#{client_pid}")
+            clients = tmux_command(tmux, lab.state, "list-clients", "-F", "#{client_pid}")
             result["client_count"] = len(clients.splitlines())
             return result
         raise Fail("W1 peer remained reachable during refusal")
     require(health(lab.state) == pid, "W1 health peer changed")
-    return {**result, **operations(lab.catalog, lab.state, lab.tmux)}
+    return {**result, **operations(lab.catalog, lab.state, tmux)}
 
 
 def terminal_samples(run, sample, status_path):
@@ -444,6 +449,8 @@ def terminal_samples(run, sample, status_path):
         raise Hold("Missing native terminal status")
     verified = {}
     for status in statuses:
+        if "epoch" not in status:
+            raise Hold("Missing native View ownership status")
         terminal = field(status, "terminal")
         view_id = field(terminal, "view_id")
         target = field(terminal, "target")
@@ -456,7 +463,8 @@ def terminal_samples(run, sample, status_path):
                 "Native View target did not match the live managed pane")
         peer, reply = ipc(run / "agent.sock", {"op": "terminal_status", "terminal": terminal})
         require(peer == health(run) and reply["result"] == "terminal_status"
-                and reply["status"]["terminal"] == terminal,
+                and reply["status"]["terminal"] == terminal
+                and reply["status"]["epoch"] == status["epoch"],
                 "The original host did not corroborate the native View")
         verified[runtime] = {
             "view": view_id, "client": one_view(row),
@@ -907,7 +915,8 @@ def self_test():
     record, digest, captures, observations = fixture()
     validate_producer(record)
     with tempfile.TemporaryDirectory(prefix="rs-w3-evidence-fixture-") as directory:
-        path = Path(directory).resolve() / "producer.json"
+        directory = Path(directory).resolve()
+        path = directory / "producer.json"
         expected = write_private(path, record)
         assert producer(path, expected) == record
         try:
@@ -916,6 +925,23 @@ def self_test():
             pass
         else:
             raise AssertionError("Accepted an unbound producer record")
+        # W1Record exposes the qualified executable as a string from its manifest.
+        tmux = directory / "tmux"
+        tmux.write_bytes(b"fixture executable")
+        with patch(__name__ + ".W1Record") as record_type, \
+                patch(__name__ + ".process") as live_process, \
+                patch(__name__ + ".tmux_command", return_value="42|1|generation|3.8"), \
+                patch(__name__ + ".command", return_value="tmux 3.8"), \
+                patch(__name__ + ".health", return_value=42), \
+                patch(__name__ + ".operations", return_value={}):
+            lab = record_type.return_value
+            lab.tmux = str(tmux)
+            lab.state = directory
+            lab.host = directory / "host-agent"
+            lab.manifest = path
+            lab.loaded_pid.return_value = 42
+            live_process.return_value = (lab.host, {"pid": 42})
+            assert w1_sample(path, "w1_launch")["tmux"]["executable_sha256"] == sha256(tmux)
     assert validate_events(record, digest, captures, observations)["w3_additional_provider_starts"] == {
         "claude_code": 0, "codex": 0,
     }
