@@ -2820,7 +2820,7 @@ impl DesktopBridge {
         &self,
         runtime_id: &str,
         upgrade: TerminalObserverUpgrade,
-    ) -> Result<(AttachmentMode, AttachmentSource)> {
+    ) -> Result<(TerminalRestoration, UpgradeSource)> {
         let TerminalObserverUpgrade { restoration, owner } = upgrade;
         let previous = &restoration.previous;
         ensure!(
@@ -2848,11 +2848,11 @@ impl DesktopBridge {
             _ => bail!("Terminal observer owner changed"),
         }
         Ok((
-            AttachmentMode::Restore(restoration),
-            AttachmentSource::Upgrade(UpgradeSource {
+            restoration,
+            UpgradeSource {
                 observer: Arc::downgrade(observer),
                 owner: registered.clone(),
-            }),
+            },
         ))
     }
 
@@ -2861,8 +2861,38 @@ impl DesktopBridge {
         runtime_id: &str,
         upgrade: TerminalObserverUpgrade,
     ) -> Result<Attachment> {
-        let (mode, source) = self.admit_observer_upgrade(runtime_id, upgrade)?;
-        self.attach_view(runtime_id, mode, Some(source)).await
+        let (restoration, source) = self.admit_observer_upgrade(runtime_id, upgrade)?;
+        if matches!(source.owner.as_ref(), ObserverSource::Local) {
+            let observer = source.current(&self.views.lock().unwrap())?;
+            let corroborate = async {
+                #[cfg(target_os = "macos")]
+                self.require_local_services().await?;
+                ensure!(
+                    self.directory()? == &observer.directory && self.tmux_path()? == &observer.tmux,
+                    "Terminal observer owner changed"
+                );
+                let current = inventory(&observer.views, &observer.directory).await?;
+                restoration.check_inventory(TerminalInventoryBinding::current(
+                    &observer.terminal,
+                    &current,
+                )?)?;
+                status_reply(&observer)
+                    .await
+                    .map_err(StatusFailure::into_error)?;
+                Ok(())
+            };
+            tokio::select! {
+                biased;
+                _ = observer.retired() => bail!("Terminal observer is no longer current"),
+                result = corroborate => result?,
+            }
+        }
+        self.attach_view(
+            runtime_id,
+            AttachmentMode::Restore(restoration),
+            Some(AttachmentSource::Upgrade(source)),
+        )
+        .await
     }
 
     pub async fn confirm_writer(
@@ -3110,13 +3140,13 @@ impl DesktopBridge {
             runtime_id,
             mode,
             source,
-            async |runtime_id, view_id, mode, source| {
+            async |runtime_id, view_id, _mode, source| {
                 let upgrade = source.and_then(AttachmentSource::upgrade);
                 #[cfg(target_os = "macos")]
                 if let Some(ObserverSource::History(route)) =
                     source.map(|source| source.owner().as_ref())
                 {
-                    return if mode.is_candidate() {
+                    return if _mode.is_candidate() {
                         route
                             .open_current(runtime_id, view_id, || {
                                 if let Some(source) = upgrade {
@@ -3129,26 +3159,8 @@ impl DesktopBridge {
                         route.pin.open(view_id).await
                     };
                 }
-                #[cfg(target_os = "macos")]
-                self.require_local_services().await?;
-                if let Some(source) = upgrade
-                    && let AttachmentMode::Restore(expected) = mode
-                {
+                if let Some(source) = upgrade {
                     let observer = source.current(&self.views.lock().unwrap())?;
-                    ensure!(
-                        self.directory()? == &observer.directory
-                            && self.tmux_path()? == &observer.tmux,
-                        "Terminal observer owner changed"
-                    );
-                    let current = inventory(&observer.views, &observer.directory).await?;
-                    expected.check_inventory(TerminalInventoryBinding::current(
-                        &observer.terminal,
-                        &current,
-                    )?)?;
-                    status_reply(&observer)
-                        .await
-                        .map_err(StatusFailure::into_error)?;
-                    source.current(&self.views.lock().unwrap())?;
                     let Response::TerminalOpened { status } = observer
                         .agent_request(&Request::OpenTerminal {
                             runtime_id,
@@ -3160,6 +3172,8 @@ impl DesktopBridge {
                     };
                     return Ok((observer.directory.clone(), observer.tmux.clone(), status));
                 }
+                #[cfg(target_os = "macos")]
+                self.require_local_services().await?;
                 let directory = self.directory()?;
                 let Response::TerminalOpened { status } = agent_request(
                     &Arc::downgrade(&self.views),
@@ -3208,17 +3222,10 @@ impl DesktopBridge {
         let runtime_id = Uuid::parse_str(runtime_id)?;
         let view_id = Uuid::new_v4();
         let upgrade = source.as_ref().and_then(AttachmentSource::upgrade);
-        let observer = upgrade
-            .map(|source| {
-                source
-                    .current(&self.views.lock().unwrap())
-                    .map(|view| (source, view))
-            })
-            .transpose()?;
         let writer = mode.is_candidate().then_some((runtime_id, view_id));
-        let allocation = self.reserve(generation, writer)?;
+        let (allocation, observer) = self.reserve_attachment(generation, writer, upgrade)?;
         let opening = open(runtime_id, view_id, &mode, source.as_ref());
-        let (directory, tmux, status) = if let Some((source, observer)) = observer {
+        let (directory, tmux, status) = if let Some((source, observer)) = upgrade.zip(observer) {
             let opened = tokio::select! {
                 biased;
                 _ = observer.retired() => Err(anyhow::anyhow!("Terminal observer is no longer current")),
@@ -3385,12 +3392,18 @@ impl DesktopBridge {
         })
     }
 
-    fn reserve(&self, generation: u64, writer: Option<(Uuid, Uuid)>) -> Result<Arc<Allocation>> {
+    fn reserve_attachment(
+        &self,
+        generation: u64,
+        writer: Option<(Uuid, Uuid)>,
+        upgrade: Option<&UpgradeSource>,
+    ) -> Result<(Arc<Allocation>, Option<Arc<View>>)> {
         let mut views = self.views.lock().unwrap();
         ensure!(
             generation == self.generation.load(Ordering::SeqCst),
             "View context changed"
         );
+        let observer = upgrade.map(|source| source.current(&views)).transpose()?;
         if views.allocated.load(Ordering::Relaxed) == VIEW_LIMIT {
             views.reclaim_eof_slot();
         }
@@ -3413,7 +3426,13 @@ impl DesktopBridge {
                 },
             );
         }
-        Ok(allocation)
+        Ok((allocation, observer))
+    }
+
+    #[cfg(test)]
+    fn reserve(&self, generation: u64, writer: Option<(Uuid, Uuid)>) -> Result<Arc<Allocation>> {
+        self.reserve_attachment(generation, writer, None)
+            .map(|(allocation, _)| allocation)
     }
 
     fn start_attachment(
@@ -4884,7 +4903,8 @@ mod tests {
             ipc.reply_inventory(agent_pid, vec![runtime])
         );
         assert!(admission.unwrap().is_some());
-        start_control(&view);
+        // Drive each refresh so a background renewal cannot race the input assertion.
+        let denied = PasteIpc::refresh(&view);
         let (peer, request) = ipc.receive().await;
         assert!(
             matches!(request, Request::AcquireTerminal { terminal } if terminal == view.terminal)
@@ -4895,6 +4915,7 @@ mod tests {
                 message: "catalog unavailable".into(),
             },
         );
+        denied.await.unwrap();
         assert!(
             ipc.input(&view, previous_incarnation, b'x')
                 .await
@@ -4908,21 +4929,7 @@ mod tests {
                 .is_err()
         );
         assert!(!ipc.bridge.read(&id).await.unwrap().writable);
-        let (peer, request) = ipc.receive().await;
-        assert!(
-            matches!(request, Request::AcquireTerminal { terminal } if terminal == view.terminal)
-        );
-        let token = Uuid::new_v4();
-        PasteIpc::reply(peer, Response::TerminalControl { token, epoch });
-        assert!(view.control.lock().await.lease.is_some());
-        view.output.lock().await.status.epoch = Some(epoch);
-        let current = ipc
-            .bridge
-            .read(&id)
-            .await
-            .unwrap()
-            .paste_incarnation
-            .unwrap();
+        let (token, _, current) = ipc.grant(&view).await;
         assert_ne!(current, previous_incarnation);
         assert!(
             ipc.input(&view, previous_incarnation, b'x')
@@ -5002,7 +5009,7 @@ mod tests {
                 .is_empty()
         );
 
-        let (mode, source) = ipc
+        let (restoration, source) = ipc
             .bridge
             .admit_observer_upgrade(&runtime_id, upgrade(source_id))
             .unwrap();
@@ -5010,8 +5017,8 @@ mod tests {
             .bridge
             .attach_view_with_source(
                 &runtime_id,
-                mode,
-                Some(source),
+                AttachmentMode::Restore(restoration),
+                Some(AttachmentSource::Upgrade(source)),
                 async |runtime, view, _, source| {
                     let source = source.unwrap().upgrade().unwrap();
                     assert!(Arc::ptr_eq(&source.owner, &owner));
@@ -5038,7 +5045,7 @@ mod tests {
                 .is_empty()
         );
 
-        let (mode, source) = ipc
+        let (restoration, source) = ipc
             .bridge
             .admit_observer_upgrade(&runtime_id, upgrade(source_id))
             .unwrap();
@@ -5053,8 +5060,8 @@ mod tests {
             ipc.bridge
                 .attach_view_with_source(
                     &runtime_id,
-                    mode,
-                    Some(source),
+                    AttachmentMode::Restore(restoration),
+                    Some(AttachmentSource::Upgrade(source)),
                     async |_, _, _, _| panic!("Stale W1 upgrade reached host dispatch"),
                 )
                 .await
@@ -5187,6 +5194,47 @@ mod tests {
             );
         }
         ipc.no_request().await;
+
+        let (other_candidate, _output) = ipc.attach();
+        let other_id = other_candidate.terminal.view_id;
+        let reservation = ipc
+            .bridge
+            .reserve(0, Some((ipc.target.runtime_id, other_id)))
+            .unwrap();
+        ipc.bridge
+            .views
+            .lock()
+            .unwrap()
+            .writer_candidates
+            .get_mut(&ipc.target.runtime_id)
+            .unwrap()
+            .proof = Some((expected, Instant::now() + WRITER_CANDIDATE_TTL));
+        let mut wrong_session = upgrade_from(&observer);
+        wrong_session.restoration.session_id = Uuid::new_v4();
+        let (result, ()) = tokio::join!(
+            ipc.bridge.upgrade_observer(&runtime_id, wrong_session),
+            ipc.reply_inventory(expected.agent_pid, vec![runtime.clone()])
+        );
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("not corroborated")
+        );
+        {
+            let views = ipc.bridge.views.lock().unwrap();
+            assert!(
+                views
+                    .writer_candidate(&other_candidate.terminal, expected)
+                    .is_ok()
+            );
+            assert!(views.restored_writers.is_empty());
+        }
+        ipc.bridge.detach(&other_id.to_string());
+        drop(reservation);
+        ipc.no_request().await;
+
         let (current, ()) = tokio::join!(
             ipc.bridge
                 .upgrade_observer(&runtime_id, upgrade_from(&observer)),
@@ -5250,10 +5298,11 @@ mod tests {
             (false, false, true),
             (false, false, false),
         ] {
-            let (mode, source) = ipc
+            let (restoration, source) = ipc
                 .bridge
                 .admit_observer_upgrade(&runtime_id, upgrade_from(&observer))
                 .unwrap();
+            let mode = AttachmentMode::Restore(restoration);
             let (candidate, output) = ipc.attach();
             let id = candidate.terminal.view_id;
             let wire_id = id.to_string();
@@ -5287,8 +5336,8 @@ mod tests {
                 views.restored_writers.insert(
                     id,
                     RestoredWriter {
-                        source: source.owner().clone(),
-                        upgrade: source.upgrade().cloned(),
+                        source: source.owner.clone(),
+                        upgrade: Some(source),
                         acknowledged_grid: None,
                     },
                 );
@@ -5532,7 +5581,7 @@ mod tests {
             {
                 let views = ipc.bridge.views.lock().unwrap();
                 assert!(Arc::ptr_eq(
-                    &recovered.upgrade().unwrap().current(&views).unwrap(),
+                    &recovered.current(&views).unwrap(),
                     &candidate
                 ));
             }

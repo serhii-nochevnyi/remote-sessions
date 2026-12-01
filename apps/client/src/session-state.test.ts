@@ -2859,11 +2859,13 @@ test("a local observer request carries an upgrade intent and the exact previous 
   const attach = fixture.park("terminal_attach");
   const upgrading = fixture.connect("ordinary");
   const reconnect = restoration(observer.binding, 12, nativeRuntime);
-  assert.deepEqual(await attach.entered, {
+  const upgrade = {
     runtimeId, observerUpgrade: { restoration: reconnect.restoration, owner: { kind: "local" } },
-  });
+  };
+  assert.deepEqual(await attach.entered, upgrade);
   attach.reject(Error("Terminal observer is no longer current"));
   await assert.rejects(upgrading, /observer is no longer current/);
+  assert.deepEqual(fixture.counts("terminal_attach"), [{ runtimeId, observer: true }, upgrade]);
   assert.deepEqual(fixture.counts("terminal_confirm_writer"), []);
   assert.deepEqual(mutatingCommands(fixture), []);
 });
