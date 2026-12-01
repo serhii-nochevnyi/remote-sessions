@@ -2849,8 +2849,7 @@ exec {} "${{args[@]}}"
         assert_eq!(fixture.machine.bootstrap_entries(), bootstraps);
 
         let journal = fixture.scope.catalog().join("catalog.sqlite3-journal");
-        fs::write(&journal, b"in-flight catalog write")
-            .expect("stage transient SQLite journal");
+        fs::write(&journal, b"in-flight catalog write").expect("stage transient SQLite journal");
         fixture
             .machine
             .observations
