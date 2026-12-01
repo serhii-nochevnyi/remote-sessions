@@ -1,4 +1,4 @@
-import type { Chunk, CreateStatus, Inventory, LocalCreate, RuntimeInfo, TerminalScope, TerminalViewScope, localClient } from "./local-client.ts";
+import type { Chunk, CreateStatus, Inventory, LocalCreate, RuntimeInfo, SessionHistoryRow, TerminalScope, TerminalViewScope, localClient } from "./local-client.ts";
 import type { CreateExposure } from "./presentation-preferences.ts";
 import type { OrderedGeometry } from "./terminal-geometry.ts";
 import { sameSize, sameTerminal } from "./terminal-geometry.ts";
@@ -64,15 +64,76 @@ export function viewAvailability(
   return runtime ? (runtime.exited ? "exited" : "live") : "missing";
 }
 
+export function historyWorkspaceGroups(rows: readonly SessionHistoryRow[]) {
+  const groups = new Map<string | null, { workspaceId: string | null; label: string | null; rows: SessionHistoryRow[] }>();
+  for (const row of rows) {
+    const group = groups.get(row.workspace_id) ?? { workspaceId: row.workspace_id, label: null, rows: [] };
+    if (row.workspace_id !== null) group.label ??= row.workspace_label;
+    group.rows.push(row);
+    groups.set(group.workspaceId, group);
+  }
+  return [...groups.values()].sort((left, right) =>
+    left.workspaceId === null ? 1 : right.workspaceId === null ? -1 : left.workspaceId.localeCompare(right.workspaceId));
+}
+
+export function historyRuntime(row: SessionHistoryRow, inventory: Inventory | null): RuntimeInfo | undefined {
+  if (row.observation !== "running" || row.origin === "enrolled_w1" || inventory?.sourceId || !row.runtime_id) return;
+  return inventory?.runtimes.find(runtime => matchesHistoryRuntime(row, runtime));
+}
+
+function matchesHistoryRuntime(row: SessionHistoryRow, runtime: RuntimeInfo): boolean {
+  return row.observation === "running" && row.origin !== "enrolled_w1" && runtime.runtime_id === row.runtime_id &&
+    runtime.session_id === row.session_id && !runtime.exited && Boolean(runtime.pane_id && runtime.pane_pid) &&
+    (row.origin === "legacy_managed" ? runtime.origin === "legacy" :
+      runtime.origin === "managed" && Boolean(row.operation_id) && runtime.operation_id === row.operation_id &&
+      runtime.workspace_id === row.workspace_id);
+}
+
+export interface W1HistoryIntent extends SessionIdentity {
+  readonly historySourceId: string;
+  readonly runtimeId: string;
+  readonly workspaceId: string;
+}
+
+export function w1HistoryInventory(row: SessionHistoryRow | undefined, expected: W1HistoryIntent): Inventory | null {
+  const inventory = row?.original_owner;
+  const [runtime] = inventory?.runtimes ?? [];
+  if (!row || row.origin !== "enrolled_w1" || row.observation !== "running" ||
+      row.session_id !== expected.sessionId || row.runtime_id !== expected.runtimeId ||
+      row.operation_id !== expected.operationId || row.workspace_id !== expected.workspaceId ||
+      row.source_id !== expected.historySourceId || !inventory || inventory.sourceId !== expected.historySourceId ||
+      !runtime || inventory.runtimes.length !== 1 || !inventoryMatches(runtime, expected) ||
+      runtime.runtime_id !== expected.runtimeId || runtime.workspace_id !== expected.workspaceId ||
+      runtime.exited || !runtime.pane_pid || !runtime.pane_id) return null;
+  return inventory;
+}
+
+export function selectW1History(row: SessionHistoryRow) {
+  const { session_id, runtime_id, operation_id, workspace_id, source_id } = row;
+  if (row.origin !== "enrolled_w1" || row.observation !== "running") {
+    return { row, intent: undefined };
+  }
+  const unavailable = { row: { ...row, observation: "unavailable" as const, original_owner: null }, intent: undefined };
+  if (!runtime_id || !operation_id || !workspace_id || !source_id) return unavailable;
+  const intent: W1HistoryIntent = {
+    sessionId: session_id, operationId: operation_id, workspaceId: workspace_id,
+    runtimeId: runtime_id, historySourceId: source_id,
+  };
+  return w1HistoryInventory(row, intent) ? { row, intent } : unavailable;
+}
+
 export interface BoundTerminal {
   readonly identity: InventoryIdentity;
   readonly terminal: TerminalScope;
   readonly mountKey: string;
+  readonly readOnly?: true;
+  readonly ownerInventory?: () => Promise<Inventory | null>;
 }
 
 interface SessionIdentity {
   readonly sessionId: string;
   readonly operationId: string | null;
+  readonly historySourceId?: string;
 }
 
 export interface InventoryIdentity extends SessionIdentity {
@@ -149,7 +210,7 @@ function sameInventoryIdentity(left: InventoryIdentity, right: InventoryIdentity
 }
 
 function sameSessionIdentity(left: SessionIdentity, right: SessionIdentity) {
-  return left.sessionId === right.sessionId && left.operationId === right.operationId;
+  return left.sessionId === right.sessionId && left.operationId === right.operationId && left.historySourceId === right.historySourceId;
 }
 
 function inventoryConflicts(runtime: RuntimeInfo, expected: SessionIdentity, bound: BoundTerminal | null) {
@@ -180,6 +241,8 @@ export function mountedTerminal(
 ): MountedTerminal {
   if (closed || state === "changed") return { mode: "missing" };
   if (bound && expected && !sameSessionIdentity(bound.identity, expected)) return { mode: "missing" };
+  const source = expected?.historySourceId ?? bound?.identity.historySourceId;
+  if (inventory?.sourceId !== source) inventory = null;
   const runtime = inventory?.runtimes.find(entry => entry.runtime_id === id);
   const priorIdentity = expected ?? bound?.identity;
   if (priorIdentity && runtime && inventoryConflicts(runtime, priorIdentity, bound)) return { mode: "missing" };
@@ -228,6 +291,7 @@ export function mountedTerminal(
     sessionId: expected.sessionId,
     operationId: expected.operationId,
     workspaceId: runtime.workspace_id ?? bound?.identity.workspaceId ?? null,
+    ...(expected.historySourceId ? { historySourceId: expected.historySourceId } : {}),
   };
   const mode = rollover ? "rollover" : "live";
   return { mode, key: bound?.mountKey ?? `${id}:${identity.agentPid}`, intent: { mode, identity, runtime } };
@@ -280,6 +344,7 @@ export function cancelTerminalReconnect(record: TerminalRecord | undefined): Ter
 export function refreshTerminalRecord(record: TerminalRecord, inventory: Inventory | null): TerminalRecord {
   if (!record.binding) return record;
   const { binding, reconnectFrom } = record;
+  if (inventory?.sourceId !== binding.identity.historySourceId) inventory = null;
   const row = inventory?.runtimes.find(runtime => runtime.runtime_id === binding.terminal.target.runtime_id);
   if (reconnectFrom && row && inventoryConflicts(row, binding.identity, binding)) {
     return { binding: reconnectFrom, state: "changed", attempt: record.attempt };
@@ -352,10 +417,13 @@ export function explicitTerminalOpen(
   exposure: CreateExposure | undefined,
   bound: BoundTerminal | null,
   state: TerminalBindingState | undefined,
+  verifiedHistory?: SessionHistoryRow,
 ) {
   const decision = state === "changed" || (bound && (inventoryConflicts(runtime, bound.identity, bound) ||
     (!runtime.exited && !matchesPane(runtime, bound.terminal))))
-    ? "blocked" : inventoryOpen(status, runtime, exposure, "user");
+    ? "blocked" : verifiedHistory && !exposure
+      ? matchesHistoryRuntime(verifiedHistory, runtime) ? "inventory" : "blocked"
+      : inventoryOpen(status, runtime, exposure, "user");
   return { decision, retry: decision !== "blocked" && requiresTerminalReopen(state) && !runtime.exited };
 }
 
@@ -365,6 +433,7 @@ export function desiredTerminalMode(
   mayRestore: boolean,
 ): AttachmentMode | undefined {
   if (!intent) return;
+  if (intent.identity.historySourceId) return "observer";
   return intent.mode === "live" && (mayRestore || (active === "ordinary" && !intent.reconnect)) ? "ordinary" : "observer";
 }
 
@@ -398,7 +467,7 @@ export function mountedTerminalEntry(
 }
 
 export function terminalProofOnly(mounted: MountedTerminal, mode: AttachmentMode, mayRestore: boolean): boolean {
-  return mode === "observer" && mounted.intent?.mode === "rollover" && mayRestore;
+  return mode === "observer" && mounted.intent?.mode === "rollover" && !mounted.intent.identity.historySourceId && mayRestore;
 }
 
 export function acceptMountedRenderer(
@@ -432,12 +501,12 @@ export async function attachCurrentTerminal(
   mayRestore: () => boolean,
   active: () => boolean,
   detached: Promise<void>,
-  client: Pick<typeof localClient, "attach" | "detach" | "inventory">,
+  client: Pick<typeof localClient, "attach" | "detach" | "inventory"> & Partial<Pick<typeof localClient, "historyOwner">>,
 ) {
   const admissible = () => {
     const intent = current();
     if (!active() || !intent || desiredTerminalMode(intent, undefined, mayRestore()) !== mode ||
-        intent.runtime.runtime_id !== runtimeId || (mode === "observer" && !previous) ||
+        intent.runtime.runtime_id !== runtimeId || (mode === "observer" && !previous && !intent.identity.historySourceId) ||
         (previous && (!sameSessionIdentity(previous.identity, intent.identity) ||
           previous.identity.workspaceId !== intent.identity.workspaceId ||
           !matchesPane(intent.runtime, previous.terminal) ||
@@ -456,7 +525,10 @@ export async function attachCurrentTerminal(
     return latest && latest.mode === intent.mode && latest.reconnect === intent.reconnect && sameInventoryIdentity(identity, latest.identity) &&
       sameRuntime(latest.runtime, intent.runtime) ? latest : undefined;
   };
-  const options = mode === "observer" ? { observer: true as const }
+  const options = mode === "observer" ? {
+    observer: true as const,
+    ...(identity.historySourceId ? { historyTarget: { session_id: identity.sessionId } } : {}),
+  }
     : previous ? { restoration: { previous: previous.terminal, agent_pid: identity.agentPid,
       session_id: identity.sessionId, operation_id: identity.operationId } } : undefined;
   const attachment = await client.attach(runtimeId, options).catch((error: unknown) => {
@@ -471,7 +543,13 @@ export async function attachCurrentTerminal(
     (terminal.view_id !== previous.terminal.view_id && rollover === (terminal.agent_epoch !== previous.terminal.agent_epoch)));
   const proofMatches = matchesPane(intent.runtime, terminal) && sameTarget && matchesAttempt;
   const needsFreshInventory = rollover || intent.reconnect;
-  const fresh = needsFreshInventory && proofMatches && stillCurrent() ? await client.inventory().catch(() => null) : null;
+  const ownerInventory = identity.historySourceId
+    ? async () => {
+      const inventory = await client.historyOwner?.(identity.sessionId).catch(() => null);
+      return inventory && inventory.sourceId === identity.historySourceId ? inventory : null;
+    } : undefined;
+  const fresh = needsFreshInventory && proofMatches && stillCurrent()
+    ? await (identity.historySourceId ? ownerInventory?.() : client.inventory().catch(() => null)) ?? null : null;
   const freshRow = fresh?.runtimes.find(runtime => runtime.runtime_id === runtimeId);
   const corroborated = !needsFreshInventory || (fresh !== null && fresh.agent_pid === identity.agentPid &&
     freshRow !== undefined && sameRuntime(freshRow, intent.runtime));
@@ -486,7 +564,12 @@ export async function attachCurrentTerminal(
     }
     return;
   }
-  return { attachment, runtime: intent.runtime, binding: { identity, terminal, mountKey: previous?.mountKey ?? `${runtimeId}:${identity.agentPid}` }, isCurrent: () => {
+  const binding: BoundTerminal = {
+    identity, terminal, mountKey: previous?.mountKey ?? `${runtimeId}:${identity.agentPid}`,
+    ...(identity.historySourceId ? { readOnly: true as const } : {}),
+    ...(ownerInventory ? { ownerInventory } : {}),
+  };
+  return { attachment, runtime: intent.runtime, binding, isCurrent: () => {
     const latest = stillCurrent();
     return latest !== undefined && matchesPane(latest.runtime, terminal);
   } };
@@ -501,7 +584,7 @@ export async function adoptCurrentTerminal(
   scope: TerminalViewScope,
   accept: (binding: BoundTerminal) => boolean,
   detached: Promise<void>,
-  client: Pick<typeof localClient, "attach" | "detach" | "inventory">,
+  client: Pick<typeof localClient, "attach" | "detach" | "inventory"> & Partial<Pick<typeof localClient, "historyOwner">>,
 ) {
   scope.setInputEligible(false);
   const candidate = await attachCurrentTerminal(runtimeId, previous, mode, () => current(previous).intent,
@@ -543,7 +626,7 @@ interface MountedConfirmation {
 }
 
 function corroborateTerminalDrain(binding: BoundTerminal, inventory: Inventory | null) {
-  if (!inventory) return;
+  if (!inventory || inventory.sourceId !== binding.identity.historySourceId) return;
   const { identity, terminal: { target } } = binding;
   const row = inventory.runtimes.find(runtime => runtime.runtime_id === target.runtime_id);
   if (inventory.agent_pid !== identity.agentPid || (row && inventoryConflicts(row, identity, binding))) return "changed";
@@ -563,7 +646,7 @@ export function makeRefusedWriterReconnect(
   return async (binding: BoundTerminal, confirmation: MountedConfirmation): Promise<boolean> => {
     const { terminal, identity } = binding;
     const currentIntent = () => {
-      if (!scope.owns(terminal.view_id) || !confirmation.refused || confirmation.recovery || !mayRestore()) return;
+      if (binding.readOnly || !scope.owns(terminal.view_id) || !confirmation.refused || confirmation.recovery || !mayRestore()) return;
       const intent = current(binding).intent;
       if (intent?.mode === "live" && !intent.reconnect && sameInventoryIdentity(intent.identity, identity) &&
           matchesPane(intent.runtime, terminal) && inventoryMatches(intent.runtime, identity) &&
@@ -600,7 +683,7 @@ export function confirmMountedWriter(
   const { terminal, identity } = binding;
   const canConfirm = () => {
     const intent = current().intent;
-    return mode === "ordinary" && scope.owns(terminal.view_id) && stream.access() === "attached" &&
+    return mode === "ordinary" && !binding.readOnly && scope.owns(terminal.view_id) && stream.access() === "attached" &&
       mayRestore() && intent?.mode === "live" &&
       sameInventoryIdentity(intent.identity, identity) && sameRuntime(intent.runtime, runtime) &&
       matchesPane(intent.runtime, terminal);
@@ -860,7 +943,7 @@ export async function runMountedTerminalStream(stream: MountedStream) {
       chunk = undefined;
     }
     if (!withinBudget()) return;
-    const latest = await stream.inventory();
+    const latest = await (binding.ownerInventory ? binding.ownerInventory() : stream.inventory());
     if (!withinBudget()) return;
     const final = corroborateTerminalDrain(binding, latest);
     if (final === "changed") stream.identityChanged();

@@ -369,6 +369,9 @@ pub(crate) struct ProductEnvelope<T> {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProductRequest {
+    DesktopSession {
+        request: DesktopSessionRequest,
+    },
     CatalogReadiness {},
     RegisterWorkspace {
         locator: String,
@@ -387,6 +390,79 @@ pub enum ProductRequest {
     CreateStatus {
         key: Uuid,
     },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DesktopSessionRequest {
+    History { cursor: Option<String> },
+}
+
+pub const HISTORY_PAGE_LIMIT: usize = 16;
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DesktopSessionResponse {
+    History {
+        rows: Vec<SessionHistoryRow>,
+        next_cursor: Option<String>,
+    },
+    Blocked {
+        issue: ProductIssue,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryOrigin {
+    Managed,
+    LegacyManaged,
+    EnrolledW1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryObservation {
+    Running,
+    ConfirmedExited,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionHistoryRow {
+    pub session_id: Uuid,
+    pub runtime_id: Option<Uuid>,
+    pub provider: Option<ProviderProfile>,
+    pub workspace_id: Option<Uuid>,
+    pub workspace_label: Option<String>,
+    pub display_name: Option<String>,
+    pub origin: HistoryOrigin,
+    pub observation: HistoryObservation,
+    pub operation_id: Option<Uuid>,
+    pub source_id: Option<Uuid>,
+    pub original_owner: Option<HistoryOwnerObservation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryOwnerObservation {
+    pub source_id: Uuid,
+    pub agent_pid: u32,
+    pub session_id: Uuid,
+    pub runtime_id: Uuid,
+    pub operation_id: Uuid,
+    pub workspace_id: Uuid,
+    pub pane_id: String,
+    pub pane_pid: u32,
+    pub width: u16,
+    pub height: u16,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryTarget {
+    pub session_id: Uuid,
 }
 
 #[cfg(target_os = "macos")]
@@ -438,6 +514,7 @@ pub struct InstalledAgentMessage<T> {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProductResponse {
+    DesktopSession { response: DesktopSessionResponse },
     WorkspaceRegistered { workspace: WorkspaceDisplay },
     Ready {},
     Blocked { issue: ProductIssue },

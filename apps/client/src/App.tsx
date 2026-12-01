@@ -6,14 +6,14 @@ import { TerminalToolbar } from "./TerminalToolbar";
 import type { FullscreenExitFocus } from "./TerminalToolbar";
 import { CreateSessionDialog } from "./CreateSessionDialog";
 import { SessionTabs } from "./SessionTabs";
-import { beginTerminalReconnect, cancelTerminalReconnect, canRestoreTerminalFocus, explicitTerminalOpen, inventoryOpen, moveView, openView,
+import { beginTerminalReconnect, cancelTerminalReconnect, canRestoreTerminalFocus, explicitTerminalOpen, historyRuntime, historyWorkspaceGroups, inventoryOpen, moveView, openView,
   refreshTerminalRecord, requiresTerminalReopen, restoreFullscreenExitFocus, sameRuntime, terminalPanel, updateTerminalRecord,
-  viewAvailability } from "./session-state.ts";
-import type { BoundTerminal, MountedTerminal, SessionViews, TerminalBindingState, TerminalFocusTarget, TerminalRecord } from "./session-state.ts";
+  selectW1History, viewAvailability, w1HistoryInventory } from "./session-state.ts";
+import type { BoundTerminal, MountedTerminal, SessionViews, TerminalBindingState, TerminalFocusTarget, TerminalRecord, W1HistoryIntent } from "./session-state.ts";
 import { createdRuntime, PresentationStore, zoomFont, zoomShortcut } from "./presentation-preferences.ts";
 import type { ZoomAction } from "./presentation-preferences.ts";
 import { localClient, runtimeTitle, TerminalDelivery } from "./local-client";
-import type { CreateStatus, Inventory, LocalCreate, RuntimeInfo } from "./local-client";
+import type { CreateStatus, Inventory, LocalCreate, RuntimeInfo, SessionHistoryRow } from "./local-client";
 import "./App.css";
 
 const serviceIssues = {
@@ -50,6 +50,21 @@ type ServiceAction = keyof typeof serviceCommands;
 function serviceReady(status: LocalServiceStatus | null): boolean {
   return status?.setup === "lab" || (status?.setup === "complete" && status.agent_ready &&
     status.tmux_binary_ready && status.tmux_server_version !== null && status.catalog_ready && status.issue === null);
+}
+
+const unknownWorkspace = "Робоча папка недоступна";
+const historyStatus = {
+  running: "Працює",
+  confirmed_exited: "Завершена",
+  unavailable: "Тимчасово недоступна",
+} as const;
+
+function historyTitle(row: SessionHistoryRow) {
+  return row.display_name ?? `Сесія · ${row.session_id.slice(0, 8)}`;
+}
+
+function historyProvider(row: SessionHistoryRow) {
+  return row.provider === "claude_code" ? "Claude Code" : row.provider === "codex" ? "Codex" : "Провайдер невідомий";
 }
 
 interface FullscreenFocusIntent {
@@ -123,6 +138,14 @@ export default function App() {
   const [runtimes, setRuntimes] = useState<readonly RuntimeInfo[]>([]);
   const remembered = useRef(new Map<string, RuntimeInfo>());
   const inventoryRef = useRef<Inventory | null>(null);
+  const inventorySequence = useRef(0);
+  const appliedInventory = useRef(0);
+  const installed = localDesktop && services?.setup !== "lab";
+  const [history, setHistory] = useState<{ rows: readonly SessionHistoryRow[] | null; fault: string | null }>({ rows: null, fault: null });
+  const historyCurrent = useRef<ReadonlyMap<string, SessionHistoryRow> | null>(null);
+  const historyRequest = useRef<object | null>(null);
+  const [w1Intents, setW1Intents] = useState<ReadonlyMap<string, W1HistoryIntent>>(() => new Map());
+  const w1IntentsRef = useRef(w1Intents);
   const [external, setExternal] = useState<ReadonlyMap<string, { operationId: string | null; sessionId: string }>>(() => new Map());
   const externalRef = useRef(external);
   const [attachments, setAttachments] = useState<ReadonlyMap<string, TerminalRecord>>(() => new Map());
@@ -134,6 +157,44 @@ export default function App() {
     attachmentsRef.current = next;
     setAttachments(next);
   }, []);
+  const refreshHistory = useCallback(async (background = false) => {
+    if (background && historyRequest.current) return null;
+    const request = {};
+    historyRequest.current = request;
+    try {
+      const loaded = await localClient.history();
+      if (request !== historyRequest.current) return null;
+      const rows = loaded.map(row => row.origin === "enrolled_w1" ? selectW1History(row).row : row);
+      const current = new Map(rows.map(row => [row.session_id, row]));
+      historyCurrent.current = current;
+      for (const [id, record] of attachmentsRef.current) {
+        const intent = w1IntentsRef.current.get(id);
+        if (!intent) continue;
+        const next = refreshTerminalRecord(record, w1HistoryInventory(current.get(intent.sessionId), intent));
+        if (next !== record) updateAttachment(id, next);
+      }
+      setHistory({ rows, fault: null });
+      return current;
+    } catch (error) {
+      if (request !== historyRequest.current) return null;
+      historyCurrent.current = null;
+      setHistory(previous => ({ ...previous, fault: error instanceof Error ? error.message :
+        "Не вдалося завантажити історію сесій. Перевірте локальні служби й повторіть перевірку." }));
+      return null;
+    } finally {
+      if (request === historyRequest.current) historyRequest.current = null;
+    }
+  }, [updateAttachment]);
+  useEffect(() => {
+    if (!installed) return;
+    void refreshHistory();
+    const timer = setInterval(() => void refreshHistory(true), 5000);
+    return () => {
+      clearInterval(timer);
+      historyRequest.current = null;
+      historyCurrent.current = null;
+    };
+  }, [installed, canCreate, refreshHistory]);
   const advanceSelection = useCallback(() => {
     const selection = ++selectionRevision.current;
     for (const [id, record] of attachmentsRef.current) {
@@ -154,6 +215,16 @@ export default function App() {
   const [notice, setNotice] = useState("Локальні сесії · процеси працюють незалежно від вкладок.");
   const [closeFault, setCloseFault] = useState<{ runtimeId: string; message: string } | null>(null);
   const activeId = views.active;
+  const savedByRuntime = new Map(history.rows?.flatMap(row => row.runtime_id ? [[row.runtime_id, row] as const] : []));
+  function sessionForView(id: string) {
+    return w1Intents.get(id)?.sessionId ?? preferences.exposures?.find(record => record.runtimeId === id)?.sessionId ??
+      remembered.current.get(id)?.session_id ?? savedByRuntime.get(id)?.session_id;
+  }
+  function historyForView(id: string) {
+    const saved = savedByRuntime.get(id);
+    return saved?.session_id === sessionForView(id) ? saved : undefined;
+  }
+  const activeSessionId = activeId ? sessionForView(activeId) : undefined;
   const activeRuntime = online ? runtimes.find(runtime => runtime.runtime_id === activeId) : undefined;
   const expected = activeId ? preferences.exposures?.find(record => record.runtimeId === activeId) ?? external.get(activeId) : undefined;
   const inventory = online ? { agent_pid: agentPid, runtimes } : null;
@@ -161,8 +232,12 @@ export default function App() {
     const exposure = preferences.exposures?.find(record => record.runtimeId === id);
     const attachment = attachments.get(id);
     const previousBinding = attachment?.binding ?? null;
-    const mounted = terminalPanel(views, id, inventory, exposure ?? external.get(id),
-      attachment, exposure?.state === "closed", selectionRevision.current);
+    const w1 = w1Intents.get(id);
+    const mounted = w1
+      ? terminalPanel(views, id, w1HistoryInventory(historyCurrent.current?.get(w1.sessionId), w1), w1,
+        attachment, false, selectionRevision.current)
+      : terminalPanel(views, id, inventory, exposure ?? external.get(id),
+        attachment, exposure?.state === "closed", selectionRevision.current);
     return { id, mounted, previousBinding, attempt: attachment?.attempt ?? 0 };
   });
   const activePanel = panels.find(panel => panel.id === activeId);
@@ -170,6 +245,12 @@ export default function App() {
   const terminalEpoch = activePanel?.previousBinding?.identity.agentPid ?? agentPid;
 
   function availability(id: string) {
+    if (historyForView(id)?.observation === "confirmed_exited") return "exited";
+    const w1 = w1Intents.get(id);
+    if (w1) {
+      const row = historyCurrent.current?.get(w1.sessionId);
+      return w1HistoryInventory(row, w1) ? "live" : "missing";
+    }
     return viewAvailability(online ? runtimes : null, id,
       preferences.exposures?.find(record => record.runtimeId === id)?.operationId ?? external.get(id)?.operationId ?? undefined);
   }
@@ -195,66 +276,85 @@ export default function App() {
   const currentAttachment = useCallback((id: string, previous: BoundTerminal | null, attempt: number): MountedTerminal => {
     const record = attachmentsRef.current.get(id);
     if ((record?.binding ?? null) !== previous || (record?.attempt ?? 0) !== attempt) return { mode: "missing" };
+    const w1 = w1IntentsRef.current.get(id);
+    if (w1) return terminalPanel(store.current.views, id,
+      w1HistoryInventory(historyCurrent.current?.get(w1.sessionId), w1), w1, record, false, selectionRevision.current);
     const exposure = store.exposure(id);
     return terminalPanel(store.current.views, id, inventoryRef.current, exposure ?? externalRef.current.get(id),
       record, exposure?.state === "closed", selectionRevision.current);
   }, [store]);
-  const reconnectClosedTerminal = useCallback((id: string, binding: BoundTerminal, attempt: number) => {
+  const reconnectCurrentTerminal = useCallback((id: string, binding: BoundTerminal, attempt: number) => {
     const next = beginTerminalReconnect(currentAttachment(id, binding, attempt), binding, selectionRevision.current + 1);
     if (!next) return;
     advanceSelection();
     updateAttachment(id, next);
   }, [advanceSelection, currentAttachment, updateAttachment]);
+  const reconnectClosedTerminal = useCallback((id: string, binding: BoundTerminal, attempt: number) => {
+    const w1 = w1IntentsRef.current.get(id);
+    if (!w1) {
+      reconnectCurrentTerminal(id, binding, attempt);
+      return;
+    }
+    const selection = selectionRevision.current;
+    void refreshHistory().then(rows => {
+      if (selection === selectionRevision.current && w1IntentsRef.current.get(id) === w1 &&
+          w1HistoryInventory(rows?.get(w1.sessionId), w1)) {
+        reconnectCurrentTerminal(id, binding, attempt);
+      }
+    });
+  }, [reconnectCurrentTerminal, refreshHistory]);
   const onBinding = useCallback((binding: BoundTerminal, state: TerminalBindingState | "rendered", previous: BoundTerminal | null, attempt: number) => {
     const id = binding.terminal.target.runtime_id;
     const current = attachmentsRef.current.get(id);
-    if (!store.current.views.open.includes(id) || store.exposure(id)?.state === "closed") return false;
+    if (!store.current.views.open.includes(id) || (!w1IntentsRef.current.has(id) && store.exposure(id)?.state === "closed")) return false;
     const next = updateTerminalRecord(current, currentAttachment(id, previous, attempt),
       binding, state, previous, attempt, selectionRevision.current);
     if (!next) return false;
     updateAttachment(id, next);
     return true;
   }, [store, currentAttachment, updateAttachment]);
+  const publishInventory = useCallback((sample: number, inventory: Inventory | null) => {
+    if (sample < appliedInventory.current) return false;
+    appliedInventory.current = sample;
+    inventoryRef.current = inventory;
+    for (const [id, record] of attachmentsRef.current) {
+      if (w1IntentsRef.current.has(id)) continue;
+      const next = refreshTerminalRecord(record, inventory);
+      if (next !== record) updateAttachment(id, next);
+    }
+    setOnline(inventory !== null);
+    if (inventory) {
+      for (const runtime of inventory.runtimes) {
+        const expected = store.exposure(runtime.runtime_id)?.operationId ?? remembered.current.get(runtime.runtime_id)?.operation_id;
+        if (!expected || expected === runtime.operation_id) remembered.current.set(runtime.runtime_id, runtime);
+      }
+      setRuntimes(inventory.runtimes);
+      setAgentPid(inventory.agent_pid);
+    }
+    return true;
+  }, [store, updateAttachment]);
   useEffect(() => {
     if (!canCreate) {
-      inventoryRef.current = null;
-      for (const [id, record] of attachmentsRef.current) {
-        const next = refreshTerminalRecord(record, null);
-        if (next !== record) updateAttachment(id, next);
-      }
-      setOnline(false);
+      publishInventory(++inventorySequence.current, null);
       return;
     }
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     async function refresh() {
+      const sample = ++inventorySequence.current;
       try {
         const inventory = await localClient.inventory();
-        if (disposed) return;
-        inventoryRef.current = inventory;
-        for (const [id, record] of attachmentsRef.current) {
-          const next = refreshTerminalRecord(record, inventory);
-          if (next !== record) updateAttachment(id, next);
-        }
-        for (const runtime of inventory.runtimes) {
-          const expected = store.exposure(runtime.runtime_id)?.operationId ?? remembered.current.get(runtime.runtime_id)?.operation_id;
-          if (!expected || expected === runtime.operation_id) remembered.current.set(runtime.runtime_id, runtime);
-        }
-        setRuntimes(inventory.runtimes); setAgentPid(inventory.agent_pid); setOnline(true); setMessage("Mac підключено");
+        if (!disposed && publishInventory(sample, inventory)) setMessage("Mac підключено");
       } catch (error) {
-        if (disposed) return;
-        inventoryRef.current = null;
-        for (const [id, record] of attachmentsRef.current) {
-          const next = refreshTerminalRecord(record, null);
-          if (next !== record) updateAttachment(id, next);
+        if (!disposed && publishInventory(sample, null)) {
+          setMessage(`Агент недоступний · повторюємо підключення. ${String(error)}`);
         }
-        setOnline(false); setMessage(`Агент недоступний · повторюємо підключення. ${String(error)}`);
       }
       if (!disposed) timer = setTimeout(() => void refresh(), 1000);
     }
     void refresh();
     return () => { disposed = true; clearTimeout(timer); };
-  }, [canCreate, store, updateAttachment]);
+  }, [canCreate, publishInventory]);
   const focusTerminal = useCallback(() => {
     cancelTerminalFocusRestore();
     (panel.current?.querySelector<HTMLTextAreaElement>(".xterm-helper-textarea") ?? panel.current)?.focus();
@@ -408,6 +508,7 @@ export default function App() {
           if (result === "settled") {
             setPreferences(store.current);
             setNotice("Вкладку збережено.");
+            if (installed) void refreshHistory();
           } else if (store.unsettled().includes(exposure)) {
             setNotice("Вкладку ще не підтверджено для відновлення. Повторюємо перевірку.");
           }
@@ -420,7 +521,7 @@ export default function App() {
     }
     void reconcile();
     return () => { disposed = true; clearTimeout(timer); };
-  }, [canCreate, connection, store]);
+  }, [canCreate, connection, installed, refreshHistory, store]);
   function changeDialog(open: boolean) {
     if (open) {
       if (!canCreate) return;
@@ -442,6 +543,7 @@ export default function App() {
   }
   async function openCreated(operation: LocalCreate) {
     if (!canCreate) return false;
+    if (installed) void refreshHistory();
     const selection = advanceSelection();
     const dialog = dialogRevision.current;
     const runtime = createdRuntime(operation);
@@ -459,12 +561,19 @@ export default function App() {
     if (opened) changeDialog(false);
     return opened;
   }
-  async function select(id: string) {
+  async function select(id: string, fromHistory?: SessionHistoryRow) {
     if (!canCreate) return;
     cancelTerminalFocusRestore();
     const selection = advanceSelection();
-    const sampled = inventoryRef.current;
+    const sample = fromHistory ? ++inventorySequence.current : 0;
+    const sampled = fromHistory ? await localClient.inventory().catch(() => null) : inventoryRef.current;
+    if (selection !== selectionRevision.current) return;
+    if (fromHistory && !publishInventory(sample, sampled)) return;
     const runtime = sampled?.runtimes.find(entry => entry.runtime_id === id);
+    if (fromHistory) {
+      const row = historyCurrent.current?.get(fromHistory.session_id);
+      if (!row || !runtime || historyRuntime(row, sampled) !== runtime) return;
+    }
     if (!runtime) return;
     const exposure = store.exposure(id);
     const record = attachmentsRef.current.get(id);
@@ -473,19 +582,23 @@ export default function App() {
       focusTerminal();
       return;
     }
-    const status = canCreate && (runtime.origin !== "legacy" || exposure)
+    const status = canCreate && (exposure || (!fromHistory && runtime.origin !== "legacy"))
       ? await localClient.createStatus(exposure?.reference).catch(() => null) : null;
     if (selection !== selectionRevision.current) return;
     const current = inventoryRef.current;
     const latest = current?.runtimes.find(entry => entry.runtime_id === id);
     if (!latest || current?.agent_pid !== sampled?.agent_pid || !sameRuntime(latest, runtime)) return;
+    if (fromHistory) {
+      const row = historyCurrent.current?.get(fromHistory.session_id);
+      if (!row || !historyRuntime(row, current)) return;
+    }
     if (!store.refresh()) {
       setNotice("Не вдалося прочитати збережені вкладки. Повторіть відкриття.");
       return;
     }
     const latestRecord = attachmentsRef.current.get(id);
     const { decision, retry } = explicitTerminalOpen(status, latest, store.exposure(id), latestRecord?.binding ?? null,
-      latestRecord?.state === "closed" ? undefined : latestRecord?.state);
+      latestRecord?.state === "closed" ? undefined : latestRecord?.state, fromHistory);
     if (decision === "blocked") {
       setNotice("Не вдалося підтвердити цей термінал. Оновіть запис створення.");
       return;
@@ -501,11 +614,42 @@ export default function App() {
     if (retry && latestRecord?.state === "view-closed") reconnectClosedTerminal(id, latestRecord.binding, latestRecord.attempt);
     if (retry && latestRecord?.state === "retired") updateAttachment(id, { ...latestRecord, attempt: selection });
   }
+  async function selectHistory(sessionId: string) {
+    cancelTerminalFocusRestore();
+    const selection = advanceSelection();
+    const current = await refreshHistory();
+    if (selection !== selectionRevision.current) return;
+    const row = current?.get(sessionId);
+    if (!row?.runtime_id || row.observation !== "running") return;
+    const id = row.runtime_id;
+    if (row.origin !== "enrolled_w1") {
+      await select(id, row);
+      return;
+    }
+    const { intent } = selectW1History(row);
+    if (!intent || !store.refresh()) return;
+    const record = attachmentsRef.current.get(id);
+    if (record?.binding && record.binding.identity.historySourceId !== intent.historySourceId) return;
+    const next = new Map(w1IntentsRef.current).set(id, intent);
+    w1IntentsRef.current = next;
+    setW1Intents(next);
+    if (record?.state === "closed") updateAttachment(id, null);
+    focusRuntime.current = id;
+    setViews(value => openView(value, id, [id]));
+    if (record?.state === "view-closed") reconnectCurrentTerminal(id, record.binding, record.attempt);
+    if (record?.state === "retired") updateAttachment(id, { ...record, attempt: selection });
+  }
   function close(id: string) {
     cancelTerminalFocusRestore();
     advanceSelection();
     if (focusRuntime.current === id) focusRuntime.current = null;
     const result = store.close(id);
+    if (w1IntentsRef.current.has(id)) {
+      const next = new Map(w1IntentsRef.current);
+      next.delete(id);
+      w1IntentsRef.current = next;
+      setW1Intents(next);
+    }
     updateAttachment(id, result === "pending" ? { binding: null, state: "closed", attempt: selectionRevision.current } : null);
     setPreferences(store.current);
     if (result === "closed") {
@@ -523,6 +667,8 @@ export default function App() {
     if (id !== activeId) setViews(value => openView(value, id, value.open));
   }
   function title(id: string) {
+    const saved = historyForView(id);
+    if (saved) return historyTitle(saved);
     const known = remembered.current.get(id);
     return known ? runtimeTitle(known) : `Сесія · ${id.slice(0, 6)}`;
   }
@@ -549,8 +695,8 @@ export default function App() {
     event.stopPropagation();
     zoom(action);
   }
-  const installed = localDesktop && services?.setup !== "lab";
-  const showServicePanel = installed && !canCreate;
+  const showServicePanel = installed && !canCreate && !(activeId &&
+    (w1Intents.has(activeId) || historyForView(activeId)?.observation === "confirmed_exited"));
   const serviceMessage = serviceAction === "setup" ? "Налаштовуємо локальні служби…"
     : serviceAction === "repair" ? "Відновлюємо локальний агент…"
     : serviceAction === "check" ? "Перевіряємо локальні служби…"
@@ -560,9 +706,10 @@ export default function App() {
   const serviceControls = (setup: boolean) => <div className="terminal-controls" style={{ justifyContent: setup ? "center" : undefined }}>
     {setup && services?.can_setup && <button style={{ background: "var(--active)", color: "var(--accent)", maxWidth: "100%", overflowWrap: "anywhere" }}
       disabled={serviceAction !== null} onClick={() => void inspectServices("setup")}>Налаштувати локальні служби</button>}
-    <button disabled={serviceAction !== null} onClick={() => void inspectServices("check")}>Перевірити знову</button>
+    <button disabled={serviceAction !== null} onClick={() => { void inspectServices("check"); if (installed) void refreshHistory(); }}>Перевірити знову</button>
     {services?.can_repair && <button disabled={serviceAction !== null || createOpen} onClick={() => void inspectServices("repair")}>Відновити агент</button>}
   </div>;
+  const groups = historyWorkspaceGroups(history.rows ?? []);
   return <div ref={app} className={`app${localDesktop ? " desktop" : ""}${activeId ? " has-session" : ""}${expanded && activeId && !showServicePanel ? " expanded" : ""}`}
     onPointerDownCapture={event => {
       const intent = fullscreenFocus.current;
@@ -597,10 +744,31 @@ export default function App() {
         {canCreate && <button className="session-row" ref={createButton} onClick={() => changeDialog(true)}>
           {installed ? "Створити локальну сесію" : "Створити сесію…"}
         </button>}
-        {runtimes.length === 0 && <p className="sidebar-note">{online ? "Поки немає запущених сесій." : "Список з’явиться після підключення."}</p>}
-        {runtimes.map(runtime => <button className="session-row" key={runtime.runtime_id} disabled={!online} aria-current={views.active === runtime.runtime_id ? "true" : undefined} onClick={() => void select(runtime.runtime_id)}>
-          <span className="session-icon" aria-hidden="true">›_</span><span><strong>{runtimeTitle(runtime)}</strong><small>{runtime.exited ? "Завершена" : online ? "Працює" : "Стан невідомий"}</small></span>
-        </button>)}
+        {installed ? <div aria-label="Історія сесій" style={{ minHeight: 0, maxHeight: "max(12rem, 55vh)", overflowY: "auto", overflowWrap: "anywhere" }}>
+          {history.rows === null && !history.fault && <p role="status">Завантажуємо історію сесій…</p>}
+          {history.fault && <p role="status">{history.fault}</p>}
+          {groups.map(group => <section key={group.workspaceId ?? "unavailable"}>
+            {(history.rows?.length ?? 0) > 1 && <h2>{group.label ?? unknownWorkspace}</h2>}
+            {group.rows.map(row => {
+              const available = !history.fault && (row.origin === "enrolled_w1"
+                ? Boolean(selectW1History(row).intent) : Boolean(historyRuntime(row, inventory)));
+              const status = row.observation === "confirmed_exited" ? row.observation : available ? "running" : "unavailable";
+              return <div className="session-row" key={row.session_id} aria-current={activeSessionId === row.session_id ? "true" : undefined}>
+                <span className="session-icon" aria-hidden="true">›_</span>
+                <span><strong>{historyTitle(row)}</strong>
+                  <small>{historyProvider(row)} · {row.workspace_label ?? unknownWorkspace}</small>
+                  <small>{historyStatus[status]}</small>
+                  {available && <button aria-label={`Відкрити ${historyTitle(row)}`} onClick={() => void selectHistory(row.session_id)}>Відкрити</button>}
+                </span>
+              </div>;
+            })}
+          </section>)}
+        </div> : <>
+          {runtimes.length === 0 && <p className="sidebar-note">{online ? "Поки немає запущених сесій." : "Список з’явиться після підключення."}</p>}
+          {runtimes.map(runtime => <button className="session-row" key={runtime.runtime_id} disabled={!online} aria-current={views.active === runtime.runtime_id ? "true" : undefined} onClick={() => void select(runtime.runtime_id)}>
+            <span className="session-icon" aria-hidden="true">›_</span><span><strong>{runtimeTitle(runtime)}</strong><small>{runtime.exited ? "Завершена" : online ? "Працює" : "Стан невідомий"}</small></span>
+          </button>)}
+        </>}
         <p className="sidebar-note">Закриття вкладки не зупиняє процес. Натисніть у терміналі, щоб вводити команди.</p>
       </aside>
       <main className="main">
@@ -633,21 +801,37 @@ export default function App() {
               updatePreferences(value => ({ ...value, expanded: !value.expanded }));
               focusTerminal();
             }} onReturnFocus={activeId ? focusTerminal : focusSidebar} onFullscreenExit={captureFullscreenFocus} />
-          {panels.map(({ id, mounted, previousBinding, attempt }) => <section key={id} ref={id === activeId ? panel : undefined}
-            id={`panel-${id}`} tabIndex={-1} hidden={id !== activeId} className={id === activeId ? "session-panel" : undefined}
-            role="tabpanel" aria-labelledby={`tab-${id}`}>
-            <PanelTerminal runtimeId={id} label={`Термінал ${title(id)}`}
-              fontSize={fontSize} mounted={mounted} previousBinding={previousBinding} attempt={attempt}
-              currentAttachment={currentAttachment} onBinding={onBinding} onReconnectClosed={reconnectClosedTerminal} />
-            {!mounted.key && id === activeId && <div className="empty-state">
-                <h2>{mounted.mode === "offline" ? "Агент недоступний" : mounted.mode === "exited" ? "Сесія завершена"
+          {panels.map(({ id, mounted, previousBinding, attempt }) => {
+            const exited = mounted.mode === "exited" || historyForView(id)?.observation === "confirmed_exited";
+            return <section key={id} ref={id === activeId ? panel : undefined}
+              id={`panel-${id}`} tabIndex={-1} hidden={id !== activeId} className={id === activeId ? "session-panel" : undefined}
+              role="tabpanel" aria-labelledby={`tab-${id}`}>
+              <PanelTerminal runtimeId={id} label={`Термінал ${title(id)}`}
+                fontSize={fontSize} mounted={mounted} previousBinding={previousBinding} attempt={attempt}
+                currentAttachment={currentAttachment} onBinding={onBinding} onReconnectClosed={reconnectClosedTerminal} />
+              {!mounted.key && id === activeId && <div className="empty-state">
+                <h2>{exited ? "Сесія завершена" : mounted.mode === "offline" ? "Агент недоступний"
                   : mounted.mode === "pending" ? "Перевіряємо запис сесії" : "Сесію не підтверджено"}</h2>
-                <p>{mounted.mode === "offline" ? "Вкладка збережена. Оновимо стан після підключення."
-                  : mounted.mode === "exited" ? "Процес завершився. Створіть нову сесію для нового запуску."
+                <p>{exited ? "Процес завершився. Створіть нову сесію для нового запуску."
+                  : mounted.mode === "offline" ? "Вкладка збережена. Оновимо стан після підключення."
                   : "Вкладка збережена. Стан сесії оновиться, якщо вона з’явиться у списку."}</p>
-            </div>}
-          </section>)}
-          {!activeId && <div className="empty-state"><h2>Відкрий сесію зі списку</h2><p>{isTauri() ? "Наявні сесії можна переглядати у вкладках." : "Браузерний перегляд не має доступу до локальних процесів."}</p></div>}
+              </div>}
+            </section>;
+          })}
+          {!activeId && <div className="empty-state">
+            {installed ? history.rows?.length ? views.open.length === 0 ? <>
+              <h2>Немає відкритих вкладок</h2>
+              <p>Виберіть сесію ліворуч; закриття вкладки не зупиняє процес.</p>
+            </> : <h2>Виберіть вкладку або сесію зі списку</h2> : history.rows !== null && !history.fault ? <>
+              <h2>Ще немає сесій</h2>
+              <p>Створіть локальну сесію, щоб почати роботу. Вона залишиться в історії після завершення процесу.</p>
+              <button onClick={() => changeDialog(true)}>Створити локальну сесію</button>
+            </> : <h2>{history.fault ? "Історія сесій недоступна" : "Завантажуємо історію сесій…"}</h2> : <>
+              <h2>Відкрий сесію зі списку</h2>
+              <p>{isTauri() ? "Наявні сесії можна переглядати у вкладках." : "Браузерний перегляд не має доступу до локальних процесів."}</p>
+            </>}
+          </div>}
+
           </>}
         </div>
         <footer><span>{serviceResult || (showServicePanel ? "Локальні служби" : message)}</span></footer>

@@ -6,38 +6,106 @@ fn scaffold_status() -> remote_sessions_core::Status {
 #[cfg(target_os = "macos")]
 mod desktop {
     use remote_sessions_desktop_bridge::{
-        Attachment, Chunk, CreateSubmission, DesktopBridge, GeometryEvent, GridAcknowledgement,
-        Inventory, LocalCreateStatus, PasteAction, PasteResult, ProductIssue, ProviderProfile,
-        ResizeEpoch, ResizeResult, TerminalInputError, TerminalInventoryBinding,
-        TerminalRestoration, TerminalSize, TerminalStatus, TerminalView, WorkspaceReadiness,
-        WorkspaceSelection, encode_local_observation, encode_renderer_observation,
-        installed_services::ServiceStatus,
+        Attachment, Chunk, CreateSubmission, DesktopBridge, DesktopSessionRequest,
+        DesktopSessionResponse, GeometryEvent, GridAcknowledgement, HistoryTarget, Inventory,
+        LocalCreateStatus, PasteAction, PasteResult, ProductIssue, ProviderProfile, ResizeEpoch,
+        ResizeResult, TerminalInputError, TerminalInventoryBinding, TerminalRestoration,
+        TerminalSize, TerminalStatus, TerminalView, WorkspaceReadiness, WorkspaceSelection,
+        encode_local_observation, encode_renderer_observation, installed_services::ServiceStatus,
     };
-    use tauri::{State, WebviewWindow, async_runtime};
+    use tauri::{AppHandle, Manager, State, WebviewWindow, async_runtime, menu::MenuItem};
     use tauri_plugin_dialog::{DialogExt, FilePath};
 
     #[derive(Default)]
     pub struct WorkspacePicker(async_runtime::Mutex<()>);
 
+    pub const ENROLL_W1: &str = "enroll-w1-history";
+
+    pub struct W1HistoryMenu(pub MenuItem<tauri::Wry>);
+
+    pub fn update_w1_menu(app: &AppHandle, bridge: &DesktopBridge, status: &ServiceStatus) {
+        if let Some(menu) = app.try_state::<W1HistoryMenu>() {
+            let _ = menu.0.set_enabled(bridge.supports_w1_history(status));
+        }
+    }
+
+    pub async fn enroll_w1_history(app: AppHandle) {
+        let Some(window) = app.get_webview_window("main") else {
+            return;
+        };
+        let bridge = app.state::<DesktopBridge>();
+        let picker = app.state::<WorkspacePicker>();
+        let Ok(_selection) = picker.0.try_lock() else {
+            return;
+        };
+        if bridge.require_local_services().await.is_err() {
+            window
+                .dialog()
+                .message("Локальні служби недоступні. Повторіть перевірку.")
+                .title("Історія сесій W1")
+                .show(|_| {});
+            return;
+        }
+        let (sender, mut receiver) = async_runtime::channel(1);
+        window
+            .dialog()
+            .file()
+            .set_title("Виберіть запис локальних служб W1")
+            .add_filter("JSON", &["json"])
+            .set_parent(&window)
+            .pick_file(move |choice| {
+                let _ = sender.try_send(choice);
+            });
+        let Some(Some(FilePath::Path(path))) = receiver.recv().await else {
+            return;
+        };
+        let message = match bridge.enroll_w1_source(path).await {
+            Ok(count) => format!("Сесій W1 додано до історії: {count}."),
+            Err(_) => "Не вдалося підтвердити джерело W1 або знайти доступні сесії.".into(),
+        };
+        window
+            .dialog()
+            .message(message)
+            .title("Історія сесій W1")
+            .show(|_| {});
+    }
+
+    #[tauri::command]
+    pub async fn local_session_product(
+        request: DesktopSessionRequest,
+        bridge: State<'_, DesktopBridge>,
+    ) -> Result<DesktopSessionResponse, String> {
+        Ok(bridge.local_session_product(request).await)
+    }
+
     #[tauri::command]
     pub async fn local_service_status(
+        app: AppHandle,
         bridge: State<'_, DesktopBridge>,
     ) -> Result<ServiceStatus, String> {
-        Ok(bridge.service_status().await)
+        let status = bridge.service_status().await;
+        update_w1_menu(&app, &bridge, &status);
+        Ok(status)
     }
 
     #[tauri::command]
     pub async fn local_setup_services(
+        app: AppHandle,
         bridge: State<'_, DesktopBridge>,
     ) -> Result<ServiceStatus, String> {
-        Ok(bridge.setup_services().await)
+        let status = bridge.setup_services().await;
+        update_w1_menu(&app, &bridge, &status);
+        Ok(status)
     }
 
     #[tauri::command]
     pub async fn local_repair_agent(
+        app: AppHandle,
         bridge: State<'_, DesktopBridge>,
     ) -> Result<ServiceStatus, String> {
-        Ok(bridge.repair_agent().await)
+        let status = bridge.repair_agent().await;
+        update_w1_menu(&app, &bridge, &status);
+        Ok(status)
     }
 
     #[tauri::command]
@@ -588,8 +656,18 @@ mod desktop {
         runtime_id: String,
         observer: Option<bool>,
         restoration: Option<TerminalRestoration>,
+        history_target: Option<HistoryTarget>,
         bridge: State<'_, DesktopBridge>,
     ) -> Result<Attachment, String> {
+        if let Some(target) = history_target {
+            if observer != Some(true) || restoration.is_some() {
+                return Err("History attachment requires observer mode".into());
+            }
+            return bridge
+                .attach_history_observer(&runtime_id, target)
+                .await
+                .map_err(|error| error.to_string());
+        }
         match (observer.unwrap_or(false), restoration) {
             (true, None) => bridge.attach_observer(&runtime_id).await,
             (false, Some(expected)) => bridge.restore_attachment(&runtime_id, expected).await,
@@ -908,7 +986,10 @@ pub fn run() {
             DesktopBridge, installed_services::InstalledServices,
         };
         use std::path::PathBuf;
-        use tauri::Manager;
+        use tauri::{
+            Manager,
+            menu::{Menu, MenuItem, Submenu},
+        };
         builder
             .plugin(tauri_plugin_dialog::init())
             .manage(desktop::WorkspacePicker::default())
@@ -950,8 +1031,25 @@ pub fn run() {
                     });
                     DesktopBridge::installed(bundled)
                 };
+                let menu = Menu::default(app.handle())?;
+                let enroll = MenuItem::with_id(
+                    app,
+                    desktop::ENROLL_W1,
+                    "Додати сесії W1 до історії…",
+                    false,
+                    None::<&str>,
+                )?;
+                let history = Submenu::with_items(app, "Сесії", true, &[&enroll])?;
+                menu.append(&history)?;
+                let _ = app.set_menu(menu)?;
+                app.manage(desktop::W1HistoryMenu(enroll));
                 app.manage(bridge);
                 Ok(())
+            })
+            .on_menu_event(|app, event| {
+                if event.id().as_ref() == desktop::ENROLL_W1 {
+                    tauri::async_runtime::spawn(desktop::enroll_w1_history(app.clone()));
+                }
             })
             .on_page_load(|webview, payload| {
                 if payload.event() == tauri::webview::PageLoadEvent::Started
@@ -973,6 +1071,7 @@ pub fn run() {
                 desktop::local_setup_services,
                 desktop::local_repair_agent,
                 desktop::local_inventory,
+                desktop::local_session_product,
                 desktop::local_window_fullscreen,
                 desktop::local_pick_workspace,
                 desktop::local_workspace_readiness,

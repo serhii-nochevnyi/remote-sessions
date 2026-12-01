@@ -3,14 +3,14 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import type { TestContext } from "node:test";
 import xterm from "@xterm/xterm";
-import { localClient, parseInventory, TerminalDelivery, TerminalViewScope } from "./local-client.ts";
-import type { CreateStatus, Inventory, LocalCreate, RuntimeInfo, TerminalScope, TerminalStatus } from "./local-client.ts";
+import { localClient, parseInventory, readSessionHistory, TerminalDelivery, TerminalViewScope } from "./local-client.ts";
+import type { CreateStatus, Inventory, LocalCreate, RuntimeInfo, SessionHistoryRow, TerminalScope, TerminalStatus } from "./local-client.ts";
 import type { CreateExposure } from "./presentation-preferences.ts";
 import { acceptMountedRenderer, adoptCurrentTerminal, attachCurrentTerminal, beginTerminalReconnect, cancelTerminalReconnect,
   canRestoreTerminalFocus, closeView, confirmMountedWriter, demoSessions, focusAfterClose, explicitClosedReconnect,
-  explicitTerminalOpen, inventoryOpen, makeRefusedWriterReconnect, mountedTerminal, mountedTerminalEffect, mountedTerminalEntry, moveView, openView, parseScaffoldStatus,
-  refreshTerminalRecord, restoreFullscreenExitFocus, runMountedTerminalStream, tabKey, tabStop, terminalPanel, terminalProofOnly,
-  terminalStreamAccess, TerminalAttachmentIdentityError, updateMountedStream, updateTerminalRecord } from "./session-state.ts";
+  explicitTerminalOpen, historyRuntime, historyWorkspaceGroups, inventoryOpen, makeRefusedWriterReconnect, mountedTerminal, mountedTerminalEffect, mountedTerminalEntry, moveView, openView, parseScaffoldStatus,
+  refreshTerminalRecord, restoreFullscreenExitFocus, runMountedTerminalStream, selectW1History, tabKey, tabStop, terminalPanel, terminalProofOnly,
+  terminalStreamAccess, TerminalAttachmentIdentityError, updateMountedStream, updateTerminalRecord, w1HistoryInventory } from "./session-state.ts";
 import type { ActiveTerminalEffect, AttachmentMode, BoundTerminal, MountedTerminal, SessionViews, TerminalBindingState, TerminalRecord } from "./session-state.ts";
 import { mountedResize, OrderedGeometry, sameTerminal } from "./terminal-geometry.ts";
 import { bindTerminalProtocol } from "./terminal-protocol.ts";
@@ -589,7 +589,7 @@ function mountedNativeFixture(t: TestContext, row = nativeRuntime) {
       rendererOpened: () => rendererOpened,
     };
   }
-  return {
+  return { resetCalls: () => { calls.length = 0; },
     calls, counts, park, publish, selected, entry, connect, delivery,
     async refreshMounted(row: RuntimeInfo | null, pid = 12) {
       const panel = await publish(row, pid);
@@ -2428,6 +2428,116 @@ test("unbound, retired or uncorroborated exited rows cannot drain or invoke atta
   assert.equal(fixture.counts("terminal_attach").length, 0);
 });
 
+const leasedHistorySource = fixtureId(41);
+const w1History: SessionHistoryRow = {
+  session_id: nativeRuntime.session_id, runtime_id: runtimeId, operation_id: fixtureId(4),
+  workspace_id: fixtureId(3), workspace_label: "Shared project", display_name: null, provider: "codex",
+  origin: "enrolled_w1", observation: "running", source_id: leasedHistorySource,
+  original_owner: { ...inventory(nativeRuntime, 62), sourceId: leasedHistorySource },
+};
+
+function historyOpenAttempt(row: SessionHistoryRow) {
+  const { row: saved, intent } = selectW1History(row);
+  const views: SessionViews = intent ? openView({ active: null, open: [] }, intent.runtimeId, [intent.runtimeId])
+    : { active: null, open: [] };
+  const sample = intent ? w1HistoryInventory(saved, intent) : null;
+  let record: TerminalRecord | undefined;
+  const mounted = () => terminalPanel(views, runtimeId, sample, intent, record, false, 0);
+  const scope = new TerminalViewScope({
+    input: (viewId, data, incarnation) => localClient.input({ viewId, data, incarnation }),
+    inputFailure: () => assert.fail("observer sent input"),
+    retire() {},
+    reconnect: () => assert.fail("unexpected observer reconnect"),
+  });
+  const mode = mountedTerminalEntry(mounted(), undefined, true);
+  const open = async () => {
+    if (!mode) return;
+    return adoptCurrentTerminal(runtimeId, null, mode, mounted, () => true, scope, binding => {
+      record = updateTerminalRecord(record, mounted(), binding, "bound", null, 0, 0);
+      return record !== undefined;
+    }, Promise.resolve(), localClient);
+  };
+  return { saved, scope, mode, mounted, open, binding: () => record?.binding };
+}
+
+function assertNoHistoryMutations(fixture: MountedFixture) {
+  for (const command of ["terminal_confirm_writer", "terminal_input", "terminal_resize", "local_create_session"]) {
+    assert.deepEqual(fixture.counts(command), [], command);
+  }
+  assert.equal(fixture.counts("terminal_attach").some(args => (args as { observer?: boolean }).observer !== true), false);
+  assert.deepEqual(fixture.counts("local_inventory"), []);
+}
+
+test("W1 history Open attaches read-only through the original owner", async t => {
+  const fixture = mountedNativeFixture(t);
+  const pending = fixture.park("terminal_attach");
+  const attempt = historyOpenAttempt(w1History);
+  assert.equal(attempt.binding(), undefined);
+  assert.equal(attempt.mode, "observer");
+  const opening = attempt.open();
+  const expected = { runtimeId, observer: true, historyTarget: { session_id: w1History.session_id } };
+  assert.deepEqual(await pending.entered, expected);
+  pending.resolve(nativeAttachment(observedView));
+  const result = await opening;
+  assert.ok(result);
+  assert.equal(attempt.binding(), result.binding);
+  assert.equal(result.binding.identity.historySourceId, leasedHistorySource);
+  assert.equal(result.binding.identity.agentPid, 62);
+  assert.equal(result.binding.identity.sessionId, w1History.session_id);
+  assert.equal(result.binding.terminal.target.runtime_id, runtimeId);
+  assert.equal(result.binding.terminal.view_id, observedView);
+  assert.equal(result.binding.readOnly, true);
+  const confirmation = confirmMountedWriter(result, "observer", attempt.mounted, () => true,
+    { scope: attempt.scope, access: () => "attached", revokeMutations() {}, identityChanged() {} },
+    () => assert.fail("observer started writer recovery"), localClient);
+  await confirmation.settled;
+  assert.equal(confirmation.armed, false);
+  assert.equal(attempt.scope.canWrite, false);
+  await attempt.scope.send(Uint8Array.of(65));
+  assert.deepEqual(fixture.counts("terminal_attach"), [expected]);
+  assertNoHistoryMutations(fixture);
+});
+
+test("W1 history Open refuses unavailable or mismatched source without attaching", async t => {
+  const fixture = mountedNativeFixture(t);
+  assert.ok(w1History.original_owner);
+  const cases: SessionHistoryRow[] = [
+    { ...w1History, observation: "unavailable", original_owner: null },
+    { ...w1History, original_owner: { ...w1History.original_owner, sourceId: fixtureId(42) } },
+    { ...w1History, operation_id: null },
+  ];
+  for (const row of cases) {
+    fixture.resetCalls();
+    const attempt = historyOpenAttempt(row);
+    assert.equal(attempt.saved.session_id, w1History.session_id);
+    assert.equal(attempt.saved.runtime_id, runtimeId);
+    assert.equal(attempt.saved.observation, "unavailable");
+    assert.equal(await attempt.open(), undefined);
+    assert.equal(attempt.binding(), undefined);
+    assert.equal(attempt.scope.viewId, null);
+    assert.equal(attempt.scope.canWrite, false);
+    assert.deepEqual(fixture.counts("terminal_attach"), []);
+    assertNoHistoryMutations(fixture);
+  }
+});
+
+test("history pages deduplicate by session and keep equal workspace labels distinct", async () => {
+  const second = { ...w1History, session_id: fixtureId(50), runtime_id: fixtureId(51), workspace_id: fixtureId(52) };
+  const missing = { ...w1History, session_id: fixtureId(60), runtime_id: fixtureId(61), workspace_id: null, workspace_label: null };
+  const cursor = fixtureId(80).replace(/-/g, "");
+  const rows = await readSessionHistory(async after => after === null
+    ? { result: "history", rows: [w1History, second], next_cursor: cursor }
+    : { result: "history", rows: [second, missing], next_cursor: null });
+  const result = historyWorkspaceGroups(rows);
+  assert.deepEqual(result.map(group => [group.workspaceId, group.label, group.rows.length]), [
+    [w1History.workspace_id, "Shared project", 1], [second.workspace_id, "Shared project", 1], [null, null, 1],
+  ]);
+  assert.equal(historyRuntime(w1History, inventory(nativeRuntime)), undefined);
+  const w3: SessionHistoryRow = { ...w1History, origin: "managed", source_id: null, original_owner: null };
+  assert.equal(historyRuntime(w3, inventory(nativeRuntime)), nativeRuntime);
+  assert.equal(historyRuntime(w3, inventory({ ...nativeRuntime, operation_id: fixtureId(75) })), undefined);
+});
+
 test("the sidebar, saved restore and mounted renderer use the checked production paths", () => {
   const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
   const view = readFileSync(new URL("./TerminalView.tsx", import.meta.url), "utf8");
@@ -2437,10 +2547,16 @@ test("the sidebar, saved restore and mounted renderer use the checked production
   assert.match(app, /!requiresTerminalReopen\(record\?\.state\) && currentAttachment[\s\S]+explicitTerminalOpen\(status, latest, store.exposure\(id\)/);
   assert.match(app, /showCreated\(decision, "user"\)[\s\S]+approveExternal\(latest\)[\s\S]+if \(retry && latestRecord\?\.state === "view-closed"\) reconnectClosedTerminal\(id, latestRecord.binding, latestRecord.attempt\)[\s\S]+if \(retry && latestRecord\?\.state === "retired"\)/);
   assert.match(app, /beginTerminalReconnect\(currentAttachment\(id, binding, attempt\)[\s\S]+onReconnectClosed=\{reconnectClosedTerminal\}/);
+  assert.match(app, /const reconnectClosedTerminal = useCallback\([\s\S]+refreshHistory\(\).then\(rows => \{[\s\S]+w1HistoryInventory\(rows\?\.get\(w1.sessionId\), w1\)[\s\S]+reconnectCurrentTerminal\(id, binding, attempt\)/);
   assert.match(app, /inventoryOpen\(status, observed, exposure, "saved"\)/);
   assert.match(app, /restoreSaved\(null\);\s*void localClient.createStatus\(\)/);
-  assert.match(app, /terminalPanel\(views, id, inventory,[\s\S]+terminalPanel\(store.current.views, id, inventoryRef.current/);
-  assert.match(app, /await localClient.inventory\(\)[\s\S]+inventoryRef.current = inventory;[\s\S]+refreshTerminalRecord\(record, inventory\)[\s\S]+setRuntimes\(inventory.runtimes\)/);
+  assert.match(app, /historyWorkspaceGroups\(history.rows \?\? \[\]\)[\s\S]+key=\{group.workspaceId \?\? "unavailable"\}[\s\S]+key=\{row.session_id\}[\s\S]+selectHistory\(row.session_id\)/);
+  assert.match(app, /w1HistoryInventory\(historyCurrent.current\?\.get\(w1.sessionId\), w1\)[\s\S]+terminalPanel\(views, id, inventory,[\s\S]+terminalPanel\(store.current.views, id, inventoryRef.current/);
+  assert.match(app, /Завантажуємо історію сесій…[\s\S]+Немає відкритих вкладок[\s\S]+Ще немає сесій/);
+  assert.match(controller, /historyTarget: \{ session_id: identity.sessionId \}/);
+  assert.match(native, /history_target: Option<HistoryTarget>[\s\S]+bridge\s*\.attach_history_observer\(&runtime_id, target\)/);
+  assert.match(app, /sample < appliedInventory.current[\s\S]+inventoryRef.current = inventory;[\s\S]+refreshTerminalRecord\(record, inventory\)[\s\S]+setRuntimes\(inventory.runtimes\)[\s\S]+await localClient.inventory\(\)[\s\S]+publishInventory\(sample, inventory\)/);
+  assert.match(app, /fromHistory \? await localClient.inventory\(\).catch\(\(\) => null\)[\s\S]+publishInventory\(sample, sampled\)[\s\S]+historyRuntime\(row, sampled\)/);
   assert.match(app, /updateTerminalRecord\(current, currentAttachment\(id, previous, attempt\)/);
   assert.match(app, /<TerminalView key=\{props.mounted.key\}[\s\S]+panels.map\([\s\S]+<section key=\{id\}[\s\S]+hidden=\{id !== activeId\}[\s\S]+<PanelTerminal[\s\S]+previousBinding=\{previousBinding\}[\s\S]+currentAttachment=\{currentAttachment\}/);
   assert.match(view, /const \{ mode, agent \} = mountedTerminalEffect\(mounted, activeEffect.current, delivery.mayRestore\)/);

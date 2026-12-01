@@ -5,7 +5,268 @@ pub mod model;
 pub mod ownership;
 pub mod product_launch;
 #[cfg(test)]
-mod w1_create_tests;
+mod w1_create_tests {
+    include!("w1_create_tests.rs");
+
+    #[tokio::test]
+    async fn w3_history_lifecycle() {
+        use crate::model::{DesktopSessionRequest, DesktopSessionResponse, HistoryObservation};
+        let fixture = Fixture::new();
+        let (_master, _slave, tty) = observation_pty();
+        fixture.birth_device(&tty);
+        let lane = fixture.lane().await;
+        let job = fixture.serve(lane.clone()).await;
+        let workspace = fixture.register().await;
+        let key = Uuid::new_v4();
+        let CreateState::Confirmed {
+            outcome,
+            current: PaneLiveness::Live,
+            ..
+        } = fixture.call(&create(key, workspace, None)).await
+        else {
+            panic!("fixture did not settle its launch");
+        };
+        let runtime = outcome.runtime;
+        let row = || async {
+            let ProductResponse::DesktopSession {
+                response:
+                    DesktopSessionResponse::History {
+                        mut rows,
+                        next_cursor: None,
+                    },
+            } = product_request(
+                &fixture.root,
+                &ProductRequest::DesktopSession {
+                    request: DesktopSessionRequest::History { cursor: None },
+                },
+            )
+            .await
+            .unwrap()
+            else {
+                panic!("catalog history unavailable");
+            };
+            assert_eq!(rows.len(), 1);
+            let row = rows.pop().unwrap();
+            assert_eq!(
+                (row.session_id, row.runtime_id),
+                (runtime.session_id, Some(runtime.runtime_id))
+            );
+            assert_eq!(row.operation_id, runtime.operation_id);
+            row
+        };
+        assert_eq!(row().await.observation, HistoryObservation::Running);
+        let operation = lane
+            .run(move |db, _| db.operation(key))
+            .await
+            .unwrap()
+            .unwrap();
+        let original_target = fixture
+            .engine()
+            .history_live_target(&operation, &runtime)
+            .await
+            .unwrap();
+        let before = fs::read(fixture.root.join("generation")).unwrap();
+        fixture.set("generation", Uuid::new_v4().to_string());
+        assert_eq!(row().await.observation, HistoryObservation::Unavailable);
+        fixture.set("generation", before);
+        let wrong_operation = model::Runtime {
+            operation_id: Some(Uuid::new_v4()),
+            ..runtime.clone()
+        };
+        assert!(
+            fixture
+                .engine()
+                .history_live_target(&operation, &wrong_operation)
+                .await
+                .is_err()
+        );
+
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        {
+            crate::w1_history::check_tmux_executable_fixture(&fixture.root);
+            catalog::fixture_restore_v3(&fixture.catalog).unwrap();
+            let (identity, provision) =
+                catalog::installed_catalog_identity(&fixture.catalog).unwrap();
+            let identity = identity.map(|id| (id.device, id.inode));
+            let original_db = fs::read(fixture.catalog.join("catalog.sqlite3")).unwrap();
+            let operations =
+                catalog::w1_snapshot(&fixture.catalog, identity, provision, &[runtime.runtime_id])
+                    .unwrap();
+            assert_eq!(operations.len(), 1);
+            assert_eq!(
+                operations[0].launched_identity(),
+                operation.launched_identity()
+            );
+            assert_eq!(
+                fixture
+                    .engine()
+                    .history_live_target(&operations[0], &runtime)
+                    .await
+                    .unwrap(),
+                original_target
+            );
+            assert!(
+                catalog::w1_snapshot(
+                    &fixture.catalog,
+                    identity,
+                    Uuid::new_v4(),
+                    &[runtime.runtime_id]
+                )
+                .is_err()
+            );
+            assert_eq!(
+                fs::read(fixture.catalog.join("catalog.sqlite3")).unwrap(),
+                original_db
+            );
+
+            let history_host = Fixture::new();
+            let history_lane = history_host.lane().await;
+            let history_job = history_host.serve(history_lane.clone()).await;
+            let attempt = operation.launched_identity().unwrap();
+            let session_id = attempt.session_id;
+            let runtime_id = attempt.runtime_id;
+            let reference = model::SessionHistoryRow {
+                session_id,
+                runtime_id: Some(runtime_id),
+                workspace_id: Some(operation.workspace_id),
+                workspace_label: None,
+                display_name: None,
+                provider: Some(operation.profile),
+                operation_id: Some(operation.id),
+                origin: model::HistoryOrigin::EnrolledW1,
+                observation: HistoryObservation::Running,
+                source_id: None,
+                original_owner: None,
+            };
+            let proof = catalog::LegacyHistoryProof::W1 {
+                source_id: Uuid::nil(),
+                source: Box::new(catalog::W1Source {
+                    id: "fixture".into(),
+                    state: (0, 0),
+                    catalog: identity,
+                    provision,
+                    helper: (0, 0),
+                    tmux: fixture.root.join("tmux"),
+                    tmux_binary: (0, 0),
+                    tmux_socket: (0, 0),
+                    agent_socket: (0, 0),
+                    agent_pid: std::process::id(),
+                    agent_birth: 1,
+                    tmux_birth: 1,
+                }),
+                attempt: Box::new(attempt),
+                terminal: original_target,
+            };
+            assert_eq!(
+                history_lane
+                    .run(move |db, _| db.retain_history(vec![(reference, proof)]))
+                    .await
+                    .unwrap(),
+                1
+            );
+            drop(history_lane);
+            let history_job = history_host.restart(history_job).await;
+            let route = crate::w1_history::resolve(&history_host.root, session_id, runtime_id)
+                .await
+                .unwrap();
+            assert!(route.open(Uuid::new_v4()).await.is_err());
+            assert!(
+                crate::w1_history::resolve(&history_host.root, session_id, Uuid::new_v4())
+                    .await
+                    .is_err()
+            );
+            let ProductResponse::DesktopSession {
+                response:
+                    DesktopSessionResponse::History {
+                        rows,
+                        next_cursor: None,
+                    },
+            } = product_request(
+                &history_host.root,
+                &ProductRequest::DesktopSession {
+                    request: DesktopSessionRequest::History { cursor: None },
+                },
+            )
+            .await
+            .unwrap()
+            else {
+                panic!("retained W1 history is unavailable");
+            };
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                (rows[0].session_id, rows[0].runtime_id),
+                (session_id, Some(runtime_id))
+            );
+            assert_eq!(rows[0].origin, model::HistoryOrigin::EnrolledW1);
+            assert_eq!(rows[0].observation, HistoryObservation::Unavailable);
+            assert!(rows[0].original_owner.is_none());
+            stop(history_job).await;
+        }
+        #[cfg(not(all(target_os = "macos", debug_assertions)))]
+        assert_eq!(original_target.runtime_id, runtime.runtime_id);
+
+        drop(lane);
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        let job = fixture.restart(job).await;
+        let pane = operation.launched_identity().unwrap().pane;
+        fixture.set(&format!("{}.dead", runtime.tmux_name), "1\n");
+        fixture.set(
+            &format!("{}.pane", runtime.tmux_name),
+            format!("{}|{}|{}|\n", pane.session, pane.window, pane.pane),
+        );
+        assert_eq!(row().await.observation, HistoryObservation::ConfirmedExited);
+        let job = fixture.restart(job).await;
+        fs::remove_file(fixture.root.join("generation")).unwrap();
+        assert_eq!(row().await.observation, HistoryObservation::ConfirmedExited);
+        assert_eq!(fixture.dispatches(), 1);
+        stop(job).await;
+
+        let legacy = Fixture::new();
+        let session = Uuid::new_v4();
+        let runtime_id = Uuid::new_v4();
+        let name = tmux_name(session, runtime_id);
+        legacy.set("names", format!("{name}\n"));
+        legacy.set(
+            &format!("{name}.pane"),
+            format!("$9|@9|%9|{}\n", std::process::id()),
+        );
+        legacy.set(&format!("{name}.dead"), "0\n");
+        let legacy_job = legacy.serve(legacy.lane().await).await;
+        for expected in [HistoryObservation::Running, HistoryObservation::Unavailable] {
+            let ProductResponse::DesktopSession {
+                response:
+                    DesktopSessionResponse::History {
+                        rows,
+                        next_cursor: None,
+                    },
+            } = product_request(
+                &legacy.root,
+                &ProductRequest::DesktopSession {
+                    request: DesktopSessionRequest::History { cursor: None },
+                },
+            )
+            .await
+            .unwrap()
+            else {
+                panic!("legacy history unavailable");
+            };
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            assert_eq!(
+                (row.session_id, row.runtime_id),
+                (session, Some(runtime_id))
+            );
+            assert_eq!(row.origin, model::HistoryOrigin::LegacyManaged);
+            assert_eq!(row.observation, expected);
+            assert!(
+                row.workspace_id.is_none() && row.provider.is_none() && row.operation_id.is_none()
+            );
+            legacy.set("names", "");
+        }
+        assert_eq!(legacy.dispatches(), 0);
+        stop(legacy_job).await;
+    }
+}
 
 use anyhow::{Context, Result, ensure};
 use catalog::CatalogLane;
@@ -365,6 +626,28 @@ pub async fn serve_catalog_fixture(
 }
 
 #[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn history_fixture_restore_v3(directory: &Path) -> Result<()> {
+    catalog::fixture_restore_v3(directory)
+        .map_err(|issue| anyhow::anyhow!("history fixture catalog: {issue:?}"))
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub async fn serve_history_upgrade_fixture(directory: PathBuf, tmux: PathBuf) -> Result<()> {
+    let service_path = directory.clone();
+    serve_catalog_fixture_with(
+        directory.clone(),
+        tmux,
+        directory.join("catalog"),
+        service_path.as_os_str(),
+        |_| Ok(()),
+        None,
+    )
+    .await
+}
+
+#[cfg(debug_assertions)]
 async fn serve_catalog_fixture_with(
     directory: PathBuf,
     tmux: PathBuf,
@@ -413,6 +696,813 @@ fn catalog_directory_with_guard(
     }
 }
 
+#[cfg(target_os = "macos")]
+pub mod w1_history {
+    use super::*;
+    use crate::{
+        catalog::{self, LegacyHistoryProof, Operation, W1Source},
+        installed::{
+            account, agent_connection, nofollow_options, process_identity,
+            process_working_directory,
+        },
+        model::{
+            HISTORY_PAGE_LIMIT, HistoryObservation, HistoryOrigin, HistoryOwnerObservation,
+            SessionHistoryRow, TerminalStatus, TerminalTarget,
+        },
+    };
+    use serde::Deserialize;
+    use std::{io::Read, process::Stdio};
+    use tokio::{process::Command, time::timeout};
+    use uuid::Uuid;
+
+    const ROUTE_TIMEOUT: Duration = Duration::from_millis(3500);
+    const SOURCE_LIMIT: usize = 64 * 1024;
+    const W1_LABEL: &str = "dev.remotesessions.w1.";
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Message<T> {
+        w1_history: T,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+    pub(crate) enum Action {
+        Enroll { manifest: PathBuf },
+        Resolve { session_id: Uuid, runtime_id: Uuid },
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
+    pub(crate) enum Reply {
+        Enrolled { count: usize },
+        Resolved { route: Box<Route> },
+        Refused {},
+    }
+
+    #[derive(Deserialize)]
+    struct Manifest {
+        id: String,
+        fixture: bool,
+        state_dir: PathBuf,
+        catalog_dir: PathBuf,
+        tmux: PathBuf,
+        targets: [String; 2],
+        startup_argv: Jobs,
+        state_identity: (u64, u64),
+        catalog_identity: (u64, u64),
+        catalog_provision_argv: Vec<PathBuf>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Jobs {
+        tmux: Vec<String>,
+        agent: Vec<String>,
+    }
+
+    struct Scope {
+        uid: u32,
+        state: PathBuf,
+        catalog: PathBuf,
+        id: String,
+    }
+
+    impl Scope {
+        fn for_id(id: &str) -> Result<Self> {
+            ensure!(
+                id.len() == 12
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "Invalid W1 source identity"
+            );
+            let (uid, home) = account()?;
+            Ok(Self {
+                uid,
+                state: fs::canonicalize("/tmp")?.join(format!("rs-w1-{id}")),
+                catalog: catalog::product_catalog_directory(
+                    &home
+                        .join("Library/Application Support")
+                        .join(format!("{W1_LABEL}{id}")),
+                )?,
+                id: id.into(),
+            })
+        }
+
+        fn target(&self, job: &str) -> String {
+            format!("gui/{}/{W1_LABEL}{}.{job}", self.uid, self.id)
+        }
+
+        fn arguments(&self, tmux: &Path) -> Result<Jobs> {
+            let path = |path: &Path| -> Result<String> {
+                let text = path.to_str().context("Unsupported W1 path")?;
+                ensure!(!text.chars().any(char::is_control), "Invalid W1 path");
+                Ok(text.into())
+            };
+            let socket = self.state.join("tmux.sock");
+            let config = self.state.join("tmux.conf");
+            let helper = self.state.join("host-agent");
+            Ok(Jobs {
+                tmux: vec![
+                    path(tmux)?,
+                    "-D".into(),
+                    "-S".into(),
+                    path(&socket)?,
+                    "-f".into(),
+                    path(&config)?,
+                ],
+                agent: vec![
+                    path(&helper)?,
+                    "--state-dir".into(),
+                    path(&self.state)?,
+                    "--tmux".into(),
+                    path(tmux)?,
+                    "--catalog-dir".into(),
+                    path(&self.catalog)?,
+                    "serve".into(),
+                ],
+            })
+        }
+    }
+
+    fn inode(metadata: &fs::Metadata) -> (u64, u64) {
+        let identity = installed::file_identity(metadata);
+        (identity.device, identity.inode)
+    }
+
+    fn private_metadata(path: &Path, uid: u32, modes: &[u32]) -> Result<fs::Metadata> {
+        let metadata = fs::symlink_metadata(path)?;
+        ensure!(
+            !metadata.file_type().is_symlink()
+                && metadata.uid() == uid
+                && modes.contains(&(metadata.mode() & 0o7777)),
+            "W1 path ownership or mode changed"
+        );
+        Ok(metadata)
+    }
+
+    fn executable(path: &Path, uid: u32) -> Result<(u64, u64)> {
+        let metadata = fs::symlink_metadata(path)?;
+        ensure!(
+            path.is_absolute()
+                && fs::canonicalize(path)? == path
+                && metadata.is_file()
+                && [0, uid].contains(&metadata.uid())
+                && metadata.mode() & 0o022 == 0
+                && metadata.mode() & 0o100 != 0,
+            "Invalid W1 executable"
+        );
+        Ok(inode(&metadata))
+    }
+
+    fn tmux_executable(path: &Path, uid: u32) -> Result<(PathBuf, (u64, u64))> {
+        ensure!(path.is_absolute(), "Invalid W1 tmux launch path");
+        let binary = fs::canonicalize(path)?;
+        let identity = executable(&binary, uid)?;
+        Ok((binary, identity))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_tmux_executable_fixture(directory: &Path) {
+        let uid = geteuid().as_raw();
+        let installed = directory.join("tmux");
+        let next = directory.join("replacement-tmux");
+        fs::copy(&installed, &next).unwrap();
+        let launcher = directory.join("tmux-link");
+        std::os::unix::fs::symlink(&installed, &launcher).unwrap();
+        let original = tmux_executable(&launcher, uid).unwrap();
+        assert_eq!(original.0, installed);
+        fs::remove_file(&launcher).unwrap();
+        std::os::unix::fs::symlink(&next, &launcher).unwrap();
+        let replacement = tmux_executable(&launcher, uid).unwrap();
+        assert_eq!(replacement.0, next);
+        assert_ne!(replacement.1, original.1);
+    }
+
+    fn socket(path: &Path, uid: u32, modes: &[u32]) -> Result<(u64, u64)> {
+        let metadata = private_metadata(path, uid, modes)?;
+        ensure!(
+            metadata.file_type().is_socket(),
+            "Unexpected W1 socket type"
+        );
+        Ok(inode(&metadata))
+    }
+
+    fn read_manifest(path: &Path, uid: u32) -> Result<Manifest> {
+        let expected = private_metadata(path, uid, &[0o600])?;
+        ensure!(
+            path.is_absolute()
+                && fs::canonicalize(path)? == path
+                && expected.is_file()
+                && expected.nlink() == 1,
+            "Invalid W1 source record"
+        );
+        let file = nofollow_options().read(true).open(path)?;
+        ensure!(
+            inode(&file.metadata()?) == inode(&expected),
+            "W1 source record changed"
+        );
+        let mut bytes = Vec::new();
+        file.take((SOURCE_LIMIT + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= SOURCE_LIMIT, "W1 source record is too large");
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    fn peer_pid(stream: &UnixStream, uid: u32) -> Result<u32> {
+        let peer = stream.peer_cred()?;
+        ensure!(peer.uid() == uid, "W1 socket peer UID changed");
+        peer.pid()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid != 0)
+            .context("W1 socket peer PID unavailable")
+    }
+
+    async fn job_proof(scope: &Scope, job: &str, pid: u32, argv: &[String]) -> Result<()> {
+        let target = scope.target(job);
+        let definition = scope.state.join(format!("{job}.plist"));
+        let metadata = private_metadata(&definition, scope.uid, &[0o600])?;
+        ensure!(
+            metadata.is_file() && metadata.nlink() == 1,
+            "Unexpected W1 job definition"
+        );
+        let mut child = Command::new("/bin/launchctl")
+            .args(["print", &target])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut output = Vec::new();
+        child
+            .stdout
+            .take()
+            .context("Missing launchd output")?
+            .take((SOURCE_LIMIT + 1) as u64)
+            .read_to_end(&mut output)
+            .await?;
+        ensure!(
+            output.len() <= SOURCE_LIMIT && child.wait().await?.success(),
+            "W1 launchd job unavailable"
+        );
+        let text = std::str::from_utf8(&output)?;
+        let mut lines = text.trim_end().lines();
+        ensure!(
+            lines.next() == Some(format!("{target} = {{").as_str())
+                && lines.next_back() == Some("}"),
+            "Unexpected W1 launchd scope"
+        );
+        let lines: Vec<_> = lines.collect();
+        let first = lines.first().context("W1 launchd details missing")?;
+        let indent = &first[..first.len() - first.trim_start_matches([' ', '\t']).len()];
+        ensure!(!indent.is_empty(), "Invalid W1 launchd output");
+        let fields: Vec<_> = lines
+            .iter()
+            .filter_map(|line| line.strip_prefix(indent))
+            .filter(|field| !field.starts_with([' ', '\t']))
+            .collect();
+        let require_field = |key: &str, expected: &str| -> Result<()> {
+            let mut matching = fields.iter().filter_map(|field| field.strip_prefix(key));
+            ensure!(
+                matching.next() == Some(expected) && matching.next().is_none(),
+                "W1 launchd identity changed"
+            );
+            Ok(())
+        };
+        require_field(
+            "path = ",
+            definition.to_str().context("Invalid definition path")?,
+        )?;
+        require_field("program = ", &argv[0])?;
+        require_field(
+            "working directory = ",
+            scope.state.to_str().context("Invalid W1 state path")?,
+        )?;
+        require_field("pid = ", &pid.to_string())?;
+        let header = format!("{indent}arguments = {{");
+        let close = format!("{indent}}}");
+        let mut argument_lists = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| **line == header);
+        let start = argument_lists
+            .next()
+            .context("W1 launchd arguments unavailable")?
+            .0
+            + 1;
+        ensure!(
+            argument_lists.next().is_none(),
+            "Repeated W1 launchd arguments"
+        );
+        let prefix = indent.repeat(2);
+        let mut args = lines[start..].iter();
+        for expected in argv {
+            ensure!(
+                args.next().and_then(|line| line.strip_prefix(&prefix)) == Some(expected.as_str()),
+                "W1 launchd arguments changed"
+            );
+        }
+        ensure!(
+            args.next().copied() == Some(close.as_str()),
+            "W1 launchd arguments changed"
+        );
+        Ok(())
+    }
+
+    async fn sample(scope: &Scope, tmux: &Path) -> Result<(W1Source, PathBuf)> {
+        validate_directory(&scope.state)?;
+        ensure!(
+            fs::canonicalize(&scope.state)? == scope.state,
+            "Unexpected W1 state path"
+        );
+        let state = inode(&private_metadata(&scope.state, scope.uid, &[0o700])?);
+        let (identities, provision) = catalog::installed_catalog_identity(&scope.catalog)?;
+        let catalog = identities.map(|id| (id.device, id.inode));
+        let helper_path = scope.state.join("host-agent");
+        let helper_metadata = fs::symlink_metadata(&helper_path)?;
+        ensure!(
+            helper_metadata.uid() == scope.uid && helper_metadata.nlink() == 1,
+            "Invalid staged W1 helper"
+        );
+        let helper = executable(&helper_path, scope.uid)?;
+        let (tmux_client, tmux_binary) = tmux_executable(tmux, scope.uid)?;
+        let agent_path = scope.state.join("agent.sock");
+        let agent_socket = socket(&agent_path, scope.uid, &[0o600])?;
+        let tmux_path = scope.state.join("tmux.sock");
+        let tmux_socket = socket(&tmux_path, scope.uid, &[0o600, 0o700])?;
+
+        let peer = agent_connection(&scope.state).await?;
+        let agent_pid = peer_pid(&peer, scope.uid)?;
+        let agent = process_identity(agent_pid)?;
+        let tmux_pid = peer_pid(&UnixStream::connect(&tmux_path).await?, scope.uid)?;
+        let server = process_identity(tmux_pid)?;
+        ensure!(
+            agent.executable == helper_path
+                && server.executable == tmux_client
+                && process_working_directory(agent_pid)?
+                    == (model::LocalFileIdentity {
+                        device: state.0,
+                        inode: state.1
+                    }),
+            "Unexpected W1 peer process"
+        );
+        let (health, _) = tokio::try_join!(
+            exchange_on::<_, Response>(peer, &Request::Health {}),
+            async {
+                let args = scope.arguments(tmux)?;
+                tokio::try_join!(
+                    job_proof(scope, "agent", agent_pid, &args.agent),
+                    job_proof(scope, "tmux", tmux_pid, &args.tmux)
+                )
+            },
+        )?;
+        ensure!(
+            matches!(health, Response::Health { agent_pid: pid, remote_execution_enabled: false } if pid == agent_pid)
+                && process_identity(agent_pid)? == agent
+                && process_identity(tmux_pid)? == server
+                && inode(&private_metadata(&scope.state, scope.uid, &[0o700])?) == state
+                && socket(&agent_path, scope.uid, &[0o600])? == agent_socket
+                && socket(&tmux_path, scope.uid, &[0o600, 0o700])? == tmux_socket
+                && executable(&helper_path, scope.uid)? == helper
+                && tmux_executable(tmux, scope.uid)? == (tmux_client.clone(), tmux_binary),
+            "W1 peer or route changed"
+        );
+        let source = W1Source {
+            id: scope.id.clone(),
+            state,
+            catalog,
+            provision,
+            helper,
+            tmux: tmux.into(),
+            tmux_binary,
+            tmux_socket,
+            agent_socket,
+            agent_pid,
+            agent_birth: agent.birth,
+            tmux_birth: server.birth,
+        };
+        Ok((source, tmux_client))
+    }
+
+    pub(crate) struct SourceObservation {
+        source: W1Source,
+        scope: Scope,
+        tmux_client: PathBuf,
+        runtimes: Vec<model::Runtime>,
+        operations: Vec<Operation>,
+    }
+
+    impl SourceObservation {
+        async fn read(scope: Scope, source: W1Source, tmux_client: PathBuf) -> Result<Self> {
+            let peer = Self::connection(&scope, &source).await?;
+            let Response::Runtimes { runtimes } = exchange_on(peer, &Request::List {}).await?
+            else {
+                anyhow::bail!("Original host inventory unavailable");
+            };
+            ensure!(
+                runtimes.len() <= HISTORY_PAGE_LIMIT,
+                "Original host inventory exceeds bound"
+            );
+            let ids = runtimes
+                .iter()
+                .map(|runtime| runtime.runtime_id)
+                .collect::<Vec<_>>();
+            let catalog = scope.catalog.clone();
+            let (identities, provision) = (source.catalog, source.provision);
+            let operations = tokio::task::spawn_blocking(move || {
+                catalog::w1_snapshot(&catalog, identities, provision, &ids)
+            })
+            .await?
+            .map_err(|issue| anyhow::anyhow!("Original catalog unavailable ({issue:?})"))?;
+            Ok(Self {
+                source,
+                scope,
+                tmux_client,
+                runtimes,
+                operations,
+            })
+        }
+
+        async fn connection(scope: &Scope, source: &W1Source) -> Result<UnixStream> {
+            let peer = agent_connection(&scope.state).await?;
+            let helper = scope.state.join("host-agent");
+            let pid = peer_pid(&peer, scope.uid)?;
+            let identity = process_identity(pid)?;
+            ensure!(
+                pid == source.agent_pid
+                    && identity.birth == source.agent_birth
+                    && identity.executable == helper
+                    && inode(&private_metadata(&scope.state, scope.uid, &[0o700])?) == source.state
+                    && executable(&helper, scope.uid)? == source.helper
+                    && socket(&scope.state.join("agent.sock"), scope.uid, &[0o600])?
+                        == source.agent_socket,
+                "Original W1 peer changed"
+            );
+            Ok(peer)
+        }
+
+        fn engine(&self) -> Engine {
+            Engine::new(self.tmux_client.clone(), self.scope.state.join("tmux.sock"))
+        }
+
+        async fn join_live(
+            &self,
+            operation: &Operation,
+            runtime: &model::Runtime,
+        ) -> Result<TerminalTarget> {
+            let attempt = operation
+                .launched_identity()
+                .context("W1 launch is unsettled")?;
+            self.check_tmux_peer(attempt.generation.pid).await?;
+            let terminal = self
+                .engine()
+                .history_live_target(operation, runtime)
+                .await?;
+            self.check_tmux_peer(attempt.generation.pid).await?;
+            Ok(terminal)
+        }
+
+        async fn check_tmux_peer(&self, pid: u32) -> Result<()> {
+            let path = self.scope.state.join("tmux.sock");
+            let peer = UnixStream::connect(&path).await?;
+            let identity = process_identity(pid)?;
+            ensure!(
+                peer_pid(&peer, self.scope.uid)? == pid
+                    && identity.birth == self.source.tmux_birth
+                    && identity.executable == self.tmux_client
+                    && tmux_executable(&self.source.tmux, self.scope.uid)?
+                        == (self.tmux_client.clone(), self.source.tmux_binary)
+                    && socket(&path, self.scope.uid, &[0o600, 0o700])? == self.source.tmux_socket,
+                "Original W1 tmux peer changed"
+            );
+            Ok(())
+        }
+
+        pub(crate) async fn observe_reference(
+            &self,
+            proof: &LegacyHistoryProof,
+        ) -> Result<Option<HistoryOwnerObservation>> {
+            let LegacyHistoryProof::W1 {
+                source_id,
+                source,
+                attempt,
+                terminal,
+            } = proof
+            else {
+                anyhow::bail!("Missing original W1 reference");
+            };
+            ensure!(
+                source.as_ref() == &self.source && !source_id.is_nil(),
+                "Original W1 source changed"
+            );
+            let operation = self
+                .operations
+                .iter()
+                .find(|operation| operation.launched_identity().as_ref() == Some(attempt.as_ref()))
+                .context("Original W1 catalog operation changed")?;
+            let runtime = self
+                .runtimes
+                .iter()
+                .find(|runtime| {
+                    runtime.session_id == attempt.session_id
+                        && runtime.runtime_id == attempt.runtime_id
+                        && runtime.operation_id == Some(attempt.operation_id)
+                        && runtime.workspace_id == Some(operation.workspace_id)
+                        && runtime.tmux_name == operation.target
+                        && runtime.pane_id == terminal.pane
+                })
+                .context("Original W1 inventory target changed")?;
+            if runtime.exited {
+                self.check_tmux_peer(attempt.generation.pid).await?;
+                self.engine()
+                    .history_retained_exit(operation, terminal)
+                    .await?;
+                self.check_tmux_peer(attempt.generation.pid).await?;
+                return Ok(None);
+            }
+            ensure!(
+                self.join_live(operation, runtime).await? == *terminal,
+                "Original W1 terminal changed"
+            );
+            let size = model::TerminalSize {
+                cols: runtime.width,
+                rows: runtime.height,
+            };
+            ensure!(size.supported(), "Unsupported W1 terminal size");
+            Ok(Some(HistoryOwnerObservation {
+                source_id: *source_id,
+                agent_pid: source.agent_pid,
+                session_id: attempt.session_id,
+                runtime_id: attempt.runtime_id,
+                operation_id: attempt.operation_id,
+                workspace_id: operation.workspace_id,
+                pane_id: terminal.pane.clone(),
+                pane_pid: terminal.pid,
+                width: size.cols,
+                height: size.rows,
+            }))
+        }
+    }
+
+    pub(crate) async fn observe_source(source: &W1Source) -> Result<SourceObservation> {
+        let scope = Scope::for_id(&source.id)?;
+        let (fresh, tmux_client) = sample(&scope, &source.tmux).await?;
+        ensure!(&fresh == source, "Original W1 source has changed");
+        SourceObservation::read(scope, fresh, tmux_client).await
+    }
+
+    async fn enroll(manifest: PathBuf, catalog: &CatalogLane) -> Result<usize> {
+        let (uid, _) = account()?;
+        let manifest = read_manifest(&manifest, uid)?;
+        let scope = Scope::for_id(&manifest.id)?;
+        let args = scope.arguments(&manifest.tmux)?;
+        ensure!(
+            !manifest.fixture
+                && manifest.state_dir == scope.state
+                && manifest.catalog_dir == scope.catalog
+                && manifest.targets == [scope.target("tmux"), scope.target("agent")]
+                && manifest.startup_argv.tmux == args.tmux
+                && manifest.startup_argv.agent == args.agent
+                && manifest.catalog_provision_argv
+                    == vec![
+                        scope.state.join("host-agent"),
+                        PathBuf::from("--catalog-dir"),
+                        scope.catalog.clone(),
+                        PathBuf::from("catalog-init")
+                    ],
+            "Unexpected W1 source record"
+        );
+        let (source, tmux_client) = sample(&scope, &manifest.tmux).await?;
+        ensure!(
+            source.state == manifest.state_identity
+                && source.catalog[0] == manifest.catalog_identity,
+            "W1 source directories changed"
+        );
+        let sample = SourceObservation::read(scope, source, tmux_client).await?;
+        let mut rows = Vec::new();
+        for operation in &sample.operations {
+            let Some(attempt) = operation.launched_identity() else {
+                continue;
+            };
+            let Some(runtime) = sample
+                .runtimes
+                .iter()
+                .find(|runtime| runtime.runtime_id == attempt.runtime_id)
+            else {
+                continue;
+            };
+            let Ok(terminal) = sample.join_live(operation, runtime).await else {
+                continue;
+            };
+            rows.push((
+                SessionHistoryRow {
+                    session_id: attempt.session_id,
+                    runtime_id: Some(attempt.runtime_id),
+                    workspace_id: Some(operation.workspace_id),
+                    workspace_label: catalog::history_workspace_label(&operation.locator),
+                    provider: Some(operation.profile),
+                    display_name: None,
+                    operation_id: Some(attempt.operation_id),
+                    origin: HistoryOrigin::EnrolledW1,
+                    observation: HistoryObservation::Running,
+                    source_id: None,
+                    original_owner: None,
+                },
+                LegacyHistoryProof::W1 {
+                    source_id: Uuid::nil(),
+                    source: Box::new(sample.source.clone()),
+                    attempt: Box::new(attempt),
+                    terminal,
+                },
+            ));
+        }
+        let source = sample.source;
+        let count = catalog
+            .run(move |db, _| {
+                db.retain_history(rows)?;
+                db.enrolled_w1_count(&source)
+            })
+            .await
+            .map_err(|issue| anyhow::anyhow!("W1 enrollment blocked ({issue:?})"))?;
+        ensure!(count > 0, "No verified W1 session could be enrolled");
+        Ok(count)
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Route {
+        proof: LegacyHistoryProof,
+    }
+
+    impl Route {
+        pub async fn open(&self, view_id: Uuid) -> Result<(PathBuf, PathBuf, TerminalStatus)> {
+            let LegacyHistoryProof::W1 {
+                source,
+                attempt,
+                terminal,
+                ..
+            } = &self.proof
+            else {
+                anyhow::bail!("Unexpected W1 route");
+            };
+            timeout(ROUTE_TIMEOUT, async {
+                let sample = observe_source(source).await?;
+                ensure!(
+                    sample.observe_reference(&self.proof).await?.is_some(),
+                    "Original W1 terminal is unavailable"
+                );
+                let peer = SourceObservation::connection(&sample.scope, source).await?;
+                let status = open_verified(peer, attempt.runtime_id, view_id, terminal).await?;
+                sample.check_tmux_peer(attempt.generation.pid).await?;
+                Ok((sample.scope.state, sample.tmux_client, status))
+            })
+            .await?
+        }
+    }
+
+    async fn open_verified(
+        peer: UnixStream,
+        runtime_id: Uuid,
+        view_id: Uuid,
+        terminal: &TerminalTarget,
+    ) -> Result<TerminalStatus> {
+        let Response::TerminalOpened { status } = exchange_on(
+            peer,
+            &Request::OpenTerminal {
+                runtime_id,
+                view_id,
+            },
+        )
+        .await?
+        else {
+            anyhow::bail!("Original W1 terminal attachment refused");
+        };
+        ensure!(
+            status.terminal.target == *terminal && status.terminal.view_id == view_id,
+            "Original W1 terminal attachment changed"
+        );
+        Ok(status)
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub async fn open_history_fixture(
+        directory: &Path,
+        tmux: &Path,
+        expected: &model::Runtime,
+        view_id: Uuid,
+    ) -> Result<(PathBuf, PathBuf, TerminalStatus)> {
+        let catalog = directory.join("catalog");
+        let (identities, provision) = catalog::installed_catalog_identity(&catalog)?;
+        let operations = catalog::w1_snapshot(
+            &catalog,
+            identities.map(|id| (id.device, id.inode)),
+            provision,
+            &[expected.runtime_id],
+        )
+        .map_err(|issue| anyhow::anyhow!("Fixture W1 catalog unavailable ({issue:?})"))?;
+        let original = operations
+            .first()
+            .context("Fixture W1 operation unavailable")?;
+        let peer = agent_connection(directory).await?;
+        let pid = peer_pid(&peer, geteuid().as_raw())?;
+        let Response::Health {
+            agent_pid,
+            remote_execution_enabled: false,
+        } = exchange_on(peer, &Request::Health {}).await?
+        else {
+            anyhow::bail!("Fixture W1 health unavailable");
+        };
+        ensure!(pid == agent_pid, "Fixture W1 agent changed");
+        let Response::Runtimes { runtimes } = request(directory, &Request::List {}).await? else {
+            anyhow::bail!("Fixture W1 inventory unavailable");
+        };
+        let current = runtimes
+            .iter()
+            .find(|row| {
+                row.session_id == expected.session_id
+                    && row.runtime_id == expected.runtime_id
+                    && row.operation_id == expected.operation_id
+            })
+            .context("Fixture W1 operation mismatched")?;
+        let engine = Engine::new(tmux.into(), directory.join("tmux.sock"));
+        let target = engine.history_live_target(original, current).await?;
+        let peer = agent_connection(directory).await?;
+        ensure!(
+            peer_pid(&peer, geteuid().as_raw())? == pid,
+            "Fixture W1 agent changed"
+        );
+        let status = open_verified(peer, expected.runtime_id, view_id, &target).await?;
+        Ok((directory.into(), tmux.into(), status))
+    }
+
+    pub async fn enroll_source(directory: &Path, manifest: PathBuf) -> Result<usize> {
+        let reply: Message<Reply> = exchange(
+            directory,
+            &Message {
+                w1_history: Action::Enroll { manifest },
+            },
+        )
+        .await?;
+        match reply.w1_history {
+            Reply::Enrolled { count } => Ok(count),
+            _ => anyhow::bail!("W1 source enrollment refused"),
+        }
+    }
+
+    pub async fn resolve(
+        directory: &Path,
+        session_id: Uuid,
+        runtime_id: Uuid,
+    ) -> Result<Box<Route>> {
+        let reply: Message<Reply> = exchange(
+            directory,
+            &Message {
+                w1_history: Action::Resolve {
+                    session_id,
+                    runtime_id,
+                },
+            },
+        )
+        .await?;
+        match reply.w1_history {
+            Reply::Resolved { route } => Ok(route),
+            _ => anyhow::bail!("Original W1 route unavailable"),
+        }
+    }
+
+    pub(crate) async fn handle(bytes: &[u8], catalog: Option<&CatalogLane>) -> Result<Vec<u8>> {
+        let reply = async {
+            let catalog = catalog.context("W3 catalog unavailable")?;
+            let envelope: Message<Action> = serde_json::from_slice(bytes)?;
+            match envelope.w1_history {
+                Action::Enroll { manifest } => {
+                    let count = timeout(ROUTE_TIMEOUT, enroll(manifest, catalog)).await??;
+                    Ok::<_, anyhow::Error>(Reply::Enrolled { count })
+                }
+                Action::Resolve {
+                    session_id,
+                    runtime_id,
+                } => {
+                    let proof = catalog
+                        .run(move |db, _| db.w1_history_target(session_id, runtime_id))
+                        .await
+                        .ok()
+                        .flatten()
+                        .context("Original W1 reference unavailable")?;
+                    Ok(Reply::Resolved {
+                        route: Box::new(Route { proof }),
+                    })
+                }
+            }
+        }
+        .await
+        .unwrap_or(Reply::Refused {});
+        Ok(serde_json::to_vec(&Message { w1_history: reply })?)
+    }
+}
+
 async fn dispatch(
     bytes: &[u8],
     engine: &Engine,
@@ -430,6 +1520,10 @@ async fn dispatch(
         )
         .await?;
         return Ok(serde_json::to_vec(&response)?);
+    }
+    #[cfg(target_os = "macos")]
+    if envelope.get("w1_history").is_some() {
+        return w1_history::handle(bytes, catalog).await;
     }
     if envelope.get("product").is_some() {
         let product = match serde_json::from_slice::<ProductEnvelope<ProductRequest>>(bytes) {
@@ -453,6 +1547,11 @@ async fn dispatch(
                     let _creation = creations.lock().await;
                     let state = engine.create_status(lane, key).await;
                     ProductResponse::Create { state }
+                }
+                (Some(lane), ProductRequest::DesktopSession { request }) => {
+                    ProductResponse::DesktopSession {
+                        response: engine.desktop_session(lane, request).await,
+                    }
                 }
                 (Some(lane), product) => lane.call(product).await,
                 (None, _) => ProductResponse::Blocked {

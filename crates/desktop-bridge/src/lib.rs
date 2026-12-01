@@ -3,7 +3,195 @@
 pub mod installed_services;
 mod pending_create;
 #[cfg(test)]
-mod w1_terminal_tests;
+mod w1_terminal_tests {
+    include!("w1_terminal_tests.rs");
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn w3_history_ipc() {
+        use remote_sessions_host::{
+            history_fixture_restore_v3,
+            model::{HistoryObservation, HistoryOrigin},
+            serve_history_upgrade_fixture,
+        };
+        let host = AgentFixture::new();
+        let client = AgentFixture::new();
+        let generation = Uuid::new_v4();
+        let provider = native_pty_system()
+            .openpty(pty_size(TerminalSize {
+                cols: 100,
+                rows: 30,
+            }))
+            .unwrap();
+        let tty = provider.master.tty_name().unwrap();
+        let (server, workspace) = start_catalog_terminal_fixture(&host, generation, &tty).await;
+        let tmux = host.0.join("tmux");
+        let client_tmux = attachment_tmux(&client, generation, "ignore-size");
+        let script = STATUS_HOST_TMUX.replacen(
+            "set -eu\n",
+            &format!(
+                "set -eu\ncase \"$4\" in attach-session|list-clients) exec '{}' \"$@\";; esac\n",
+                client_tmux.display()
+            ),
+            1,
+        );
+        fs::write(&tmux, script).unwrap();
+        let installed = DesktopBridge::new(Some(host.0.clone()), tmux.clone());
+        assert_eq!(
+            installed
+                .local_session_product(DesktopSessionRequest::History { cursor: None })
+                .await,
+            DesktopSessionResponse::History {
+                rows: vec![],
+                next_cursor: None
+            },
+        );
+        let runtime = launch_catalog_terminal(&host, workspace).await;
+        fs::write(host.0.join("active"), &runtime.tmux_name).unwrap();
+        let starts = fs::read(host.0.join("names")).unwrap();
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        until(|| !host.0.join("agent.sock").exists()).await;
+        history_fixture_restore_v3(&host.0.join("catalog")).unwrap();
+        let server = tokio::spawn(serve_history_upgrade_fixture(host.0.clone(), tmux.clone()));
+        until(|| server.is_finished() || host.0.join("agent.sock").exists()).await;
+        assert!(
+            !server.is_finished(),
+            "upgraded agent stopped before history"
+        );
+
+        let runtime_id = runtime.runtime_id.to_string();
+        let mut previous = None;
+        for _ in 0..2 {
+            let bridge = DesktopBridge::new(Some(host.0.clone()), tmux.clone());
+            let DesktopSessionResponse::History {
+                rows,
+                next_cursor: None,
+            } = bridge
+                .local_session_product(DesktopSessionRequest::History { cursor: None })
+                .await
+            else {
+                panic!("expected persisted history from the private agent");
+            };
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            assert_eq!(
+                (row.session_id, row.runtime_id),
+                (runtime.session_id, Some(runtime.runtime_id))
+            );
+            assert_eq!(row.origin, HistoryOrigin::Managed);
+            assert_eq!(row.observation, HistoryObservation::Running);
+            assert_eq!(row.operation_id, runtime.operation_id);
+            assert_eq!(row.workspace_id, runtime.workspace_id);
+            let inventory = bridge.inventory().await.unwrap();
+            assert!(
+                inventory
+                    .runtimes
+                    .iter()
+                    .any(|entry| entry.session_id == row.session_id
+                        && Some(entry.runtime_id) == row.runtime_id
+                        && entry.operation_id == row.operation_id)
+            );
+            let attachment = bridge.attach_observer(&runtime_id).await.unwrap();
+            assert_eq!(
+                attachment.status.terminal.target.runtime_id,
+                runtime.runtime_id
+            );
+            assert_eq!(attachment.status.terminal.target.generation, generation);
+            assert_ne!(
+                previous.replace(attachment.view_id.clone()).as_deref(),
+                Some(attachment.view_id.as_str())
+            );
+            assert!(
+                bridge
+                    .view(&attachment.view_id)
+                    .unwrap()
+                    .control
+                    .lock()
+                    .await
+                    .lease
+                    .is_none()
+            );
+            bridge.detach(&attachment.view_id);
+            until(|| allocation_counts(&bridge) == (0, 0)).await;
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            history_fixture_restore_v3(&host.0.join("catalog")).unwrap();
+            let w3 = AgentFixture::new();
+            let bridge = DesktopBridge::new(Some(w3.0.clone()), "/unused/tmux".into());
+            let view = bridge
+                .attach_view_from(&runtime_id, AttachmentMode::Observer, async |id, view| {
+                    assert_eq!(id, runtime.runtime_id);
+                    remote_sessions_host::w1_history::open_history_fixture(
+                        &host.0, &tmux, &runtime, view,
+                    )
+                    .await
+                })
+                .await
+                .unwrap();
+            let original = bridge.view(&view.view_id).unwrap();
+            assert_eq!(original.directory, host.0);
+            assert_eq!(original.tmux, tmux);
+            assert_eq!(original.terminal.target.runtime_id, runtime.runtime_id);
+            assert!(original.control.lock().await.lease.is_none());
+            assert_eq!(
+                bridge.status(&view.view_id).await.unwrap().terminal,
+                view.status.terminal
+            );
+            assert_eq!(
+                read_until_bytes(&bridge, &view.view_id, b"buffered attachment output").await,
+                b"buffered attachment output"
+            );
+            drop(original);
+            bridge.detach(&view.view_id);
+            until(|| allocation_counts(&bridge) == (0, 0)).await;
+
+            let fresh_bridge = DesktopBridge::new(Some(w3.0.clone()), "/unused/tmux".into());
+            let next = fresh_bridge
+                .attach_view_from(&runtime_id, AttachmentMode::Observer, async |_, view| {
+                    remote_sessions_host::w1_history::open_history_fixture(
+                        &host.0, &tmux, &runtime, view,
+                    )
+                    .await
+                })
+                .await
+                .unwrap();
+            assert_ne!(next.view_id, view.view_id);
+            assert_eq!(next.status.terminal.target, view.status.terminal.target);
+            assert_eq!(
+                next.status.terminal.agent_epoch,
+                view.status.terminal.agent_epoch
+            );
+            fresh_bridge.detach(&next.view_id);
+            until(|| allocation_counts(&fresh_bridge) == (0, 0)).await;
+
+            let client_before = fs::read(client.0.join("client")).unwrap();
+            let stale = Runtime {
+                operation_id: Some(Uuid::new_v4()),
+                ..runtime.clone()
+            };
+            assert!(
+                fresh_bridge
+                    .attach_view_from(&runtime_id, AttachmentMode::Observer, async |_, view| {
+                        remote_sessions_host::w1_history::open_history_fixture(
+                            &host.0, &tmux, &stale, view,
+                        )
+                        .await
+                    })
+                    .await
+                    .is_err()
+            );
+            assert_eq!(allocation_counts(&fresh_bridge), (0, 0));
+            assert_eq!(fs::read(client.0.join("client")).unwrap(), client_before);
+        }
+
+        assert_eq!(fs::read(host.0.join("names")).unwrap(), starts);
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+}
 
 use anyhow::{Context, Result, bail, ensure};
 pub use pending_create::{
@@ -12,7 +200,8 @@ pub use pending_create::{
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 pub use remote_sessions_host::encode_local_observation;
 pub use remote_sessions_host::model::{
-    PasteResult, ProductIssue, ProviderProfile, WorkspaceDisplay,
+    DesktopSessionRequest, DesktopSessionResponse, HistoryTarget, PasteResult, ProductIssue,
+    ProviderProfile, WorkspaceDisplay,
 };
 pub use remote_sessions_host::model::{
     ResizeEpoch, ResizeResult, TerminalSize, TerminalStatus, TerminalView,
@@ -2169,19 +2358,79 @@ impl DesktopBridge {
             _ => bail!("Unexpected readiness response"),
         }
     }
+    pub async fn local_session_product(
+        &self,
+        request: DesktopSessionRequest,
+    ) -> DesktopSessionResponse {
+        if matches!(&request, DesktopSessionRequest::History { cursor: Some(value) } if value.len() != 32)
+        {
+            return DesktopSessionResponse::Blocked {
+                issue: ProductIssue::InvalidRequest,
+            };
+        }
+        let Ok(directory) = self.directory() else {
+            return DesktopSessionResponse::Blocked {
+                issue: ProductIssue::CatalogUnconfigured,
+            };
+        };
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            product_request(directory, &ProductRequest::DesktopSession { request }),
+        )
+        .await
+        {
+            Ok(Ok(ProductResponse::DesktopSession { response })) => response,
+            Ok(Ok(ProductResponse::Blocked { issue })) => DesktopSessionResponse::Blocked { issue },
+            _ => DesktopSessionResponse::Blocked {
+                issue: ProductIssue::CatalogUnavailable,
+            },
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn supports_w1_history(&self, status: &installed_services::ServiceStatus) -> bool {
+        self.installed.is_some() && status.ready()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn enroll_w1_source(&self, manifest: PathBuf) -> Result<usize> {
+        ensure!(
+            self.installed.is_some(),
+            "W1 enrollment requires installed services"
+        );
+        self.require_local_services().await?;
+        remote_sessions_host::w1_history::enroll_source(self.directory()?, manifest).await
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn attach_history_observer(
+        &self,
+        runtime_id: &str,
+        target: HistoryTarget,
+    ) -> Result<Attachment> {
+        ensure!(
+            self.installed.is_some(),
+            "W1 history requires installed services"
+        );
+        self.attach_view(runtime_id, AttachmentMode::Observer, Some(target))
+            .await
+    }
+
     pub async fn inventory(&self) -> Result<Inventory> {
         inventory(&Arc::downgrade(&self.views), self.directory()?).await
     }
     pub async fn attach(&self, runtime_id: &str) -> Result<Attachment> {
-        self.attach_view(runtime_id, AttachmentMode::Ordinary).await
+        self.attach_view(runtime_id, AttachmentMode::Ordinary, None)
+            .await
     }
 
     pub async fn attach_observer(&self, runtime_id: &str) -> Result<Attachment> {
-        self.attach_view(runtime_id, AttachmentMode::Observer).await
+        self.attach_view(runtime_id, AttachmentMode::Observer, None)
+            .await
     }
 
     pub async fn prepare_attachment(&self, runtime_id: &str) -> Result<Attachment> {
-        self.attach_view(runtime_id, AttachmentMode::Candidate)
+        self.attach_view(runtime_id, AttachmentMode::Candidate, None)
             .await
     }
 
@@ -2190,7 +2439,7 @@ impl DesktopBridge {
         runtime_id: &str,
         restoration: TerminalRestoration,
     ) -> Result<Attachment> {
-        self.attach_view(runtime_id, AttachmentMode::Restore(restoration))
+        self.attach_view(runtime_id, AttachmentMode::Restore(restoration), None)
             .await
     }
 
@@ -2233,26 +2482,56 @@ impl DesktopBridge {
         Ok(())
     }
 
-    async fn attach_view(&self, runtime_id: &str, mode: AttachmentMode) -> Result<Attachment> {
+    async fn attach_view(
+        &self,
+        runtime_id: &str,
+        mode: AttachmentMode,
+        _history_target: Option<HistoryTarget>,
+    ) -> Result<Attachment> {
+        self.attach_view_from(runtime_id, mode, async |runtime_id, view_id| {
+            #[cfg(target_os = "macos")]
+            if _history_target.is_none() {
+                self.require_local_services().await?;
+            }
+            let directory = self.directory()?;
+            #[cfg(target_os = "macos")]
+            if let Some(target) = _history_target {
+                let route = remote_sessions_host::w1_history::resolve(
+                    directory,
+                    target.session_id,
+                    runtime_id,
+                )
+                .await?;
+                return route.open(view_id).await;
+            }
+            let Response::TerminalOpened { status } = request(
+                directory,
+                &Request::OpenTerminal {
+                    runtime_id,
+                    view_id,
+                },
+            )
+            .await?
+            else {
+                bail!("Attachment not authorized");
+            };
+            Ok((directory.clone(), self.tmux_path()?.clone(), status))
+        })
+        .await
+    }
+
+    async fn attach_view_from(
+        &self,
+        runtime_id: &str,
+        mode: AttachmentMode,
+        open: impl AsyncFnOnce(Uuid, Uuid) -> Result<(PathBuf, PathBuf, TerminalStatus)>,
+    ) -> Result<Attachment> {
         let generation = self.generation.load(Ordering::SeqCst);
-        #[cfg(target_os = "macos")]
-        self.require_local_services().await?;
         let runtime_id = Uuid::parse_str(runtime_id)?;
-        let directory = self.directory()?;
         let view_id = Uuid::new_v4();
         let writer = mode.is_candidate().then_some((runtime_id, view_id));
         let allocation = self.reserve(generation, writer)?;
-        let Response::TerminalOpened { status } = request(
-            directory,
-            &Request::OpenTerminal {
-                runtime_id,
-                view_id,
-            },
-        )
-        .await?
-        else {
-            bail!("Attachment not authorized");
-        };
+        let (directory, tmux, status) = open(runtime_id, view_id).await?;
         ensure!(
             status.terminal.target.runtime_id == runtime_id
                 && status.terminal.view_id == view_id
@@ -2275,8 +2554,7 @@ impl DesktopBridge {
             .as_raw_fd()
             .context("Attachment PTY descriptor unavailable")?;
         set_local_pty_nonblocking(unsafe { BorrowedFd::borrow_raw(fd) })?;
-        let tmux = self.tmux_path()?;
-        let mut command = CommandBuilder::new(tmux);
+        let mut command = CommandBuilder::new(&tmux);
         command.args(["-N", "-S"]);
         command.arg(directory.join("tmux.sock"));
         command.args([
