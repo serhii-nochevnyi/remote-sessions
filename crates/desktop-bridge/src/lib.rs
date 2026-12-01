@@ -1621,7 +1621,6 @@ async fn refresh_control_attempt(view: &View, renew_only: bool, now: impl Fn() -
         .map(|lease| lease.deadline);
     let message = match &control.lease {
         Some(lease) if lease.pending_paste.is_some() => {
-            // The pending receipt already fences writes and can still be acknowledged after expiry.
             if renew_only && lease.deadline <= requested_at {
                 view.publish_control(&control);
                 return false;
@@ -1746,7 +1745,6 @@ fn start_control_loop(view: &Arc<View>, renew_only: bool) -> tokio::task::JoinHa
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
             if renew_only && !refresh_control_attempt(&view, true, Instant::now).await {
-                // Losing the writer lease leaves the live reader or its registered EOF drain intact.
                 break;
             }
         }

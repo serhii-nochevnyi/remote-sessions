@@ -162,7 +162,6 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
       const intent = current().intent;
       return !stale && intent?.identity.agentPid === agent ? intent : undefined;
     };
-    // Delivery uncertainty blocks new grants. The already bound View can still read.
     const access = (): ReturnType<typeof terminalStreamAccess> => binding && !stale
       ? terminalStreamAccess(current(), binding, attachmentMode, delivery.mayRestore || binding.restoredControl === true) : "stale";
 
