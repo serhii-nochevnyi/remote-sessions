@@ -38,6 +38,7 @@ EVENTS = (
     "rename", "rename_relaunch", "stop", "natural_exit",
 )
 REPAIR_EVENTS = ("repair_unavailable", "repair")
+CONTROL_EVENTS = {"w1_open", "relaunch", "fresh_control"}
 W1_EVENTS = {"w1_launch", "setup", "w1_before_open", "w1_open", "w1_refusal", "w1_resumed"}
 GUI_FIELDS = {
     "w1_launch": ("view",),
@@ -314,18 +315,22 @@ def tmux_sample(tmux, run):
             "executable_sha256": digest}
 
 
-def operations(catalog, run, tmux, environment=None):
-    """Read the complete managed operation set and corroborate live managed panes."""
+def operation_rows(catalog):
     db = catalog / "catalog.sqlite3"
     metadata = db.lstat()
     require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.getuid()
             and stat.S_IMODE(metadata.st_mode) == 0o600, "Unexpected catalog identity")
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=4)) as connection:
-        rows = connection.execute(
+        return connection.execute(
             "SELECT o.key, o.id, o.stage, o.profile, s.workspace_id, s.id, a.id, "
             "a.policy, a.generation, o.outcome, a.nonce FROM create_operations o JOIN runtime_attempts a "
             "ON o.runtime_id=a.id JOIN sessions s ON s.id=a.session_id ORDER BY o.key"
         ).fetchall()
+
+
+def operations(catalog, run, tmux, environment=None):
+    """Read the complete managed operation set and corroborate live managed panes."""
+    rows = operation_rows(catalog)
     peer, inventory = ipc(run / "agent.sock", {"op": "list"})
     require(inventory["result"] == "runtimes" and peer == health(run), "Inventory peer changed")
     live = {row["runtime_id"]: row for row in inventory["runtimes"] if not row["exited"]}
@@ -450,7 +455,7 @@ def installed_sample(event, record):
         "macos_build": command("/usr/bin/sw_vers", "-buildVersion"),
     }
     if event == "repair_unavailable":
-        return observed
+        return {**observed, "operation_set": token(operation_rows(run.parent / "catalog"))}
     agent, environment = agent_sample(run, record)
     tmux_meta = tmux.stat()
     require(agent["tmux_file"] == {"device": tmux_meta.st_dev, "inode": tmux_meta.st_ino},
@@ -485,15 +490,26 @@ def w1_sample(manifest, event):
     return {**result, **operations(lab.catalog, lab.state, tmux)}
 
 
-def terminal_samples(run, sample, status_path):
+def native_control(read, terminal):
+    require(field(read, "view_id") == terminal["view_id"], "Native control sample belongs to another View")
+    if (field(read, "closed") is not False
+            or any(read.get(name) is not None for name in ("geometry", "paste_admission", "paste_completion"))):
+        raise Hold("Native View control has not settled")
+    writable = field(read, "writable")
+    incarnation = read.get("paste_incarnation")
+    require((writable is True and identifier(incarnation))
+            or (writable is False and incarnation is None), "Invalid native control sample")
+    return writable
+
+
+def terminal_samples(run, sample, status_path, *, check_control):
     """Correlate native View IDs with the original host and the observed pane."""
     statuses = load(status_path)
     if not isinstance(statuses, list) or not statuses:
         raise Hold("Missing native terminal status")
     verified = {}
-    for status in statuses:
-        if "epoch" not in status:
-            raise Hold("Missing native View ownership status")
+    for entry in statuses:
+        status = field(entry, "status") if check_control else entry
         terminal = field(status, "terminal")
         view_id = field(terminal, "view_id")
         target = field(terminal, "target")
@@ -507,13 +523,11 @@ def terminal_samples(run, sample, status_path):
                 "Native View target did not match the live managed pane")
         peer, reply = ipc(run / "agent.sock", {"op": "terminal_status", "terminal": terminal})
         require(peer == health(run) and reply["result"] == "terminal_status"
-                and reply["status"]["terminal"] == terminal
-                and reply["status"]["epoch"] == status["epoch"],
+                and reply["status"]["terminal"] == terminal,
                 "The original host did not corroborate the native View")
-        verified[runtime] = {
-            "view": view_id, "client": one_view(row),
-            "owner_epoch": reply["status"]["epoch"] is not None,
-        }
+        verified[runtime] = {"view": view_id, "client": one_view(row)}
+        if check_control:
+            verified[runtime]["writable"] = native_control(field(entry, "read"), terminal)
     return verified
 
 
@@ -546,7 +560,7 @@ def capture(event, record, digest, manifest, status_path=None):
         else:
             selected = sample["installed"]
             run = installed_run()
-        sample["views"] = terminal_samples(run, selected, status_path)
+        sample["views"] = terminal_samples(run, selected, status_path, check_control=event in CONTROL_EVENTS)
     return {**sample, "captured_ns": time.time_ns()}
 
 
@@ -592,7 +606,7 @@ def checked_view(capture, row, expected, *, owner=None):
     require(field(observed, "view") == expected and field(observed, "client") == one_view(row),
             "GUI View ID did not match the native status and client capture")
     if owner is not None:
-        require(field(observed, "owner_epoch") is owner, "Host owner epoch did not match View state")
+        require(field(observed, "writable") is owner, "Native control did not match View state")
 
 
 def history_row(sample, row):
@@ -773,15 +787,19 @@ def validate_events(record, digest, captures, observations):
     checked_view(captures["fresh_control"], live_provider(samples["fresh_control"], selected),
                  control["view"], owner=True)
 
+    baseline_launches = managed_launch_set(before_quit)
+    for event in EVENTS[EVENTS.index("relaunch"):]:
+        require(managed_launch_set(samples[event]) == baseline_launches,
+                f"Managed launch records changed at {event}")
+
     open_events = ("claude_code_open", "codex_open")
     for event in ("relaunch", "fresh_control", *open_events):
         sample = samples[event]
         require(field(sample["app"], "process") == field(samples["relaunch"]["app"], "process"),
                 "Provider history Open did not occur in the observed relaunch")
         require(field(sample, "tmux") == field(before_quit, "tmux")
-                and managed_launch_set(sample) == managed_launch_set(before_quit)
                 and field(sample, "provider_versions") == field(before_quit, "provider_versions"),
-                "Dedicated tmux, managed launch records or versions changed across relaunch and Open")
+                "Dedicated tmux or provider versions changed across relaunch and Open")
         for name in PROVIDERS:
             same_runtime(live_provider(before_quit, name), live_provider(sample, name))
     for name, event in zip(PROVIDERS, open_events):
@@ -806,9 +824,8 @@ def validate_events(record, digest, captures, observations):
     require(prior["agent"]["birth"] != repaired["agent"]["birth"]
             and prior["agent"]["instance"] != repaired["agent"]["instance"],
             "Repair did not produce a new agent process birth and instance")
-    require(prior["tmux"] == samples["repair_unavailable"]["tmux"] == repaired["tmux"]
-            and managed_launch_set(prior) == managed_launch_set(repaired),
-            "Repair changed the dedicated tmux generation or managed launch records")
+    require(prior["tmux"] == samples["repair_unavailable"]["tmux"] == repaired["tmux"],
+            "Repair changed the dedicated tmux generation")
     for name in PROVIDERS:
         same_runtime(live_provider(prior, name), live_provider(repaired, name))
 
@@ -975,7 +992,7 @@ def fixture():
     for event, views in view_targets.items():
         leg = "w1" if event in W1_EVENTS else "installed"
         captures[event]["views"] = {
-            item["runtime"]: {"view": view, "owner_epoch": owner,
+            item["runtime"]: {"view": view, "writable": owner,
                               "client": captures[event][leg]["operations"][item["runtime"]]["clients"][0]}
             for item, view, owner in views
         }
@@ -1035,6 +1052,34 @@ def self_test():
     assert validate_events(record, digest, captures, observations)["w3_additional_provider_starts"] == {
         "claude_code": 0, "codex": 0,
     }
+    view = str(uuid.uuid4())
+    control = {"view_id": view, "closed": False, "writable": False}
+    terminal = {"view_id": view}
+    assert native_control(control, terminal) is False
+    assert native_control({**control, "writable": True, "paste_incarnation": view}, terminal) is True
+    for invalid in ({**control, "view_id": str(uuid.uuid4())}, {**control, "writable": True}):
+        try:
+            native_control(invalid, terminal)
+        except Fail:
+            continue
+        raise AssertionError("Accepted invalid native control evidence")
+
+    relaunch = copy.deepcopy(captures["relaunch"]["installed"])
+    runtime = live_provider(relaunch, "codex")
+    runtime["target_generation"] = "fixture generation"
+    pane = runtime["pane"] = {"session": "$1", "window": "@1", "pane": "%1", "pid": 42, "birth": 1}
+    terminal = {"view_id": view, "target": {
+        "runtime_id": runtime["runtime"], "generation": runtime["target_generation"],
+        **{name: pane[name] for name in ("session", "window", "pane", "pid")},
+        "process_start": pane["birth"],
+    }}
+    status = {"terminal": terminal, "epoch": {"agent": view, "owner": view}}
+    with patch(__name__ + ".load", return_value=[{"status": status, "read": control}]), \
+            patch(__name__ + ".ipc", return_value=(42, {"result": "terminal_status", "status": status})), \
+            patch(__name__ + ".health", return_value=42):
+        sampled = terminal_samples(Path("/fixture"), relaunch, None, check_control=True)
+        assert sampled[runtime["runtime"]]["writable"] is False
+
     changes = (
         (Fail, lambda c, o: o.update(run_id=str(uuid.uuid4()))),
         (Hold, lambda c, o: c.pop("w1_launch")),
@@ -1050,7 +1095,20 @@ def self_test():
         (Fail, lambda c, o: o["events"]["claude_code_open"].update(view=o["events"]["relaunch"]["view"])),
         (Fail, lambda c, o: c["codex_open"]["installed"].update(operation_set=token("extra start"))),
         (Hold, lambda c, o: c["codex_open"]["installed"].pop("operation_set")),
+        (Fail, lambda c, o: next(iter(c["fresh_control"]["views"].values())).update(writable=False)),
+        (Fail, lambda c, o: next(iter(c["relaunch"]["views"].values())).update(writable=True)),
+        (Hold, lambda c, o: next(iter(c["fresh_control"]["views"].values())).pop("writable")),
     )
+    for event in EVENTS[EVENTS.index("repair_unavailable"):]:
+        changed = copy.deepcopy(captures)
+        changed[event]["installed"]["operation_set"] = token("late extra start")
+        try:
+            validate_events(record, digest, changed, observations)
+        except Fail as error:
+            assert str(error) == f"Managed launch records changed at {event}"
+        else:
+            raise AssertionError(f"Accepted a managed launch-set change at {event}")
+
     for expected, mutate in changes:
         mutated_captures, mutated_observations = copy.deepcopy((captures, observations))
         mutate(mutated_captures, mutated_observations)
@@ -1091,9 +1149,17 @@ and capture. Supply it again for repair_unavailable and repair so the
 original W1 server serves as the unrelated tmux control. For events with a
 View, including before_quit, also pass --terminal-status "$PRIVATE_DIR/status.json".
 The private file contains an array of the observed native terminal status
-objects for the event (both Views for before_quit). Use approved native
-observation tooling that preserves the exact installed build. If the
-installed build cannot supply these observations, record HOLD.
+objects for the event (both Views for before_quit). For w1_open, relaunch,
+and fresh_control, each entry instead has status (the native terminal status)
+and read (metadata from a contemporaneous, settled terminal_read on that View).
+In read keep the invocation's view_id, closed, writable, and any returned
+geometry, paste_admission, paste_completion and paste_incarnation metadata.
+Exclude data and never capture raw terminal bytes. Observe the existing read
+loop after grid acknowledgement, with no pending paste, before another control
+transition. Use approved native observation tooling that preserves the exact
+installed build. Missing native control or status evidence keeps intake on HOLD.
+Keep the managed catalog readable during Repair so the outage capture can
+compare the operation digest without contacting the unavailable agent.
 The captures read typed health, OS process paths and birth,
 launchd registration, artifact digests, dedicated tmux and the managed
 catalog and pane metadata. Each capture requires a fresh 0600 output file.
