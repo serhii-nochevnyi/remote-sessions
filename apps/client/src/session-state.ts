@@ -1095,7 +1095,7 @@ export async function runMountedTerminalStream(stream: MountedStream) {
         return false;
       };
       const guardGrid = () => {
-        // The native read already issued this grid on the same View and owns its deadline.
+        // @contract: Settle only this View's issued grid; the native barrier owns the original deadline.
         if (!accept() || stream.access() === "draining") throw Error("Потік перервано");
       };
       await routing.consume(sample, {

@@ -2702,7 +2702,8 @@ for (const confirmation of ["before EOF", "after EOF"] as const) {
   });
 }
 
-for (const outcome of ["inventory omission", "History loss", "terminal conflict", "invalid grid", "expired acknowledgement"] as const) {
+for (const outcome of ["inventory omission", "History loss", "terminal conflict", "invalid grid",
+  "incomplete output boundary", "expired acknowledgement"] as const) {
   test(`mounted issued grid with ${outcome}`, { timeout: 5000 }, async t => {
     const restored = outcome === "inventory omission" ? undefined : restoredFixture(t, w1History);
     const fixture = restored ?? mountedNativeFixture(t);
@@ -2724,7 +2725,8 @@ for (const outcome of ["inventory omission", "History loss", "terminal conflict"
     const eof = fixture.park("terminal_read");
     const stream = mounted.run();
     await first.entered;
-    first.resolve(nativeData([65], restored ? undefined : sample));
+    const head = outcome === "incomplete output boundary" ? [65, 27, 91] : [65];
+    first.resolve(nativeData(head, restored ? undefined : sample));
     assert.deepEqual(await issued.entered, { viewId: firstView });
 
     const size = { cols: 100, rows: 30 };
@@ -2751,8 +2753,11 @@ for (const outcome of ["inventory omission", "History loss", "terminal conflict"
     await attemptMutations(mounted);
     assert.deepEqual(mutatingCommands(fixture), []);
 
-    if (outcome === "History loss") resumeConsume.resolve();
-    else if (outcome === "terminal conflict") {
+    if (outcome === "History loss") {
+      assert.equal(fixture.counts("terminal_read").length, 2);
+      assert.equal(renderer.buffer.active.getLine(0)?.translateToString(true), "A");
+      resumeConsume.resolve();
+    } else if (outcome === "terminal conflict") {
       issued.resolve({ ...chunk, geometry: {
         ...geometry, status: { ...status, terminal: nativeAttachment(observedView).status.terminal },
       } });
@@ -2763,14 +2768,15 @@ for (const outcome of ["inventory omission", "History loss", "terminal conflict"
     const acknowledgement = { viewId: firstView, acknowledgement: {
       renderer_id: fixtureId(16), epoch, revision: 1, size, focused: false,
     } };
-    if (outcome === "terminal conflict" || outcome === "invalid grid" || outcome === "expired acknowledgement") {
+    if (outcome === "terminal conflict" || outcome === "invalid grid" ||
+        outcome === "incomplete output boundary" || outcome === "expired acknowledgement") {
       if (outcome === "expired acknowledgement") {
         assert.deepEqual(await Promise.race([ack.entered, stream]), acknowledgement);
         ack.reject(Error("Terminal grid acknowledgement expired"));
       }
       await stream;
       assert.equal(fixture.state(), outcome === "terminal conflict" ? "changed" : "retired");
-      assert.deepEqual(mounted.frames, [[65]]);
+      assert.deepEqual(mounted.frames, [head]);
       assert.equal(mounted.disposals(), 1);
       assert.equal(fixture.counts("terminal_read").length, 2);
       assert.deepEqual(fixture.counts("terminal_acknowledge_grid"), outcome === "expired acknowledgement" ? [acknowledgement] : []);
