@@ -8,8 +8,10 @@ use remote_sessions_host::{
         publish_new_file, startup_socket, startup_socket_name,
     },
     model::{
-        InstalledAgentIdentity, InstalledAgentMessage, InstalledAgentReply, InstalledAgentRequest,
-        LocalFileIdentity, ProductIssue, ProductResponse, Request, Response, RuntimeOrigin,
+        DesktopSessionRequest, DesktopSessionResponse, HistoryObservation, HistoryOrigin,
+        HistoryStopStatus, InstalledAgentIdentity, InstalledAgentMessage, InstalledAgentReply,
+        InstalledAgentRequest, LocalFileIdentity, ProductIssue, ProductRequest, ProductResponse,
+        Request, Response, Runtime, RuntimeOrigin,
     },
     product_catalog_directory, validate_directory,
 };
@@ -1196,10 +1198,20 @@ struct LiveRuntime {
     birth: u64,
 }
 
+impl LiveRuntime {
+    fn shares_identity_with(&self, runtime: &Runtime) -> bool {
+        self.session == runtime.session_id
+            || self.runtime == runtime.runtime_id
+            || Some(self.operation) == runtime.operation_id
+            || self.pane == runtime.pane_id
+    }
+}
+
 async fn managed_runtimes(
     machine: &impl Machine,
     scope: &Scope,
     agent: InstalledAgentIdentity,
+    original: &[LiveRuntime],
 ) -> Result<Vec<LiveRuntime>> {
     let response = timeout(INVENTORY_TIMEOUT, async {
         let mut stream = connect_to_instance(machine, scope, agent).await?;
@@ -1211,13 +1223,22 @@ async fn managed_runtimes(
     };
     let mut live = Vec::new();
     for runtime in runtimes {
+        let originals = || {
+            original
+                .iter()
+                .filter(|row| row.shares_identity_with(&runtime))
+        };
         if runtime.origin != RuntimeOrigin::Managed || runtime.exited {
+            ensure!(
+                originals().next().is_none(),
+                "A managed runtime lost its exact live identity"
+            );
             continue;
         }
         let pid = runtime
             .pane_pid
             .context("Managed runtime PID unavailable")?;
-        live.push(LiveRuntime {
+        let observed = LiveRuntime {
             session: runtime.session_id,
             runtime: runtime.runtime_id,
             operation: runtime
@@ -1226,13 +1247,104 @@ async fn managed_runtimes(
             workspace: runtime
                 .workspace_id
                 .context("Managed workspace unavailable")?,
-            pane: runtime.pane_id,
+            pane: runtime.pane_id.clone(),
             pid,
             birth: machine.process(pid)?.birth,
-        });
+        };
+        ensure!(
+            originals().all(|row| *row == observed)
+                && !live
+                    .iter()
+                    .any(|row: &LiveRuntime| row.shares_identity_with(&runtime)),
+            "A managed runtime changed or has conflicting inventory"
+        );
+        live.push(observed);
     }
     live.sort_unstable();
     Ok(live)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProductEnvelope<T> {
+    product: T,
+}
+
+async fn desktop_session_on_instance(
+    machine: &impl Machine,
+    scope: &Scope,
+    agent: InstalledAgentIdentity,
+    request: DesktopSessionRequest,
+) -> Result<DesktopSessionResponse> {
+    let mut stream = connect_to_instance(machine, scope, agent).await?;
+    let reply: ProductEnvelope<ProductResponse> = exchange_on_connection(
+        &mut stream,
+        &ProductEnvelope {
+            product: ProductRequest::DesktopSession { request },
+        },
+    )
+    .await?;
+    match reply.product {
+        ProductResponse::DesktopSession { response } => Ok(response),
+        ProductResponse::Blocked { issue } => bail!("Installed desktop request blocked: {issue:?}"),
+        _ => bail!("Unexpected installed desktop response"),
+    }
+}
+
+fn history_before(session: Uuid) -> Option<String> {
+    // History uses an exclusive lower bound and rejects a nil cursor.
+    session
+        .as_u128()
+        .checked_sub(1)
+        .filter(|value| *value != 0)
+        .map(|value| Uuid::from_u128(value).simple().to_string())
+}
+
+async fn verify_stopped_runtime(
+    machine: &impl Machine,
+    scope: &Scope,
+    agent: InstalledAgentIdentity,
+    runtime: &LiveRuntime,
+) -> Result<()> {
+    let response = desktop_session_on_instance(
+        machine,
+        scope,
+        agent,
+        DesktopSessionRequest::History {
+            cursor: history_before(runtime.session),
+        },
+    )
+    .await?;
+    let DesktopSessionResponse::History { rows, .. } = response else {
+        bail!("Exact managed History unavailable: {response:?}");
+    };
+    let mut related = rows.iter().filter(|row| {
+        row.session_id == runtime.session
+            || row.runtime_id == Some(runtime.runtime)
+            || row.operation_id == Some(runtime.operation)
+    });
+    let row = related
+        .next()
+        .context("Exact managed History row missing")?;
+    // The host validates the durable Stop witness against the same immutable launch
+    // attempt that backed the pre-Restart live inventory.
+    ensure!(
+        related.next().is_none()
+            && row.origin == HistoryOrigin::Managed
+            && row.session_id == runtime.session
+            && row.runtime_id == Some(runtime.runtime)
+            && row.workspace_id == Some(runtime.workspace)
+            && row.operation_id == Some(runtime.operation)
+            && row.observation == HistoryObservation::ConfirmedExited
+            && row.stop_operation.is_some_and(|stop| {
+                stop.status == HistoryStopStatus::Stopped
+                    && stop.operation.session_id == runtime.session
+                    && stop.operation.runtime_id == runtime.runtime
+                    && !stop.operation.mutation_id.is_nil()
+            }),
+        "A missing managed runtime has no exact durable Stop settlement"
+    );
+    Ok(())
 }
 
 pub struct InstalledServices {
@@ -1461,7 +1573,10 @@ impl InstalledServices {
         {
             status.can_repair = match agent {
                 Some(identity) => {
-                    status.catalog_ready && managed_runtimes(machine, scope, identity).await.is_ok()
+                    status.catalog_ready
+                        && managed_runtimes(machine, scope, identity, &[])
+                            .await
+                            .is_ok()
                 }
                 None => true,
             };
@@ -1852,7 +1967,7 @@ impl InstalledServices {
                 .map_err(fault(ServiceIssue::RepairUnverified))?;
             let (catalog_result, runtimes) = tokio::join!(
                 catalog_ready(machine, scope, previous),
-                managed_runtimes(machine, scope, previous),
+                managed_runtimes(machine, scope, previous, &[]),
             );
             catalog_result
                 .map_err(|issue| (ServiceIssue::CatalogBlocked, anyhow::anyhow!("{issue:?}")))?;
@@ -1902,7 +2017,7 @@ impl InstalledServices {
             diagnose(machine, scope, AGENT).await;
         }
         let replacement = verified.map_err(fault(ServiceIssue::RepairUnverified))?;
-        let unchanged = async {
+        let verify_dependencies = || async {
             ensure!(
                 tmux_server(machine, scope, intent).await? == server,
                 "Dedicated tmux generation changed"
@@ -1911,15 +2026,24 @@ impl InstalledServices {
                 CatalogIdentity::read(&scope.catalog())? == catalog,
                 "Installed catalog identity changed"
             );
-            let observed = managed_runtimes(machine, scope, replacement).await?;
-            ensure!(
-                live.iter().all(|runtime| observed.contains(runtime)),
-                "A managed runtime changed during agent repair"
-            );
             Ok(())
         };
-        unchanged
+        let verification = timeout(RECONNECT_TIMEOUT, async {
+            verify_dependencies().await?;
+            let observed = managed_runtimes(machine, scope, replacement, &live).await?;
+            for runtime in live.iter().filter(|runtime| !observed.contains(runtime)) {
+                verify_stopped_runtime(machine, scope, replacement, runtime).await?;
+            }
+            ensure!(
+                prove_agent(machine, scope, intent).await?.identity == replacement,
+                "Installed replacement changed during repair verification"
+            );
+            verify_dependencies().await
+        });
+        verification
             .await
+            .context("Installed repair verification deadline")
+            .and_then(|result| result)
             .map_err(fault(ServiceIssue::RepairUnverified))?;
         if !record.complete {
             record.complete = true;
@@ -2064,7 +2188,10 @@ mod tests {
     use crate::{CreateDisposition, CreateSubmission, DesktopBridge, WorkspaceSelection};
     use remote_sessions_host::{
         installed::{provision_fixture, serve_fixture},
-        model::{PaneLiveness, ProviderProfile},
+        model::{
+            HistoryStop, PaneLiveness, ProviderProfile, SessionHistoryRow, StopIdentity,
+            StopStatus, tmux_name,
+        },
         product_launch::managed_launch_argument,
     };
     use std::{
@@ -2075,6 +2202,7 @@ mod tests {
     use tokio::{
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
         net::UnixListener,
+        sync::oneshot,
         task::JoinHandle,
     };
 
@@ -2095,6 +2223,13 @@ mod tests {
         }
     }
 
+    struct ReplacementProbe {
+        proofs_until_replacement: usize,
+        target_pid: u32,
+        inventoried_target: bool,
+        started: oneshot::Sender<bool>,
+    }
+
     #[derive(Default)]
     struct Recorded {
         commands: Vec<Vec<OsString>>,
@@ -2109,6 +2244,8 @@ mod tests {
         agent: Option<InstalledAgentIdentity>,
         helper: Option<PathBuf>,
         restarts: usize,
+        replacement_probe: Option<ReplacementProbe>,
+        changed_birth: Option<(usize, u32)>,
     }
 
     impl Drop for Recorded {
@@ -2308,7 +2445,7 @@ mod tests {
         }
 
         fn process(&self, pid: u32) -> Result<ProcessIdentity> {
-            let observed = self.observations.lock().unwrap();
+            let mut observed = self.observations.lock().unwrap();
             if let Some(agent) = observed.agent
                 && agent.pid == pid
             {
@@ -2318,6 +2455,14 @@ mod tests {
                 });
             }
             let mut process = process_identity(pid)?;
+            if let Some(probe) = &mut observed.replacement_probe
+                && probe.target_pid == pid
+            {
+                probe.inventoried_target = true;
+            }
+            if observed.changed_birth == Some((observed.restarts, pid)) {
+                process.birth += 1;
+            }
             if observed
                 .tmux
                 .as_ref()
@@ -2363,15 +2508,22 @@ mod tests {
         }
 
         fn launchd_listener(&self, stream: &UnixStream) -> Result<()> {
+            let mut observed = self.observations.lock().unwrap();
             ensure!(
-                !self
-                    .observations
-                    .lock()
-                    .unwrap()
-                    .withhold_registration_proof,
+                !observed.withhold_registration_proof,
                 "Fixture registration listener unverified"
             );
             assert_eq!(stream.peer_cred()?.uid(), account()?.0);
+            if let Some(probe) = &mut observed.replacement_probe {
+                probe.proofs_until_replacement -= 1;
+                if probe.proofs_until_replacement == 0 {
+                    let probe = observed.replacement_probe.take().unwrap();
+                    probe
+                        .started
+                        .send(probe.inventoried_target)
+                        .expect("Repair fixture dropped its probe");
+                }
+            }
             Ok(())
         }
     }
@@ -2439,17 +2591,32 @@ mod tests {
                 &tmux_wrapper,
                 &format!(
                     r#"#!/bin/bash
+stop_gate={}
+drop_stop_reply=
 args=()
 for arg; do
   case "$arg" in
     'new-session -d -E '*)
       arg=$(printf '%s' "$arg" | /usr/bin/sed -E 's@"[^"]+" __managed-launch @"{}" @')
       ;;
+    *' rs-stopped-'*' ; kill-session -t ='*)
+      if [ -d "$stop_gate" ]; then
+        printf 'stop\n' >> "$stop_gate/dispatched"
+        while [ ! -f "$stop_gate/release" ]; do /bin/sleep 0.01; done
+        if [ -s "$stop_gate/release" ]; then drop_stop_reply=1; fi
+      fi
+      ;;
   esac
   args+=("$arg")
 done
-exec {} "${{args[@]}}"
+tmux={}
+if [ -n "$drop_stop_reply" ]; then
+  "$tmux" "${{args[@]}}" >/dev/null
+  exit 1
+fi
+exec "$tmux" "${{args[@]}}"
 "#,
+                    shell_word(&home.join("stop-gate")),
                     entrypoint.display(),
                     shell_word(&actual_tmux)
                 ),
@@ -2507,11 +2674,14 @@ exec {} "${{args[@]}}"
         }
 
         async fn create_managed(&self) -> LiveRuntime {
-            let WorkspaceSelection::Selected { workspace } = self
-                .bridge
-                .pick_workspace(Some(self.scope.home.clone()))
-                .await
-                .unwrap()
+            // Create without a predecessor reuses the saved operation for this workspace and profile.
+            let directory = self
+                .scope
+                .home
+                .join(format!("workspace-{}", Uuid::new_v4().simple()));
+            create_directory(&directory, 0o700).unwrap();
+            let WorkspaceSelection::Selected { workspace } =
+                self.bridge.pick_workspace(Some(directory)).await.unwrap()
             else {
                 panic!("Workspace registration failed");
             };
@@ -2542,18 +2712,143 @@ exec {} "${{args[@]}}"
             else {
                 panic!("{created:?}");
             };
-            let live = wait_for(|| self.live_runtimes()).await.unwrap();
-            assert_eq!(live.len(), 1);
-            assert_eq!(
-                (live[0].session, live[0].runtime),
-                (runtime.session_id, runtime.runtime_id)
-            );
-            live.into_iter().next().unwrap()
+            wait_for(|| async {
+                self.live_runtimes()
+                    .await?
+                    .into_iter()
+                    .find(|live| {
+                        (live.session, live.runtime) == (runtime.session_id, runtime.runtime_id)
+                    })
+                    .context("New managed runtime unavailable")
+            })
+            .await
+            .unwrap()
         }
 
         async fn live_runtimes(&self) -> Result<Vec<LiveRuntime>> {
             let agent = self.machine.observations.lock().unwrap().agent.unwrap();
-            managed_runtimes(&self.machine, &self.scope, agent).await
+            managed_runtimes(&self.machine, &self.scope, agent, &[]).await
+        }
+
+        async fn history(
+            &self,
+            agent: InstalledAgentIdentity,
+            cursor: Option<String>,
+        ) -> Vec<SessionHistoryRow> {
+            let response = desktop_session_on_instance(
+                &self.machine,
+                &self.scope,
+                agent,
+                DesktopSessionRequest::History { cursor },
+            )
+            .await
+            .unwrap();
+            let DesktopSessionResponse::History { rows, .. } = response else {
+                panic!("{response:?}");
+            };
+            rows
+        }
+
+        async fn stop_during_repair(
+            &self,
+            intent: &Intent,
+            target: &LiveRuntime,
+            expected: StopStatus,
+        ) -> (ServiceStatus, InstalledAgentIdentity, StopIdentity) {
+            let before = prove_agent(&self.machine, &self.scope, intent)
+                .await
+                .unwrap()
+                .identity;
+            let restarts = self.machine.observations.lock().unwrap().restarts;
+            let operation = StopIdentity {
+                session_id: target.session,
+                runtime_id: target.runtime,
+                mutation_id: Uuid::new_v4(),
+            };
+            let gate = self.scope.home.join("stop-gate");
+            create_directory(&gate, 0o700).unwrap();
+            let dispatched = gate.join("dispatched");
+            let stop = desktop_session_on_instance(
+                &self.machine,
+                &self.scope,
+                before,
+                DesktopSessionRequest::Stop {
+                    session_id: operation.session_id,
+                    expected_runtime_id: operation.runtime_id,
+                    mutation_id: operation.mutation_id,
+                },
+            );
+            let repair = async {
+                timeout(INVENTORY_TIMEOUT, async {
+                    while !dispatched.exists() {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("Host did not admit Stop and dispatch its guarded command");
+                let (probe, replacement) = oneshot::channel();
+                // Repair proves the old registration before inventory and before Restart.
+                // The next proof starts only after the Restart acknowledgement.
+                self.machine.observations.lock().unwrap().replacement_probe =
+                    Some(ReplacementProbe {
+                        proofs_until_replacement: 3,
+                        target_pid: target.pid,
+                        inventoried_target: false,
+                        started: probe,
+                    });
+                let release = async {
+                    assert!(
+                        timeout(PROBE_TIMEOUT, replacement).await.unwrap().unwrap(),
+                        "Repair did not inventory the admitted Stop's target before Restart"
+                    );
+                    assert_eq!(self.machine.observations.lock().unwrap().restarts, restarts);
+                    let reply = if expected == StopStatus::Unconfirmed {
+                        "drop"
+                    } else {
+                        ""
+                    };
+                    fs::write(gate.join("release-pending"), reply).unwrap();
+                    fs::rename(gate.join("release-pending"), gate.join("release")).unwrap();
+                };
+                tokio::join!(self.bridge.repair_agent(), release).0
+            };
+            let (reply, status) = tokio::join!(stop, repair);
+            let expected_reply = DesktopSessionResponse::Stop {
+                operation,
+                status: expected,
+            };
+            // Restart can close the old connection after Stop settles and before its reply.
+            if let Ok(reply) = reply {
+                assert_eq!(reply, expected_reply);
+            }
+            assert_eq!(fs::read_to_string(dispatched).unwrap(), "stop\n");
+            fs::remove_dir_all(gate).unwrap();
+
+            let after = prove_agent(&self.machine, &self.scope, intent)
+                .await
+                .unwrap()
+                .identity;
+            assert_eq!(after.registration, before.registration);
+            assert_ne!(after.instance, before.instance);
+            assert_ne!(after.birth, before.birth);
+            assert_eq!(
+                self.machine.observations.lock().unwrap().restarts,
+                restarts + 1
+            );
+            let reply = desktop_session_on_instance(
+                &self.machine,
+                &self.scope,
+                after,
+                DesktopSessionRequest::StopStatus {
+                    session_id: operation.session_id,
+                    expected_runtime_id: operation.runtime_id,
+                    mutation_id: operation.mutation_id,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply, expected_reply);
+            (status, after, operation)
         }
 
         async fn open(bridge: &DesktopBridge, runtime: &LiveRuntime) {
@@ -2996,6 +3291,136 @@ exec {} "${{args[@]}}"
 
     #[tokio::test]
     async fn w3_installed_agent_repair() {
+        assert_eq!(history_before(Uuid::nil()), None);
+        assert_eq!(history_before(Uuid::from_u128(1)), None);
+        assert_eq!(
+            history_before(Uuid::from_u128(0x10)).as_deref(),
+            Some("0000000000000000000000000000000f")
+        );
+
+        let fixture = Fixture::new(false);
+        let record = fixture.setup().await;
+        let scope = &fixture.scope;
+        let machine = &fixture.machine;
+        let intent = &record.intent;
+        let bootstraps = machine.bootstrap_entries();
+        for _ in 0..3 {
+            fixture.create_managed().await;
+        }
+        let live = fixture.live_runtimes().await.unwrap();
+        let [earlier, peer, target] = live.as_slice() else {
+            panic!("{live:?}");
+        };
+        // Keep an earlier Session in History with no live Runtime for the cursor check.
+        let removed = StdCommand::new(&machine.actual_tmux)
+            .args([
+                OsStr::new("-N"),
+                OsStr::new("-S"),
+                scope.run().join("tmux.sock").as_os_str(),
+            ])
+            .args([
+                "kill-session",
+                "-t",
+                &format!("={}", tmux_name(earlier.session, earlier.runtime)),
+            ])
+            .output()
+            .unwrap();
+        output_text(&removed).unwrap();
+        assert_eq!(
+            fixture.live_runtimes().await.unwrap().as_slice(),
+            &live[1..]
+        );
+        let before_tmux = tmux_server(machine, scope, intent).await.unwrap();
+        let before_catalog = CatalogIdentity::read(&scope.catalog()).unwrap();
+        let (status, replacement, stopped) = fixture
+            .stop_during_repair(intent, target, StopStatus::Stopped)
+            .await;
+        assert!(status.ready(), "{status:?}");
+        assert_eq!(
+            fixture.live_runtimes().await.unwrap().as_slice(),
+            std::slice::from_ref(peer)
+        );
+        Fixture::open(&fixture.bridge, peer).await;
+        assert_eq!(
+            tmux_server(machine, scope, intent).await.unwrap(),
+            before_tmux
+        );
+        assert_eq!(
+            CatalogIdentity::read(&scope.catalog()).unwrap(),
+            before_catalog
+        );
+        assert_eq!(read_record(scope).unwrap().as_ref(), Some(&record));
+        let all_history = fixture.history(replacement, None).await;
+        assert_eq!(
+            all_history
+                .iter()
+                .map(|row| row.session_id)
+                .collect::<Vec<_>>(),
+            [earlier.session, peer.session, target.session]
+        );
+        let exact_history = fixture
+            .history(replacement, history_before(target.session))
+            .await;
+        let [row] = exact_history.as_slice() else {
+            panic!("{exact_history:?}");
+        };
+        assert_eq!(row, &all_history[2]);
+        assert_eq!(row.origin, HistoryOrigin::Managed);
+        assert_eq!(row.session_id, target.session);
+        assert_eq!(row.runtime_id, Some(target.runtime));
+        assert_eq!(row.workspace_id, Some(target.workspace));
+        assert_eq!(row.operation_id, Some(target.operation));
+        assert_eq!(row.observation, HistoryObservation::ConfirmedExited);
+        assert_eq!(
+            row.stop_operation,
+            Some(HistoryStop {
+                operation: stopped,
+                status: HistoryStopStatus::Stopped,
+            })
+        );
+
+        let uncertain = fixture.create_managed().await;
+        let (status, replacement, operation) = fixture
+            .stop_during_repair(intent, &uncertain, StopStatus::Unconfirmed)
+            .await;
+        assert_eq!(status.issue, Some(ServiceIssue::RepairUnverified));
+        assert!(!status.can_repair && !status.can_setup);
+        assert_eq!(
+            fixture.live_runtimes().await.unwrap().as_slice(),
+            std::slice::from_ref(peer)
+        );
+        let history = fixture
+            .history(replacement, history_before(uncertain.session))
+            .await;
+        assert_eq!(history[0].session_id, uncertain.session);
+        assert_eq!(history[0].observation, HistoryObservation::Unavailable);
+        assert_eq!(
+            history[0].stop_operation,
+            Some(HistoryStop {
+                operation,
+                status: HistoryStopStatus::Unconfirmed,
+            })
+        );
+
+        machine.observations.lock().unwrap().changed_birth = Some((3, peer.pid));
+        let status = fixture.bridge.repair_agent().await;
+        assert_eq!(status.issue, Some(ServiceIssue::RepairUnverified));
+        assert!(!status.can_repair && !status.can_setup);
+        assert_eq!(machine.observations.lock().unwrap().restarts, 3);
+        assert_eq!(machine.bootstrap_entries(), bootstraps);
+        assert_eq!(
+            tmux_server(machine, scope, intent).await.unwrap(),
+            before_tmux
+        );
+        assert_eq!(
+            CatalogIdentity::read(&scope.catalog()).unwrap(),
+            before_catalog
+        );
+
+        unchanged_runtime_repair_with_lost_ack().await;
+    }
+
+    async fn unchanged_runtime_repair_with_lost_ack() {
         let fixture = Fixture::new(true);
         let mut record = fixture.setup().await;
         let bootstraps = fixture.machine.bootstrap_entries();
