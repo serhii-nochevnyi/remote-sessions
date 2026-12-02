@@ -23,8 +23,8 @@ from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-from build_installed_mac import (APP, IDENTIFIER, bundle_identity, command, private_path,
-                                 sha256, write_private)
+from build_installed_mac import (APP, IDENTIFIER, bundle_executable, bundle_identity, command,
+                                 macho_uuid, observer_path, private_path, sha256, write_private)
 from runtime_lab import W1Record
 
 
@@ -38,7 +38,10 @@ EVENTS = (
     "rename", "rename_relaunch", "stop", "natural_exit",
 )
 REPAIR_EVENTS = ("repair_unavailable", "repair")
-CONTROL_EVENTS = {"w1_open", "relaunch", "fresh_control"}
+EXPECTED_WRITABLE = {"w1_open": False, "relaunch": False, "fresh_control": True}
+REGISTRY_METHOD = "lldb-native-read-v1"
+MAX_SNAPSHOT_BYTES = 8192
+LEASE_TTL_US = 15_000_000
 W1_EVENTS = {"w1_launch", "setup", "w1_before_open", "w1_open", "w1_refusal", "w1_resumed"}
 GUI_FIELDS = {
     "w1_launch": ("view",),
@@ -129,9 +132,22 @@ def validate_producer(record):
             and Path(executable).name == executable, "Invalid producer bundle executable")
     for name in ("app_sha256", "binary_sha256", "resources_sha256", "helper_sha256"):
         require(hex_id(field(bundle, name)), "Invalid producer artifact digest")
+    app = build_observer(record, "app")
+    require(app["binary_sha256"] == bundle["binary_sha256"],
+            "Observer executable differs from the producer bundle")
+    if "w1" in record["observers"]:
+        build_observer(record, "w1")
     for name in ("macos_version", "macos_build", "rustc", "cargo", "node", "npm", "host_agent"):
         version = field(field(record, "versions"), name)
         require(isinstance(version, str) and bool(version.strip()), "Invalid producer version")
+
+
+def build_observer(record, leg):
+    observed = field(field(record, "observers"), leg)
+    require(identifier(field(observed, "macho_uuid"))
+            and all(hex_id(field(observed, key)) for key in ("binary_sha256", "symbols_sha256")),
+            "Invalid producer observer identity")
+    return observed
 
 
 class ProcBsdInfo(ctypes.Structure):
@@ -481,6 +497,7 @@ def w1_sample(manifest, event):
             "W1 peer changed during executable capture")
     result = {"source_digest": sha256(lab.manifest), "peer": {**identity, "executable_sha256": digest}}
     result["tmux"] = tmux_sample(tmux, lab.state, resolve_launch=True)
+    result["run_digest"] = token(str(lab.state.resolve(strict=True)))
     require(result["tmux"]["pid"] == lab.loaded_pid("tmux"), "W1 dedicated tmux changed")
     if event == "w1_refusal":
         try:
@@ -494,19 +511,189 @@ def w1_sample(manifest, event):
     return {**result, **operations(lab.catalog, lab.state, tmux)}
 
 
+def matches_selected_view(terminal, snapshot, selected, client_pid):
+    return (
+        terminal["view_id"] == selected["view_id"]
+        and terminal["target"]["runtime_id"] == selected["target"]["runtime_id"]
+        and snapshot["client_pid"] == client_pid
+    )
+
+
+def lldb_snapshot(debugger, request):
+    """Observe the native read marker by address, without evaluating code in the app."""
+    import lldb
+
+    def command_checked(command, reason):
+        result = lldb.SBCommandReturnObject()
+        debugger.GetCommandInterpreter().HandleCommand(command, result)
+        if not result.Succeeded():
+            raise Hold(reason)
+
+    binary = Path(request["binary"])
+    owner = request["owner"]
+    expected_uuid = request["macho_uuid"]
+    selected = request["terminal"]
+    error = lldb.SBError()
+    target = debugger.CreateTarget(str(binary), None, None, False, error)
+    if not error.Success() or not target.IsValid():
+        raise Hold("LLDB could not open the recorded app executable")
+    file_spec = lldb.SBFileSpec(str(binary))
+    module = target.FindModule(file_spec)
+    if not module.IsValid() or not module.GetUUIDString():
+        raise Hold("LLDB could not read the app module UUID")
+    require(module.GetUUIDString().lower() == expected_uuid, "LLDB app module UUID differs from producer")
+    symbols = request["symbols"]
+    command_checked("target symbols add " + json.dumps(symbols, ensure_ascii=False),
+                    "LLDB could not load the matching private symbols")
+    if module.GetSymbolFileSpec().fullpath != symbols:
+        raise Hold("LLDB did not load the independently retained symbol artifact")
+    symbol = module.FindSymbol("w3_installed_view_witness", lldb.eSymbolTypeCode)
+    if not symbol.IsValid():
+        raise Hold("Exact-build symbols do not expose the native read witness")
+    command_checked("settings set target.require-hardware-breakpoint true",
+                    "LLDB hardware breakpoints are unavailable")
+    breakpoint = target.BreakpointCreateBySBAddress(symbol.GetStartAddress())
+    if not breakpoint.IsValid() or breakpoint.GetNumLocations() != 1:
+        raise Hold("LLDB could not locate the native read witness")
+    architecture = target.GetTriple().split("-", 1)[0]
+    register = {"arm64": "x0", "arm64e": "x0", "aarch64": "x0", "x86_64": "rdi"}.get(architecture)
+    if register is None:
+        raise Hold("Unsupported native observer architecture")
+
+    debugger.SetAsync(False)
+    listener = debugger.GetListener()
+    require(process(owner["pid"]) == (binary, owner), "App birth changed before debugger attach")
+    live = target.AttachToProcessWithID(listener, owner["pid"], error)
+    try:
+        if not error.Success() or not live.IsValid():
+            raise Hold("LLDB could not attach to the same-user app")
+        require(live.GetProcessID() == owner["pid"], "LLDB attached to a different process")
+        loaded = target.FindModule(file_spec)
+        if (not loaded.IsValid() or not loaded.GetUUIDString()
+                or loaded.GetObjectFileHeaderAddress().GetLoadAddress(target) == lldb.LLDB_INVALID_ADDRESS):
+            raise Hold("LLDB could not establish the running executable image")
+        require(loaded.GetUUIDString().lower() == expected_uuid, "Running app UUID differs from producer")
+        address = breakpoint.GetLocationAtIndex(0).GetAddress().GetLoadAddress(target)
+        if address == lldb.LLDB_INVALID_ADDRESS or breakpoint.GetNumResolvedLocations() != 1:
+            raise Hold("LLDB could not resolve the hardware breakpoint in the running app")
+        event = lldb.SBEvent()
+        while listener.GetNextEvent(event):
+            pass
+        debugger.SetAsync(True)
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            if not live.Continue().Success():
+                raise Hold("LLDB could not resume the app during observation")
+            while time.monotonic() < deadline:
+                if not listener.WaitForEvent(1, event) or not lldb.SBProcess.EventIsProcessEvent(event):
+                    continue
+                state = lldb.SBProcess.GetStateFromEvent(event)
+                if state == lldb.eStateStopped:
+                    break
+                if state in (lldb.eStateCrashed, lldb.eStateExited, lldb.eStateDetached):
+                    raise Hold("App became unavailable during native observation")
+            else:
+                break
+            for thread in live:
+                frame = thread.GetFrameAtIndex(0)
+                if thread.GetStopReason() != lldb.eStopReasonBreakpoint or frame.GetPC() != address:
+                    continue
+                pointer = frame.FindRegister(register).GetValueAsUnsigned()
+                payload = live.ReadCStringFromMemory(pointer, MAX_SNAPSHOT_BYTES, error)
+                if not error.Success() or not payload or len(payload) >= MAX_SNAPSHOT_BYTES - 1:
+                    raise Hold("Native read witness payload is unavailable")
+                sampled_ns, snapshot = json.loads(payload)
+                terminal = field(snapshot, "terminal")
+                if not matches_selected_view(terminal, snapshot, selected, request["client_pid"]):
+                    break
+                if (request["check_control"] and terminal == selected
+                        and (snapshot["control"] or {}).get("writable") is None):
+                    break
+                return {"macho_uuid": loaded.GetUUIDString().lower(), "sampled_ns": sampled_ns,
+                        "snapshot": snapshot}
+        raise Hold("Timed out waiting for a settled selected native View")
+    finally:
+        if (live.IsValid() and live.GetProcessID() == owner["pid"]
+                and live.GetState() not in (lldb.eStateDetached, lldb.eStateExited, lldb.eStateInvalid)):
+            if not live.Detach(False).Success():
+                if not live.Detach(False).Success():
+                    raise Hold("LLDB could not confirm detach from the selected app")
+
+
+def lldb_worker(config):
+    """Entry point for the system LLDB's embedded Python interpreter."""
+    import lldb
+
+    request = load(Path(config))
+    try:
+        response = {"observed": lldb_snapshot(lldb.debugger, request)}
+    except Fail as error:
+        response = {"fail": str(error)}
+    except Hold as error:
+        response = {"hold": str(error)}
+    except (OSError, KeyError, ValueError, TypeError, AttributeError):
+        response = {"hold": "Native debugger witness is unavailable"}
+    write_private(Path(config).with_name("result.json"), response)
+
+
+def observe_native(record_path, expected, leg, binary, owner, terminal, client_pid, check_control):
+    symbols = private_path(observer_path(record_path, leg), existing=True)
+
+    def symbol_identity():
+        file = symbols.lstat()
+        return (file.st_dev, file.st_ino, file.st_uid, file.st_mode, file.st_nlink,
+                file.st_size, file.st_mtime_ns, file.st_ctime_ns)
+
+    symbol_file = symbol_identity()
+    actual = {"binary_sha256": sha256(binary), "macho_uuid": macho_uuid(binary)}
+    require(all(expected[key] == value for key, value in actual.items()),
+            "Running app executable digest or UUID differs from producer")
+    actual["symbols_sha256"] = sha256(symbols)
+    require(actual["symbols_sha256"] == expected["symbols_sha256"]
+            and macho_uuid(symbols) == actual["macho_uuid"],
+            "Private observer symbols differ from producer")
+    with tempfile.TemporaryDirectory(prefix="native-view-", dir=symbols.parent) as scratch:
+        config = Path(scratch) / "request.json"
+        write_private(config, {
+            "binary": str(binary), "symbols": str(symbols), "owner": owner,
+            "macho_uuid": expected["macho_uuid"], "terminal": terminal,
+            "client_pid": client_pid, "check_control": check_control,
+        })
+        script = f"script __import__('runpy').run_path({str(Path(__file__).resolve())!r})['lldb_worker']({str(config)!r})"
+        try:
+            subprocess.run(
+                ["/usr/bin/xcrun", "lldb", "--no-lldbinit", "--batch", "-o", script],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=15, check=True,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise Hold("Native debugger exceeded its attach/observe/detach deadline") from error
+        response = load(config.with_name("result.json"))
+    if "fail" in response:
+        raise Fail(response["fail"])
+    if "hold" in response:
+        raise Hold(response["hold"])
+    require(symbol_identity() == symbol_file, "Observer symbol artifact changed during capture")
+    witness = field(response, "observed")
+    return {**witness, "observer": actual}
+
+
 def native_control(read, status, current):
     if (field(read, "closed") is not False
             or any(read.get(name) is not None for name in ("geometry", "paste_admission", "paste_completion"))):
         raise Hold("Native View control has not settled")
-    acknowledgement = field(read, "acknowledgement")
     terminal = field(status, "terminal")
-    require(field(acknowledgement, "terminal") == terminal,
-            "Native control sample belongs to another View")
-    if any(name not in observation for observation in (acknowledgement, status, current)
+    supplied = [status, current]
+    if "acknowledgement" in read:
+        acknowledgement = field(read, "acknowledgement")
+        require(field(acknowledgement, "terminal") == terminal,
+                "Native control sample belongs to another View")
+        supplied.append(acknowledgement)
+    if any(name not in observation for observation in supplied
            for name in ("epoch", "committed")):
         raise Hold("Missing native control authority metadata")
-    require(all(acknowledgement[name] == status[name] == current[name]
-                for name in ("epoch", "committed")), "Native control acknowledgement is stale")
+    require(all(observation[name] == current[name] for observation in supplied
+                for name in ("epoch", "committed")), "Native control claim is stale")
     writable = field(read, "writable")
     incarnation = read.get("paste_incarnation")
     epoch = current["epoch"]
@@ -537,7 +724,64 @@ def saved_tabs(snapshot, operations, selected_runtime):
             "active": active}
 
 
-def terminal_samples(run, sample, status_path, *, app=None, check_control, pre_quit=False):
+def native_host(sample):
+    peer = field(sample, "peer" if "peer" in sample else "agent")
+    return {name: field(peer, name) for name in ("pid", "birth", "ppid", "path_digest")}
+
+
+def validate_registry(verified, expected, sample, *, expected_writable):
+    registry = field(verified, "registry")
+    require(field(registry, "method") == REGISTRY_METHOD and field(registry, "schema") == 1
+            and field(registry, "observer") == expected
+            and field(registry, "macho_uuid") == expected["macho_uuid"]
+            and field(verified, "binary_sha256") == expected["binary_sha256"],
+            "Native View observer does not match the recorded build")
+    require(all(field(registry, name) == field(verified, name) for name in ("terminal", "app", "client"))
+            and field(registry, "owner_run_digest") == field(sample, "run_digest")
+            and field(registry, "host") == native_host(sample),
+            "Native registry disagrees with the selected View, attachment or original host")
+    sampled = field(registry, "sampled_ns")
+    host_checked = field(registry, "host_checked_ns")
+    require(type(sampled) is int and type(host_checked) is int and 0 < sampled <= host_checked,
+            "Invalid native registry sample timing")
+    if expected_writable is None:
+        return
+    observed = field(registry, "control")
+    claim = field(verified, "control")
+    authority = field(verified, "authority")
+    if any("epoch" not in entry for entry in (observed, claim, authority)):
+        raise Hold("Missing native control epoch")
+    writable = field(observed, "writable")
+    require(type(writable) is bool and writable is field(claim, "writable")
+            and field(claim, "terminal") == registry["terminal"]
+            and observed["epoch"] == claim["epoch"] == authority["epoch"]
+            and field(observed, "committed") == field(claim, "committed") == field(authority, "committed"),
+            "Settled native control contradicts the selected View or original host")
+    if not writable:
+        if "lease" not in observed or "incarnation" not in claim:
+            raise Hold("Missing native lease state")
+        require(observed["lease"] is None and claim["incarnation"] is None,
+                "Read-only native View reports a writer lease")
+        require(not expected_writable, "Lifecycle event requires confirmed writable control")
+        return
+    require(field(observed, "restored_writer") is True, "Writable View lacks confirmed restored control")
+    require(field(observed, "acknowledged_grid") == observed["committed"],
+            "Native grid acknowledgement is stale")
+    lease = field(observed, "lease")
+    epoch = field(lease, "epoch")
+    incarnation = field(lease, "incarnation")
+    require(isinstance(epoch, dict) and epoch.get("agent") == registry["terminal"]["agent_epoch"]
+            and identifier(epoch.get("owner")) and epoch == observed["epoch"]
+            and identifier(incarnation) and incarnation == field(claim, "incarnation"),
+            "Native writer lease epoch or incarnation is stale")
+    remaining = field(lease, "remaining_us")
+    require(type(remaining) is int and 0 < remaining <= LEASE_TTL_US, "Invalid native lease lifetime")
+    if host_checked >= sampled + remaining * 1000:
+        raise Hold("Native writer lease expired before original-host corroboration")
+    require(expected_writable, "Lifecycle event requires read-only control")
+
+
+def terminal_samples(run, sample, status_path, *, app, record, record_path, expected_writable, pre_quit=False):
     entries = load(status_path)
     if not isinstance(entries, list) or not entries:
         raise Hold("Missing native View binding")
@@ -554,41 +798,71 @@ def terminal_samples(run, sample, status_path, *, app=None, check_control, pre_q
     app_path, app_identity = process(pid)
     require(owner == app_identity, "Native View owner did not match the live app process")
     executable = executable_witness(app_path, owner)
+    leg = "w1" if app is None else "app"
+    expected = build_observer(record, leg)
     if app is None:
         bundle = app_path.parents[2]
         require(bundle.name == APP and app_path.parent == bundle / "Contents/MacOS",
                 "W1 View owner is outside the W1 app bundle")
-        with (bundle / "Contents/Info.plist").open("rb") as stream:
-            info = plistlib.load(stream)
-        require(info["CFBundleIdentifier"] == IDENTIFIER and info["CFBundleExecutable"] == app_path.name,
+        binary, info = bundle_executable(bundle)
+        require(info["CFBundleIdentifier"] == IDENTIFIER and binary == app_path,
                 "Unexpected W1 app executable")
-        binary_digest = sha256(app_path)
     else:
-        require(owner == field(app, "process"), "Native View belongs to another app process")
-        binary_digest = field(field(app, "bundle"), "binary_sha256")
+        bundle = field(app, "bundle")
+        require(owner == field(app, "process") and app_path == APP_PATH / "Contents/MacOS" / bundle["executable"]
+                and expected["binary_sha256"] == field(bundle, "binary_sha256"),
+                "Native View belongs to another app process or build")
+    binary_digest = expected["binary_sha256"]
     require(field(entry, "binary_sha256") == binary_digest, "Native View build did not match the app")
     client = field(entry, "client")
     client_path, client_identity = process(field(client, "pid"))
     require(client == client_identity == one_view(row) and client["ppid"] == pid
             and field(sample["tmux"]["process"], "path_digest") == token(str(client_path)),
             "Native View did not own the observed tmux client")
-    peer, reply = ipc(run / "agent.sock", {"op": "terminal_status", "terminal": terminal})
-    require(peer == health(run) and reply["result"] == "terminal_status"
-            and reply["status"]["terminal"] == terminal,
-            "The original host did not corroborate the native View target")
-    verified = {"terminal": terminal, "client": client, "app": owner, "binary_sha256": binary_digest}
+    observed = observe_native(record_path, expected, leg, app_path, app_identity, terminal,
+                              client_identity["pid"], expected_writable is not None)
+    snapshot = field(observed, "snapshot")
+    observed_terminal = field(snapshot, "terminal")
+    require(field(snapshot, "schema") == 1 and field(snapshot, "app_pid") == pid
+            and field(snapshot, "client_pid") == client_identity["pid"]
+            and observed_terminal == terminal,
+            "Selected View is contradicted by the live native registration")
+    owner_run = Path(field(snapshot, "owner_directory")).resolve(strict=True)
+    require(owner_run == run.resolve(strict=True), "Native View is registered to another host directory")
+
+    peer, reply = ipc(run / "agent.sock", {"op": "terminal_status", "terminal": observed_terminal})
+    checked = time.time_ns()
+    _, host = process(peer)
+    require(peer == health(run) and host == native_host(sample),
+            "Native View did not reach the originally observed host process")
+    if field(reply, "result") == "terminal_changed":
+        raise Fail("Original host reported a changed native target")
+    if reply["result"] != "terminal_status":
+        raise Hold("Original host target sample is unavailable")
+    current = field(reply, "status")
+    require(field(current, "terminal") == observed_terminal, "Original host echoed a different native View")
+    registry = {
+        "method": REGISTRY_METHOD, "schema": snapshot["schema"], "observer": field(observed, "observer"),
+        "macho_uuid": field(observed, "macho_uuid"), "sampled_ns": field(observed, "sampled_ns"),
+        "host_checked_ns": checked, "terminal": observed_terminal, "app": app_identity,
+        "client": client_identity, "owner_run_digest": token(str(owner_run)), "host": host,
+    }
+    verified = {"terminal": terminal, "client": client, "app": owner,
+                "binary_sha256": binary_digest, "registry": registry}
     if pre_quit:
         verified["saved_tabs"] = saved_tabs(field(entry, "saved_tabs"), sample["operations"], runtime)
-    if check_control:
-        verified["authority"] = {name: reply["status"].get(name) for name in ("epoch", "committed")}
-        verified["control"] = native_control(field(entry, "read"), status, reply["status"])
+    if expected_writable is not None:
+        verified["control"] = native_control(field(entry, "read"), status, current)
+        verified["authority"] = {name: current[name] for name in ("epoch", "committed")}
+        registry["control"] = field(snapshot, "control")
+    validate_registry(verified, expected, sample, expected_writable=expected_writable)
     require(process(pid) == (app_path, owner) and executable_witness(app_path, owner) == executable
             and process(client["pid"]) == (client_path, client),
             "Native View app or tmux client changed during capture")
     return {runtime: verified}
 
 
-def capture(event, record, digest, manifest, status_path=None):
+def capture(event, record, digest, manifest, status_path=None, *, record_path=None):
     if sys.platform != "darwin" or os.getuid() == 0:
         raise Hold("Requires a logged-in macOS user")
     if Path("/dev/console").stat().st_uid != os.getuid():
@@ -609,8 +883,8 @@ def capture(event, record, digest, manifest, status_path=None):
     if event not in ("w1_launch", "repair_unavailable"):
         sample["installed"] = installed_sample(event, record)
     if "view" in GUI_FIELDS.get(event, ()) or event == "before_quit":
-        if status_path is None:
-            raise Hold(f"Missing native View status for {event}")
+        if status_path is None or record_path is None:
+            raise Hold(f"Missing selected View status or producer path for {event}")
         if event in ("w1_launch", "w1_open"):
             selected = sample["w1"]
             run = W1Record(private_path(manifest, existing=True)).state
@@ -619,7 +893,9 @@ def capture(event, record, digest, manifest, status_path=None):
             run = installed_run()
         app = sample["installed"]["app"] if event != "w1_launch" else None
         sample["views"] = terminal_samples(run, selected, status_path, app=app,
-                                           check_control=event in CONTROL_EVENTS, pre_quit=event == "before_quit")
+                                           record=record, record_path=record_path,
+                                           expected_writable=EXPECTED_WRITABLE.get(event),
+                                           pre_quit=event == "before_quit")
     return {**sample, "captured_ns": time.time_ns()}
 
 
@@ -660,7 +936,7 @@ def fresh_view(gui, seen):
     return view
 
 
-def checked_view(capture, row, expected, *, owner=None):
+def checked_view(record, capture, row, expected):
     views = field(capture, "views")
     observed = field(views, row["runtime"])
     terminal = field(observed, "terminal")
@@ -672,6 +948,10 @@ def checked_view(capture, row, expected, *, owner=None):
             "GUI View ID did not match the native target, app and client")
     binary_digest = field(observed, "binary_sha256")
     require(hex_id(binary_digest), "Invalid native View build identity")
+    event = capture["event"]
+    sample = field(capture, "w1" if event in ("w1_launch", "w1_open") else "installed")
+    build = build_observer(record, "w1" if event == "w1_launch" else "app")
+    validate_registry(observed, build, sample, expected_writable=EXPECTED_WRITABLE.get(event))
     if capture["event"] != "w1_launch":
         installed = capture["installed"]["app"]
         require(app == field(installed, "process") and binary_digest == field(installed["bundle"], "binary_sha256"),
@@ -679,16 +959,6 @@ def checked_view(capture, row, expected, *, owner=None):
         for other in field(capture["installed"], "operations").values():
             if other["runtime"] != row["runtime"]:
                 require(not field(other, "clients"), "Unselected Runtime has a live attachment")
-    if owner is not None:
-        control = field(observed, "control")
-        authority = field(observed, "authority")
-        require(field(control, "terminal") == terminal and field(control, "writable") is owner
-                and "incarnation" in control and "epoch" in control and "epoch" in authority
-                and control["epoch"] == authority["epoch"]
-                and field(control, "committed") == field(authority, "committed")
-                and ((owner and identifier(control["incarnation"]) and control["epoch"] is not None)
-                     or (not owner and control["incarnation"] is None)),
-                "Native control did not match the current View")
     return observed
 
 
@@ -719,6 +989,13 @@ def validate_events(record, digest, captures, observations):
         timestamp = field(captured, "captured_ns")
         require(type(timestamp) is int and previous < timestamp <= time.time_ns(),
                 f"Out-of-order {event} capture")
+        if "view" in GUI_FIELDS.get(event, ()) or event == "before_quit":
+            views = field(captured, "views")
+            require(len(views) == 1, "Expected one selected native View")
+            registry = field(next(iter(views.values())), "registry")
+            sampled, checked = (field(registry, key) for key in ("sampled_ns", "host_checked_ns"))
+            require(type(sampled) is int and type(checked) is int and previous < sampled <= checked <= timestamp,
+                    f"Native registry sample is outside the {event} capture window")
         previous = timestamp
         if event in GUI_FIELDS:
             observation = field(gui, event)
@@ -769,11 +1046,12 @@ def validate_events(record, digest, captures, observations):
     w1 = field(captures["w1_launch"], "w1")
     original = live_provider(w1)
     original_client = one_view(original)
-    checked_view(captures["w1_launch"], original, gui["w1_launch"]["view"])
+    checked_view(record, captures["w1_launch"], original, gui["w1_launch"]["view"])
     for event in ("setup", "w1_before_open", "w1_open", "w1_refusal", "w1_resumed"):
         current = field(captures[event], "w1")
         require(field(current, "source_digest") == field(w1, "source_digest")
-                and field(current, "peer") == field(w1, "peer"), "Original W1 source or peer changed")
+                and field(current, "peer") == field(w1, "peer")
+                and field(current, "run_digest") == field(w1, "run_digest"), "Original W1 source or peer changed")
         require(field(current, "tmux") == field(w1, "tmux"), "W1 dedicated server changed")
         if event != "w1_refusal":
             same_runtime(original, live_provider(current))
@@ -802,8 +1080,8 @@ def validate_events(record, digest, captures, observations):
             "Original W1 owner reported a different operation or Session")
     true_fields(gui["w1_open"], "history_open", "read_only", "non_model")
     fresh_view(gui["w1_open"], seen)
-    checked_view(captures["w1_open"], live_provider(captures["w1_open"]["w1"]),
-                 gui["w1_open"]["view"], owner=False)
+    checked_view(record, captures["w1_open"], live_provider(captures["w1_open"]["w1"]),
+                 gui["w1_open"]["view"])
     true_fields(gui["w1_refusal"], "history_retained", "unavailable", "attach_refused")
     require(gui["w1_refusal"]["attached_views"] == [], "Unavailable W1 Open attached a View")
     require(not field(live_provider(captures["w1_resumed"]["w1"]), "clients"),
@@ -820,7 +1098,7 @@ def validate_events(record, digest, captures, observations):
         fresh_view(gui[event], seen)
         require(samples[event]["app"]["process"] == before_quit["app"]["process"] == w1_relaunch,
                 "Provider selection did not occur in the pre-quit app lifetime")
-        last_views[provider_name] = checked_view(captures[event], launched[provider_name], gui[event]["view"])
+        last_views[provider_name] = checked_view(record, captures[event], launched[provider_name], gui[event]["view"])
         same_runtime(launched[provider_name], live_provider(before_quit, provider_name))
         version = field(field(before_quit, "provider_versions"), provider_name)
         require(isinstance(version, str) and bool(version), "Invalid provider version witness")
@@ -845,7 +1123,7 @@ def validate_events(record, digest, captures, observations):
     same_runtime(launched[reopened["provider"]], reopened_runtime)
     require(samples["view_reopen"]["app"]["process"] == before_quit["app"]["process"],
             "Reopen did not occur in the pre-quit app lifetime")
-    last_views[reopened["provider"]] = checked_view(captures["view_reopen"], reopened_runtime, reopened["view"])
+    last_views[reopened["provider"]] = checked_view(record, captures["view_reopen"], reopened_runtime, reopened["view"])
     require(one_view(reopened_runtime) != one_view(launched[reopened["provider"]]),
             "Reopen did not attach a new client")
 
@@ -857,14 +1135,15 @@ def validate_events(record, digest, captures, observations):
             "Saved Views did not match the last selected provider captures")
     require(saved["selected"] in saved["order"], "Saved selection is missing")
     selected = next(name for name, row in launched.items() if row["session"] == saved["selected"])
-    selected_witness = checked_view(captures["before_quit"], live_provider(before_quit, selected),
+    selected_witness = checked_view(record, captures["before_quit"], live_provider(before_quit, selected),
                                     saved["views"][selected])
     persisted = saved_tabs(field(selected_witness, "saved_tabs"), before_quit["operations"],
                            launched[selected]["runtime"])
     require([tab["sessionId"] for tab in persisted["open"]] == saved["order"]
             and persisted["active"] == saved["selected"],
             "Observed tab order or selection differed from the saved preferences")
-    require(all(field(selected_witness, key) == value for key, value in last_views[selected].items()),
+    require(all(field(selected_witness, key) == field(last_views[selected], key)
+                for key in ("terminal", "client", "app", "binary_sha256")),
             "Selected View changed before the pre-quit snapshot")
     true_fields(restored, "ordinary", "read_only")
     require(restored["order"] == saved["order"] and restored["selected"] == saved["selected"]
@@ -875,7 +1154,7 @@ def validate_events(record, digest, captures, observations):
     restored_view = fresh_view(restored, seen)
     selected_runtime = live_provider(samples["relaunch"], selected)
     selected_client = one_view(selected_runtime)
-    checked_view(captures["relaunch"], selected_runtime, restored_view, owner=False)
+    checked_view(record, captures["relaunch"], selected_runtime, restored_view)
     other = next(name for name in PROVIDERS if name != selected)
     require(not field(live_provider(samples["relaunch"], other), "clients"),
             "Unselected restored tab attached")
@@ -885,8 +1164,8 @@ def validate_events(record, digest, captures, observations):
             and one_view(live_provider(samples["fresh_control"], selected)) != selected_client,
             "Fresh control did not replace the selected read-only View")
     fresh_view(control, seen)
-    checked_view(captures["fresh_control"], live_provider(samples["fresh_control"], selected),
-                 control["view"], owner=True)
+    checked_view(record, captures["fresh_control"], live_provider(samples["fresh_control"], selected),
+                 control["view"])
 
     baseline_launches = managed_launch_set(before_quit)
     for event in EVENTS[EVENTS.index("relaunch"):]:
@@ -908,7 +1187,7 @@ def validate_events(record, digest, captures, observations):
         fresh_view(gui[event], seen)
         row = live_provider(samples[event], name)
         client = one_view(row)
-        checked_view(captures[event], row, gui[event]["view"])
+        checked_view(record, captures[event], row, gui[event]["view"])
         prior_clients = [last_views[name]["client"]]
         for previous_event in ("before_quit", "relaunch", "fresh_control"):
             prior_clients.extend(live_provider(samples[previous_event], name)["clients"])
@@ -970,6 +1249,9 @@ def fixture():
         "source": dict.fromkeys(("revision", "tree"), "a" * 40),
         "bundle": {"bundle_id": IDENTIFIER, "executable": "client", **dict.fromkeys(
             ("app_sha256", "binary_sha256", "resources_sha256", "helper_sha256"), "a" * 64)},
+        "observers": {leg: {"macho_uuid": str(uuid.uuid4()), "binary_sha256": binary_digest * 64,
+                            "symbols_sha256": symbols_digest * 64}
+                      for leg, binary_digest, symbols_digest in (("app", "a", "b"), ("w1", "c", "d"))},
         "versions": dict.fromkeys(("macos_version", "macos_build", "rustc", "cargo",
                                     "node", "npm", "host_agent"), "fixture"),
     }
@@ -992,7 +1274,7 @@ def fixture():
 
     w1, claude, codex = runtime("codex"), runtime("claude_code"), runtime("codex")
     runtimes = {item["runtime"]: item for item in (claude, codex)}
-    agent = {"registration": uid(), "instance": uid(), "birth": 1, "helper_sha256": "a" * 64}
+    agent = {**identity(42), "registration": uid(), "instance": uid(), "helper_sha256": "a" * 64}
     layout = {
         "app": {"location": str(APP_PATH), "bundle": record["bundle"], "process": identity(10)},
         "labels": LABELS, "run_mode": "0700", "run_length": 70, "run_digest": token("run"),
@@ -1005,14 +1287,15 @@ def fixture():
         "readiness": {"result": "provider_readiness", **dict.fromkeys(PROVIDERS, "ready")},
     }
     w1["clients"] = [identity(70, 9)]
-    w1_layout = {"source_digest": token("source"), "peer": {"pid": 42},
+    w1_layout = {"source_digest": token("source"), "run_digest": token("w1 run"),
+                 "peer": identity(42),
                  "tmux": {"process": identity(42)},
                  "operation_set": token("w1 operations"), "operations": {w1["runtime"]: w1}}
     captures = {}
     gui = {}
     for index, event in enumerate(EVENTS):
         capture = {"event": event, "run_id": record["run_id"], "producer_sha256": digest,
-                   "captured_ns": record["completed_ns"] + index + 1}
+                   "captured_ns": record["completed_ns"] + 4 * (index + 1)}
         if event in W1_EVENTS:
             capture["w1"] = copy.deepcopy(w1_layout)
         if event != "w1_launch":
@@ -1103,17 +1386,32 @@ def fixture():
         row = captures[event][leg]["operations"][item["runtime"]]
         terminal = {"view_id": view, "agent_epoch": agent_epoch, "target": native_target(row)}
         app = identity(9) if event == "w1_launch" else sample(event)["app"]["process"]
+        observer = record["observers"]["w1" if event == "w1_launch" else "app"]
+        captured = captures[event]["captured_ns"]
         witness = {"terminal": terminal, "app": app, "client": one_view(row),
-                   "binary_sha256": record["bundle"]["binary_sha256"]}
+                   "binary_sha256": observer["binary_sha256"]}
+        registry = witness["registry"] = {
+            "method": REGISTRY_METHOD, "schema": 1, "observer": observer, "macho_uuid": observer["macho_uuid"],
+            "sampled_ns": captured - 2, "host_checked_ns": captured - 1, "terminal": copy.deepcopy(terminal),
+            "app": app, "client": one_view(row), "host": native_host(captures[event][leg]),
+            "owner_run_digest": captures[event][leg]["run_digest"],
+        }
         if event == "before_quit":
             witness["saved_tabs"] = {"open": [{"sessionId": tab["session"], "runtimeId": tab["runtime"]}
                                               for tab in (claude, codex)], "active": codex["session"]}
-        if event in CONTROL_EVENTS:
+        if event in EXPECTED_WRITABLE:
             authority = {"epoch": {"agent": agent_epoch, "owner": uid()} if writable else None,
                          "committed": {"revision": 1}}
             witness["authority"] = authority
             witness["control"] = {"terminal": terminal, **authority, "writable": writable,
                                   "incarnation": uid() if writable else None}
+            registry["control"] = {
+                **copy.deepcopy(authority), "writable": writable,
+                "restored_writer": writable,
+                "acknowledged_grid": copy.deepcopy(authority["committed"]) if writable else None,
+                "lease": {"epoch": copy.deepcopy(authority["epoch"]), "remaining_us": LEASE_TTL_US,
+                          "incarnation": witness["control"]["incarnation"]} if writable else None,
+            }
         captures[event]["views"] = {item["runtime"]: witness}
     return record, digest, captures, {"run_id": record["run_id"], "producer_sha256": digest, "events": gui}
 
@@ -1121,6 +1419,13 @@ def fixture():
 def self_test():
     record, digest, captures, observations = fixture()
     validate_producer(record)
+    legacy = {key: value for key, value in record.items() if key != "observers"}
+    try:
+        validate_producer(legacy)
+    except Hold:
+        pass
+    else:
+        raise AssertionError("Accepted a producer without an independent observer artifact")
     with tempfile.TemporaryDirectory(prefix="rs-w3-evidence-fixture-") as directory:
         directory = Path(directory).resolve()
         path = directory / "producer.json"
@@ -1201,56 +1506,138 @@ def self_test():
         "claude_code": 0, "codex": 0,
     }
 
-    relaunch = copy.deepcopy(captures["fresh_control"]["installed"])
-    runtime = live_provider(relaunch, "codex")
-    witness = captures["fresh_control"]["views"][runtime["runtime"]]
-    status = {"terminal": witness["terminal"], **witness["authority"]}
-    read = {"closed": False, "writable": True, "acknowledgement": status,
-            "paste_incarnation": witness["control"]["incarnation"]}
-    owner = witness["app"]
-    client = witness["client"]
-    tmux_path = Path("/fixture/tmux")
-    relaunch["tmux"]["process"]["path_digest"] = token(str(tmux_path))
-    entry = {"status": status, "app": owner, "client": client, "read": read,
-             "binary_sha256": witness["binary_sha256"]}
-    unrelated = {**client, "ppid": 99}
-    unmatched = {**client, "pid": 99}
+    for event in ("relaunch", "fresh_control"):
+        captured = copy.deepcopy(captures[event])
+        installed = captured["installed"]
+        runtime = live_provider(installed, "codex")
+        expected = captured["views"][runtime["runtime"]]
+        registry = expected["registry"]
+        status = {"terminal": expected["terminal"], **expected["authority"]}
+        read = {"closed": False, "writable": expected["control"]["writable"],
+                "paste_incarnation": expected["control"]["incarnation"]}
+        owner = expected["app"]
+        client = expected["client"]
+        tmux_path = Path("/fixture/tmux")
+        run = Path(tempfile.gettempdir()).resolve(strict=True)
+        installed["run_digest"] = registry["owner_run_digest"] = token(str(run))
+        installed["tmux"]["process"]["path_digest"] = token(str(tmux_path))
+        entry = {"status": status, "app": owner, "client": client, "read": read,
+                 "binary_sha256": expected["binary_sha256"]}
+        native = {
+            "observer": registry["observer"], "macho_uuid": registry["macho_uuid"],
+            "sampled_ns": time.time_ns(),
+            "snapshot": {"schema": 1, "app_pid": owner["pid"], "client_pid": client["pid"],
+                         "terminal": copy.deepcopy(status["terminal"]), "owner_directory": str(run),
+                         "control": copy.deepcopy(registry["control"])},
+        }
+        snapshot = native["snapshot"]
+        selected = status["terminal"]
+        observed = snapshot["terminal"]
+        assert matches_selected_view(observed, snapshot, selected, client["pid"])
+        with patch.dict(observed, view_id=str(uuid.uuid4())):
+            assert not matches_selected_view(observed, snapshot, selected, client["pid"])
+        with patch.dict(observed["target"], runtime_id=str(uuid.uuid4())):
+            assert not matches_selected_view(observed, snapshot, selected, client["pid"])
+        with patch.dict(snapshot, client_pid=client["pid"] + 1):
+            assert not matches_selected_view(observed, snapshot, selected, client["pid"])
 
-    def observe(pid):
-        if pid == owner["pid"]:
-            return APP_PATH / "Contents/MacOS/client", owner
-        return tmux_path, entry["client"]
+        paths = {owner["pid"]: (APP_PATH / "Contents/MacOS/client", owner),
+                 client["pid"]: (tmux_path, client), registry["host"]["pid"]: (run / "agent", registry["host"])}
 
-    with patch(__name__ + ".load", return_value=[entry]), \
-            patch(__name__ + ".process", side_effect=observe), \
-            patch(__name__ + ".executable_witness"), \
-            patch(__name__ + ".ipc", return_value=(42, {"result": "terminal_status", "status": status})), \
-            patch(__name__ + ".health", return_value=42):
-        def collect():
-            return terminal_samples(Path("/fixture"), relaunch, None, app=relaunch["app"], check_control=True)
+        def reply(_socket, request):
+            return registry["host"]["pid"], {"result": "terminal_status",
+                                              "status": {**status, "terminal": request["terminal"]}}
 
-        assert collect()[runtime["runtime"]] == witness
-        runtime["clients"] = [unmatched]
-        try:
-            collect()
-        except Fail:
-            pass
-        else:
-            raise AssertionError("Accepted a different client listed on the same pane")
-        for expected_error, key, value in (
-            (Fail, "read", {**read, "acknowledgement": {**status, "epoch": None}}),
-            (Fail, "read", {**read, "paste_incarnation": None}),
-            (Hold, "app", None),
-            (Fail, "app", {**owner, "birth": owner["birth"] + 1}),
-            (Fail, "client", unrelated),
-        ):
-            with patch.dict(entry, {key: value}):
-                runtime["clients"] = [unrelated] if key == "client" else [client]
+        stat_path = Path.stat
+        with patch.object(sys, "platform", "darwin"), \
+                patch(__name__ + ".os.getuid", return_value=501), \
+                patch.object(Path, "stat", lambda path, **kwargs: (
+                    type("Console", (), {"st_uid": 501})() if path == Path("/dev/console")
+                    else stat_path(path, **kwargs))), \
+                patch(__name__ + ".installed_sample", return_value=installed), \
+                patch(__name__ + ".installed_run", return_value=run), \
+                patch(__name__ + ".load", return_value=[entry]), \
+                patch(__name__ + ".process", side_effect=paths.__getitem__), \
+                patch(__name__ + ".executable_witness"), \
+                patch(__name__ + ".observe_native", return_value=native) as observer, \
+                patch(__name__ + ".ipc", side_effect=reply), \
+                patch(__name__ + ".health", return_value=registry["host"]["pid"]):
+            def collect():
+                return capture(event, record, digest, None, Path("/expected-view.json"),
+                               record_path=Path("/producer.json"))["views"][runtime["runtime"]]
+
+            matched = collect()
+            assert matched["registry"]["terminal"] == expected["terminal"]
+            assert matched["registry"]["control"] == registry["control"]
+            assert observer.call_args.args[5] == status["terminal"]
+
+            def rejects(kind, reason):
                 try:
                     collect()
-                except expected_error:
-                    continue
-                raise AssertionError(f"Accepted invalid native {key} evidence")
+                except kind as error:
+                    assert reason in str(error), str(error)
+                else:
+                    raise AssertionError(f"Accepted invalid native evidence ({reason})")
+
+            if event == "relaunch":
+                epoch = {"agent": status["terminal"]["agent_epoch"], "owner": str(uuid.uuid4())}
+                incarnation = str(uuid.uuid4())
+                with patch.dict(status, epoch=epoch), \
+                        patch.dict(read, writable=True, paste_incarnation=incarnation), \
+                        patch.dict(snapshot["control"], epoch=epoch, writable=True, restored_writer=True,
+                                   acknowledged_grid=status["committed"],
+                                   lease={"epoch": epoch, "incarnation": incarnation,
+                                          "remaining_us": LEASE_TTL_US}):
+                    rejects(Fail, "Lifecycle event requires read-only control")
+                continue
+
+            with patch.dict(read, writable=False, paste_incarnation=None), \
+                    patch.dict(snapshot["control"], writable=False, lease=None):
+                rejects(Fail, "Lifecycle event requires confirmed writable control")
+
+            invented = {**status["terminal"], "view_id": str(uuid.uuid4())}
+            with patch.dict(entry, status={**status, "terminal": invented}):
+                rejects(Fail, "contradicted by the live native registration")
+            for key, value, kind, reason in (
+                ("macho_uuid", str(uuid.uuid4()), Fail, "does not match the recorded build"),
+                ("observer", {**native["observer"], "symbols_sha256": "0" * 64}, Fail, "recorded build"),
+                ("observer", None, Hold, "Missing observation field observer"),
+                ("sampled_ns", native["sampled_ns"] - 16_000_000_000, Hold, "lease expired"),
+            ):
+                with patch.dict(native, {key: value}):
+                    rejects(kind, reason)
+            observer.side_effect = Hold("Native debugger unavailable")
+            rejects(Hold, "Native debugger unavailable")
+            observer.side_effect = None
+            with patch.dict(snapshot, app_pid=owner["pid"] + 1):
+                rejects(Fail, "contradicted by the live native registration")
+            with patch.dict(snapshot, owner_directory=str(run.parent)):
+                rejects(Fail, "registered to another host directory")
+            with patch.dict(runtime, clients=[{**client, "pid": 99}]):
+                rejects(Fail, "did not own the observed tmux client")
+            with patch.dict(entry, read={**read, "acknowledgement": {**status, "epoch": None}}):
+                rejects(Fail, "Native control claim is stale")
+            with patch.dict(entry, read={**read, "paste_incarnation": None}):
+                rejects(Fail, "Invalid native control sample")
+            with patch.dict(entry, app={**owner, "birth": owner["birth"] + 1}):
+                rejects(Fail, "owner did not match the live app process")
+            with patch.dict(snapshot["control"], writable=False, lease=None):
+                rejects(Fail, "control contradicts")
+            for key, value, kind, reason in (
+                ("acknowledged_grid", None, Hold, "Missing observation field acknowledged_grid"),
+                ("acknowledged_grid", {"revision": 0}, Fail, "grid acknowledgement is stale"),
+                ("lease", None, Hold, "Missing observation field lease"),
+                ("restored_writer", False, Fail, "lacks confirmed restored control"),
+                ("lease", {**snapshot["control"]["lease"], "incarnation": str(uuid.uuid4())},
+                 Fail, "epoch or incarnation is stale"),
+                ("lease", {**snapshot["control"]["lease"], "epoch": None},
+                 Hold, "Missing observation field epoch"),
+                ("lease", {**snapshot["control"]["lease"],
+                           "epoch": {**status["epoch"], "owner": str(uuid.uuid4())}},
+                 Fail, "epoch or incarnation is stale"),
+            ):
+                with patch.dict(snapshot["control"], {key: value}):
+                    rejects(kind, reason)
 
     changes = (
         (Fail, lambda c, o: o.update(run_id=str(uuid.uuid4()))),
@@ -1270,6 +1657,19 @@ def self_test():
         (Fail, lambda c, o: next(iter(c["fresh_control"]["views"].values()))["control"].update(writable=False)),
         (Fail, lambda c, o: next(iter(c["relaunch"]["views"].values()))["control"].update(writable=True)),
         (Hold, lambda c, o: next(iter(c["fresh_control"]["views"].values()))["control"].pop("writable")),
+        (Hold, lambda c, o: next(iter(c["w1_launch"]["views"].values())).pop("registry")),
+        (Hold, lambda c, o: next(iter(c["codex_open"]["views"].values())).pop("registry")),
+        (Hold, lambda c, o: next(iter(c["fresh_control"]["views"].values()))["registry"].pop("control")),
+        (Hold, lambda c, o: next(iter(c["fresh_control"]["views"].values()))["registry"]["control"].update(
+            acknowledged_grid=None)),
+        (Fail, lambda c, o: next(iter(c["w1_launch"]["views"].values()))["registry"].update(
+            observer=record["observers"]["app"])),
+        (Fail, lambda c, o: next(iter(c["codex_open"]["views"].values()))["registry"]["terminal"].update(
+            view_id=str(uuid.uuid4()))),
+        (Fail, lambda c, o: next(iter(c["fresh_control"]["views"].values()))["registry"]["control"]["lease"].update(
+            incarnation=str(uuid.uuid4()))),
+        (Fail, lambda c, o: next(iter(c["fresh_control"]["views"].values()))["registry"]["control"].update(
+            writable=False)),
         (Hold, lambda c, o: next(iter(c["codex_create"]["views"].values())).pop("app")),
         (Fail, lambda c, o: next(iter(c["fresh_control"]["views"].values()))["control"].update(epoch=None)),
         (Fail, lambda c, o: live_provider(c["before_quit"]["installed"], "claude_code").update(
@@ -1311,7 +1711,8 @@ def self_test():
 
 def describe_native():
     print("""Use a clean checkout and a private evidence directory outside it (0700).
-Retain the producer SHA-256 independently. Use a disposable logged-in macOS
+Retain the producer digest independently and keep its private .app.dwarf and
+.w1.dwarf sidecars beside the record. Use a disposable logged-in macOS
 account and application installation, tmux 3.8, and both real provider CLIs.
 Open the app from Finder without lab overrides. Use non-model interaction only.
 
@@ -1326,14 +1727,14 @@ through w1_resumed. Use the same copied original lab record for enrollment
 and capture. Supply it again for repair_unavailable and repair so the
 original W1 server serves as the unrelated tmux control. For events with a
 View, including before_quit, also pass --terminal-status "$PRIVATE_DIR/status.json".
-Use a private 0600 file with a one-entry JSON array. For the selected View, record:
-  status          Native terminal_status result for the active View.
-  app, client     Process identities from the native owner PID and that View's
-                  native client PID. Each identity contains pid, ppid, birth
-                  (Darwin proc_bsdinfo start time in microseconds), path_digest
-                  (SHA-256 of the UTF-8 Python json.dumps of the OS executable
-                  path). The capture rechecks both processes independently.
-  binary_sha256   SHA-256 of the observed native owner's executable.
+Use a private 0600 file with a one-entry JSON array for the expected selection.
+  status          Terminal status for the selected View, including terminal
+                  (view_id, agent_epoch, target), epoch and committed grid.
+  app, client     Expected app and attachment-client identities, each with
+                  pid, ppid, birth (Darwin process start time in microseconds),
+                  and path_digest (digest of the UTF-8 Python json.dumps of
+                  the OS executable path).
+  binary_sha256   Digest of the expected app executable.
   saved_tabs      For before_quit only. From localStorage key
                   remote-sessions.presentation in the same app's WebView,
                   keep open (ordered sessionId/runtimeId pairs) and active
@@ -1341,20 +1742,17 @@ Use a private 0600 file with a one-entry JSON array. For the selected View, reco
   read            For w1_open, relaunch and fresh_control only. Record closed,
                   writable and any geometry, paste_admission, paste_completion
                   and paste_incarnation metadata from the settled read loop.
-                  Include acknowledgement with terminal, epoch and committed
-                  from that same read's native output state after grid ack.
 
-Use a native debugger or equivalent observer with symbols or a verified address
-map for the exact running executable. Check its digest against the producer for
-W3. In the native bridge's live View registry, follow the selected command's
-View ID to its registered View and capture its terminal and client_pid from
-that same entry. For control, follow the same View's terminal_read through
-read_chunk and record the control fields of its returned Chunk and the matching
-Output.status. Observe the existing read loop before any control transition.
-Resume normal execution for the collector's OS and host rechecks. Host echo or
-a pane client listing alone cannot supply the native mapping. If the build or
-observer cannot expose these fields, keep the run on HOLD. Do not copy data,
-credentials, lease tokens, or raw debugger output into evidence.
+The collector verifies the exact executable and symbol digests, Mach-O UUID
+and app birth, then attaches system LLDB to that app. It takes one bounded
+snapshot from the native read marker and detaches with the app resuming. Keep
+the selection and control stable until capture returns. The collector reads
+the live registration, verifies client birth and parentage, and checks its
+target with the original host. Fresh control requires a current acknowledged
+grid, epoch and lease incarnation from the same confirmed restored writer.
+Unavailable debugger, registration or acknowledgement evidence leaves HOLD.
+Complete contradictory evidence returns FAIL. Keep terminal data, credentials,
+lease tokens and raw debugger output out of evidence.
 Keep the managed catalog readable during Repair so the outage capture can
 compare the operation digest without contacting the unavailable agent.
 The captures read typed health, OS process paths and birth,
@@ -1478,7 +1876,8 @@ def main():
         result["tested_build"] = {"producer_sha256": digest, **record}
         if args.capture_native:
             write_private(args.report, capture(
-                args.capture_native, record, digest, args.w1_source, args.terminal_status))
+                args.capture_native, record, digest, args.w1_source, args.terminal_status,
+                record_path=args.build_record))
             print(f"W3 native capture recorded for {args.capture_native}")
             return 0
         if not args.observations:

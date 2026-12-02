@@ -1906,6 +1906,43 @@ struct RestoredWriter {
     acknowledged_grid: Option<CommittedGeometry>,
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Serialize)]
+struct InstalledViewWitness<'a> {
+    schema: u32,
+    app_pid: u32,
+    client_pid: u32,
+    terminal: &'a TerminalView,
+    owner_directory: &'a Path,
+    control: Option<InstalledControlWitness>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Serialize)]
+struct InstalledControlWitness {
+    epoch: Option<ResizeEpoch>,
+    committed: CommittedGeometry,
+    acknowledged_grid: Option<CommittedGeometry>,
+    writable: Option<bool>,
+    restored_writer: bool,
+    lease: Option<InstalledLeaseWitness>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Serialize)]
+struct InstalledLeaseWitness {
+    epoch: ResizeEpoch,
+    incarnation: Uuid,
+    remaining_us: u64,
+}
+
+#[cfg(target_os = "macos")]
+#[inline(never)]
+#[unsafe(no_mangle)]
+extern "C" fn w3_installed_view_witness(snapshot_json: *const u8) {
+    std::hint::black_box(snapshot_json);
+}
+
 impl RestoredWriter {
     fn check_grid(&self, current: CommittedGeometry, client_size: TerminalSize) -> Result<()> {
         let acknowledged = self
@@ -1920,6 +1957,98 @@ impl RestoredWriter {
 }
 
 impl Views {
+    #[cfg(any(target_os = "macos", test))]
+    fn installed_view_witness<'a>(
+        &'a self,
+        reading: &View,
+        terminal: &TerminalView,
+        output: &Output,
+        chunk: &Chunk,
+        publishing_authority: bool,
+        now: Instant,
+    ) -> Option<InstalledViewWitness<'a>> {
+        let view = self.live.get(&terminal.view_id)?;
+        if !std::ptr::eq(view.as_ref(), reading)
+            || view.closed()
+            || view.terminal != *terminal
+            || output.status.terminal != view.terminal
+        {
+            return None;
+        }
+        let control = (view.reader_state.load(Ordering::Acquire) == RESUME
+            && !publishing_authority
+            && !chunk.closed
+            && chunk.geometry.is_none()
+            && chunk.paste_admission.is_none()
+            && chunk.paste_completion.is_none()
+            && output.pending.is_none()
+            && output.drain_started.is_none()
+            && output.applied_revision == output.status.committed.revision)
+            .then(|| {
+                let committed = output.status.committed;
+                let restored = self.restored_writers.get(&terminal.view_id);
+                let acknowledged_grid = (output.renderer_id.is_some()
+                    && restored.is_none_or(|writer| writer.acknowledged_grid == Some(committed)))
+                .then_some(committed);
+                let current = self.control_samples.get(&terminal.view_id);
+                let live_lease = current
+                    .and_then(|sample| sample.lease.as_ref())
+                    .filter(|lease| lease.deadline > now);
+                let eligible = current.is_none_or(|sample| sample.paste_admission.is_none())
+                    && restored.is_none_or(|writer| {
+                        writer.upgrade.is_none()
+                            && self
+                                .writer_candidates
+                                .get(&terminal.target.runtime_id)
+                                .is_none_or(|candidate| candidate.view_id != terminal.view_id)
+                    });
+                let lease = live_lease.and_then(|lease| {
+                    if !eligible
+                        || lease.pending_paste.is_some()
+                        || lease.epoch.agent != terminal.agent_epoch
+                        || lease.epoch.owner.is_nil()
+                        || Some(lease.epoch) != output.status.epoch
+                        || !chunk.writable
+                        || chunk.paste_incarnation != Some(lease.incarnation)
+                        || lease.incarnation.is_nil()
+                        || acknowledged_grid.is_none()
+                    {
+                        return None;
+                    }
+                    let remaining_us =
+                        u64::try_from(lease.deadline.checked_duration_since(now)?.as_micros())
+                            .ok()?;
+                    (remaining_us > 0).then_some(InstalledLeaseWitness {
+                        epoch: lease.epoch,
+                        incarnation: lease.incarnation,
+                        remaining_us,
+                    })
+                });
+                InstalledControlWitness {
+                    epoch: output.status.epoch,
+                    committed,
+                    acknowledged_grid,
+                    restored_writer: restored.is_some(),
+                    writable: if lease.is_some() {
+                        Some(true)
+                    } else if eligible && live_lease.is_none() && !chunk.writable {
+                        Some(false)
+                    } else {
+                        None
+                    },
+                    lease,
+                }
+            });
+        Some(InstalledViewWitness {
+            schema: 1,
+            app_pid: std::process::id(),
+            client_pid: view.client_pid,
+            terminal: &view.terminal,
+            owner_directory: &view.directory,
+            control,
+        })
+    }
+
     fn check_upgrade_writer(
         &mut self,
         view: &View,
@@ -2587,6 +2716,29 @@ async fn read_chunk(view: &View, output: &mut Output, now: impl Fn() -> Instant)
     }
     output.writable = chunk.paste_incarnation.is_some();
     chunk.writable = output.writable;
+    #[cfg(target_os = "macos")]
+    if option_env!("RS_INSTALLED_VIEW_WITNESS") == Some("1")
+        && let Some(registry) = view.views.upgrade()
+    {
+        let views = registry.lock().unwrap();
+        let sampled = SystemTime::now();
+        if let Some(snapshot) = views.installed_view_witness(
+            view,
+            &view.terminal,
+            output,
+            &chunk,
+            publishing_authority,
+            now(),
+        ) && let Ok(timestamp) = sampled.duration_since(UNIX_EPOCH)
+            && let Ok(sampled_ns) = u64::try_from(timestamp.as_nanos())
+            && let Ok(payload) = encode_local_observation(&(sampled_ns, snapshot))
+            && payload.len() < 8191
+        {
+            let mut payload = payload.into_bytes();
+            payload.push(0);
+            w3_installed_view_witness(payload.as_ptr());
+        }
+    }
     Ok(chunk)
 }
 
@@ -3897,6 +4049,16 @@ impl DesktopBridge {
         output.pending = pending;
         output.applied_revision = acknowledgement.revision;
         output.renderer_id = Some(acknowledgement.renderer_id);
+        let terminal = &view.terminal;
+        if views
+            .writer_candidates
+            .get(&terminal.target.runtime_id)
+            .is_none_or(|candidate| candidate.view_id != terminal.view_id)
+            && let Some(writer) = views.restored_writers.get_mut(&terminal.view_id)
+            && writer.acknowledged_grid.is_some()
+        {
+            writer.acknowledged_grid = Some(event.status.committed);
+        }
         Ok(event)
     }
 
@@ -5195,6 +5357,124 @@ mod tests {
                 .is_empty()
         );
         ipc.no_request().await;
+    }
+
+    #[tokio::test]
+    async fn w3_installed_native_registry_witness() {
+        installed_native_registry_snapshot().await;
+        ordered_independent_grids(GridScenario::RestoredWriter).await;
+        ordered_independent_grids(GridScenario::WriterCandidate).await;
+    }
+
+    async fn installed_native_registry_snapshot() {
+        let fixture = PasteIpc::new();
+        let (view, _producer) = fixture.attach();
+        let mut output = view.output.lock().await;
+        let mut views = fixture.bridge.views.lock().unwrap();
+        let terminal = &view.terminal;
+        let sampled = Instant::now();
+        let epoch = ResizeEpoch {
+            agent: terminal.agent_epoch,
+            owner: Uuid::new_v4(),
+        };
+        let lease = NativeLease::fresh(Uuid::new_v4(), epoch, sampled + INPUT_LEASE_TTL);
+        views.publish_lease(terminal.view_id, &lease);
+        views.restored_writers.insert(
+            terminal.view_id,
+            RestoredWriter {
+                source: Arc::new(ObserverSource::Local),
+                upgrade: None,
+                acknowledged_grid: None,
+            },
+        );
+        output.status.epoch = Some(epoch);
+        output.status.committed.revision = 2;
+        output.applied_revision = 2;
+        output.renderer_id = Some(Uuid::new_v4());
+        let chunk = Chunk {
+            writable: true,
+            paste_incarnation: Some(lease.incarnation),
+            ..Chunk::empty()
+        };
+        let mut unregistered = terminal.clone();
+        unregistered.view_id = Uuid::new_v4();
+        assert!(
+            views
+                .installed_view_witness(&view, &unregistered, &output, &chunk, false, sampled)
+                .is_none()
+        );
+        let grid = output.status.committed;
+        for acknowledgement in [
+            None,
+            Some(CommittedGeometry {
+                revision: 1,
+                ..grid
+            }),
+            Some(grid),
+        ] {
+            views
+                .restored_writers
+                .get_mut(&terminal.view_id)
+                .unwrap()
+                .acknowledged_grid = acknowledgement;
+            let observed = views
+                .installed_view_witness(&view, terminal, &output, &chunk, false, sampled)
+                .unwrap();
+            assert_eq!(observed.terminal, terminal);
+            assert_eq!(observed.app_pid, std::process::id());
+            assert_eq!(observed.client_pid, view.client_pid);
+            assert_eq!(observed.owner_directory, view.directory.as_path());
+            let control = observed.control.unwrap();
+            if acknowledgement == Some(grid) {
+                assert_eq!(control.acknowledged_grid, Some(grid));
+                assert_eq!(control.writable, Some(true));
+                assert!(control.restored_writer);
+                let observed_lease = control.lease.unwrap();
+                assert_eq!(observed_lease.epoch, epoch);
+                assert_eq!(observed_lease.incarnation, lease.incarnation);
+                assert_eq!(
+                    u128::from(observed_lease.remaining_us),
+                    INPUT_LEASE_TTL.as_micros()
+                );
+            } else {
+                assert_eq!(control.writable, None);
+                assert!(control.acknowledged_grid.is_none() && control.lease.is_none());
+            }
+        }
+        views.writer_candidates.insert(
+            terminal.target.runtime_id,
+            WriterCandidate {
+                view_id: terminal.view_id,
+                allocation: Weak::new(),
+                proof: None,
+            },
+        );
+        assert!(
+            views
+                .installed_view_witness(&view, terminal, &output, &chunk, false, sampled)
+                .unwrap()
+                .control
+                .unwrap()
+                .lease
+                .is_none()
+        );
+        views.forget_writer_candidate(terminal);
+        assert!(
+            views
+                .installed_view_witness(&view, terminal, &output, &chunk, true, sampled)
+                .unwrap()
+                .control
+                .is_none()
+        );
+        assert!(
+            views
+                .installed_view_witness(&view, terminal, &output, &chunk, false, lease.deadline)
+                .unwrap()
+                .control
+                .unwrap()
+                .lease
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -6643,15 +6923,23 @@ mod tests {
     }
     #[tokio::test]
     async fn w1_resize_w1_terminal_private_ipc_admission_and_ordered_independent_grids() {
-        ordered_independent_grids(false).await;
+        ordered_independent_grids(GridScenario::Ordinary).await;
     }
 
     #[tokio::test]
     async fn w1_resize_w1_terminal_eof_during_pending_geometry() {
-        ordered_independent_grids(true).await;
+        ordered_independent_grids(GridScenario::Eof).await;
     }
 
-    async fn ordered_independent_grids(eof_while_pending: bool) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum GridScenario {
+        Ordinary,
+        Eof,
+        RestoredWriter,
+        WriterCandidate,
+    }
+
+    async fn ordered_independent_grids(scenario: GridScenario) {
         use remote_sessions_host::{
             decode_local_fixture, encode_local_observation,
             model::{CommittedGeometry, ProviderSample, ResizeIntent, TerminalTarget},
@@ -6729,6 +7017,8 @@ esac
         let dispatched = admission_count.clone();
         let provider_reached = Arc::new(AtomicU64::new(0));
         let provider = provider_reached.clone();
+        let successor = Arc::new(AtomicBool::new(false));
+        let successor_committed = successor.clone();
         let server = tokio::spawn(async move {
             let mut status = None;
             loop {
@@ -6805,9 +7095,13 @@ esac
                     Request::TerminalStatus { terminal } => {
                         let current = status.as_mut().unwrap();
                         assert_eq!(terminal, current.terminal);
+                        if successor_committed.load(Ordering::Relaxed) {
+                            current.committed.revision = 2;
+                            current.committed.size.cols = desired.cols + 1;
+                        }
                         if provider.load(Ordering::Relaxed) == 1 {
                             current.provider = Some(ProviderSample {
-                                size: desired,
+                                size: current.committed.size,
                                 sampled_at_us: 2,
                             });
                             current.observation = ObservationState::Observed;
@@ -6856,6 +7150,37 @@ esac
                     .is_err()
             );
             assert_eq!(admission_count.load(Ordering::Relaxed), 0);
+            let live = bridge.view(key).unwrap();
+            let renderer_id = Uuid::new_v4();
+            let restored = matches!(
+                scenario,
+                GridScenario::RestoredWriter | GridScenario::WriterCandidate
+            );
+            let initial_grid = view.status.committed;
+            if restored {
+                bridge.views.lock().unwrap().restored_writers.insert(
+                    live.terminal.view_id,
+                    RestoredWriter {
+                        source: Arc::new(ObserverSource::Local),
+                        upgrade: None,
+                        acknowledged_grid: None,
+                    },
+                );
+                bridge
+                    .acknowledge_grid(
+                        key,
+                        GridAcknowledgement {
+                            renderer_id,
+                            epoch: Some(epoch),
+                            revision: initial_grid.revision,
+                            size: initial_grid.size,
+                            focused: true,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert!(live.mutation_grid_ready());
+            }
             let ResizeResult::Committed { status, .. } = bridge
                 .resize(key, desired, epoch, incarnation)
                 .await
@@ -6867,7 +7192,6 @@ esac
             assert_eq!(status.provider.unwrap().size, initial_size);
             assert_eq!(admission_count.load(Ordering::Relaxed), 1);
 
-            let live = bridge.view(key).unwrap();
             live.output.lock().await.refresh_at = Instant::now();
             let draining = bridge.read(key).await.unwrap();
             assert_eq!(draining.status.unwrap().committed.revision, 1);
@@ -6886,7 +7210,7 @@ esac
                 initial_size
             );
             let acknowledgement = GridAcknowledgement {
-                renderer_id: Uuid::new_v4(),
+                renderer_id,
                 epoch: Some(epoch),
                 revision: 1,
                 size: desired,
@@ -6927,7 +7251,7 @@ esac
                 assert_eq!(live.reader_state.load(Ordering::Acquire), PAUSE);
             }
             assert!(!fixture.0.join("redraw").exists());
-            if eof_while_pending {
+            if scenario == GridScenario::Eof {
                 fs::write(fixture.0.join("end-while-paused"), b"").unwrap();
                 while !fixture.0.join("final-written").exists() {
                     tokio::time::sleep(CLEANUP_POLL).await;
@@ -6964,7 +7288,65 @@ esac
                 return;
             }
             provider_reached.store(1, Ordering::Relaxed);
+            if scenario == GridScenario::WriterCandidate {
+                let mut control = live.control.lock().await;
+                control.lease = None;
+                live.publish_control(&control);
+                bridge.views.lock().unwrap().writer_candidates.insert(
+                    runtime_id,
+                    WriterCandidate {
+                        view_id: live.terminal.view_id,
+                        allocation: live.allocation.clone(),
+                        proof: None,
+                    },
+                );
+            }
+            if scenario == GridScenario::RestoredWriter {
+                successor.store(true, Ordering::Relaxed);
+            }
             let observed = bridge.acknowledge_grid(key, acknowledgement).await.unwrap();
+            let acknowledged_grid = || {
+                bridge.views.lock().unwrap().restored_writers[&live.terminal.view_id]
+                    .acknowledged_grid
+            };
+            if scenario == GridScenario::WriterCandidate {
+                assert_eq!(acknowledged_grid(), Some(initial_grid));
+                assert!(
+                    bridge
+                        .resize(key, desired, epoch, incarnation)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(admission_count.load(Ordering::Relaxed), 1);
+            }
+            if scenario == GridScenario::RestoredWriter {
+                assert_eq!(observed.status.committed, event.status.committed);
+                assert_eq!(acknowledged_grid(), Some(event.status.committed));
+                assert!(!live.mutation_grid_ready());
+                let next = bridge.read(key).await.unwrap();
+                assert!(!next.writable);
+                let next = next.geometry.unwrap();
+                assert_eq!(next.status.committed.revision, 2);
+                assert_eq!(next.status.committed.size.cols, desired.cols + 1);
+                assert!(!live.mutation_grid_ready());
+                let settled = bridge
+                    .acknowledge_grid(
+                        key,
+                        GridAcknowledgement {
+                            revision: next.status.committed.revision,
+                            size: next.status.committed.size,
+                            ..acknowledgement
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(settled.status.committed, next.status.committed);
+                assert_eq!(acknowledged_grid(), Some(next.status.committed));
+                assert!(live.mutation_grid_ready());
+                assert!(bridge.read(key).await.unwrap().writable);
+                bridge.detach(key);
+                return;
+            }
             assert_eq!(observed.status.provider.unwrap().size, desired);
             assert_eq!(observed.bridge_pty.size, desired);
             assert_eq!(observed.client.size, desired);
@@ -6977,6 +7359,9 @@ esac
             while resumed.len() < b"redraw stream".len() {
                 let chunk = bridge.read(key).await.unwrap();
                 assert!(!chunk.closed && chunk.geometry.is_none());
+                if scenario == GridScenario::WriterCandidate {
+                    assert!(!chunk.writable);
+                }
                 resumed.extend(chunk.data);
             }
             assert_eq!(resumed, b"redraw stream");
