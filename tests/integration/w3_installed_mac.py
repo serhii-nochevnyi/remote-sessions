@@ -43,6 +43,7 @@ REGISTRY_METHOD = "lldb-native-read-v1"
 MAX_SNAPSHOT_BYTES = 8192
 LEASE_TTL_US = 15_000_000
 W1_EVENTS = {"w1_launch", "setup", "w1_before_open", "w1_open", "w1_refusal", "w1_resumed"}
+W1_CATALOG_SCHEMA = 3
 GUI_FIELDS = {
     "w1_launch": ("view",),
     "setup": ("ordinary", "setup_completed", "enrolled"),
@@ -335,11 +336,32 @@ def tmux_sample(tmux, run, *, resolve_launch=False):
             "executable_sha256": digest}
 
 
-def operation_rows(catalog):
-    db = catalog / "catalog.sqlite3"
+def catalog_identity(db):
     metadata = db.lstat()
     require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.getuid()
             and stat.S_IMODE(metadata.st_mode) == 0o600, "Unexpected catalog identity")
+    return (metadata.st_dev, metadata.st_ino, metadata.st_size,
+            metadata.st_mtime_ns, metadata.st_ctime_ns)
+
+
+def w1_catalog_sample(catalog):
+    db = catalog / "catalog.sqlite3"
+    try:
+        identity = catalog_identity(db)
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=4)) as connection:
+            version, = connection.execute("PRAGMA user_version").fetchone()
+        digest = sha256(db)
+        if catalog_identity(db) != identity:
+            raise Hold("Original W1 catalog changed while reading its schema and bytes")
+    except (OSError, sqlite3.Error) as error:
+        raise Hold("Original W1 catalog schema or bytes unavailable") from error
+    require(version == W1_CATALOG_SCHEMA, f"Original W1 catalog must use schema 3 (observed {version})")
+    return {"catalog_schema": version, "catalog_sha256": digest}
+
+
+def operation_rows(catalog):
+    db = catalog / "catalog.sqlite3"
+    catalog_identity(db)
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=4)) as connection:
         return connection.execute(
             "SELECT o.key, o.id, o.stage, o.profile, s.workspace_id, s.id, a.id, "
@@ -487,6 +509,7 @@ def installed_sample(event, record):
 
 def w1_sample(manifest, event):
     lab = W1Record(private_path(manifest, existing=True))
+    catalog = w1_catalog_sample(lab.catalog) if event in W1_EVENTS else {}
     tmux = Path(lab.tmux)
     pid = lab.loaded_pid("agent")
     path, identity = process(pid)
@@ -495,7 +518,7 @@ def w1_sample(manifest, event):
     digest = sha256(path)
     require(process(pid) == (path, identity) and executable_witness(path, identity) == loaded,
             "W1 peer changed during executable capture")
-    result = {"source_digest": sha256(lab.manifest), "peer": {**identity, "executable_sha256": digest}}
+    result = {**catalog, "source_digest": sha256(lab.manifest), "peer": {**identity, "executable_sha256": digest}}
     result["tmux"] = tmux_sample(tmux, lab.state, resolve_launch=True)
     result["run_digest"] = token(str(lab.state.resolve(strict=True)))
     require(result["tmux"]["pid"] == lab.loaded_pid("tmux"), "W1 dedicated tmux changed")
@@ -907,6 +930,14 @@ def live_provider(sample, provider=None):
     return rows[0]
 
 
+def w1_catalog_digest(sample):
+    schema = field(sample, "catalog_schema")
+    require(type(schema) is int and schema == W1_CATALOG_SCHEMA, "Original W1 catalog must use schema 3")
+    digest = field(sample, "catalog_sha256")
+    require(hex_id(digest), "Invalid original W1 catalog digest")
+    return digest
+
+
 def pair(row):
     return [row["session"], row["runtime"]]
 
@@ -1044,11 +1075,13 @@ def validate_events(record, digest, captures, observations):
     seen = set()
     fresh_view(gui["w1_launch"], seen)
     w1 = field(captures["w1_launch"], "w1")
+    catalog_digest = w1_catalog_digest(w1)
     original = live_provider(w1)
     original_client = one_view(original)
     checked_view(record, captures["w1_launch"], original, gui["w1_launch"]["view"])
     for event in ("setup", "w1_before_open", "w1_open", "w1_refusal", "w1_resumed"):
         current = field(captures[event], "w1")
+        require(w1_catalog_digest(current) == catalog_digest, "Original W1 catalog bytes changed")
         require(field(current, "source_digest") == field(w1, "source_digest")
                 and field(current, "peer") == field(w1, "peer")
                 and field(current, "run_digest") == field(w1, "run_digest"), "Original W1 source or peer changed")
@@ -1308,6 +1341,7 @@ def fixture():
     }
     w1["clients"] = [identity(70, 9)]
     w1_layout = {"source_digest": token("source"), "run_digest": token("w1 run"),
+                 "catalog_schema": 3, "catalog_sha256": token("w1 catalog bytes"),
                  "peer": identity(42),
                  "tmux": {"process": identity(42)},
                  "operation_set": token("w1 operations"), "operations": {w1["runtime"]: w1}}
@@ -1526,6 +1560,11 @@ def self_test():
             raise AssertionError("Accepted an executable changed after process start")
         launcher = directory / "tmux-link"
         launcher.symlink_to(tmux)
+        db = directory / "catalog.sqlite3"
+        with closing(sqlite3.connect(db)) as connection:
+            connection.execute("PRAGMA user_version = 3")
+        db.chmod(0o600)
+        original_bytes = db.read_bytes()
         replacement = directory / "replacement"
         replacement.write_bytes(b"replacement executable")
         endpoint = directory / "tmux.sock"
@@ -1542,6 +1581,7 @@ def self_test():
             lab = record_type.return_value
             lab.tmux = str(launcher)
             lab.state = directory
+            lab.catalog = directory
             lab.host = directory / "host-agent"
             lab.host.write_bytes(b"fixture W1 agent")
             host_identity = {"pid": 42, "birth": lab.host.stat().st_ctime_ns // 1000 + 1}
@@ -1551,7 +1591,24 @@ def self_test():
             tmux_identity = {"pid": 42, "birth": birth + 1}
             identities = [(lab.host, host_identity)] * 2 + [(tmux, tmux_identity)] * 2
             live_process.side_effect = identities
-            assert w1_sample(path, "w1_launch")["tmux"]["executable_sha256"] == sha256(tmux)
+            sample = w1_sample(path, "w1_launch")
+            assert sample["tmux"]["executable_sha256"] == sha256(tmux)
+            assert sample["catalog_schema"] == 3
+            assert sample["catalog_sha256"] == hashlib.sha256(original_bytes).hexdigest()
+            assert db.read_bytes() == original_bytes
+            with closing(sqlite3.connect(db)) as fixture_db:
+                fixture_db.execute("PRAGMA user_version = 5")
+            incompatible_bytes = db.read_bytes()
+            for expected_error in (Fail, Hold):
+                try:
+                    w1_sample(path, "w1_launch")
+                except expected_error as error:
+                    assert "Original W1 catalog" in str(error)
+                else:
+                    raise AssertionError(f"Expected {expected_error.__name__} for the pre-Setup catalog")
+                if expected_error is Fail:
+                    assert db.read_bytes() == incompatible_bytes
+                    db.unlink()
             assert lab.tmux == str(launcher)
             assert all(call.args[0] == launcher for call in command_mock.call_args_list)
             for resolution, server in (
@@ -1726,6 +1783,9 @@ def self_test():
         (Fail, lambda c, o: c["codex_open"]["installed"]["tmux"].update(socket_digest=token("replacement"))),
         (Fail, lambda c, o: c["codex_open"]["installed"]["app"].update(process=5)),
         (Fail, lambda c, o: c["w1_open"]["w1"].update(operation_set=token("extra start"))),
+        (Fail, lambda c, o: c["w1_open"]["w1"].update(source_digest=token("different source"))),
+        (Fail, lambda c, o: c["w1_refusal"]["w1"]["peer"].update(birth=2)),
+        (Fail, lambda c, o: c["w1_open"]["installed"].update(operation_set=token("extra W3 start"))),
         (Fail, lambda c, o: o["events"]["w1_refusal"].update(attached_views=["unexpected"])),
         (Fail, lambda c, o: o["events"]["claude_code_open"].update(view=o["events"]["relaunch"]["view"])),
         (Fail, lambda c, o: c["codex_open"]["installed"].update(operation_set=token("extra start"))),
@@ -1753,6 +1813,25 @@ def self_test():
         (Fail, lambda c, o: o["events"]["before_quit"]["views"].update(claude_code=o["events"]["relaunch"]["view"])),
         (Fail, lambda c, o: next(iter(c["before_quit"]["views"].values()))["saved_tabs"]["open"].reverse()),
     )
+    for event in W1_EVENTS:
+        for key in ("catalog_schema", "catalog_sha256"):
+            changed = copy.deepcopy(captures)
+            changed[event]["w1"].pop(key)
+            try:
+                validate_events(record, digest, changed, observations)
+            except Hold:
+                pass
+            else:
+                raise AssertionError(f"Accepted missing {key} at {event}")
+        for key, value in (("catalog_schema", 5), ("catalog_sha256", token("different catalog bytes"))):
+            changed = copy.deepcopy(captures)
+            changed[event]["w1"][key] = value
+            try:
+                validate_events(record, digest, changed, observations)
+            except Fail:
+                pass
+            else:
+                raise AssertionError(f"Accepted changed {key} at {event}")
     for event in EVENTS[EVENTS.index("repair_unavailable"):]:
         changed = copy.deepcopy(captures)
         changed[event]["installed"]["operation_set"] = token("late extra start")
@@ -1838,6 +1917,8 @@ Capture the GUI fields below separately from observed app/native results.
 
 w1_launch          In the W1 app create one real provider Session via Create.
                    Capture its settled operation with its original View alive.
+                   Require a successful capture of the original schema-3
+                   catalog and its byte digest before starting Finder Setup.
                    Quit W1 normally and leave both original services running.
 setup              In the installed app run normal Setup once and enroll the W1
                    record via Sessions > Add W1 sessions to history. Quit.
@@ -1907,6 +1988,8 @@ def redact(value, salt, name=None):
                 for key, item in value.items()}
     if isinstance(value, list):
         return [redact(item, salt, name) for item in value]
+    if name == "catalog_sha256":
+        return token([salt, value])
     if identifier(value) or name in {"pid", "ppid", "agent_pid", "pane_pid", "birth", "process_start", "inode", "device"}:
         return token([salt, value])
     if isinstance(value, str) and re.fullmatch(r"[$@%]\d+", value):
