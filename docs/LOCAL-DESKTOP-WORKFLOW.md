@@ -128,15 +128,22 @@ Use a logged-in macOS desktop with qualified tmux 3.8, both provider CLIs, and t
 
 Use an isolated owned macOS account and disposable application installation. Keep private inputs and reports outside the checkout in an owned 0700 directory. Use 0600 for every raw record and observation file. Keep the candidate checkout clean, prepare the pinned Node and Cargo tools and use the locked dependencies. Save the producer digest printed by the builder independently of the private build record.
 
-In a separate disposable checkout of the candidate, build the debug app for the original W1 leg. Use the normal W1 lab from that checkout and keep its executable in place.
+Make a disposable checkout at `f74d261751647634f2719df48e17bdab938a0158`, the reviewed schema-3 W1 host revision. From that checkout build the locked runtime and save its host binary path in the operator shell.
+
+```sh
+make build-runtime
+W1_HOST="$PWD/target/debug/host-agent"
+```
+
+In a second disposable checkout, at the candidate revision, build the witness-enabled debug app for the original W1 leg. Keep this bundle and its symbols in place.
 
 ```sh
 npm ci
-make build-runtime
 RS_INSTALLED_VIEW_WITNESS=1 CARGO_PROFILE_DEV_DEBUG=2 \
   CARGO_PROFILE_DEV_SPLIT_DEBUGINFO=packed CARGO_PROFILE_DEV_STRIP=none \
   npm run tauri -- build --debug --bundles app -- --locked
 W1_APP="$PWD/target/debug/bundle/macos/Remote Sessions.app"
+W1_LAB_CHECKOUT="$PWD"
 ```
 
 In the W3 checkout, build the installed app and retain matching symbols for both legs before launching either build.
@@ -152,10 +159,23 @@ python3 tests/integration/w3_installed_mac.py --describe-native
 
 The build-record invocation enables the native read witness and sets `CARGO_PROFILE_RELEASE_DEBUG=2`, `CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed` and `CARGO_PROFILE_RELEASE_STRIP=none` for the installed app build. It checks each packaged Mach-O executable and its matching Cargo dSYM with `xcrun dwarfdump --uuid`. It retains the private DWARF files as `w3-build.json.app.dwarf` and `w3-build.json.w1.dwarf` beside the record. The producer digest covers both executable digests, Mach-O UUIDs and symbol artifact digests. Keep the record and sidecars together. The normal packaging command uses its existing release profile. [Cargo profile overrides](https://doc.rust-lang.org/stable/cargo/reference/environment-variables.html) · [Apple build UUID matching](https://developer.apple.com/documentation/technotes/tn3178-checking-for-and-resolving-build-uuid-problems)
 
+From the candidate's disposable W1 checkout, stage the pinned host immediately before starting the lab. The lab copies this binary for both `catalog-init` and the W1 agent service. Leave the staged runtime in place without rebuilding it in this checkout. Launch the witness-enabled debug app through the same checkout's lab record.
+
+```sh
+cd "$W1_LAB_CHECKOUT"
+install -m 755 "$W1_HOST" target/debug/host-agent
+python3 scripts/desktop_lab.py up --w1
+cp .cache/desktop-lab-w1.json "$PRIVATE_DIR/w1-source.json"
+chmod 600 "$PRIVATE_DIR/w1-source.json"
+python3 scripts/desktop_lab.py run --w1
+```
+
+Use the byte-for-byte private copy of the original lab record for both enrollment and every capture that takes `--w1-source`. Keep the lab's own record for launching and teardown. Run the collector from the W3 checkout.
+
 Install the reported bundle at `/Applications/Remote Sessions.app` in the disposable environment. Preserve the built bundle bytes and modes. Finish installation before launch. The intake checks that the installed app executable and staged helper have not changed since their observed processes started. The intake checks the running executable's bundle ID `dev.remotesessions.app`, bundled `Contents/Resources/host-agent`, the installed service copy and running helper, launchd labels `dev.remotesessions.app.host-agent` and `dev.remotesessions.app.tmux`, and the account's `~/Library/Application Support/dev.remotesessions.app/run` with mode 0700 and a resolved path length of at most 80 bytes. A new build needs a new build record and run.
 
-1. Before W3 Setup, prepare a separate disposable W1 checkout with the debug app and the documented `desktop_lab.py up --w1` and `run --w1` workflow. Create one actual Claude Code or Codex Session and capture the settled managed launch before quitting W1. Retain the original W1 record and leave its catalog, agent and dedicated tmux running. The legacy fixture seeded by the lab is separate from this provider Session.
-2. Open the installed W3 app from Finder without `RS_STATE_DIR` or `RS_TMUX_BIN`. Run Setup, enroll the original record from the **Sessions** menu, quit and relaunch normally. Use history **Open** and capture the same W1 operation, Session, Runtime, tmux pane and running process with a fresh read-only View. If requesting control, verify the grant came from the original host. Close the View, suspend only the verified original W1 agent, capture the unavailable history and refusal, then resume that exact instance. Use the cleanup procedure printed by the capture helper.
+1. In the W1 app, create one actual Claude Code or Codex Session and capture `w1_launch` with its settled managed launch and live View. The legacy fixture seeded by the lab is separate from this provider Session. Continue to Finder Setup only after the capture succeeds. The collector reads the original private `catalog.sqlite3` in read-only mode and records its schema and byte digest. A confirmed incompatible schema is FAIL. An unavailable schema or digest is HOLD. Quit W1 normally and leave its catalog, agent and dedicated tmux running.
+2. Open the installed W3 app from Finder without `RS_STATE_DIR` or `RS_TMUX_BIN`. Run Setup, enroll the same original record from the **Sessions** menu, capture `setup`, then quit and relaunch normally. Capture `w1_before_open` before using history **Open**. Capture the same W1 operation, Session, Runtime, tmux pane and running process with a fresh read-only View. If requesting control, verify the grant came from the original host. Close the View, suspend only the verified original W1 agent, capture the unavailable history and refusal, then resume and capture that exact instance. The collector compares the original schema and catalog bytes through enrollment, relaunch, Open, refusal and resume. Use the cleanup procedure printed by the capture helper.
 3. Create a Claude Code Session and capture its View while selected. Create a Codex Session in a different approved workspace and capture its View after Claude Code detaches. Use interaction that submits no model requests. Close and reopen one tab, capture its replacement and keep it selected. Before quitting normally, take one snapshot containing the saved tab order and selected Session, both original Runtime identities, the managed launch set and the single live selected View. Record each provider’s last verified View ID from its selected capture. In the next Finder launch, verify order, selection and selected-only read-only attachment and request fresh control. Close the restored tabs. Choose **Open** from the durable history row for Claude Code and then for Codex. Capture each original Session/Runtime pair, the replacement View and the unchanged managed launch records.
 4. Repair the agent and capture the unavailable interval, new agent birth and live registration, original tmux generation and both managed Runtimes. Use the original W1 tmux as the unrelated control. Rename one W3 Session, verify its title after relaunch, and Stop its exact Runtime. Verify the other Runtime is still live, exit it normally and confirm that both history rows persist.
 
