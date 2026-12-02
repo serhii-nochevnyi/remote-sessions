@@ -873,6 +873,7 @@ mod w1_create_tests {
                 attempt: Box::new(attempt),
                 terminal: original_target,
             };
+            let stalled_reference = (reference.clone(), proof.clone());
             assert_eq!(
                 history_lane
                     .run(move |db, _| db.retain_history(vec![(reference, proof)]))
@@ -917,6 +918,7 @@ mod w1_create_tests {
             assert_eq!(rows[0].observation, HistoryObservation::Unavailable);
             assert!(rows[0].original_owner.is_none());
             stop(history_job).await;
+            history_with_stalled_w1_owner(stalled_reference).await;
         }
         #[cfg(not(all(target_os = "macos", debug_assertions)))]
         assert_eq!(original_target.runtime_id, runtime.runtime_id);
@@ -981,6 +983,404 @@ mod w1_create_tests {
         }
         assert_eq!(legacy.dispatches(), 0);
         stop(legacy_job).await;
+
+        history_with_live_legacy_page().await;
+        #[cfg(target_os = "macos")]
+        history_with_admitted_stop().await;
+    }
+
+    async fn history_with_live_legacy_page() {
+        let fixture = Fixture::new();
+        let job = fixture.serve(fixture.lane().await).await;
+        let mut identities = Vec::new();
+        let mut names = String::new();
+        for slot in 10..18 {
+            fixture.set("names", "");
+            let (session, runtime, name) = legacy_fixture(&fixture, slot);
+            let rows = session_history(&fixture).await;
+            assert!(rows.iter().any(|row| row.session_id == session
+                && row.runtime_id == Some(runtime)
+                && row.observation == HistoryObservation::Running));
+            identities.push((session, runtime));
+            names.push_str(&format!("{name}\n"));
+        }
+        fixture.set("names", names);
+        identities.sort_unstable();
+        let DesktopSessionResponse::History {
+            rows,
+            next_cursor: None,
+        } = desktop(
+            &fixture,
+            DesktopSessionRequest::History {
+                cursor: Some(Uuid::from_u128(1).simple().to_string()),
+            },
+        )
+        .await
+        else {
+            panic!("expected a complete retained legacy page");
+        };
+        assert_eq!(rows.len(), identities.len());
+        for (row, (session, runtime)) in rows.iter().zip(identities) {
+            assert_eq!((row.session_id, row.runtime_id), (session, Some(runtime)));
+            assert_eq!(row.origin, model::HistoryOrigin::LegacyManaged);
+            assert_eq!(row.observation, HistoryObservation::Running);
+            assert!(row.can_stop);
+        }
+        stop(job).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    const HISTORY_RESPONSE_LIMIT: Duration =
+        engine::HISTORY_PAGE_BUDGET.saturating_add(Duration::from_millis(600));
+
+    #[cfg(target_os = "macos")]
+    fn assert_running_history_row(row: &SessionHistoryRow, runtime: &model::Runtime) {
+        assert_eq!(row.session_id, runtime.session_id);
+        assert_eq!(row.runtime_id, Some(runtime.runtime_id));
+        assert_eq!(row.operation_id, runtime.operation_id);
+        assert_eq!(row.workspace_id, runtime.workspace_id);
+        assert_eq!(row.origin, model::HistoryOrigin::Managed);
+        assert_eq!(row.observation, HistoryObservation::Running);
+        assert!(row.can_stop);
+        assert_eq!(row.stop_operation, None);
+        assert_eq!(row.original_owner, None);
+    }
+
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    async fn history_with_stalled_w1_owner(
+        (reference, mut proof): (SessionHistoryRow, catalog::LegacyHistoryProof),
+    ) {
+        let owner = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let owner_directory = owner.path().canonicalize().unwrap();
+        let path = owner_directory.join("agent.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        let catalog::LegacyHistoryProof::W1 { source, .. } = &mut proof else {
+            panic!("expected an enrolled W1 proof");
+        };
+        source.agent_socket = (metadata.dev(), metadata.ino());
+
+        let fixture = Fixture::new();
+        let (_master, _slave, tty) = observation_pty();
+        fixture.birth_device(&tty);
+        let lane = fixture.lane().await;
+        let mut engine = fixture.engine();
+        engine.history_owner_fixture = Some(owner_directory);
+        let job = fixture.serve_engine(engine, lane.clone()).await;
+        let workspace = fixture.register().await;
+        let CreateState::Confirmed {
+            outcome,
+            current: PaneLiveness::Live,
+            ..
+        } = fixture.call(&create(Uuid::new_v4(), workspace, None)).await
+        else {
+            panic!("healthy W3 launch was not confirmed");
+        };
+        let healthy = outcome.runtime;
+
+        let references = [Uuid::from_u128(1), Uuid::from_u128(2)].map(|session_id| {
+            let mut proof = proof.clone();
+            let catalog::LegacyHistoryProof::W1 {
+                attempt, terminal, ..
+            } = &mut proof
+            else {
+                unreachable!();
+            };
+            attempt.session_id = session_id;
+            if session_id == Uuid::from_u128(2) {
+                attempt.runtime_id = Uuid::new_v4();
+                attempt.operation_id = Uuid::new_v4();
+                terminal.runtime_id = attempt.runtime_id;
+            }
+            let row = SessionHistoryRow {
+                session_id,
+                runtime_id: Some(attempt.runtime_id),
+                operation_id: Some(attempt.operation_id),
+                ..reference.clone()
+            };
+            (row, proof)
+        });
+        let enrolled = lane
+            .run(move |db, _| {
+                let ids = references.each_ref().map(|(row, _)| row.session_id);
+                assert_eq!(db.retain_history(Vec::from(references))?, ids.len());
+                Ok(ids.map(|id| db.history_exact(id).unwrap().unwrap().row))
+            })
+            .await
+            .unwrap();
+        assert!(enrolled[0].source_id.is_some_and(|id| !id.is_nil()));
+        assert_eq!(enrolled[0].source_id, enrolled[1].source_id);
+
+        for withhold_reply in [true, false] {
+            let (page_done, page_received) = tokio::sync::oneshot::channel();
+            let page = async {
+                let rows = session_history(&fixture).await;
+                let _ = page_done.send(());
+                rows
+            };
+            let original_owner = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let frame = read_frame(&mut stream, REQUEST_LIMIT).await.unwrap();
+                assert!(matches!(
+                    serde_json::from_slice::<Request>(&frame).unwrap(),
+                    Request::Health {}
+                ));
+                let end_sample = async {
+                    if withhold_reply {
+                        assert_eq!(
+                            stream.read(&mut [0]).await.unwrap(),
+                            0,
+                            "expired Health was still connected"
+                        );
+                    } else {
+                        drop(stream);
+                    }
+                    page_received.await.unwrap();
+                };
+                tokio::select! {
+                    biased;
+                    _ = listener.accept() => panic!("History retried the same original owner within one page"),
+                    _ = end_sample => {}
+                }
+            };
+            let (rows, ()) = tokio::time::timeout(HISTORY_RESPONSE_LIMIT, async {
+                tokio::join!(page, original_owner)
+            })
+            .await
+            .expect("stalled original owner exceeded the History response budget");
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[..2], enrolled);
+            assert!(
+                enrolled
+                    .iter()
+                    .all(|row| row.observation == HistoryObservation::Unavailable
+                        && row.original_owner.is_none()
+                        && !row.can_stop)
+            );
+            assert_running_history_row(&rows[2], &healthy);
+        }
+        assert_eq!(fixture.dispatches(), 1);
+        stop(job).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn history_with_admitted_stop() {
+        use crate::model::HISTORY_PAGE_LIMIT;
+        use tokio::{sync::Notify, time::timeout};
+
+        let fixture = stop_fixture();
+        let armed = Arc::new(Notify::new());
+        let proceed = Arc::new(Notify::new());
+        let mut engine = fixture.engine();
+        engine.stop_after_arm = Some((armed.clone(), proceed.clone()));
+        let lane = fixture.lane().await;
+        let job = fixture.serve_engine(engine, lane.clone()).await;
+        let workspace = fixture.register().await;
+        let mut runtimes = Vec::new();
+        for _ in 0..2 {
+            let CreateState::Confirmed {
+                outcome,
+                current: PaneLiveness::Live,
+                ..
+            } = fixture.call(&create(Uuid::new_v4(), workspace, None)).await
+            else {
+                panic!("expected a live managed Runtime for the Stop fixture");
+            };
+            runtimes.push(outcome.runtime);
+        }
+        runtimes.sort_by_key(|runtime| runtime.session_id);
+        let [busy, healthy] = runtimes.as_slice() else {
+            unreachable!()
+        };
+        let before = Uuid::from_u128(1);
+        let after: Vec<_> = (0..HISTORY_PAGE_LIMIT - 1)
+            .rev()
+            .map(|index| Uuid::from_u128(u128::MAX - index as u128))
+            .collect();
+        let filler_ids: Vec<_> = std::iter::once(before)
+            .chain(after.iter().copied())
+            .collect();
+        let busy_id = busy.session_id;
+        let (target, proof) = lane
+            .run(move |db, _| {
+                let record = db.history_exact(busy_id)?.unwrap();
+                let operation = record.operation.unwrap();
+                Ok((record.row, operation))
+            })
+            .await
+            .unwrap();
+        let terminal = fixture
+            .engine()
+            .history_live_target(&proof, busy)
+            .await
+            .unwrap();
+        let generation = proof.generation;
+        let stop_target = terminal.clone();
+        lane.run(move |db, _| {
+            let fillers: Vec<_> = filler_ids
+                .into_iter()
+                .map(|session_id| {
+                    let runtime_id = Uuid::new_v4();
+                    let row = SessionHistoryRow {
+                        session_id,
+                        runtime_id: Some(runtime_id),
+                        origin: model::HistoryOrigin::LegacyManaged,
+                        ..target.clone()
+                    };
+                    let proof = catalog::LegacyHistoryProof::Local {
+                        generation,
+                        terminal: model::TerminalTarget {
+                            runtime_id,
+                            ..terminal.clone()
+                        },
+                    };
+                    (row, proof)
+                })
+                .collect();
+            assert_eq!(db.retain_history(fillers.clone())?, fillers.len());
+            for (row, proof) in fillers {
+                assert!(db.confirm_legacy_exit(row.session_id, &proof, 1)?);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let order: Vec<_> = [before, busy.session_id, healthy.session_id]
+            .into_iter()
+            .chain(after)
+            .collect();
+
+        let operation = StopIdentity {
+            session_id: busy.session_id,
+            runtime_id: busy.runtime_id,
+            mutation_id: Uuid::new_v4(),
+        };
+        let dispatch_log = fixture.root.join("stop-dispatched");
+        let stopped = fixture.root.join("stopped");
+        fixture.set("stop-reply-lost-before-effect", "");
+        let mut peer = connect_agent(&fixture.root).await.unwrap();
+        let mut frame = serde_json::to_vec(&ProductEnvelope {
+            product: ProductRequest::DesktopSession {
+                request: stop_request(operation, true),
+            },
+        })
+        .unwrap();
+        frame.push(b'\n');
+        timeout(IO_TIMEOUT, peer.write_all(&frame))
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(IO_TIMEOUT, armed.notified())
+            .await
+            .expect("Stop did not reach the armed journal barrier");
+
+        let journal = || async {
+            lane.run(move |db, _| Ok(db.stop_record(operation.mutation_id)?.unwrap()))
+                .await
+                .unwrap()
+        };
+        let original = journal().await;
+        assert_eq!(original.operation, operation);
+        assert_eq!(original.disposition, catalog::StopDisposition::Armed);
+        assert_eq!(original.witness.as_ref().unwrap().terminal, stop_target);
+
+        let read_page = async |offset: usize| {
+            let cursor = offset
+                .checked_sub(1)
+                .map(|previous| order[previous].simple().to_string());
+            let end = (offset + HISTORY_PAGE_LIMIT).min(order.len());
+            let DesktopSessionResponse::History { rows, next_cursor } = timeout(
+                HISTORY_RESPONSE_LIMIT,
+                desktop(&fixture, DesktopSessionRequest::History { cursor }),
+            )
+            .await
+            .expect("an admitted Stop exceeded the History response budget") else {
+                panic!("expected a History page while Stop holds its Runtime lane");
+            };
+            assert_eq!(
+                rows.iter().map(|row| row.session_id).collect::<Vec<_>>(),
+                order[offset..end]
+            );
+            assert_eq!(
+                next_cursor,
+                (end < order.len()).then(|| order[end - 1].simple().to_string())
+            );
+            assert!(
+                rows.iter()
+                    .filter(|row| row.session_id != busy.session_id
+                        && row.session_id != healthy.session_id)
+                    .all(|row| row.observation == HistoryObservation::ConfirmedExited)
+            );
+            if offset <= 1 {
+                let blocked = &rows[1 - offset];
+                assert_eq!(blocked.runtime_id, Some(busy.runtime_id));
+                assert_eq!(blocked.operation_id, busy.operation_id);
+                assert_eq!(blocked.observation, HistoryObservation::Unavailable);
+                assert_eq!(
+                    blocked.stop_operation,
+                    Some(model::HistoryStop {
+                        operation,
+                        status: model::HistoryStopStatus::Unconfirmed,
+                    })
+                );
+                assert!(!blocked.can_stop);
+                assert_running_history_row(&rows[2 - offset], healthy);
+            }
+            (rows, next_cursor)
+        };
+        let first = read_page(0).await;
+        assert_eq!(read_page(0).await, first);
+        let continuation = read_page(1).await;
+        assert_eq!(read_page(1).await, continuation);
+        read_page(HISTORY_PAGE_LIMIT).await;
+        assert!(!dispatch_log.exists());
+        assert!(!stopped.exists());
+        let during = journal().await;
+        assert_eq!(during.operation, original.operation);
+        assert_eq!(during.disposition, original.disposition);
+        assert_eq!(during.witness, original.witness);
+
+        proceed.notify_one();
+        let reply: ProductEnvelope<ProductResponse> =
+            serde_json::from_slice(&read_frame(&mut peer, RESPONSE_LIMIT).await.unwrap()).unwrap();
+        assert_eq!(
+            reply.product,
+            ProductResponse::DesktopSession {
+                response: DesktopSessionResponse::Stop {
+                    operation,
+                    status: StopStatus::Unconfirmed
+                },
+            }
+        );
+        assert_eq!(
+            desktop(&fixture, stop_request(operation, false)).await,
+            DesktopSessionResponse::Stop {
+                operation,
+                status: StopStatus::Unconfirmed
+            },
+        );
+        let DesktopSessionResponse::History { rows, .. } =
+            desktop(&fixture, DesktopSessionRequest::History { cursor: None }).await
+        else {
+            panic!("expected History after the Stop lane was released");
+        };
+        let row = &rows[1];
+        assert_eq!(row.session_id, busy.session_id);
+        assert_eq!(row.runtime_id, Some(busy.runtime_id));
+        assert_eq!(row.observation, HistoryObservation::Running);
+        assert_eq!(row.stop_operation, first.0[1].stop_operation);
+        assert!(!row.can_stop);
+        assert_running_history_row(&rows[2], healthy);
+        assert_eq!(
+            fs::read_to_string(dispatch_log).unwrap(),
+            format!("{}\n", busy.tmux_name)
+        );
+        assert!(!stopped.exists());
+        stop(job).await;
     }
 }
 
@@ -1437,6 +1837,7 @@ pub mod w1_history {
     const ROUTE_TIMEOUT: Duration = Duration::from_millis(3500);
     const SOURCE_LIMIT: usize = 64 * 1024;
     const W1_LABEL: &str = "dev.remotesessions.w1.";
+    static SOURCE_SNAPSHOTS: Semaphore = Semaphore::const_new(4);
 
     #[derive(Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -1638,6 +2039,16 @@ pub mod w1_history {
             .context("W1 socket peer PID unavailable")
     }
 
+    async fn source_health(peer: UnixStream, expected_pid: u32) -> Result<()> {
+        let health: Response = exchange_on(peer, &Request::Health {}).await?;
+        ensure!(
+            matches!(health, Response::Health { agent_pid, remote_execution_enabled: false }
+                if agent_pid == expected_pid),
+            "W1 Health identity changed"
+        );
+        Ok(())
+    }
+
     async fn job_proof(scope: &Scope, job: &str, pid: u32, argv: &[String]) -> Result<()> {
         let target = scope.target(job);
         let definition = scope.state.join(format!("{job}.plist"));
@@ -1766,19 +2177,15 @@ pub mod w1_history {
                     }),
             "Unexpected W1 peer process"
         );
-        let (health, _) = tokio::try_join!(
-            exchange_on::<_, Response>(peer, &Request::Health {}),
-            async {
-                let args = scope.arguments(tmux)?;
-                tokio::try_join!(
-                    job_proof(scope, "agent", agent_pid, &args.agent),
-                    job_proof(scope, "tmux", tmux_pid, &args.tmux)
-                )
-            },
-        )?;
+        tokio::try_join!(source_health(peer, agent_pid), async {
+            let args = scope.arguments(tmux)?;
+            tokio::try_join!(
+                job_proof(scope, "agent", agent_pid, &args.agent),
+                job_proof(scope, "tmux", tmux_pid, &args.tmux)
+            )
+        },)?;
         ensure!(
-            matches!(health, Response::Health { agent_pid: pid, remote_execution_enabled: false } if pid == agent_pid)
-                && process_identity(agent_pid)? == agent
+            process_identity(agent_pid)? == agent
                 && process_identity(tmux_pid)? == server
                 && inode(&private_metadata(&scope.state, scope.uid, &[0o700])?) == state
                 && socket(&agent_path, scope.uid, &[0o600])? == agent_socket
@@ -1829,11 +2236,18 @@ pub mod w1_history {
                 .collect::<Vec<_>>();
             let catalog = scope.catalog.clone();
             let (identities, provision) = (source.catalog, source.provision);
-            let operations = tokio::task::spawn_blocking(move || {
+            let permit = SOURCE_SNAPSHOTS.acquire().await?;
+            let mut snapshot = JoinSet::new();
+            snapshot.spawn_blocking(move || {
+                // @invariant: A running SQLite read retains its permit even if its caller times out.
+                let _permit = permit;
                 catalog::w1_snapshot(&catalog, identities, provision, &ids)
-            })
-            .await?
-            .map_err(|issue| anyhow::anyhow!("Original catalog unavailable ({issue:?})"))?;
+            });
+            let operations = snapshot
+                .join_next()
+                .await
+                .context("Original catalog read missing")??
+                .map_err(|issue| anyhow::anyhow!("Original catalog unavailable ({issue:?})"))?;
             Ok(Self {
                 source,
                 scope,
@@ -1969,6 +2383,22 @@ pub mod w1_history {
         let (fresh, tmux_client) = sample(&scope, &source.tmux).await?;
         ensure!(&fresh == source, "Original W1 source has changed");
         SourceObservation::read(scope, fresh, tmux_client).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn observe_source_fixture(
+        directory: &Path,
+        source: &W1Source,
+    ) -> Result<SourceObservation> {
+        let uid = geteuid().as_raw();
+        let peer = agent_connection(directory).await?;
+        ensure!(
+            peer_pid(&peer, uid)? == source.agent_pid
+                && socket(&directory.join("agent.sock"), uid, &[0o600])? == source.agent_socket,
+            "Fixture W1 socket changed"
+        );
+        source_health(peer, source.agent_pid).await?;
+        anyhow::bail!("Fixture provides only W1 Health")
     }
 
     async fn enroll(manifest: PathBuf, catalog: &CatalogLane) -> Result<usize> {

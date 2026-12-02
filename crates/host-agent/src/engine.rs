@@ -21,6 +21,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
+    future::{Future, poll_fn},
     os::{
         fd::{AsFd, AsRawFd},
         unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
@@ -28,11 +29,14 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
+    task::Poll,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
+    sync::Semaphore,
+    time::{Instant as AsyncInstant, timeout_at},
 };
 use uuid::Uuid;
 
@@ -51,6 +55,10 @@ pub struct Engine {
     pub(crate) stops: crate::StopAdmission,
     ownership: Arc<Mutex<crate::ownership::Ownership>>,
     lanes: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<ResizeLane>>>>,
+    history_runtime_probes: Semaphore,
+    history_stop_probes: Semaphore,
+    #[cfg(target_os = "macos")]
+    history_owner_probes: Semaphore,
     historical_views: Mutex<HashMap<Uuid, IssuedHistoricalView>>,
     #[cfg(debug_assertions)]
     resize_fixture_target: Option<TerminalTarget>,
@@ -58,6 +66,24 @@ pub struct Engine {
     paste_test: PasteTest,
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) stop_after_arm: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) history_owner_fixture: Option<PathBuf>,
+}
+
+pub(crate) const HISTORY_PAGE_BUDGET: Duration = Duration::from_millis(2400);
+const HISTORY_DISCOVERY_BUDGET: Duration = Duration::from_millis(450);
+const HISTORY_RUNTIME_PROBES: usize = 8;
+const HISTORY_STOP_PROBES: usize = 4;
+#[cfg(target_os = "macos")]
+const HISTORY_OWNER_PROBES: usize = 4;
+#[cfg(target_os = "macos")]
+const HISTORY_OWNER_SAMPLE_BUDGET: Duration = Duration::from_millis(1200);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopMode {
+    Submit,
+    Status,
+    History,
 }
 
 #[derive(Default)]
@@ -1592,6 +1618,10 @@ impl Engine {
             stops: crate::StopAdmission::default(),
             ownership: Arc::default(),
             lanes: Mutex::default(),
+            history_runtime_probes: Semaphore::new(HISTORY_RUNTIME_PROBES),
+            history_stop_probes: Semaphore::new(HISTORY_STOP_PROBES),
+            #[cfg(target_os = "macos")]
+            history_owner_probes: Semaphore::new(HISTORY_OWNER_PROBES),
             historical_views: Mutex::default(),
             #[cfg(debug_assertions)]
             resize_fixture_target: None,
@@ -1599,6 +1629,8 @@ impl Engine {
             paste_test: PasteTest::default(),
             #[cfg(all(test, target_os = "macos"))]
             stop_after_arm: None,
+            #[cfg(all(test, target_os = "macos"))]
+            history_owner_fixture: None,
         }
     }
 
@@ -2596,7 +2628,7 @@ impl Engine {
                     runtime_id: expected_runtime_id,
                     mutation_id,
                 };
-                self.product_stop(catalog, operation, true)
+                self.product_stop(catalog, operation, StopMode::Submit)
                     .await
                     .map(|status| DesktopSessionResponse::Stop { operation, status })
             }
@@ -2610,7 +2642,7 @@ impl Engine {
                     runtime_id: expected_runtime_id,
                     mutation_id,
                 };
-                self.product_stop(catalog, operation, false)
+                self.product_stop(catalog, operation, StopMode::Status)
                     .await
                     .map(|status| DesktopSessionResponse::Stop { operation, status })
             }
@@ -2624,23 +2656,28 @@ impl Engine {
         cursor: Option<String>,
     ) -> DesktopSessionResponse {
         let first = cursor.is_none();
-        let mut page = match catalog
-            .run(move |db, _| db.history(cursor.as_deref()))
-            .await
+        let deadline = AsyncInstant::now() + HISTORY_PAGE_BUDGET;
+        let mut page = match timeout_at(
+            deadline,
+            catalog.run(move |db, _| db.history(cursor.as_deref())),
+        )
+        .await
         {
-            Ok(page) => page,
-            Err(issue) => return DesktopSessionResponse::Blocked { issue },
+            Ok(Ok(page)) => page,
+            Ok(Err(issue)) => return DesktopSessionResponse::Blocked { issue },
+            Err(_) => {
+                return DesktopSessionResponse::Blocked {
+                    issue: ProductIssue::CatalogUnavailable,
+                };
+            }
         };
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(2400);
+        let discovery_deadline = (AsyncInstant::now() + HISTORY_DISCOVERY_BUDGET).min(deadline);
         if first
-            && let Ok(Ok(discovered)) = tokio::time::timeout_at(
-                (tokio::time::Instant::now() + Duration::from_millis(450)).min(deadline),
-                self.discover_legacy_history(catalog),
-            )
-            .await
+            && let Ok(Ok(discovered)) =
+                timeout_at(discovery_deadline, self.discover_legacy_history(catalog)).await
             && !discovered.is_empty()
-            && let Ok(Ok(updated)) = tokio::time::timeout_at(
-                deadline,
+            && let Ok(Ok(updated)) = timeout_at(
+                discovery_deadline,
                 catalog.run(move |db, _| {
                     db.retain_history(discovered)?;
                     db.history(None)
@@ -2650,19 +2687,58 @@ impl Engine {
         {
             page = updated;
         }
-        #[cfg(target_os = "macos")]
-        let mut original_sources = HashMap::new();
 
-        for record in &mut page.rows {
-            self.enrich_history_row(
-                catalog,
-                record,
-                deadline,
+        #[cfg(target_os = "macos")]
+        let original_sources: HashMap<_, _> = page
+            .rows
+            .iter()
+            .filter_map(|record| match &record.legacy {
+                Some(LegacyHistoryProof::W1 { source, .. }) => {
+                    Some((source.id.clone(), tokio::sync::OnceCell::new()))
+                }
+                _ => None,
+            })
+            .collect();
+
+        // @invariant: Each borrowed probe updates only its catalog row and is dropped with the request.
+        let mut probes: Vec<_> = page
+            .rows
+            .iter_mut()
+            .filter(|record| record.row.observation != HistoryObservation::ConfirmedExited)
+            .map(|record| {
                 #[cfg(target_os = "macos")]
-                &mut original_sources,
-            )
-            .await;
+                let original_sources = &original_sources;
+                Box::pin(async move {
+                    if let Some(LegacyHistoryProof::W1 { .. }) = &record.legacy {
+                        #[cfg(target_os = "macos")]
+                        self.enrich_original_history_row(catalog, record, original_sources)
+                            .await;
+                        return;
+                    }
+                    let permits = if record.row.stop_operation.is_some() {
+                        &self.history_stop_probes
+                    } else {
+                        &self.history_runtime_probes
+                    };
+                    if let Ok(_permit) = permits.acquire().await {
+                        self.enrich_history_row(catalog, record, deadline).await;
+                    }
+                })
+            })
+            .collect();
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => {}
+            _ = poll_fn(|cx| {
+                probes.retain_mut(|probe| probe.as_mut().poll(cx).is_pending());
+                if probes.is_empty() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }) => {}
         }
+        drop(probes);
 
         let response = DesktopSessionResponse::History {
             rows: page.rows.into_iter().map(|record| record.row).collect(),
@@ -2682,11 +2758,7 @@ impl Engine {
         &self,
         catalog: &CatalogLane,
         record: &mut HistoryRecord,
-        deadline: tokio::time::Instant,
-        #[cfg(target_os = "macos")] original_sources: &mut HashMap<
-            String,
-            Option<crate::w1_history::SourceObservation>,
-        >,
+        deadline: AsyncInstant,
     ) {
         if let Some(
             stop @ HistoryStop {
@@ -2695,30 +2767,27 @@ impl Engine {
             },
         ) = record.row.stop_operation
         {
-            match tokio::time::timeout_at(
-                deadline,
-                self.product_stop(catalog, stop.operation, false),
-            )
-            .await
+            match self
+                .product_stop(catalog, stop.operation, StopMode::History)
+                .await
             {
-                Ok(Ok(StopStatus::Stopped)) => {
+                Ok(StopStatus::Stopped) => {
                     record.row.observation = HistoryObservation::ConfirmedExited;
                     record.row.stop_operation = Some(HistoryStop {
                         status: HistoryStopStatus::Stopped,
                         ..stop
                     });
+                    return;
                 }
-                Ok(Ok(StopStatus::NotStopped | StopStatus::Refused)) => {
+                Ok(StopStatus::NotStopped | StopStatus::Refused) => {
                     record.row.stop_operation = None;
                 }
-                Ok(Ok(StopStatus::Unconfirmed)) => {
+                Ok(StopStatus::Unconfirmed) => {
                     if let Some(witness) = &record.stop_witness
-                        && tokio::time::timeout_at(
-                            deadline,
-                            self.observe_live_stop_target(catalog, stop.operation, witness),
-                        )
-                        .await
-                        .is_ok_and(|result| result.is_ok())
+                        && self
+                            .observe_live_stop_target(catalog, stop.operation, witness)
+                            .await
+                            .is_ok()
                     {
                         record.row.observation = HistoryObservation::Running;
                     }
@@ -2727,108 +2796,105 @@ impl Engine {
                 _ => return,
             }
         }
-        if record.row.observation == HistoryObservation::ConfirmedExited {
-            return;
-        }
         if let Some(operation) = &record.operation {
             let Some(attempt) = operation.launched_identity() else {
                 return;
             };
-            let observed = tokio::time::timeout_at(deadline, self.observe(operation)).await;
-            let Ok(Ok(observed)) = observed else { return };
+            let Ok(observed) = self.observe(operation).await else {
+                return;
+            };
             if observed.identity != attempt.pane {
                 return;
             }
             if observed.runtime.exited {
-                if tokio::time::timeout_at(
-                    deadline,
-                    catalog.run(move |db, _| db.confirm_history_exit(attempt, history_time())),
-                )
-                .await
-                .is_ok_and(|result| matches!(result, Ok(true)))
-                {
+                if matches!(
+                    catalog
+                        .run(move |db, _| db.confirm_history_exit(attempt, history_time()))
+                        .await,
+                    Ok(true)
+                ) {
                     record.row.observation = HistoryObservation::ConfirmedExited;
                 }
-            } else if tokio::time::timeout_at(
-                deadline,
-                self.history_live_target(operation, &observed.runtime),
-            )
-            .await
-            .is_ok_and(|result| result.is_ok())
+            } else if self
+                .history_live_target(operation, &observed.runtime)
+                .await
+                .is_ok()
             {
                 record.row.observation = HistoryObservation::Running;
                 record.row.can_stop = true;
             }
-        } else if let Some(proof) = &record.legacy {
-            match proof {
-                LegacyHistoryProof::Local { .. } => {
-                    let current = tokio::time::timeout_at(
-                        deadline,
-                        self.observe_legacy_history(catalog, record.row.session_id, proof),
-                    )
-                    .await;
-                    match current {
-                        Ok(Ok(false)) => {
-                            record.row.observation = HistoryObservation::Running;
-                            record.row.can_stop = true;
-                        }
-                        Ok(Ok(true)) => {
-                            let (id, proof) = (record.row.session_id, proof.clone());
-                            if tokio::time::timeout_at(
-                                deadline,
-                                catalog.run(move |db, _| {
-                                    db.confirm_legacy_exit(id, &proof, history_time())
-                                }),
-                            )
-                            .await
-                            .is_ok_and(|result| matches!(result, Ok(true)))
-                            {
-                                record.row.observation = HistoryObservation::ConfirmedExited;
-                            }
-                        }
-                        _ => {}
-                    }
+        } else if let Some(proof @ LegacyHistoryProof::Local { .. }) = &record.legacy {
+            match self
+                .observe_legacy_history(catalog, record.row.session_id, proof, Some(deadline))
+                .await
+            {
+                Ok(false) => {
+                    record.row.observation = HistoryObservation::Running;
+                    record.row.can_stop = true;
                 }
-                #[cfg(target_os = "macos")]
-                LegacyHistoryProof::W1 { source, .. } => {
-                    let sample = match original_sources.entry(source.id.clone()) {
-                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
-                            tokio::time::timeout_at(
-                                deadline,
-                                crate::w1_history::observe_source(source),
-                            )
-                            .await
-                            .ok()
-                            .and_then(Result::ok),
-                        ),
-                    };
-                    if let Some(sample) = sample
-                        && let Ok(Ok(observation)) =
-                            tokio::time::timeout_at(deadline, sample.observe_reference(proof)).await
-                    {
-                        if let Some(owner) = observation {
-                            record.row.observation = HistoryObservation::Running;
-                            record.row.original_owner = Some(owner);
-                        } else {
-                            let (id, proof) = (record.row.session_id, proof.clone());
-                            if tokio::time::timeout_at(
-                                deadline,
-                                catalog.run(move |db, _| {
-                                    db.confirm_legacy_exit(id, &proof, history_time())
-                                }),
-                            )
-                            .await
-                            .is_ok_and(|result| matches!(result, Ok(true)))
-                            {
-                                record.row.observation = HistoryObservation::ConfirmedExited;
-                            }
-                        }
-                    }
+                Ok(true) => {
+                    Self::retain_history_exit(catalog, &mut record.row, proof.clone()).await
                 }
-                #[cfg(not(target_os = "macos"))]
-                LegacyHistoryProof::W1 { .. } => {}
+                Err(_) => {}
             }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn enrich_original_history_row(
+        &self,
+        catalog: &CatalogLane,
+        record: &mut HistoryRecord,
+        original_sources: &HashMap<
+            String,
+            tokio::sync::OnceCell<Option<crate::w1_history::SourceObservation>>,
+        >,
+    ) {
+        let Some(proof @ LegacyHistoryProof::W1 { source, .. }) = &record.legacy else {
+            return;
+        };
+        let sample = original_sources[&source.id]
+            .get_or_init(|| async {
+                let _permit = self.history_owner_probes.acquire().await.ok()?;
+                tokio::time::timeout(HISTORY_OWNER_SAMPLE_BUDGET, async {
+                    #[cfg(test)]
+                    if let Some(directory) = &self.history_owner_fixture {
+                        return crate::w1_history::observe_source_fixture(directory, source).await;
+                    }
+                    crate::w1_history::observe_source(source).await
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+            })
+            .await;
+        let Some(sample) = sample else { return };
+        let Ok(_permit) = self.history_owner_probes.acquire().await else {
+            return;
+        };
+        match sample.observe_reference(proof).await {
+            Ok(Some(owner)) => {
+                record.row.observation = HistoryObservation::Running;
+                record.row.original_owner = Some(owner);
+            }
+            Ok(None) => Self::retain_history_exit(catalog, &mut record.row, proof.clone()).await,
+            Err(_) => {}
+        }
+    }
+
+    async fn retain_history_exit(
+        catalog: &CatalogLane,
+        row: &mut SessionHistoryRow,
+        proof: LegacyHistoryProof,
+    ) {
+        let id = row.session_id;
+        if matches!(
+            catalog
+                .run(move |db, _| db.confirm_legacy_exit(id, &proof, history_time()))
+                .await,
+            Ok(true)
+        ) {
+            row.observation = HistoryObservation::ConfirmedExited;
         }
     }
 
@@ -2888,10 +2954,22 @@ impl Engine {
         runtime_id: Uuid,
         pane: &str,
         previous: Option<&TerminalTarget>,
+        retry_until: Option<AsyncInstant>,
     ) -> Result<(ServerGeneration, TerminalTarget, bool)> {
-        let records = Self::runtime_catalog(runtime_id, session_id, catalog)
-            .await
-            .map_err(|issue| anyhow::anyhow!("History catalog unavailable: {issue:?}"))?;
+        let records = loop {
+            match Self::runtime_catalog(runtime_id, session_id, catalog).await {
+                Err(ProductIssue::CatalogBusy)
+                    if retry_until.is_some_and(|deadline| AsyncInstant::now() < deadline) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                result => {
+                    break result.map_err(|issue| {
+                        anyhow::anyhow!("History catalog unavailable: {issue:?}")
+                    })?;
+                }
+            }
+        };
         ensure!(
             records.managed.is_none() && records.diagnostic.is_none(),
             "History already has a catalog operation"
@@ -2953,6 +3031,7 @@ impl Engine {
                     runtime.runtime_id,
                     &runtime.pane_id,
                     None,
+                    None,
                 )
                 .await
             else {
@@ -2993,6 +3072,7 @@ impl Engine {
         catalog: &CatalogLane,
         session_id: Uuid,
         proof: &LegacyHistoryProof,
+        retry_until: Option<AsyncInstant>,
     ) -> Result<bool> {
         let LegacyHistoryProof::Local {
             generation,
@@ -3008,6 +3088,7 @@ impl Engine {
                 terminal.runtime_id,
                 &terminal.pane,
                 Some(terminal),
+                retry_until,
             )
             .await?;
         let mut previous = terminal.clone();
@@ -6111,7 +6192,7 @@ impl Engine {
         &self,
         catalog: &CatalogLane,
         operation: StopIdentity,
-        submit: bool,
+        mode: StopMode,
     ) -> Result<StopStatus, ProductIssue> {
         if operation.session_id.is_nil()
             || operation.runtime_id.is_nil()
@@ -6120,7 +6201,12 @@ impl Engine {
             return Err(ProductIssue::InvalidRequest);
         }
         let lock = self.lane(operation.runtime_id);
-        let mut lane = lock.lock().await;
+        let mut lane = if mode == StopMode::History {
+            lock.try_lock()
+                .map_err(|_| ProductIssue::PendingUnavailable)?
+        } else {
+            lock.lock().await
+        };
         if let Some(saved) = catalog
             .run(move |db, _| db.stop_record(operation.mutation_id))
             .await?
@@ -6130,7 +6216,7 @@ impl Engine {
             }
             return self.reconcile_stop(catalog, saved).await;
         }
-        if !submit {
+        if mode != StopMode::Submit {
             return Ok(StopStatus::Unconfirmed);
         }
         let record = catalog
@@ -6220,6 +6306,7 @@ impl Engine {
                     operation.runtime_id,
                     &runtime.pane_id,
                     Some(terminal),
+                    None,
                 )
                 .await?;
             let same_generation = current == *generation
@@ -6243,7 +6330,7 @@ impl Engine {
                 );
                 ensure!(
                     !self
-                        .observe_legacy_history(catalog, operation.session_id, proof)
+                        .observe_legacy_history(catalog, operation.session_id, proof, None)
                         .await?,
                     "Stop target exited"
                 );
