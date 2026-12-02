@@ -550,7 +550,6 @@ def selects_native_snapshot(snapshot, selected, client_pid, check_control):
             or not all(isinstance(target.get(key), str) and target[key] for key in ("session", "window", "pane"))
             or not all(type(target.get(key)) is int and target[key] > 0 for key in ("pid", "process_start"))):
         return False
-    # Complete contradictions go straight to the exact registration check.
     if check_control and terminal == selected:
         control = snapshot.get("control")
         return isinstance(control, dict) and control.get("writable") is not None
