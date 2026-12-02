@@ -41,7 +41,7 @@ REPAIR_EVENTS = ("repair_unavailable", "repair")
 EXPECTED_WRITABLE = {"w1_open": False, "relaunch": False, "fresh_control": True}
 REGISTRY_METHOD = "lldb-native-read-v1"
 MAX_SNAPSHOT_BYTES = 8192
-LEASE_TTL_US = 15_000_000  # host model INPUT_LEASE_TTL
+LEASE_TTL_US = 15_000_000
 W1_EVENTS = {"w1_launch", "setup", "w1_before_open", "w1_open", "w1_refusal", "w1_resumed"}
 GUI_FIELDS = {
     "w1_launch": ("view",),
@@ -568,7 +568,6 @@ def lldb_snapshot(debugger, request):
         address = breakpoint.GetLocationAtIndex(0).GetAddress().GetLoadAddress(target)
         if address == lldb.LLDB_INVALID_ADDRESS or breakpoint.GetNumResolvedLocations() != 1:
             raise Hold("LLDB could not resolve the hardware breakpoint in the running app")
-        # Clear the initial attach-stop event. Subsequent stops must hit our exact entry PC.
         event = lldb.SBEvent()
         while listener.GetNextEvent(event):
             pass
@@ -612,7 +611,6 @@ def lldb_snapshot(debugger, request):
         if (live.IsValid() and live.GetProcessID() == owner["pid"]
                 and live.GetState() not in (lldb.eStateDetached, lldb.eStateExited, lldb.eStateInvalid)):
             if not live.Detach(False).Success():
-                # Retry once before the outer collector watchdog disposes of LLDB.
                 if not live.Detach(False).Success():
                     raise Hold("LLDB could not confirm detach from the selected app")
 
@@ -1503,8 +1501,6 @@ def self_test():
         "claude_code": 0, "codex": 0,
     }
 
-    # Exercise capture with the debugger substituted, while keeping the production
-    # expected-selection, live host checks and registry grading in the path.
     for event in ("relaunch", "fresh_control"):
         captured = copy.deepcopy(captures[event])
         installed = captured["installed"]
@@ -1584,7 +1580,6 @@ def self_test():
                     patch.dict(snapshot["control"], writable=False, lease=None):
                 rejects(Fail, "Lifecycle event requires confirmed writable control")
 
-            # The pane, client and host echo are otherwise valid for this invented UUID.
             invented = {**status["terminal"], "view_id": str(uuid.uuid4())}
             with patch.dict(entry, status={**status, "terminal": invented}):
                 rejects(Fail, "contradicted by the live native registration")

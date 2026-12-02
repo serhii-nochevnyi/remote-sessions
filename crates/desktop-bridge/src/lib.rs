@@ -1940,7 +1940,6 @@ struct InstalledLeaseWitness {
 #[inline(never)]
 #[unsafe(no_mangle)]
 extern "C" fn w3_installed_view_witness(snapshot_json: *const u8) {
-    // LLDB stops at the function entry and reads only this bounded, NUL-terminated snapshot.
     std::hint::black_box(snapshot_json);
 }
 
@@ -4051,8 +4050,6 @@ impl DesktopBridge {
         output.applied_revision = acknowledgement.revision;
         output.renderer_id = Some(acknowledgement.renderer_id);
         let terminal = &view.terminal;
-        // Candidate confirmation still uses its initial grid proof. Record later
-        // acknowledgements only after that candidate has settled.
         if views
             .writer_candidates
             .get(&terminal.target.runtime_id)
