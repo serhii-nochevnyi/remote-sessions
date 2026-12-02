@@ -2559,6 +2559,85 @@ test("saved lab tabs use the exact reconciled Session and Runtime and attach onl
   assert.deepEqual(attempts, [runtimeId]);
 });
 
+for (const [field, enrolled] of [
+  ["runtime_id", false], ["operation_id", false], ["workspace_id", false],
+  ["source_id", false], ["source_id", true], ["original_owner", true],
+] as const) {
+  test(`fresh same-Session History retires a ${enrolled ? "W1" : "local"} View with conflicting ${field}`, { timeout: 5000 }, async t => {
+    const fixture = restoredFixture(t, enrolled ? w1History : undefined);
+    await fixture.publish(nativeRuntime);
+    const sample = nativeAttachment(firstView);
+    const opening = await fixture.beginAttach("observer", sample);
+    opening.status.resolve(sample.status);
+    const mounted = await opening.connected;
+    assert.ok(mounted);
+    const saved = fixture.store.current;
+    const first = fixture.park("terminal_read");
+    const pending = fixture.park("terminal_read");
+    const stream = mounted.run();
+    await first.entered;
+    first.resolve(nativeData([65]));
+    await pending.entered;
+
+    const history = fixture.historyRow;
+    const conflict = field === "original_owner"
+      ? { ...history, original_owner: { ...history.original_owner!, sourceId: secondTab } }
+      : { ...history, [field]: secondTab };
+    assert.deepEqual(fixture.publishHistory(conflict), { mode: "missing" });
+    assert.equal(fixture.state(), "changed");
+    await attemptMutations(mounted);
+    pending.resolve(nativeData([66]));
+    await stream;
+
+    assert.deepEqual(mounted.frames, [[65]]);
+    assert.equal(mounted.scope.active, false);
+    assert.equal(mounted.disposals(), 1);
+    assert.deepEqual(fixture.counts("terminal_detach"), [{ viewId: firstView, failure: undefined }]);
+    assert.deepEqual(fixture.store.current, saved);
+    assert.equal(saved.views.active, runtimeId);
+    assert.ok(saved.views.open.includes(runtimeId));
+    assert.deepEqual(savedTab(fixture.store.current, runtimeId), {
+      runtimeId, sessionId: nativeRuntime.session_id,
+    });
+    assert.equal(await fixture.connect(), undefined);
+    assert.equal(fixture.requestControl(), false);
+    assert.equal(fixture.counts("terminal_attach").length, 1);
+    assert.deepEqual(fixture.counts("terminal_confirm_writer"), []);
+    assert.deepEqual(mutatingCommands(fixture), []);
+  });
+}
+
+for (const evidence of ["missing row", "runtime_id", "operation_id", "workspace_id", "source_id", "other Session"] as const) {
+  test(`History with ${evidence} preserves bounded read-only observation`, { timeout: 5000 }, async t => {
+    const fixture = restoredFixture(t, evidence === "source_id" ? w1History : undefined);
+    await fixture.publish(nativeRuntime);
+    const sample = nativeAttachment(firstView);
+    const opening = await fixture.beginAttach("observer", sample);
+    opening.status.resolve(sample.status);
+    const mounted = await opening.connected;
+    assert.ok(mounted);
+    if (evidence !== "source_id") await fixture.refreshMounted(null);
+    const exit = { ...fixture.historyRow, observation: "confirmed_exited" as const };
+    const panel = evidence === "missing row" ? fixture.loseHistory()
+      : evidence === "other Session" ? fixture.publishHistory({ ...exit, session_id: secondTab, runtime_id: secondTab })
+      : fixture.publishHistory({ ...exit, [evidence]: null });
+
+    assert.equal(fixture.state(), "bound");
+    assert.equal(panel.key, mounted.binding.mountKey);
+    assert.equal(panel.observation, mounted.binding);
+    assert.equal(panel.outputOnly, undefined);
+    assert.equal(panel.intent, undefined);
+    assert.equal(mounted.scope.canWrite, false);
+    await attemptMutations(mounted);
+    assert.equal(await fixture.connect(), undefined);
+    assert.equal(fixture.requestControl(), false);
+    assert.equal(fixture.counts("terminal_attach").length, 1);
+    assert.deepEqual(fixture.counts("terminal_detach"), []);
+    assert.deepEqual(fixture.counts("terminal_confirm_writer"), []);
+    assert.deepEqual(mutatingCommands(fixture), []);
+  });
+}
+
 for (const order of ["history first", "inventory first"] as const) {
   test(`a restored View renders and keeps final output after ${order} exit evidence`, { timeout: 5000 }, async t => {
     const fixture = restoredFixture(t);
@@ -2608,7 +2687,6 @@ for (const order of ["history first", "inventory first"] as const) {
     const historyExit = { ...fixture.historyRow, observation: "confirmed_exited" as const };
     const inventoryExit = { ...nativeRuntime, exited: true, pane_pid: null };
     if (order === "history first") {
-      assert.equal(fixture.publishHistory({ ...historyExit, runtime_id: secondTab }).mode, "observe");
       assert.equal(fixture.publishHistory(historyExit).mode, "draining");
       assert.equal((await fixture.refreshMounted({ ...inventoryExit, operation_id: null, workspace_id: null })).mode, "draining");
       assert.equal((await fixture.refreshMounted(inventoryExit)).mode, "draining");

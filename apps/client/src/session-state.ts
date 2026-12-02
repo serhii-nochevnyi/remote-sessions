@@ -458,20 +458,22 @@ export function refreshTerminalRecord(record: TerminalRecord, inventory: Invento
     const retained = { binding: reconnectFrom, state: "view-closed" as const, attempt: record.attempt };
     return history ? refreshTerminalRecord(retained, inventory, history) : retained;
   }
-  if (binding.identity.historySourceId && history && history.session_id === binding.identity.sessionId &&
-      ((history.source_id !== null && history.source_id !== binding.identity.historySourceId) ||
-        (history.original_owner && (history.original_owner.sourceId !== binding.identity.historySourceId ||
-          history.original_owner.runtimes.some(runtime => inventoryConflicts(runtime, binding.identity, binding)))) ||
-        (history.runtime_id !== null && history.runtime_id !== binding.terminal.target.runtime_id) ||
-        (history.operation_id !== null && history.operation_id !== binding.identity.operationId) ||
-        (history.workspace_id !== null && history.workspace_id !== binding.identity.workspaceId))) {
+  const { identity, terminal } = binding;
+  const source = identity.historySourceId ?? null;
+  if (history && history.session_id === identity.sessionId &&
+      ((history.source_id !== null && history.source_id !== source) ||
+        (identity.historySourceId && history.original_owner &&
+          (history.original_owner.sourceId !== identity.historySourceId ||
+            history.original_owner.runtimes.some(runtime => inventoryConflicts(runtime, identity, binding)))) ||
+        (history.runtime_id !== null && history.runtime_id !== terminal.target.runtime_id) ||
+        (history.operation_id !== null && history.operation_id !== identity.operationId) ||
+        (history.workspace_id !== null && history.workspace_id !== identity.workspaceId))) {
     return { binding, state: "changed", attempt: record.attempt };
   }
   let state = inventory ? inventoryBindingState(binding, record.state, inventory) : record.state;
-  const { identity, terminal } = binding;
   if (history?.observation === "confirmed_exited" && history.session_id === identity.sessionId &&
       history.runtime_id === terminal.target.runtime_id && history.operation_id === identity.operationId &&
-      history.workspace_id === identity.workspaceId && history.source_id === (identity.historySourceId ?? null)) {
+      history.workspace_id === identity.workspaceId && history.source_id === source) {
     if (reconnectFrom) {
       return refreshTerminalRecord({ binding: reconnectFrom, state: "view-closed", attempt: record.attempt }, inventory, history);
     }
