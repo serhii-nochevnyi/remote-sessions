@@ -445,6 +445,8 @@ def history(run):
     cursor = None
     for _ in range(8):
         result = desktop(run, {"op": "history", "cursor": cursor})
+        if result["result"] == "blocked":
+            raise Hold("Typed History page unavailable")
         require(result["result"] == "history", "Unexpected typed history result")
         for row in result["rows"]:
             rows[row["session_id"]] = {
@@ -1003,6 +1005,13 @@ def history_row(sample, row):
     return observed
 
 
+def history_liveness(row):
+    observation = field(row, "observation")
+    if observation == "unavailable":
+        raise Hold("Required History liveness unavailable")
+    return observation
+
+
 def true_fields(data, *names):
     for name in names:
         require(field(data, name) is True, f"Observed {name} did not meet acceptance")
@@ -1104,7 +1113,7 @@ def validate_events(record, digest, captures, observations):
     refused = history_row(samples["w1_refusal"], original)
     require(opened["origin"] == refused["origin"] == "enrolled_w1"
             and field(opened, "source_id") == field(refused, "source_id")
-            and opened["observation"] == "running" and refused["observation"] == "unavailable"
+            and history_liveness(opened) == "running" and field(refused, "observation") == "unavailable"
             and field(field(opened, "original_owner"), "agent_pid") == w1["peer"]["pid"],
             "W1 history did not corroborate the original peer and refusal")
     owner = opened["original_owner"]
@@ -1226,7 +1235,7 @@ def validate_events(record, digest, captures, observations):
             prior_clients.extend(live_provider(samples[previous_event], name)["clients"])
         require(client not in prior_clients,
                 "Durable history Open reused a previous attachment")
-        require(field(history_row(samples[event], row), "observation") == "running",
+        require(history_liveness(history_row(samples[event], row)) == "running",
                 "Durable history Open did not confirm a running Runtime")
 
     true_fields(gui["repair_unavailable"], "unavailable", "unrelated_tmux")
@@ -1244,10 +1253,12 @@ def validate_events(record, digest, captures, observations):
         same_runtime(live_provider(prior, name), live_provider(repaired, name))
         before_history = history_row(prior, launched[name])
         after_history = history_row(repaired, launched[name])
-        preserved_fields = ("origin", "title_digest", "title_revision", "observation")
+        before_state = history_liveness(before_history)
+        after_state = history_liveness(after_history)
+        preserved_fields = ("origin", "title_digest", "title_revision")
         before = {key: field(before_history, key) for key in preserved_fields}
         after = {key: field(after_history, key) for key in preserved_fields}
-        require(before == after and before["origin"] == "managed" and before["observation"] == "running",
+        require(before == after and before["origin"] == "managed" and before_state == after_state == "running",
                 f"Repair did not preserve the original running {name} History row")
 
     rename = gui["rename"]
@@ -1270,20 +1281,21 @@ def validate_events(record, digest, captures, observations):
     stopped = history_row(samples["stop"], row)
     if "stop_status" not in stopped:
         raise Hold("Missing observation field stop_status")
-    require(field(stopped, "observation") == "confirmed_exited" and stopped["stop_status"] == "stopped",
+    require(history_liveness(stopped) == "confirmed_exited" and stopped["stop_status"] == "stopped",
             "Typed history did not confirm the exact stopped Runtime")
     require("pane" not in field(field(samples["stop"], "operations"), row["runtime"]),
             "Stopped Runtime still has a live managed pane")
     same_runtime(peer, live_provider(samples["stop"], peer["provider"]))
-    require(field(history_row(samples["stop"], peer), "observation") == "running",
+    require(history_liveness(history_row(samples["stop"], peer)) == "running",
             "Stop did not preserve the running peer in History")
     true_fields(gui["natural_exit"], "confirmed", "history_retained")
     exited = history_row(samples["natural_exit"], peer)
     retained = history_row(samples["natural_exit"], row)
     if "stop_status" not in exited or "stop_status" not in retained:
         raise Hold("Missing observation field stop_status")
-    require(field(exited, "observation") == "confirmed_exited" and exited["stop_status"] is None
-            and field(retained, "observation") == "confirmed_exited"
+    exited_state = history_liveness(exited)
+    retained_state = history_liveness(retained)
+    require(exited_state == retained_state == "confirmed_exited" and exited["stop_status"] is None
             and retained["stop_status"] == "stopped",
             "Natural exit or retained Stop history was not confirmed")
     require(all("pane" not in field(field(samples["natural_exit"], "operations"), item["runtime"])
@@ -1470,6 +1482,63 @@ def fixture():
     return record, digest, captures, {"run_id": record["run_id"], "producer_sha256": digest, "events": gui}
 
 
+def test_history_pagination(record, digest):
+    rows = [
+        {"session_id": session, "runtime_id": str(uuid.uuid4()), "origin": "managed",
+         "operation_id": str(uuid.uuid4()), "observation": "running", "title_revision": 0,
+         "source_id": None, "original_owner": None, "display_name": session, "stop_operation": None}
+        for session in (str(uuid.uuid4()), str(uuid.uuid4()))
+    ]
+    first = {"result": "history", "rows": rows[:1], "next_cursor": "next"}
+    last = {"result": "history", "rows": rows[1:], "next_cursor": None}
+    blocked = {"result": "blocked", "issue": "catalog_unavailable"}
+    run = Path("/fixture")
+
+    def responses(pages, peer=123):
+        health_reply = (123, {"result": "health", "agent_pid": 123, "remote_execution_enabled": False})
+        return [reply for page in pages for reply in (
+            (peer, {"product": {"result": "desktop_session", "response": page}}), health_reply)]
+
+    with patch(__name__ + ".ipc", side_effect=responses([first, last])) as transport:
+        collected = history(run)
+        assert list(collected) == [row["session_id"] for row in rows]
+        assert collected[rows[1]["session_id"]]["title_digest"] == token(rows[1]["display_name"])
+        requests = [args[1]["product"]["request"] for args, _ in transport.call_args_list[::2]]
+        assert requests == [{"op": "history", "cursor": None}, {"op": "history", "cursor": "next"}]
+
+    for pages in ([blocked], [first, blocked]):
+        with patch(__name__ + ".ipc", side_effect=responses(pages)):
+            try:
+                history(run)
+            except Hold as error:
+                assert str(error) == "Typed History page unavailable"
+            else:
+                raise AssertionError("Blocked History produced a complete enumeration")
+        with patch(__name__ + ".ipc", side_effect=responses(pages)), \
+                patch.object(sys, "argv", ["collector", "--capture-native", "natural_exit",
+                                           "--report", "/fixture/report.json", "--build-record",
+                                           "/fixture/producer.json", "--build-record-sha256", digest]), \
+                patch(__name__ + ".private_path"), patch(__name__ + ".producer", return_value=record), \
+                patch(__name__ + ".capture", side_effect=lambda *args, **kwargs: history(run)), \
+                patch(__name__ + ".write_private") as write, patch("builtins.print") as output:
+            assert main() == 2
+            output.assert_any_call("W3 installed evidence: HOLD")
+            write.assert_not_called()
+
+    for pages, peer, expected, reason in (
+        ([{"result": "stop"}], 123, Fail, "Unexpected typed history result"),
+        ([blocked], 124, Fail, "Desktop response did not come from the installed agent"),
+        ([first] * 8, 123, Hold, "History exceeds the disposable acceptance scope"),
+    ):
+        with patch(__name__ + ".ipc", side_effect=responses(pages, peer)):
+            try:
+                history(run)
+            except expected as error:
+                assert str(error) == reason
+            else:
+                raise AssertionError(f"Expected {expected.__name__}: {reason}")
+
+
 def test_history_grading(record, digest, captures, observations):
     def history_at(event):
         changed = copy.deepcopy(captures)
@@ -1501,7 +1570,7 @@ def test_history_grading(record, digest, captures, observations):
     rejects(changed, Fail, "Durable Session history row is absent")
     for key, replacement in (("runtime_id", str(uuid.uuid4())), ("operation_id", str(uuid.uuid4())),
                              ("origin", "enrolled_w1"), ("title_digest", token("replacement")),
-                             ("title_revision", 1), ("observation", "unavailable")):
+                             ("title_revision", 1), ("observation", "confirmed_exited")):
         changed, sample = history_at("repair")
         sample["history"][peer][key] = replacement
         reason = ("History points to a different Runtime or operation"
@@ -1511,6 +1580,31 @@ def test_history_grading(record, digest, captures, observations):
     changed, sample = history_at("repair")
     sample["history"][peer].pop("title_revision")
     rejects(changed, Hold, "Missing observation field title_revision")
+
+    original = live_provider(captures["w1_open"]["w1"])["session"]
+    for event, session, wrong_state, reason in (
+        ("w1_open", original, "confirmed_exited",
+         "W1 history did not corroborate the original peer and refusal"),
+        ("claude_code_open", renamed, "confirmed_exited",
+         "Durable history Open did not confirm a running Runtime"),
+        ("codex_open", peer, "confirmed_exited", "Durable history Open did not confirm a running Runtime"),
+        ("codex_open", renamed, "confirmed_exited",
+         "Repair did not preserve the original running claude_code History row"),
+        ("repair", peer, "confirmed_exited", "Repair did not preserve the original running codex History row"),
+        ("stop", renamed, "running", "Typed history did not confirm the exact stopped Runtime"),
+        ("stop", peer, "confirmed_exited", "Stop did not preserve the running peer in History"),
+        ("natural_exit", renamed, "running", "Natural exit or retained Stop history was not confirmed"),
+        ("natural_exit", peer, "running", "Natural exit or retained Stop history was not confirmed"),
+    ):
+        changed, sample = history_at(event)
+        sample["history"][session]["observation"] = "unavailable"
+        rejects(changed, Hold, "Required History liveness unavailable")
+        sample["history"][session]["observation"] = wrong_state
+        rejects(changed, Fail, reason)
+
+    changed, sample = history_at("w1_refusal")
+    sample["history"][original]["observation"] = "running"
+    rejects(changed, Fail, "W1 history did not corroborate the original peer and refusal")
 
     for event in ("stop", "natural_exit"):
         changed, sample = history_at(event)
@@ -1523,6 +1617,34 @@ def test_history_grading(record, digest, captures, observations):
             changed, sample = history_at(event)
             sample["history"][renamed]["title_digest"] = token(display_name)
             rejects(changed, Fail, f"Renamed title did not persist at {event}")
+
+
+def test_final_history_recheck(record, digest, captures, observations):
+    final = captures["natural_exit"]["installed"]
+    inputs = {"observations.json": observations, **{f"{event}.json": captures[event] for event in EVENTS}}
+    with patch.object(sys, "argv", ["collector", "--report", "/fixture/report.json",
+                                   "--observations", "/fixture/observations.json",
+                                   "--build-record", "/fixture/producer.json", "--build-record-sha256", digest]), \
+            patch(__name__ + ".private_path", side_effect=lambda path, **kwargs: path), \
+            patch(__name__ + ".producer", return_value=record), \
+            patch(__name__ + ".load", side_effect=lambda path: inputs[path.name]), \
+            patch(__name__ + ".capture") as capture_live, \
+            patch(__name__ + ".write_private") as write, patch("builtins.print"):
+        capture_live.return_value = {"installed": final}
+        assert main() == 0
+        assert write.call_args.args[1]["outcome"] == "PASS"
+        for row in final["operations"].values():
+            for state, exit_code, outcome, reason in (
+                ("unavailable", 2, "HOLD", "Required History liveness unavailable"),
+                ("running", 1, "FAIL", "Current installed app, service or final history differs from the final capture"),
+            ):
+                changed = copy.deepcopy(final)
+                changed["history"][row["session"]]["observation"] = state
+                capture_live.return_value = {"installed": changed}
+                assert main() == exit_code
+                report = write.call_args.args[1]
+                assert report["outcome"] == outcome and report[outcome.lower()] == [reason]
+                assert report["events"] is None and report["lifecycle"] is None
 
 
 def self_test():
@@ -1637,7 +1759,9 @@ def self_test():
     assert validate_events(record, digest, captures, observations)["w3_additional_provider_starts"] == {
         "claude_code": 0, "codex": 0,
     }
+    test_history_pagination(record, digest)
     test_history_grading(record, digest, captures, observations)
+    test_final_history_recheck(record, digest, captures, observations)
 
     for event in ("relaunch", "fresh_control"):
         captured = copy.deepcopy(captures[event])
@@ -2054,6 +2178,8 @@ def main():
         lifecycle = validate_events(record, digest, captures, observations)
         live = capture("natural_exit", record, digest, None)["installed"]
         saved = captures["natural_exit"]["installed"]
+        for row in field(saved, "operations").values():
+            history_liveness(history_row(live, row))
         require(live == saved, "Current installed app, service or final history differs from the final capture")
         events = [{**captures[event], "gui": {
             name: observations["events"][event][name] for name in GUI_FIELDS.get(event, ())
