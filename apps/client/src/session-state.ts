@@ -1061,7 +1061,6 @@ export async function runMountedTerminalStream(stream: MountedStream) {
   const terminal = binding.terminal;
   const view = terminal.view_id;
   const active = () => scope.owns(view) && updateMountedStream(stream, confirmation) !== "stale";
-  const gridFenced = () => stream.access() === "draining" || stream.access() === "retaining";
   const permitted = (release?: ConfirmationRecovery) => active() && confirmation.recovery === release;
   const readOnly = (chunk: Chunk): Chunk => {
     const { paste_incarnation, paste_completion, ...observation } = chunk;
@@ -1088,7 +1087,7 @@ export async function runMountedTerminalStream(stream: MountedStream) {
     let submitted = false;
     const rendered = await stream.consume(view, sample, async () => {
       if (!permitted(release)) return;
-      if (gridFenced() && sample.geometry) throw Error("Потік перервано");
+      if (stream.access() === "draining" && sample.geometry) throw Error("Потік перервано");
       const accept = () => {
         if (!permitted(release)) return false;
         if (stream.acceptRenderer()) return true;
@@ -1096,7 +1095,8 @@ export async function runMountedTerminalStream(stream: MountedStream) {
         return false;
       };
       const guardGrid = () => {
-        if (!permitted(release) || gridFenced()) throw Error("Потік перервано");
+        // @contract: Settle only this View's issued grid; the native barrier owns the original deadline.
+        if (!accept() || stream.access() === "draining") throw Error("Потік перервано");
       };
       await routing.consume(sample, {
         async write(data) {
@@ -1106,7 +1106,6 @@ export async function runMountedTerminalStream(stream: MountedStream) {
         },
         resize(size) {
           guardGrid();
-          if (!accept()) throw Error("Потік перервано");
           submitted = true;
           return sink.resize(size);
         },
