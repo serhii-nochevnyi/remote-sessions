@@ -2805,8 +2805,7 @@ impl Engine {
                     };
                     if let Some(sample) = sample
                         && let Ok(Ok(observation)) =
-                            tokio::time::timeout_at(deadline, sample.observe_reference(proof))
-                                .await
+                            tokio::time::timeout_at(deadline, sample.observe_reference(proof)).await
                     {
                         if let Some(owner) = observation {
                             record.row.observation = HistoryObservation::Running;

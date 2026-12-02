@@ -370,10 +370,7 @@ mod w1_create_tests {
         assert_eq!(pending_observation().await, HistoryObservation::Running);
         fs::remove_file(fixture.root.join("stop-followup-unavailable")).unwrap();
         fixture.set(&pane_file, format!("$1|@1|%7|{}\n", std::process::id()));
-        assert_eq!(
-            pending_observation().await,
-            HistoryObservation::Unavailable
-        );
+        assert_eq!(pending_observation().await, HistoryObservation::Unavailable);
         fixture.set(&pane_file, pane);
         assert!(session_history(&fixture).await.iter().any(|row| {
             row.session_id == session
