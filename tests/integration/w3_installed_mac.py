@@ -4,6 +4,7 @@ import argparse
 import copy
 import ctypes
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -18,7 +19,7 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from unittest.mock import patch
 
 sys.dont_write_bytecode = True
@@ -936,6 +937,43 @@ def capture(event, record, digest, manifest, status_path=None, *, record_path=No
     return {**sample, "captured_ns": time.time_ns()}
 
 
+def collect_events(record, digest, record_path):
+    def unique_fields(pairs):
+        request = dict(pairs)
+        if len(request) != len(pairs):
+            raise ValueError("Duplicate request field")
+        return request
+
+    collector_run_id = str(uuid.uuid4())
+    print(f"W3 collector run {collector_run_id}", file=sys.stderr, flush=True)
+    captures = {}
+    for event in EVENTS:
+        print(f"Next event: {event}", file=sys.stderr, flush=True)
+        line = sys.stdin.readline()
+        if not line.endswith("\n"):
+            raise Hold(f"Collection interrupted before {event}")
+        try:
+            request = json.loads(line, object_pairs_hook=unique_fields)
+        except (ValueError, RecursionError):
+            raise Hold(f"Invalid JSON capture request for {event}") from None
+        if (not isinstance(request, dict) or request.get("event") != event
+                or request.keys() - {"event", "w1_source", "terminal_status"}):
+            raise Hold(f"Expected a capture request for {event} with only optional expectation paths")
+        paths = {}
+        for key in request.keys() - {"event"}:
+            path = request[key]
+            if not isinstance(path, str) or not Path(path).is_absolute():
+                raise Hold(f"Expected an absolute private {key} path for {event}")
+            paths[key] = Path(path)
+        captures[event] = capture(event, record, digest, paths.get("w1_source"),
+                                  paths.get("terminal_status"), record_path=record_path)
+    print("All events captured. Close stdin to grade while the app and services are still live.",
+          file=sys.stderr, flush=True)
+    if sys.stdin.readline():
+        raise Hold("Unexpected request after natural_exit")
+    return collector_run_id, captures
+
+
 def live_provider(sample, provider=None):
     rows = [row for row in field(sample, "operations").values()
             if provider is None or row["provider"] == provider]
@@ -1631,32 +1669,109 @@ def test_history_grading(record, digest, captures, observations):
             rejects(changed, Fail, f"Renamed title did not persist at {event}")
 
 
-def test_final_history_recheck(record, digest, captures, observations):
+def test_collector_provenance(directory, producer_path, record, digest, captures, observations):
     final = captures["natural_exit"]["installed"]
-    inputs = {"observations.json": observations, **{f"{event}.json": captures[event] for event in EVENTS}}
-    with patch.object(sys, "argv", ["collector", "--report", "/fixture/report.json",
-                                   "--observations", "/fixture/observations.json",
-                                   "--build-record", "/fixture/producer.json", "--build-record-sha256", digest]), \
-            patch(__name__ + ".private_path", side_effect=lambda path, **kwargs: path), \
-            patch(__name__ + ".producer", return_value=record), \
-            patch(__name__ + ".load", side_effect=lambda path: inputs[path.name]), \
-            patch(__name__ + ".capture") as capture_live, \
-            patch(__name__ + ".write_private") as write, patch("builtins.print"):
-        capture_live.return_value = {"installed": final}
-        assert main() == 0
-        assert write.call_args.args[1]["outcome"] == "PASS"
-        for row in final["operations"].values():
-            for state, exit_code, outcome, reason in (
-                ("unavailable", 2, "HOLD", "Required History liveness unavailable"),
-                ("running", 1, "FAIL", "Current installed app, service or final history differs from the final capture"),
-            ):
-                changed = copy.deepcopy(final)
-                changed["history"][row["session"]]["observation"] = state
-                capture_live.return_value = {"installed": changed}
-                assert main() == exit_code
-                report = write.call_args.args[1]
-                assert report["outcome"] == outcome and report[outcome.lower()] == [reason]
-                assert report["events"] is None and report["lifecycle"] is None
+    load_private = load
+    observations_path = directory / "observations.json"
+    write_private(observations_path, observations)
+    substituted = copy.deepcopy(captures)
+    setup_process = captures["setup"]["installed"]["app"]["process"]
+    substituted["setup"]["installed"]["app"]["process"]["pid"] = setup_process["pid"] + 1000
+    validate_events(record, digest, substituted, observations)
+    for event, evidence in substituted.items():
+        write_private(directory / f"{event}.json", evidence)
+
+    requests, paths = [], []
+    for event in EVENTS:
+        source = directory / "w1-source.json" if event in W1_EVENTS or event in REPAIR_EVENTS else None
+        status = directory / f"{event}-status.json" if "views" in captures[event] else None
+        paths.append((source, status))
+        request = {"event": event}
+        if source:
+            request["w1_source"] = str(source)
+        if status:
+            request["terminal_status"] = str(status)
+        requests.append(json.dumps(request) + "\n")
+
+    def run(name, exit_code, *, lines=requests, samples=captures, live=final, controlled=True):
+        report_path = directory / f"{name}-report.json"
+        argv = ["collector", "--report", str(report_path), "--observations", str(observations_path),
+                "--build-record", str(producer_path), "--build-record-sha256", digest]
+        if controlled:
+            argv.append("--collect-run")
+        responses = [samples[event] for event in EVENTS] if controlled else []
+        responses.append({"installed": live})
+
+        def read_expectations(path):
+            assert capture_live.call_count == len(EVENTS)
+            return load_private(path)
+
+        with patch.object(sys, "argv", argv), patch.object(sys, "stdin", io.StringIO("".join(lines))), \
+                patch.object(sys, "stderr", io.StringIO()) as prompts, redirect_stdout(io.StringIO()) as output, \
+                patch(__name__ + ".load", side_effect=read_expectations) as read, \
+                patch(__name__ + ".capture", side_effect=responses) as capture_live:
+            assert main() == exit_code, name
+        report = load(report_path)
+        assert report["outcome"] == {0: "PASS", 1: "FAIL", 2: "HOLD"}[exit_code]
+        assert f"W3 installed evidence: {report['outcome']}" in output.getvalue().splitlines()
+        assert report_path.stat().st_mode & 0o777 == 0o600
+        if exit_code:
+            assert report["events"] is None and report["lifecycle"] is None
+        return report, capture_live, read, prompts.getvalue()
+
+    report, capture_live, read, _ = run("standalone", 2, controlled=False, samples=substituted)
+    assert report["hold"] == ["Missing collector-owned lifecycle capture; start --collect-run"]
+    capture_live.assert_not_called()
+    read.assert_not_called()
+
+    report, capture_live, read, prompts = run("ordered", 0)
+    assert [entry["event"] for entry in report["events"]] == list(EVENTS)
+    assert report["events"][1]["installed"]["app"]["process"]["pid"] == token([digest, setup_process["pid"]])
+    run_id = prompts.splitlines()[0].split()[-1]
+    assert identifier(run_id) and run_id != record["run_id"]
+    assert {entry["collector_run_id"] for entry in report["events"]} == {token([digest, run_id])}
+    assert prompts.splitlines()[1:-1] == [f"Next event: {event}" for event in EVENTS]
+    assert [call.args for call in capture_live.call_args_list] == [
+        (event, record, digest, source, status) for event, (source, status) in zip(EVENTS, paths)
+    ] + [("natural_exit", record, digest, None)]
+    assert all(call.kwargs == {"record_path": producer_path} for call in capture_live.call_args_list)
+    read.assert_called_once_with(observations_path)
+
+    for name, lines, count in (
+        ("interrupted", requests[:-1], len(EVENTS) - 1),
+        ("reordered", [requests[1], requests[0]], 0),
+        ("duplicated", [requests[0], requests[0]], 1),
+        ("duplicate-field", [requests[0], '{"event":"w1_launch","event":"setup"}\n'], 1),
+        ("trailing-duplicate", requests + [requests[-1]], len(EVENTS)),
+        ("substituted", [requests[0], json.dumps(substituted["setup"]) + "\n"], 1),
+    ):
+        report, capture_live, read, _ = run(name, 2, lines=lines)
+        assert report["hold"] and capture_live.call_count == count
+        read.assert_not_called()
+
+    changed = copy.deepcopy(captures)
+    changed["setup"]["installed"]["run_length"] = 81
+    report, capture_live, read, _ = run("contradiction", 1, samples=changed)
+    assert report["fail"] == ["Installed layout or artifact mismatch at setup"]
+    assert capture_live.call_count == len(EVENTS)
+    read.assert_called_once_with(observations_path)
+
+    for row in final["operations"].values():
+        for state, exit_code, outcome, reason in (
+            ("unavailable", 2, "hold", "Required History liveness unavailable"),
+            ("running", 1, "fail", "Current installed app, service or final history differs from the final capture"),
+        ):
+            changed = copy.deepcopy(final)
+            changed["history"][row["session"]]["observation"] = state
+            report, capture_live, _, _ = run(f"{row['session']}-{state}", exit_code, live=changed)
+            assert report[outcome] == [reason]
+            assert capture_live.call_count == len(EVENTS) + 1
+
+    observations_path.unlink()
+    report, capture_live, read, _ = run("missing-expectations", 2)
+    assert report["hold"] == ["Private input or live macOS witness unavailable (intake)"]
+    assert capture_live.call_count == len(EVENTS)
+    read.assert_called_once_with(observations_path)
 
 
 def self_test():
@@ -1758,22 +1873,12 @@ def self_test():
                         pass
                     else:
                         raise AssertionError("Accepted a changed W1 executable or server generation")
-        observations_path = directory / "observations.json"
-        write_private(observations_path, observations)
-        for event, evidence in captures.items():
-            write_private(directory / f"{event}.json", evidence)
-        report = directory / "report.json"
-        with patch.object(sys, "argv", ["w3_installed_mac.py", "--build-record", str(path),
-                                       "--build-record-sha256", expected, "--observations",
-                                       str(observations_path), "--report", str(report)]), \
-                patch.object(sys, "platform", "fixture"):
-            assert main() == 2 and load(report)["outcome"] == "HOLD"
+        test_collector_provenance(directory, path, record, digest, captures, observations)
     assert validate_events(record, digest, captures, observations)["w3_additional_provider_starts"] == {
         "claude_code": 0, "codex": 0,
     }
     test_history_pagination(record, digest)
     test_history_grading(record, digest, captures, observations)
-    test_final_history_recheck(record, digest, captures, observations)
 
     for event in ("relaunch", "fresh_control"):
         captured = copy.deepcopy(captures[event])
@@ -2026,6 +2131,7 @@ def self_test():
                 continue
             raise AssertionError(f"Accepted a changed {event} {field_name}")
     print("W3 installed evidence self-test: PASS")
+    print("W3 installed collector provenance self-test: PASS")
 
 
 def describe_native():
@@ -2035,17 +2141,21 @@ Retain the producer digest independently and keep its private .app.dwarf and
 account and application installation, tmux 3.8, and both real provider CLIs.
 Open the app from Finder without lab overrides. Use non-model interaction only.
 
-For each event, capture its live witnesses in order with:
-  python3 tests/integration/w3_installed_mac.py --capture-native EVENT \\
+Start one collector and leave it running for the whole lifecycle.
+  python3 tests/integration/w3_installed_mac.py --collect-run \\
     --build-record "$PRIVATE_DIR/w3-build.json" \\
     --build-record-sha256 "$W3_BUILD_RECORD_SHA256" \\
-    --report "$PRIVATE_DIR/EVENT.json"
+    --observations "$PRIVATE_DIR/w3-observations.json" \\
+    --report "$PRIVATE_DIR/w3-report.json"
 
-Add --w1-source "$PRIVATE_DIR/w1-source.json" to each event from w1_launch
-through w1_resumed. Use the same copied original lab record for enrollment
-and capture. Supply it again for repair_unavailable and repair so the
-original W1 server serves as the unrelated tmux control. For events with a
-View, including before_quit, also pass --terminal-status "$PRIVATE_DIR/status.json".
+Follow the next-event prompt on stderr. When the witness is settled, submit
+one JSON object on stdin and wait for the next prompt before changing state.
+  {"event":"w1_launch","w1_source":"/private/path/w1-source.json","terminal_status":"/private/path/w1_launch-status.json"}
+
+Use the absolute w1_source path from w1_launch through w1_resumed and again
+for repair_unavailable and repair. Use the same copied original lab record
+for enrollment and capture. For each event with a View, including before_quit,
+supply the absolute terminal_status path for that event.
 Use a private 0600 file with a one-entry JSON array for the expected selection.
   status          Terminal status for the selected View, including terminal
                   (view_id, agent_epoch, target), epoch and committed grid.
@@ -2076,8 +2186,8 @@ Keep the managed catalog readable during Repair so the outage capture can
 compare the operation digest without contacting the unavailable agent.
 The captures read typed health, OS process paths and birth,
 launchd registration, artifact digests, dedicated tmux and the managed
-catalog and pane metadata. Each capture requires a fresh 0600 output file.
-Capture the GUI fields below separately from observed app/native results.
+catalog and pane metadata. The collector retains these samples in memory.
+Record the GUI fields below as expectations in the private observations file.
 
 w1_launch          In the W1 app create one real provider Session via Create.
                    Capture its settled operation with its original View alive.
@@ -2120,10 +2230,10 @@ stop               Confirm Stop of that Runtime and check its retained history
                    and the other original live Runtime.
 natural_exit       Exit the other provider normally with no model request.
                    Capture its retained history. Leave the app/services up
-                   for the intake to independently recheck the final state.
+                   for the collector to independently recheck the final state.
 
 Save w3-observations.json with the producer's run_id and producer_sha256,
-and an events object keyed by the event names below. Include only observed
+and an events object keyed by the events listed below. Include only observed
 fields. A missing native View ID or an unavailable GUI/service witness is
 HOLD. View fields are the UUIDs from the actual native attachment/status,
 never UUIDs generated by the operator. 'order', 'selected' and 'attached'
@@ -2136,12 +2246,13 @@ workspace paths out of the report. Boolean fields represent observed results.
         print(f"  {event:<19} {', '.join(fields)}")
     print(f"  diagnostics values: {json.dumps(DIAGNOSTICS, sort_keys=True)}")
     print("""
-Grade the run using the private observations plus same-directory event captures:
-  python3 tests/integration/w3_installed_mac.py \\
-    --build-record "$PRIVATE_DIR/w3-build.json" \\
-    --build-record-sha256 "$W3_BUILD_RECORD_SHA256" \\
-    --observations "$PRIVATE_DIR/w3-observations.json" \\
-    --report "$PRIVATE_DIR/w3-report.json"
+After natural_exit, save the private observations file and close stdin
+(Control-D on an empty line in an interactive terminal). The same process
+reads the GUI expectations once, grades its ordered live captures and takes
+an independent final sample while the app and services remain live.
+An interrupted or invalid sequence is HOLD. Restart from the initial
+disposable state with a fresh report path. Standalone --capture-native
+samples are diagnostics and cannot supply lifecycle evidence.
 """)
 
 
@@ -2166,10 +2277,11 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--self-test", action="store_true")
     modes.add_argument("--describe-native", action="store_true")
-    modes.add_argument("--capture-native", choices=EVENTS)
+    modes.add_argument("--capture-native", choices=EVENTS, help="Record a standalone diagnostic sample")
+    modes.add_argument("--collect-run", action="store_true", help="Capture and grade one live lifecycle")
     parser.add_argument("--build-record", type=Path)
     parser.add_argument("--build-record-sha256")
-    parser.add_argument("--observations", type=Path)
+    parser.add_argument("--observations", type=Path, help="Private GUI expectations for --collect-run")
     parser.add_argument("--report", type=Path)
     parser.add_argument("--w1-source", type=Path)
     parser.add_argument("--terminal-status", type=Path)
@@ -2181,7 +2293,7 @@ def main():
         return 0
     if (not args.report or (args.capture_native and args.observations)
             or ((args.w1_source or args.terminal_status) and not args.capture_native)):
-        parser.error("Specify a fresh --report and use --w1-source / --terminal-status only for capture")
+        parser.error("Specify a fresh --report and use --w1-source / --terminal-status only with --capture-native")
     try:
         private_path(args.report)
     except (OSError, ValueError):
@@ -2203,25 +2315,19 @@ def main():
                 record_path=args.build_record))
             print(f"W3 native capture recorded for {args.capture_native}")
             return 0
+        if not args.collect_run:
+            raise Hold("Missing collector-owned lifecycle capture; start --collect-run")
         if not args.observations:
-            raise Hold("Missing private GUI observations")
-        path = private_path(args.observations, existing=True)
-        observations = load(path)
-        captures = {}
-        for event in EVENTS:
-            try:
-                captures[event] = load(path.parent / f"{event}.json")
-            except FileNotFoundError:
-                result["hold"].append(f"Missing native capture for {event}")
-        if result["hold"]:
-            raise Hold("Incomplete ordered installed lifecycle")
+            raise Hold("Missing private GUI expectation path")
+        collector_run_id, captures = collect_events(record, digest, args.build_record)
+        observations = load(args.observations)
         lifecycle = validate_events(record, digest, captures, observations)
-        live = capture("natural_exit", record, digest, None)["installed"]
+        live = capture("natural_exit", record, digest, None, record_path=args.build_record)["installed"]
         saved = captures["natural_exit"]["installed"]
         for row in field(saved, "operations").values():
             history_liveness(history_row(live, row))
         require(live == saved, "Current installed app, service or final history differs from the final capture")
-        events = [{**captures[event], "gui": {
+        events = [{**captures[event], "collector_run_id": collector_run_id, "gui": {
             name: observations["events"][event][name] for name in GUI_FIELDS.get(event, ())
         }} for event in EVENTS]
         result["events"] = redact(events, digest)
@@ -2232,6 +2338,8 @@ def main():
         result["outcome"] = "FAIL"
     except Hold as error:
         result["hold"].append(str(error))
+    except KeyboardInterrupt:
+        result["hold"].append("Collection interrupted")
     except (OSError, subprocess.SubprocessError, sqlite3.Error):
         result["hold"].append(f"Private input or live macOS witness unavailable ({args.capture_native or 'intake'})")
     except (KeyError, ValueError, TypeError, AttributeError):
