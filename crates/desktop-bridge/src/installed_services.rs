@@ -724,6 +724,9 @@ trait Machine: Sync {
         );
         Ok(())
     }
+
+    #[cfg(all(test, debug_assertions))]
+    fn restart_acknowledged(&self) {}
 }
 
 struct System;
@@ -1315,21 +1318,20 @@ async fn verify_stopped_runtime(
         },
     )
     .await?;
-    let DesktopSessionResponse::History { rows, .. } = response else {
-        bail!("Exact managed History unavailable: {response:?}");
+    let rows = match response {
+        DesktopSessionResponse::History { rows, .. } => rows,
+        DesktopSessionResponse::Blocked { issue } => {
+            bail!("Exact managed History blocked: {issue:?}")
+        }
+        _ => bail!("Unexpected managed History response"),
     };
-    let mut related = rows.iter().filter(|row| {
-        row.session_id == runtime.session
-            || row.runtime_id == Some(runtime.runtime)
-            || row.operation_id == Some(runtime.operation)
-    });
-    let row = related
-        .next()
+    // @contract: The exclusive predecessor cursor places the exact Session first.
+    let (row, later) = rows
+        .split_first()
         .context("Exact managed History row missing")?;
     // @security: Verify the Stop witness against the immutable launch attempt in the pre-Restart inventory.
     ensure!(
-        related.next().is_none()
-            && row.origin == HistoryOrigin::Managed
+        row.origin == HistoryOrigin::Managed
             && row.session_id == runtime.session
             && row.runtime_id == Some(runtime.runtime)
             && row.workspace_id == Some(runtime.workspace)
@@ -1340,6 +1342,11 @@ async fn verify_stopped_runtime(
                     && stop.operation.session_id == runtime.session
                     && stop.operation.runtime_id == runtime.runtime
                     && !stop.operation.mutation_id.is_nil()
+            })
+            && !later.iter().any(|other| {
+                other.session_id == runtime.session
+                    || other.runtime_id == Some(runtime.runtime)
+                    || other.operation_id == Some(runtime.operation)
             }),
         "A missing managed runtime has no exact durable Stop settlement"
     );
@@ -1980,7 +1987,10 @@ impl InstalledServices {
             )
             .map_err(fault(ServiceIssue::RepairUnverified))?;
             match agent.restart().await {
-                Ok(InstalledAgentReply::Restarting { identity }) if identity == previous => {}
+                Ok(InstalledAgentReply::Restarting { identity }) if identity == previous => {
+                    #[cfg(all(test, debug_assertions))]
+                    machine.restart_acknowledged();
+                }
                 Ok(_) => {
                     return Err((
                         ServiceIssue::RepairUnverified,
@@ -2222,11 +2232,10 @@ mod tests {
         }
     }
 
-    struct ReplacementProbe {
-        proofs_until_replacement: usize,
+    struct StopDrainProbe {
         target_pid: u32,
         inventoried_target: bool,
-        started: oneshot::Sender<bool>,
+        acknowledged: oneshot::Sender<bool>,
     }
 
     #[derive(Default)]
@@ -2243,7 +2252,7 @@ mod tests {
         agent: Option<InstalledAgentIdentity>,
         helper: Option<PathBuf>,
         restarts: usize,
-        replacement_probe: Option<ReplacementProbe>,
+        stop_drain_probe: Option<StopDrainProbe>,
         changed_birth: Option<(usize, u32)>,
     }
 
@@ -2454,7 +2463,7 @@ mod tests {
                 });
             }
             let mut process = process_identity(pid)?;
-            if let Some(probe) = &mut observed.replacement_probe
+            if let Some(probe) = &mut observed.stop_drain_probe
                 && probe.target_pid == pid
             {
                 probe.inventoried_target = true;
@@ -2507,23 +2516,25 @@ mod tests {
         }
 
         fn launchd_listener(&self, stream: &UnixStream) -> Result<()> {
-            let mut observed = self.observations.lock().unwrap();
             ensure!(
-                !observed.withhold_registration_proof,
+                !self
+                    .observations
+                    .lock()
+                    .unwrap()
+                    .withhold_registration_proof,
                 "Fixture registration listener unverified"
             );
             assert_eq!(stream.peer_cred()?.uid(), account()?.0);
-            if let Some(probe) = &mut observed.replacement_probe {
-                probe.proofs_until_replacement -= 1;
-                if probe.proofs_until_replacement == 0 {
-                    let probe = observed.replacement_probe.take().unwrap();
-                    probe
-                        .started
-                        .send(probe.inventoried_target)
-                        .expect("Repair fixture dropped its probe");
-                }
-            }
             Ok(())
+        }
+
+        fn restart_acknowledged(&self) {
+            if let Some(probe) = self.observations.lock().unwrap().stop_drain_probe.take() {
+                probe
+                    .acknowledged
+                    .send(probe.inventoried_target)
+                    .expect("Repair fixture dropped its Stop drain probe");
+            }
         }
     }
 
@@ -2785,19 +2796,18 @@ exec "$tmux" "${{args[@]}}"
                 })
                 .await
                 .expect("Host did not admit Stop and dispatch its guarded command");
-                let (probe, replacement) = oneshot::channel();
-                // @invariant: Repair proves the old registration before inventory and Restart.
-                // @invariant: Verify the replacement only after Restart acknowledgement.
-                self.machine.observations.lock().unwrap().replacement_probe =
-                    Some(ReplacementProbe {
-                        proofs_until_replacement: 3,
-                        target_pid: target.pid,
-                        inventoried_target: false,
-                        started: probe,
-                    });
+                let (acknowledged, draining) = oneshot::channel();
+                self.machine.observations.lock().unwrap().stop_drain_probe = Some(StopDrainProbe {
+                    target_pid: target.pid,
+                    inventoried_target: false,
+                    acknowledged,
+                });
                 let release = async {
                     assert!(
-                        timeout(PROBE_TIMEOUT, replacement).await.unwrap().unwrap(),
+                        timeout(INVENTORY_TIMEOUT, draining)
+                            .await
+                            .expect("Restart did not acknowledge Stop drain")
+                            .unwrap(),
                         "Repair did not inventory the admitted Stop's target before Restart"
                     );
                     assert_eq!(self.machine.observations.lock().unwrap().restarts, restarts);
