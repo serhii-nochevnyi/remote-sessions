@@ -479,13 +479,22 @@ mod w1_create_tests {
         stop(job).await;
         #[cfg(target_os = "macos")]
         {
-            stop_during_repair(false).await;
-            stop_during_repair(true).await;
+            stop_during_repair(RepairStopCase::TemporaryContention).await;
+            stop_during_repair(RepairStopCase::DeadlineExhausted).await;
+            stop_during_repair(RepairStopCase::LostReply).await;
         }
     }
 
     #[cfg(target_os = "macos")]
-    async fn stop_during_repair(reply_lost_before_effect: bool) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RepairStopCase {
+        TemporaryContention,
+        DeadlineExhausted,
+        LostReply,
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn stop_during_repair(case: RepairStopCase) {
         use crate::model::{
             InstalledAgentIdentity, InstalledAgentMessage, InstalledAgentReply,
             InstalledAgentRequest, LocalFileIdentity,
@@ -495,8 +504,12 @@ mod w1_create_tests {
         let fixture = stop_fixture();
         let armed = Arc::new(Notify::new());
         let proceed = Arc::new(Notify::new());
+        let reply_lost_before_effect = case == RepairStopCase::LostReply;
+        let after_reply =
+            (!reply_lost_before_effect).then(|| Arc::new(engine::StopReplyPause::default()));
         let mut engine = fixture.engine();
         engine.stop_after_arm = Some((armed.clone(), proceed.clone()));
+        engine.stop_after_reply = after_reply.clone();
         let file = LocalFileIdentity {
             device: 1,
             inode: 1,
@@ -551,12 +564,15 @@ mod w1_create_tests {
             result = &mut submit => panic!("Stop returned before its journal pause: {result:?}"),
             result = tokio::time::timeout(IO_TIMEOUT, armed.notified()) => result.unwrap(),
         }
-        let disposition = || async {
-            lane.run(move |db, _| Ok(db.stop_record(operation.mutation_id)?.unwrap().disposition))
+        let journal = |lane: CatalogLane| async move {
+            lane.run(move |db, _| Ok(db.stop_record(operation.mutation_id)?.unwrap()))
                 .await
                 .unwrap()
         };
-        assert_eq!(disposition().await, catalog::StopDisposition::Armed);
+        let original = journal(lane.clone()).await;
+        assert_eq!(original.operation, operation);
+        assert_eq!(original.disposition, catalog::StopDisposition::Armed);
+        assert!(original.witness.is_some());
         assert!(!dispatch_log.exists());
 
         let mut peer = connect_agent(&fixture.root).await.unwrap();
@@ -571,6 +587,26 @@ mod w1_create_tests {
         assert!(
             matches!(identified.installed, InstalledAgentReply::Identity { identity: observed } if observed == identity)
         );
+        let mut release_catalog = if let Some(pause) = &after_reply {
+            proceed.notify_one();
+            tokio::time::timeout(IO_TIMEOUT, pause.observed.notified())
+                .await
+                .expect("Stop did not receive its guarded tmux reply");
+            assert_eq!(
+                fs::read_to_string(&killed).unwrap(),
+                format!("{}\n", runtime.tmux_name)
+            );
+            let release = lane.hold_full_for_stop_fixture().await;
+            assert_eq!(
+                lane.call(ProductRequest::CatalogReadiness {}).await,
+                ProductResponse::Blocked {
+                    issue: ProductIssue::CatalogBusy
+                }
+            );
+            Some(release)
+        } else {
+            None
+        };
         let restarting: InstalledAgentMessage<InstalledAgentReply> = exchange_on_ref(
             &mut peer,
             &InstalledAgentMessage {
@@ -593,31 +629,54 @@ mod w1_create_tests {
             },
         );
         assert!(!job.0.is_finished());
-        assert_eq!(disposition().await, catalog::StopDisposition::Armed);
-        assert!(!dispatch_log.exists());
-        proceed.notify_one();
+        if let Some(pause) = &after_reply {
+            pause.proceed.notify_one();
+            tokio::time::timeout(IO_TIMEOUT, pause.waiting.notified())
+                .await
+                .expect("Stop did not wait for the full catalog lane");
+            assert!(!job.0.is_finished());
+            if case == RepairStopCase::TemporaryContention {
+                release_catalog.take().unwrap().send(()).unwrap();
+            }
+        } else {
+            assert_eq!(
+                journal(lane.clone()).await.disposition,
+                catalog::StopDisposition::Armed
+            );
+            assert!(!dispatch_log.exists());
+            proceed.notify_one();
+        }
         tokio::time::timeout(IO_TIMEOUT, &mut job.0)
             .await
-            .unwrap()
+            .expect("verified Restart did not drain the admitted Stop")
             .unwrap()
             .unwrap();
-        assert_eq!(
-            disposition().await,
-            if reply_lost_before_effect {
-                catalog::StopDisposition::Armed
-            } else {
-                catalog::StopDisposition::Witnessed
-            }
-        );
+        if let Some(release) = release_catalog {
+            release.send(()).unwrap();
+        }
         drop(lane);
         fixture.wait_restart_released().await;
-        let job = fixture.serve(fixture.lane().await).await;
+        let lane = fixture.lane().await;
+        let job = fixture.serve(lane.clone()).await;
+        let persisted = journal(lane).await;
+        assert_eq!(persisted.operation, original.operation);
+        assert_eq!(persisted.witness, original.witness);
+        assert_eq!(
+            persisted.disposition,
+            if case == RepairStopCase::TemporaryContention {
+                catalog::StopDisposition::Witnessed
+            } else {
+                catalog::StopDisposition::Armed
+            }
+        );
 
         if reply_lost_before_effect {
             fs::remove_file(fixture.root.join("stop-reply-lost-before-effect")).unwrap();
         } else {
             fs::remove_file(fixture.root.join("stop-followup-unavailable")).unwrap();
-            fixture.set("replacement-server", "");
+            if case == RepairStopCase::TemporaryContention {
+                fixture.set("replacement-server", "");
+            }
         }
         let history = || async {
             let rows = session_history(&fixture).await;
@@ -646,21 +705,16 @@ mod w1_create_tests {
                 status: model::HistoryStopStatus::Unconfirmed
             })
         );
-        if reply_lost_before_effect {
-            assert_eq!(
-                desktop(&fixture, stop_request(operation, false)).await,
-                DesktopSessionResponse::Stop {
-                    operation,
-                    status: StopStatus::Unconfirmed
-                },
-            );
-            assert_eq!(
-                desktop(&fixture, stop_request(operation, true)).await,
-                DesktopSessionResponse::Stop {
-                    operation,
-                    status: StopStatus::Unconfirmed
-                },
-            );
+        if case != RepairStopCase::TemporaryContention {
+            for submit in [false, true] {
+                assert_eq!(
+                    desktop(&fixture, stop_request(operation, submit)).await,
+                    DesktopSessionResponse::Stop {
+                        operation,
+                        status: StopStatus::Unconfirmed
+                    },
+                );
+            }
             assert_eq!(
                 desktop(&fixture, stop_request(later, true)).await,
                 DesktopSessionResponse::Stop {
@@ -669,6 +723,8 @@ mod w1_create_tests {
                 },
             );
             assert_eq!(history().await, pending);
+        }
+        if reply_lost_before_effect {
             let Response::Runtimes { runtimes } =
                 request(&fixture.root, &Request::List {}).await.unwrap()
             else {
@@ -699,17 +755,30 @@ mod w1_create_tests {
             fixture.set("names", format!("{}\n", runtime.tmux_name));
             assert_eq!(history().await, pending);
             assert!(!killed.exists());
-        } else {
+        } else if case == RepairStopCase::TemporaryContention {
             fs::remove_file(fixture.root.join("replacement-server")).unwrap();
-            let settled = history().await;
-            assert_eq!(settled.observation, HistoryObservation::ConfirmedExited);
             assert_eq!(
-                settled.stop_operation,
-                Some(model::HistoryStop {
-                    operation,
-                    status: model::HistoryStopStatus::Stopped
-                })
+                history().await,
+                SessionHistoryRow {
+                    observation: HistoryObservation::ConfirmedExited,
+                    stop_operation: Some(model::HistoryStop {
+                        operation,
+                        status: model::HistoryStopStatus::Stopped
+                    }),
+                    ..pending
+                }
             );
+            for submit in [false, true] {
+                assert_eq!(
+                    desktop(&fixture, stop_request(operation, submit)).await,
+                    DesktopSessionResponse::Stop {
+                        operation,
+                        status: StopStatus::Stopped
+                    },
+                );
+            }
+        }
+        if !reply_lost_before_effect {
             assert_eq!(
                 fs::read_to_string(killed).unwrap(),
                 format!("{}\n", runtime.tmux_name)
