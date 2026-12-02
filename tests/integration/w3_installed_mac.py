@@ -537,7 +537,10 @@ def w1_sample(manifest, event):
 
 
 def selects_native_snapshot(snapshot, selected, client_pid, check_control):
-    if not isinstance(snapshot, dict) or type(snapshot.get("client_pid")) is not int:
+    if not isinstance(snapshot, dict):
+        return False
+    if not all(type(snapshot.get(key)) is int and snapshot[key] > 0
+               for key in ("schema", "app_pid", "client_pid")):
         return False
     terminal = snapshot.get("terminal")
     if snapshot["client_pid"] != client_pid or not isinstance(terminal, dict):
@@ -1805,6 +1808,8 @@ def self_test():
         skipped_hits = [
             {**snapshot, "client_pid": client["pid"] + 1},
             {**snapshot, "terminal": wrong_runtime},
+            {**snapshot, "terminal": conflict, "app_pid": None, "control": None},
+            {**snapshot, "terminal": conflict, "schema": True, "control": None},
             {**snapshot, "terminal": incomplete},
             {**snapshot, "terminal": {**conflict, "view_id": "invalid"}},
             {**snapshot, "terminal": None},
