@@ -458,20 +458,22 @@ export function refreshTerminalRecord(record: TerminalRecord, inventory: Invento
     const retained = { binding: reconnectFrom, state: "view-closed" as const, attempt: record.attempt };
     return history ? refreshTerminalRecord(retained, inventory, history) : retained;
   }
-  if (binding.identity.historySourceId && history && history.session_id === binding.identity.sessionId &&
-      ((history.source_id !== null && history.source_id !== binding.identity.historySourceId) ||
-        (history.original_owner && (history.original_owner.sourceId !== binding.identity.historySourceId ||
-          history.original_owner.runtimes.some(runtime => inventoryConflicts(runtime, binding.identity, binding)))) ||
-        (history.runtime_id !== null && history.runtime_id !== binding.terminal.target.runtime_id) ||
-        (history.operation_id !== null && history.operation_id !== binding.identity.operationId) ||
-        (history.workspace_id !== null && history.workspace_id !== binding.identity.workspaceId))) {
+  const { identity, terminal } = binding;
+  const source = identity.historySourceId ?? null;
+  if (history && history.session_id === identity.sessionId &&
+      ((history.source_id !== null && history.source_id !== source) ||
+        (identity.historySourceId && history.original_owner &&
+          (history.original_owner.sourceId !== identity.historySourceId ||
+            history.original_owner.runtimes.some(runtime => inventoryConflicts(runtime, identity, binding)))) ||
+        (history.runtime_id !== null && history.runtime_id !== terminal.target.runtime_id) ||
+        (history.operation_id !== null && history.operation_id !== identity.operationId) ||
+        (history.workspace_id !== null && history.workspace_id !== identity.workspaceId))) {
     return { binding, state: "changed", attempt: record.attempt };
   }
   let state = inventory ? inventoryBindingState(binding, record.state, inventory) : record.state;
-  const { identity, terminal } = binding;
   if (history?.observation === "confirmed_exited" && history.session_id === identity.sessionId &&
       history.runtime_id === terminal.target.runtime_id && history.operation_id === identity.operationId &&
-      history.workspace_id === identity.workspaceId && history.source_id === (identity.historySourceId ?? null)) {
+      history.workspace_id === identity.workspaceId && history.source_id === source) {
     if (reconnectFrom) {
       return refreshTerminalRecord({ binding: reconnectFrom, state: "view-closed", attempt: record.attempt }, inventory, history);
     }
@@ -1061,7 +1063,6 @@ export async function runMountedTerminalStream(stream: MountedStream) {
   const terminal = binding.terminal;
   const view = terminal.view_id;
   const active = () => scope.owns(view) && updateMountedStream(stream, confirmation) !== "stale";
-  const gridFenced = () => stream.access() === "draining" || stream.access() === "retaining";
   const permitted = (release?: ConfirmationRecovery) => active() && confirmation.recovery === release;
   const readOnly = (chunk: Chunk): Chunk => {
     const { paste_incarnation, paste_completion, ...observation } = chunk;
@@ -1088,7 +1089,7 @@ export async function runMountedTerminalStream(stream: MountedStream) {
     let submitted = false;
     const rendered = await stream.consume(view, sample, async () => {
       if (!permitted(release)) return;
-      if (gridFenced() && sample.geometry) throw Error("Потік перервано");
+      if (stream.access() === "draining" && sample.geometry) throw Error("Потік перервано");
       const accept = () => {
         if (!permitted(release)) return false;
         if (stream.acceptRenderer()) return true;
@@ -1096,7 +1097,8 @@ export async function runMountedTerminalStream(stream: MountedStream) {
         return false;
       };
       const guardGrid = () => {
-        if (!permitted(release) || gridFenced()) throw Error("Потік перервано");
+        // @contract: Settle only this View's issued grid; the native barrier owns the original deadline.
+        if (!accept() || stream.access() === "draining") throw Error("Потік перервано");
       };
       await routing.consume(sample, {
         async write(data) {
@@ -1106,7 +1108,6 @@ export async function runMountedTerminalStream(stream: MountedStream) {
         },
         resize(size) {
           guardGrid();
-          if (!accept()) throw Error("Потік перервано");
           submitted = true;
           return sink.resize(size);
         },
