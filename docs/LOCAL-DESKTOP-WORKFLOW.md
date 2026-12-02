@@ -128,13 +128,29 @@ Use a logged-in macOS desktop with qualified tmux 3.8, both provider CLIs, and t
 
 Use an isolated owned macOS account and disposable application installation. Keep private inputs and reports outside the checkout in an owned 0700 directory. Use 0600 for every raw record and observation file. Keep the candidate checkout clean, prepare the pinned Node and Cargo tools and use the locked dependencies. Save the producer digest printed by the builder independently of the private build record.
 
+In a separate disposable checkout of the candidate, build the debug app for the original W1 leg. Use the normal W1 lab from that checkout and keep its executable in place.
+
+```sh
+npm ci
+make build-runtime
+RS_INSTALLED_VIEW_WITNESS=1 CARGO_PROFILE_DEV_DEBUG=2 \
+  CARGO_PROFILE_DEV_SPLIT_DEBUGINFO=packed CARGO_PROFILE_DEV_STRIP=none \
+  npm run tauri -- build --debug --bundles app -- --locked
+W1_APP="$PWD/target/debug/bundle/macos/Remote Sessions.app"
+```
+
+In the W3 checkout, build the installed app and retain matching symbols for both legs before launching either build.
+
 ```sh
 umask 077
 PRIVATE_DIR=$(mktemp -d)
 npm ci
-python3 scripts/build_installed_mac.py --build-record "$PRIVATE_DIR/w3-build.json"
+python3 scripts/build_installed_mac.py --build-record "$PRIVATE_DIR/w3-build.json" \
+  --w1-debug-app "$W1_APP"
 python3 tests/integration/w3_installed_mac.py --describe-native
 ```
+
+The build-record invocation enables the native read witness and sets `CARGO_PROFILE_RELEASE_DEBUG=2`, `CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed` and `CARGO_PROFILE_RELEASE_STRIP=none` for the installed app build. It checks each packaged Mach-O executable and its matching Cargo dSYM with `xcrun dwarfdump --uuid`. It retains the private DWARF files as `w3-build.json.app.dwarf` and `w3-build.json.w1.dwarf` beside the record. The producer digest covers both executable digests, Mach-O UUIDs and symbol artifact digests. Keep the record and sidecars together. The normal packaging command uses its existing release profile. [Cargo profile overrides](https://doc.rust-lang.org/stable/cargo/reference/environment-variables.html) · [Apple build UUID matching](https://developer.apple.com/documentation/technotes/tn3178-checking-for-and-resolving-build-uuid-problems)
 
 Install the reported bundle at `/Applications/Remote Sessions.app` in the disposable environment. Preserve the built bundle bytes and modes. Finish installation before launch. The intake checks that the installed app executable and staged helper have not changed since their observed processes started. The intake checks the running executable's bundle ID `dev.remotesessions.app`, bundled `Contents/Resources/host-agent`, the installed service copy and running helper, launchd labels `dev.remotesessions.app.host-agent` and `dev.remotesessions.app.tmux`, and the account's `~/Library/Application Support/dev.remotesessions.app/run` with mode 0700 and a resolved path length of at most 80 bytes. A new build needs a new build record and run.
 
@@ -143,9 +159,21 @@ Install the reported bundle at `/Applications/Remote Sessions.app` in the dispos
 3. Create a Claude Code Session and capture its View while selected. Create a Codex Session in a different approved workspace and capture its View after Claude Code detaches. Use interaction that submits no model requests. Close and reopen one tab, capture its replacement and keep it selected. Before quitting normally, take one snapshot containing the saved tab order and selected Session, both original Runtime identities, the managed launch set and the single live selected View. Record each provider’s last verified View ID from its selected capture. In the next Finder launch, verify order, selection and selected-only read-only attachment and request fresh control. Close the restored tabs. Choose **Open** from the durable history row for Claude Code and then for Codex. Capture each original Session/Runtime pair, the replacement View and the unchanged managed launch records.
 4. Repair the agent and capture the unavailable interval, new agent birth and live registration, original tmux generation and both managed Runtimes. Use the original W1 tmux as the unrelated control. Rename one W3 Session, verify its title after relaunch, and Stop its exact Runtime. Verify the other Runtime is still live, exit it normally and confirm that both history rows persist.
 
-Use `--describe-native` for the event order and private JSON fields. For each View capture, use an observer with symbols or a verified address map for the exact running executable. Follow the selected View ID into the native bridge’s live registry and capture its terminal target, owning app process and the attachment client PID from the same registered View. The collector checks the build digest, OS process births and parentage, dedicated tmux client and live host target. Read the saved order and selection from the same app’s `remote-sessions.presentation` record for the pre-quit snapshot.
+Use `--describe-native` for the event order and the private expected-selection JSON fields. While the selected View is live, record the expected terminal status, app and client identities and app executable digest. For W1 Open, restoration and fresh control also record the settled read's control metadata. For the pre-quit snapshot record the saved order and selection from the same app's `remote-sessions.presentation` preference. Keep the selected View and its control state stable during each capture.
 
-For W1 Open, restoration and fresh control, observe the existing native read loop after grid acknowledgement. Record the settled read metadata, its acknowledged terminal, epoch and committed grid, and the writable read’s lease incarnation. The collector compares the acknowledgement with the live host. Take these observations before changing control. Keep terminal bytes, lease tokens, credentials and raw debugger output out of the evidence. A build or observer that cannot expose the exact native mapping or current acknowledgement leaves acceptance on HOLD. Leave the final installed app and services live for the intake’s independent recheck. Set `W3_BUILD_RECORD_SHA256` to the independently retained producer digest before running intake.
+Set `W3_BUILD_RECORD_SHA256` to the independently retained producer digest. For example, capture fresh control after the selected restored View has settled under its new grant.
+
+```sh
+python3 tests/integration/w3_installed_mac.py --capture-native fresh_control \
+  --build-record "$PRIVATE_DIR/w3-build.json" \
+  --build-record-sha256 "$W3_BUILD_RECORD_SHA256" \
+  --terminal-status "$PRIVATE_DIR/status.json" \
+  --report "$PRIVATE_DIR/fresh_control.json"
+```
+
+For every selected capture the collector starts system LLDB and verifies the live app's build and birth against its packaged executable and retained symbols. A hardware breakpoint at the native read marker samples the live registry entry. The collector confirms the attached tmux client's birth and parentage and the same target on the original host. Fresh control also requires a settled native grid acknowledgement and a current restored writer lease for that View. The collector compares its epoch and incarnation with the captured control claim and checks the grid and epoch against the original host before the sampled lease expires.
+
+The breakpoint has a four-second observation window and LLDB detaches with the app resuming before the host check. The collector bounds the LLDB subprocess to 15 seconds. Missing symbols, denied attach, failed detach, an unavailable native read or missing acknowledgement leave the capture on HOLD. Complete wrong-build, registration, grid or lease evidence returns FAIL. If macOS denies debugger access under the existing developer permissions, retain HOLD. Keep raw debugger output, terminal bytes, lease tokens and credentials out of evidence. Leave the final installed app and services live for intake's independent recheck. Run `make check-native` on the assembled Mac candidate. [LLDB process API](https://lldb.llvm.org/python_api/lldb.SBProcess.html)
 
 The capture checks the private tmux socket’s OS peer against the server PID and qualified executable. For W1, use the original source record and launch path for enrollment and capture. The collector resolves the launch path for OS executable comparison and checks that the resolution, peer and server generation remain stable while sampling. Keep the same W3 server running from Setup through natural exit. The managed operation digest must remain equal to the pre-quit baseline at every subsequent capture, including the Repair outage and the final two exits. Capture both durable history Opens in the Finder-launched app process observed at the tab restoration step.
 
