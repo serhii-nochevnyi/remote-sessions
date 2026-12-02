@@ -20,7 +20,10 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::{Instant as AsyncInstant, timeout_at},
+};
 use uuid::Uuid;
 
 #[cfg(any(test, debug_assertions))]
@@ -1757,16 +1760,20 @@ impl Catalog {
     pub(crate) fn advance_stop(
         &self,
         operation: StopIdentity,
+        witness: &StopWitness,
         from: StopDisposition,
         to: StopDisposition,
     ) -> CatalogResult<bool> {
         let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)
             .map_err(database_error)?;
         let current = self.history_exact(operation.session_id)?;
-        if !current
-            .and_then(|record| record.row.stop_operation)
-            .is_some_and(|stop| stop.operation == operation)
-        {
+        if !current.is_some_and(|record| {
+            record.stop_witness.as_ref() == Some(witness)
+                && record
+                    .row
+                    .stop_operation
+                    .is_some_and(|stop| stop.operation == operation)
+        }) {
             return Ok(false);
         }
         let changed = tx
@@ -2289,6 +2296,28 @@ pub(crate) struct CatalogLane {
 }
 
 impl CatalogLane {
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) async fn hold_full_for_stop_fixture(&self) -> oneshot::Sender<()> {
+        let (entered, running) = oneshot::channel();
+        let (release, held) = oneshot::channel();
+        assert!(
+            self.jobs
+                .try_send(Box::new(move |_, _| {
+                    let _ = entered.send(());
+                    let _ = held.blocking_recv();
+                }))
+                .is_ok()
+        );
+        tokio::time::timeout(crate::IO_TIMEOUT, running)
+            .await
+            .expect("catalog fixture did not occupy the writer")
+            .unwrap();
+        for _ in 0..self.jobs.max_capacity() {
+            assert!(self.jobs.try_send(Box::new(|_, _| {})).is_ok());
+        }
+        release
+    }
+
     pub(crate) fn start(
         directory: impl FnOnce() -> AnyResult<PathBuf> + Send + 'static,
         profiles: ServiceProfiles,
@@ -2362,7 +2391,7 @@ impl CatalogLane {
     }
 
     pub(crate) async fn call(&self, request: ProductRequest) -> ProductResponse {
-        self.submit(move |catalog, profiles, reply| {
+        self.submit(None, move |catalog, profiles, reply| {
             catalog.handle(request, profiles, || reply.is_closed())
         })
         .await
@@ -2381,6 +2410,7 @@ impl CatalogLane {
                 }
             }),
             response,
+            None,
         )
         .await
     }
@@ -2389,12 +2419,30 @@ impl CatalogLane {
         &self,
         action: impl FnOnce(&mut Catalog, &ServiceProfiles) -> CatalogResult<T> + Send + 'static,
     ) -> CatalogResult<T> {
-        self.submit(move |catalog, profiles, _| action(catalog, profiles))
+        self.submit(None, move |catalog, profiles, _| action(catalog, profiles))
             .await
+    }
+
+    pub(crate) async fn persist_stop_reply(
+        &self,
+        operation: StopIdentity,
+        witness: StopWitness,
+        disposition: StopDisposition,
+        stop_deadline: AsyncInstant,
+    ) -> CatalogResult<bool> {
+        let deadline = stop_deadline.min(AsyncInstant::now() + PRODUCT_TIMEOUT);
+        self.submit(Some(deadline), move |catalog, _, reply| {
+            if reply.is_closed() || AsyncInstant::now() >= deadline {
+                return Err(ProductIssue::WorkspaceCheckTimedOut);
+            }
+            catalog.advance_stop(operation, &witness, StopDisposition::Armed, disposition)
+        })
+        .await
     }
 
     async fn submit<T: Send + 'static>(
         &self,
+        admission_deadline: Option<AsyncInstant>,
         action: impl FnOnce(
             &mut Catalog,
             &ServiceProfiles,
@@ -2434,22 +2482,37 @@ impl CatalogLane {
                 let _ = reply.send(result);
             },
         );
-        self.enqueue(job, response).await
+        self.enqueue(job, response, admission_deadline).await
     }
 
     async fn enqueue<T>(
         &self,
         job: Job,
         response: oneshot::Receiver<CatalogResult<T>>,
+        admission_deadline: Option<AsyncInstant>,
     ) -> CatalogResult<T> {
-        match self.jobs.try_send(job) {
-            Ok(()) => match tokio::time::timeout(PRODUCT_TIMEOUT, response).await {
-                Ok(Ok(response)) => response,
-                Ok(Err(_)) => Err(ProductIssue::CatalogUnavailable),
-                Err(_) => Err(ProductIssue::WorkspaceCheckTimedOut),
-            },
-            Err(mpsc::error::TrySendError::Full(_)) => Err(ProductIssue::CatalogBusy),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(ProductIssue::CatalogUnavailable),
+        let deadline = if let Some(deadline) = admission_deadline {
+            let permit = timeout_at(deadline, self.jobs.reserve())
+                .await
+                .map_err(|_| ProductIssue::CatalogBusy)?
+                .map_err(|_| ProductIssue::CatalogUnavailable)?;
+            if AsyncInstant::now() >= deadline {
+                return Err(ProductIssue::CatalogBusy);
+            }
+            // @invariant: Enqueue the observed Stop reply once, even if its storage response is lost.
+            permit.send(job);
+            deadline
+        } else {
+            self.jobs.try_send(job).map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => ProductIssue::CatalogBusy,
+                mpsc::error::TrySendError::Closed(_) => ProductIssue::CatalogUnavailable,
+            })?;
+            AsyncInstant::now() + PRODUCT_TIMEOUT
+        };
+        match timeout_at(deadline, response).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(_)) => Err(ProductIssue::CatalogUnavailable),
+            Err(_) => Err(ProductIssue::WorkspaceCheckTimedOut),
         }
     }
 }
