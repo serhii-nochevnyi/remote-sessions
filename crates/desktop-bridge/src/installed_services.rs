@@ -1292,7 +1292,7 @@ async fn desktop_session_on_instance(
 }
 
 fn history_before(session: Uuid) -> Option<String> {
-    // History uses an exclusive lower bound and rejects a nil cursor.
+    // @contract: Cursor is exclusive; nil is invalid.
     session
         .as_u128()
         .checked_sub(1)
@@ -1326,8 +1326,7 @@ async fn verify_stopped_runtime(
     let row = related
         .next()
         .context("Exact managed History row missing")?;
-    // The host validates the durable Stop witness against the same immutable launch
-    // attempt that backed the pre-Restart live inventory.
+    // @security: Verify the Stop witness against the immutable launch attempt in the pre-Restart inventory.
     ensure!(
         related.next().is_none()
             && row.origin == HistoryOrigin::Managed
@@ -2674,7 +2673,7 @@ exec "$tmux" "${{args[@]}}"
         }
 
         async fn create_managed(&self) -> LiveRuntime {
-            // Create without a predecessor reuses the saved operation for this workspace and profile.
+            // @contract: Create without a predecessor reuses the saved operation for this workspace and profile.
             let directory = self
                 .scope
                 .home
@@ -2787,8 +2786,8 @@ exec "$tmux" "${{args[@]}}"
                 .await
                 .expect("Host did not admit Stop and dispatch its guarded command");
                 let (probe, replacement) = oneshot::channel();
-                // Repair proves the old registration before inventory and before Restart.
-                // The next proof starts only after the Restart acknowledgement.
+                // @invariant: Repair proves the old registration before inventory and Restart.
+                // @invariant: Verify the replacement only after Restart acknowledgement.
                 self.machine.observations.lock().unwrap().replacement_probe =
                     Some(ReplacementProbe {
                         proofs_until_replacement: 3,
@@ -2817,7 +2816,7 @@ exec "$tmux" "${{args[@]}}"
                 operation,
                 status: expected,
             };
-            // Restart can close the old connection after Stop settles and before its reply.
+            // @invariant: Restart may close the old connection after Stop settles, before its reply.
             if let Ok(reply) = reply {
                 assert_eq!(reply, expected_reply);
             }
