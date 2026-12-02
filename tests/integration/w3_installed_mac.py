@@ -511,6 +511,14 @@ def w1_sample(manifest, event):
     return {**result, **operations(lab.catalog, lab.state, tmux)}
 
 
+def matches_selected_view(terminal, snapshot, selected, client_pid):
+    return (
+        terminal["view_id"] == selected["view_id"]
+        and terminal["target"]["runtime_id"] == selected["target"]["runtime_id"]
+        and snapshot["client_pid"] == client_pid
+    )
+
+
 def lldb_snapshot(debugger, request):
     """Observe the native read marker by address, without evaluating code in the app."""
     import lldb
@@ -596,12 +604,9 @@ def lldb_snapshot(debugger, request):
                     raise Hold("Native read witness payload is unavailable")
                 sampled_ns, snapshot = json.loads(payload)
                 terminal = field(snapshot, "terminal")
-                if (terminal["view_id"] != selected["view_id"]
-                        and terminal["target"]["runtime_id"] != selected["target"]["runtime_id"]
-                        and snapshot["client_pid"] != request["client_pid"]):
+                if not matches_selected_view(terminal, snapshot, selected, request["client_pid"]):
                     break
                 if (request["check_control"] and terminal == selected
-                        and snapshot["client_pid"] == request["client_pid"]
                         and (snapshot["control"] or {}).get("writable") is None):
                     break
                 return {"macho_uuid": loaded.GetUUIDString().lower(), "sampled_ns": sampled_ns,
@@ -1525,6 +1530,17 @@ def self_test():
                          "terminal": copy.deepcopy(status["terminal"]), "owner_directory": str(run),
                          "control": copy.deepcopy(registry["control"])},
         }
+        snapshot = native["snapshot"]
+        selected = status["terminal"]
+        observed = snapshot["terminal"]
+        assert matches_selected_view(observed, snapshot, selected, client["pid"])
+        with patch.dict(observed, view_id=str(uuid.uuid4())):
+            assert not matches_selected_view(observed, snapshot, selected, client["pid"])
+        with patch.dict(observed["target"], runtime_id=str(uuid.uuid4())):
+            assert not matches_selected_view(observed, snapshot, selected, client["pid"])
+        with patch.dict(snapshot, client_pid=client["pid"] + 1):
+            assert not matches_selected_view(observed, snapshot, selected, client["pid"])
+
         paths = {owner["pid"]: (APP_PATH / "Contents/MacOS/client", owner),
                  client["pid"]: (tmux_path, client), registry["host"]["pid"]: (run / "agent", registry["host"])}
 
@@ -1563,7 +1579,6 @@ def self_test():
                 else:
                     raise AssertionError(f"Accepted invalid native evidence ({reason})")
 
-            snapshot = native["snapshot"]
             if event == "relaunch":
                 epoch = {"agent": status["terminal"]["agent_epoch"], "owner": str(uuid.uuid4())}
                 incarnation = str(uuid.uuid4())
