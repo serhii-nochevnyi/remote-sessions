@@ -41,6 +41,7 @@ EVENTS = (
 REPAIR_EVENTS = ("repair_unavailable", "repair")
 EXPECTED_WRITABLE = {"w1_open": False, "relaunch": False, "fresh_control": True}
 REGISTRY_METHOD = "lldb-native-read-v1"
+AGENT_IDENTIFY = {"installed": {"op": "identify"}}
 MAX_SNAPSHOT_BYTES = 8192
 LEASE_TTL_US = 15_000_000
 W1_EVENTS = {"w1_launch", "setup", "w1_before_open", "w1_open", "w1_refusal", "w1_resumed"}
@@ -268,6 +269,11 @@ def definition(label, pid):
     return path, identity, plist
 
 
+def registration_reply(run, registration):
+    endpoint = run / ("p" + uuid.UUID(registration).hex[:20])
+    return ipc(endpoint, AGENT_IDENTIFY)[1]
+
+
 def agent_sample(run, record):
     pid = health(run)
     path, identity, plist = definition(LABELS[0], pid)
@@ -275,14 +281,12 @@ def agent_sample(run, record):
     executable = executable_witness(path, identity)
     require(path == run.parent / "helpers" / f"host-agent-{expected}"
             and sha256(path) == expected, "Loaded helper differs from the packaged helper")
-    request = {"installed": {"op": "identify"}}
-    peer, reply = ipc(run / "agent.sock", request)
+    peer, reply = ipc(run / "agent.sock", AGENT_IDENTIFY)
     installed = reply["installed"]
     require(installed["result"] == "identity" and installed["identity"]["pid"] == pid
             and peer == pid, "Installed identity disagrees with typed health")
     proof = installed["identity"]
-    endpoint = run / ("p" + uuid.UUID(proof["registration"]).hex[:20])
-    _, checked = ipc(endpoint, request)
+    checked = registration_reply(run, proof["registration"])
     require(checked == reply and proof["birth"] == identity["birth"]
             and process(pid) == (path, identity)
             and executable_witness(path, identity) == executable, "Live registration changed")
@@ -293,6 +297,25 @@ def agent_sample(run, record):
     return {**identity, "birth": proof["birth"], "registration": proof["registration"],
             "instance": proof["instance"], "helper_sha256": expected,
             "tmux_file": proof["tmux"]}, plist["EnvironmentVariables"]
+
+
+def installed_ipc(run, agent, request):
+    try:
+        peer, reply = ipc(run / "agent.sock", request)
+        if peer != agent["pid"]:
+            raise Hold("Installed agent peer changed during capture")
+        checked = registration_reply(run, agent["registration"])
+        _, process_identity = process(peer)
+    except (OSError, Fail) as error:
+        raise Hold("Pinned installed agent binding became unavailable") from error
+    installed = field(checked, "installed")
+    proof = field(installed, "identity")
+    if (installed["result"] != "identity"
+            or any(field(proof, key) != agent[key] for key in ("pid", "birth", "registration", "instance"))
+            or any(field(process_identity, key) != agent[key] for key in ("pid", "birth", "ppid", "path_digest"))
+            or (request == AGENT_IDENTIFY and reply != checked)):
+        raise Hold("Installed agent process or registration changed during capture")
+    return reply
 
 
 def tmux_command(tmux, run, *args):
@@ -371,11 +394,16 @@ def operation_rows(catalog):
         ).fetchall()
 
 
-def operations(catalog, run, tmux, environment=None):
+def operations(catalog, run, tmux, environment=None, *, agent=None):
     """Read the complete managed operation set and corroborate live managed panes."""
     rows = operation_rows(catalog)
-    peer, inventory = ipc(run / "agent.sock", {"op": "list"})
-    require(inventory["result"] == "runtimes" and peer == health(run), "Inventory peer changed")
+    request = {"op": "list"}
+    if agent is None:
+        peer, inventory = ipc(run / "agent.sock", request)
+        require(inventory["result"] == "runtimes" and peer == health(run), "Inventory peer changed")
+    else:
+        inventory = installed_ipc(run, agent, request)
+        require(inventory["result"] == "runtimes", "Unexpected typed inventory result")
     live = {row["runtime_id"]: row for row in inventory["runtimes"] if not row["exited"]}
     clients = {}
     for line in tmux_command(tmux, run, "list-clients", "-F",
@@ -432,20 +460,19 @@ def operations(catalog, run, tmux, environment=None):
             "client_count": sum(map(len, clients.values()))}
 
 
-def desktop(run, request):
-    peer, reply = ipc(run / "agent.sock", {
+def desktop(run, agent, request):
+    reply = installed_ipc(run, agent, {
         "product": {"op": "desktop_session", "request": request},
     })
-    require(peer == health(run) and reply["product"]["result"] == "desktop_session",
-            "Desktop response did not come from the installed agent")
+    require(reply["product"]["result"] == "desktop_session", "Unexpected typed desktop response")
     return reply["product"]["response"]
 
 
-def history(run):
+def history(run, agent):
     rows = {}
     cursor = None
     for _ in range(8):
-        result = desktop(run, {"op": "history", "cursor": cursor})
+        result = desktop(run, agent, {"op": "history", "cursor": cursor})
         if result["result"] == "blocked":
             raise Hold("Typed History page unavailable")
         require(result["result"] == "history", "Unexpected typed history result")
@@ -505,9 +532,11 @@ def installed_sample(event, record):
     tmux_meta = tmux.stat()
     require(agent["tmux_file"] == {"device": tmux_meta.st_dev, "inode": tmux_meta.st_ino},
             "Dedicated tmux differs from the registered executable")
-    return {**observed, "agent": agent, "history": history(run),
-            "readiness": desktop(run, {"op": "provider_readiness"}),
-            **operations(run.parent / "catalog", run, tmux, environment)}
+    sample = {**observed, "agent": agent, "history": history(run, agent),
+              "readiness": desktop(run, agent, {"op": "provider_readiness"}),
+              **operations(run.parent / "catalog", run, tmux, environment, agent=agent)}
+    installed_ipc(run, agent, AGENT_IDENTIFY)
+    return sample
 
 
 def w1_sample(manifest, event):
@@ -868,11 +897,17 @@ def terminal_samples(run, sample, status_path, *, app, record, record_path, expe
     owner_run = Path(field(snapshot, "owner_directory")).resolve(strict=True)
     require(owner_run == run.resolve(strict=True), "Native View is registered to another host directory")
 
-    peer, reply = ipc(run / "agent.sock", {"op": "terminal_status", "terminal": observed_terminal})
-    checked = time.time_ns()
-    _, host = process(peer)
-    require(peer == health(run) and host == native_host(sample),
-            "Native View did not reach the originally observed host process")
+    request = {"op": "terminal_status", "terminal": observed_terminal}
+    if "agent" in sample:
+        reply = installed_ipc(run, sample["agent"], request)
+        checked = time.time_ns()
+        host = native_host(sample)
+    else:
+        peer, reply = ipc(run / "agent.sock", request)
+        checked = time.time_ns()
+        _, host = process(peer)
+        require(peer == health(run) and host == native_host(sample),
+                "Native View did not reach the originally observed host process")
     if field(reply, "result") == "terminal_changed":
         raise Fail("Original host reported a changed native target")
     if reply["result"] != "terminal_status":
@@ -900,11 +935,15 @@ def terminal_samples(run, sample, status_path, *, app, record, record_path, expe
     return {runtime: verified}
 
 
-def capture(event, record, digest, manifest, status_path=None, *, record_path=None):
+def require_mac_console():
     if sys.platform != "darwin" or os.getuid() == 0:
         raise Hold("Requires a logged-in macOS user")
     if Path("/dev/console").stat().st_uid != os.getuid():
         raise Hold("User does not own the active macOS console")
+
+
+def capture(event, record, digest, manifest, status_path=None, *, record_path=None):
+    require_mac_console()
     if event == "w1_launch":
         require(not os.path.lexists(installed_run()), "W3 run state already exists before the W1 launch")
     sample = {"event": event, "run_id": record["run_id"], "producer_sha256": digest}
@@ -934,6 +973,8 @@ def capture(event, record, digest, manifest, status_path=None, *, record_path=No
                                            record=record, record_path=record_path,
                                            expected_writable=EXPECTED_WRITABLE.get(event),
                                            pre_quit=event == "before_quit")
+        if "agent" in sample.get("installed", {}):
+            installed_ipc(installed_run(), sample["installed"]["agent"], AGENT_IDENTIFY)
     return {**sample, "captured_ns": time.time_ns()}
 
 
@@ -1532,25 +1573,37 @@ def fixture():
     return record, digest, captures, {"run_id": record["run_id"], "producer_sha256": digest, "events": gui}
 
 
-def test_history_pagination(record, digest):
+def history_fixture_pages():
     rows = [
         {"session_id": session, "runtime_id": str(uuid.uuid4()), "origin": "managed",
          "operation_id": str(uuid.uuid4()), "observation": "running", "title_revision": 0,
          "source_id": None, "original_owner": None, "display_name": session, "stop_operation": None}
         for session in (str(uuid.uuid4()), str(uuid.uuid4()))
     ]
-    first = {"result": "history", "rows": rows[:1], "next_cursor": "next"}
-    last = {"result": "history", "rows": rows[1:], "next_cursor": None}
+    return ({"result": "history", "rows": rows[:1], "next_cursor": "next"},
+            {"result": "history", "rows": rows[1:], "next_cursor": None})
+
+
+def test_history_pagination(record, digest):
+    first, last = history_fixture_pages()
+    rows = first["rows"] + last["rows"]
     blocked = {"result": "blocked", "issue": "catalog_unavailable"}
     run = Path("/fixture")
+    process_identity = {"pid": 123, "birth": 1, "ppid": 1, "path_digest": token("fixture")}
+    proof = {"pid": 123, "birth": 1, "registration": str(uuid.uuid4()), "instance": str(uuid.uuid4())}
+    agent = {**process_identity, **proof}
+    registered = {"installed": {"result": "identity", "identity": proof}}
 
     def responses(pages, peer=123):
-        health_reply = (123, {"result": "health", "agent_pid": 123, "remote_execution_enabled": False})
         return [reply for page in pages for reply in (
-            (peer, {"product": {"result": "desktop_session", "response": page}}), health_reply)]
+            (peer, {"product": {"result": "desktop_session", "response": page}}), (1, registered))]
+
+    def read_history():
+        with patch(__name__ + ".process", return_value=(run / "host-agent", process_identity)):
+            return history(run, agent)
 
     with patch(__name__ + ".ipc", side_effect=responses([first, last])) as transport:
-        collected = history(run)
+        collected = read_history()
         assert list(collected) == [row["session_id"] for row in rows]
         assert collected[rows[1]["session_id"]]["title_digest"] == token(rows[1]["display_name"])
         requests = [args[1]["product"]["request"] for args, _ in transport.call_args_list[::2]]
@@ -1559,7 +1612,7 @@ def test_history_pagination(record, digest):
     for pages in ([blocked], [first, blocked]):
         with patch(__name__ + ".ipc", side_effect=responses(pages)):
             try:
-                history(run)
+                read_history()
             except Hold as error:
                 assert str(error) == "Typed History page unavailable"
             else:
@@ -1569,7 +1622,7 @@ def test_history_pagination(record, digest):
                                            "--report", "/fixture/report.json", "--build-record",
                                            "/fixture/producer.json", "--build-record-sha256", digest]), \
                 patch(__name__ + ".private_path"), patch(__name__ + ".producer", return_value=record), \
-                patch(__name__ + ".capture", side_effect=lambda *args, **kwargs: history(run)), \
+                patch(__name__ + ".capture", side_effect=lambda *args, **kwargs: read_history()), \
                 patch(__name__ + ".write_private") as write, patch("builtins.print") as output:
             assert main() == 2
             output.assert_any_call("W3 installed evidence: HOLD")
@@ -1577,16 +1630,174 @@ def test_history_pagination(record, digest):
 
     for pages, peer, expected, reason in (
         ([{"result": "stop"}], 123, Fail, "Unexpected typed history result"),
-        ([blocked], 124, Fail, "Desktop response did not come from the installed agent"),
+        ([blocked], 124, Hold, "Installed agent peer changed during capture"),
         ([first] * 8, 123, Hold, "History exceeds the disposable acceptance scope"),
     ):
         with patch(__name__ + ".ipc", side_effect=responses(pages, peer)):
             try:
-                history(run)
+                read_history()
             except expected as error:
                 assert str(error) == reason
             else:
                 raise AssertionError(f"Expected {expected.__name__}: {reason}")
+
+
+def test_installed_agent_identity(directory, producer_path, record, digest, first_capture):
+    first, last = history_fixture_pages()
+    pages = {None: first, "next": last}
+    readiness = {"result": "provider_readiness", **dict.fromkeys(PROVIDERS, "ready")}
+    with tempfile.TemporaryDirectory(prefix="w3-agent-", dir="/tmp") as root:
+        support = Path(root).resolve()
+        run = support / "run"
+        run.mkdir(mode=0o700)
+        tmux = support / "tmux"
+        tmux.touch()
+        helper_digest = record["bundle"]["helper_sha256"]
+        helper = support / "helpers" / f"host-agent-{helper_digest}"
+        helper.parent.mkdir()
+        helper.touch()
+        launch_agents = support / "Library/LaunchAgents"
+        launch_agents.mkdir(parents=True)
+        tmux_args = [str(tmux), "-D", "-S", str(run / "tmux.sock")]
+        (launch_agents / f"{LABELS[1]}.plist").write_bytes(plistlib.dumps({"ProgramArguments": tmux_args}))
+
+        birth = helper.stat().st_ctime_ns // 1000 + 1
+        initial = {"pid": 42, "birth": birth, "ppid": 1, "path_digest": token(str(helper))}
+        registration = uuid.uuid4()
+        original = {**initial, "registration": str(registration), "instance": str(uuid.uuid4())}
+        repaired = {**original, "pid": 43, "birth": birth + 1, "instance": str(uuid.uuid4())}
+        endpoint = run / ("p" + registration.hex[:20])
+        files = {}
+        for name, path in (("support", support), ("run", run), ("helper", helper), ("tmux", tmux)):
+            metadata = path.stat()
+            files[name] = {"device": metadata.st_dev, "inode": metadata.st_ino}
+        active = original
+        switch_at = None
+        replacement = repaired
+        requests = []
+
+        def process_agent(pid):
+            if active is None or pid != active["pid"]:
+                raise Hold("OS did not provide the process birth")
+            return helper, {key: active[key] for key in initial}
+
+        def service_definition(label, pid):
+            if label == LABELS[1]:
+                return tmux, {}, {"ProgramArguments": tmux_args}
+            return (*process_agent(pid), {"EnvironmentVariables": {}})
+
+        def respond(path, request):
+            nonlocal active
+            if request == AGENT_IDENTIFY:
+                op = "registration" if path == endpoint else "identify"
+                cursor = None
+            else:
+                assert path == run / "agent.sock"
+                typed = request["product"]["request"] if "product" in request else request
+                op, cursor = typed["op"], typed.get("cursor")
+            requests.append((op, cursor))
+            if (op, cursor, requests.count((op, cursor))) == switch_at:
+                active = replacement
+            if active is None:
+                raise ConnectionRefusedError
+            pid = active["pid"]
+            if op in ("identify", "registration"):
+                identity = {key: active[key] for key in ("pid", "birth", "registration", "instance")}
+                identity["birth"] = active.get("reported_birth", identity["birth"])
+                return (1 if path == endpoint else pid,
+                        {"installed": {"result": "identity", "identity": {**identity, **files}}})
+            if op == "health":
+                return pid, {"result": "health", "agent_pid": pid, "remote_execution_enabled": False}
+            if op == "list":
+                return pid, {"result": "runtimes", "runtimes": []}
+            response = pages[cursor] if op == "history" else readiness
+            assert op in ("history", "provider_readiness")
+            return pid, {"product": {"result": "desktop_session", "response": response}}
+
+        with patch(__name__ + ".require_mac_console"), \
+                patch(__name__ + ".pwd.getpwuid") as account, \
+                patch(__name__ + ".installed_run", return_value=run), \
+                patch(__name__ + ".process", side_effect=process_agent), \
+                patch(__name__ + ".definition", side_effect=service_definition), \
+                patch(__name__ + ".ipc", side_effect=respond), \
+                patch(__name__ + ".sha256", return_value=helper_digest), \
+                patch(__name__ + ".tmux_sample", return_value={"pid": 10}), \
+                patch(__name__ + ".app_sample", return_value={"fixture": True}), \
+                patch(__name__ + ".command", return_value="fixture"), \
+                patch(__name__ + ".operation_rows", return_value=[]), \
+                patch(__name__ + ".tmux_command", return_value=""), \
+                patch(__name__ + ".w1_sample", return_value={"tmux": {"pid": 11}}):
+            account.return_value.pw_dir = str(support)
+
+            manifest = Path("/fixture/w1-source.json")
+            capture_live = capture
+
+            def grade(name, exit_code, reason):
+                report_path = directory / f"{name}-agent.json"
+                argv = ["collector", "--collect-run", "--report", str(report_path),
+                        "--observations", str(directory / "unused-expectations.json"),
+                        "--build-record", str(producer_path), "--build-record-sha256", digest]
+                lines = [json.dumps({"event": "w1_launch"}),
+                         json.dumps({"event": "setup", "w1_source": str(manifest)})]
+
+                def collect(event, *args, **kwargs):
+                    return first_capture if event == "w1_launch" else capture_live(event, *args, **kwargs)
+
+                with patch.object(sys, "argv", argv), patch.object(sys, "stdin", io.StringIO("\n".join(lines) + "\n")), \
+                        patch.object(sys, "stderr", io.StringIO()), redirect_stdout(io.StringIO()) as output, \
+                        patch(__name__ + ".capture", side_effect=collect):
+                    assert main() == exit_code, (name, output.getvalue())
+                report = load(report_path)
+                outcome = "HOLD" if exit_code == 2 else "FAIL"
+                assert report["outcome"] == outcome and report[outcome.lower()] == [reason], (name, report)
+                assert report["events"] is None and report["lifecycle"] is None
+
+            peer_changed = "Installed agent peer changed during capture"
+            proof_changed = "Installed agent process or registration changed during capture"
+            for name, op, cursor, count, replacement, reason in (
+                ("before-first-page", "history", None, 1, repaired, peer_changed),
+                ("between-pages", "history", "next", 1, repaired, peer_changed),
+                ("pid-reuse", "history", "next", 1, {**repaired, "pid": original["pid"]}, proof_changed),
+                ("os-birth", "history", "next", 1,
+                 {**original, "birth": birth + 1, "reported_birth": birth}, proof_changed),
+                ("instance", "history", "next", 1, {**original, "instance": repaired["instance"]}, proof_changed),
+                ("unavailable-peer", "history", "next", 1, None, "Pinned installed agent binding became unavailable"),
+                ("readiness", "provider_readiness", None, 1, repaired, peer_changed),
+                ("inventory", "list", None, 1, repaired, peer_changed),
+                ("event-recheck", "identify", None, 2, repaired, peer_changed),
+                ("registration", "registration", None, 6, {**original, "registration": str(uuid.uuid4())}, proof_changed),
+            ):
+                active = original
+                switch_at = (op, cursor, count)
+                requests.clear()
+                grade(name, 2, reason)
+                assert requests.count((op, cursor)) == count, name
+                assert next(request for request in reversed(requests) if request[0] != "registration") == (
+                    "identify" if op == "registration" else op, cursor,
+                )
+                if cursor == "next":
+                    assert ("history", None) in requests
+
+            switch_at = None
+            active = original
+            requests.clear()
+            stable = capture("natural_exit", record, digest, None)["installed"]
+            assert stable["agent"]["instance"] == original["instance"]
+            assert list(stable["history"]) == [page["rows"][0]["session_id"] for page in (first, last)]
+            assert [cursor for op, cursor in requests if op == "history"] == [None, "next"]
+            assert stable["readiness"] == readiness and stable["operations"] == {}
+            with patch.dict(pages, {"next": {"result": "stop"}}):
+                grade("complete-contradiction", 1, "Unexpected typed history result")
+
+            active = None
+            unavailable = capture("repair_unavailable", record, digest, manifest)
+            assert unavailable["unrelated_tmux"] == {"pid": 11}
+            assert unavailable["installed"]["operation_set"] == stable["operation_set"]
+            assert not {"agent", "history", "readiness", "operations"} & unavailable["installed"].keys()
+            active = repaired
+            after = capture("repair", record, digest, manifest)["installed"]
+            assert all(after["agent"][key] == repaired[key] for key in ("pid", "birth", "instance", "registration"))
+            assert all(after[key] == stable[key] for key in ("history", "readiness", "operations", "operation_set"))
 
 
 def test_history_grading(record, digest, captures, observations):
@@ -1874,6 +2085,7 @@ def self_test():
                     else:
                         raise AssertionError("Accepted a changed W1 executable or server generation")
         test_collector_provenance(directory, path, record, digest, captures, observations)
+        test_installed_agent_identity(directory, path, record, digest, captures["w1_launch"])
     assert validate_events(record, digest, captures, observations)["w3_additional_provider_starts"] == {
         "claude_code": 0, "codex": 0,
     }
@@ -1933,25 +2145,25 @@ def self_test():
 
         paths = {owner["pid"]: (APP_PATH / "Contents/MacOS/client", owner),
                  client["pid"]: (tmux_path, client), registry["host"]["pid"]: (run / "agent", registry["host"])}
+        agent = installed["agent"]
+        identified = {"installed": {"result": "identity", "identity": {
+            key: agent[key] for key in ("pid", "birth", "registration", "instance")
+        }}}
 
-        def reply(_socket, request):
+        def reply(endpoint, request):
+            if request == AGENT_IDENTIFY:
+                return (agent["pid"] if endpoint == run / "agent.sock" else 1), identified
             return registry["host"]["pid"], {"result": "terminal_status",
                                               "status": {**status, "terminal": request["terminal"]}}
 
-        stat_path = Path.stat
-        with patch.object(sys, "platform", "darwin"), \
-                patch(__name__ + ".os.getuid", return_value=501), \
-                patch.object(Path, "stat", lambda path, **kwargs: (
-                    type("Console", (), {"st_uid": 501})() if path == Path("/dev/console")
-                    else stat_path(path, **kwargs))), \
+        with patch(__name__ + ".require_mac_console"), \
                 patch(__name__ + ".installed_sample", return_value=installed), \
                 patch(__name__ + ".installed_run", return_value=run), \
                 patch(__name__ + ".load", return_value=[entry]), \
                 patch(__name__ + ".process", side_effect=paths.__getitem__), \
                 patch(__name__ + ".executable_witness"), \
                 patch(__name__ + ".observe_native", side_effect=observe) as observer, \
-                patch(__name__ + ".ipc", side_effect=reply) as host_status, \
-                patch(__name__ + ".health", return_value=registry["host"]["pid"]):
+                patch(__name__ + ".ipc", side_effect=reply) as host_status:
             def collect():
                 return capture(event, record, digest, None, Path("/expected-view.json"),
                                record_path=Path("/producer.json"))["views"][runtime["runtime"]]
@@ -1961,8 +2173,9 @@ def self_test():
             assert matched["registry"]["control"] == registry["control"]
             assert matched["registry"]["host"] == registry["host"]
             assert matched["authority"] == expected["authority"]
-            host_status.assert_called_once_with(run / "agent.sock",
-                                               {"op": "terminal_status", "terminal": terminal})
+            assert [call.args for call in host_status.call_args_list if call.args[1] != AGENT_IDENTIFY] == [
+                (run / "agent.sock", {"op": "terminal_status", "terminal": terminal}),
+            ]
             assert observer.call_args.args[5] == status["terminal"]
             assert observer.call_args.args[6] == client["pid"]
 
@@ -1975,6 +2188,17 @@ def self_test():
                     raise AssertionError(f"Accepted invalid native evidence ({reason})")
 
             if event == "relaunch":
+                for replaced_request in ({"op": "terminal_status", "terminal": terminal}, AGENT_IDENTIFY):
+                    def replace_peer(endpoint, request):
+                        peer, result = reply(endpoint, request)
+                        if endpoint == run / "agent.sock" and request == replaced_request:
+                            peer += 1
+                        return peer, result
+
+                    host_status.side_effect = replace_peer
+                    rejects(Hold, "Installed agent peer changed during capture")
+                host_status.side_effect = reply
+
                 epoch = {"agent": status["terminal"]["agent_epoch"], "owner": str(uuid.uuid4())}
                 incarnation = str(uuid.uuid4())
                 with patch.dict(status, epoch=epoch), \
@@ -2132,6 +2356,7 @@ def self_test():
             raise AssertionError(f"Accepted a changed {event} {field_name}")
     print("W3 installed evidence self-test: PASS")
     print("W3 installed collector provenance self-test: PASS")
+    print("W3 installed agent identity self-test: PASS")
 
 
 def describe_native():
