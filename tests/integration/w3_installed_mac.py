@@ -38,7 +38,7 @@ EVENTS = (
     "rename", "rename_relaunch", "stop", "natural_exit",
 )
 REPAIR_EVENTS = ("repair_unavailable", "repair")
-CONTROL_EVENTS = {"w1_open", "relaunch", "fresh_control"}
+EXPECTED_WRITABLE = {"w1_open": False, "relaunch": False, "fresh_control": True}
 REGISTRY_METHOD = "lldb-native-read-v1"
 MAX_SNAPSHOT_BYTES = 8192
 LEASE_TTL_US = 15_000_000  # host model INPUT_LEASE_TTL
@@ -726,7 +726,7 @@ def native_host(sample):
     return {name: field(peer, name) for name in ("pid", "birth", "ppid", "path_digest")}
 
 
-def validate_registry(verified, expected, sample, *, check_control):
+def validate_registry(verified, expected, sample, *, expected_writable):
     registry = field(verified, "registry")
     require(field(registry, "method") == REGISTRY_METHOD and field(registry, "schema") == 1
             and field(registry, "observer") == expected
@@ -741,7 +741,7 @@ def validate_registry(verified, expected, sample, *, check_control):
     host_checked = field(registry, "host_checked_ns")
     require(type(sampled) is int and type(host_checked) is int and 0 < sampled <= host_checked,
             "Invalid native registry sample timing")
-    if not check_control:
+    if expected_writable is None:
         return
     observed = field(registry, "control")
     claim = field(verified, "control")
@@ -755,9 +755,11 @@ def validate_registry(verified, expected, sample, *, check_control):
             and field(observed, "committed") == field(claim, "committed") == field(authority, "committed"),
             "Settled native control contradicts the selected View or original host")
     if not writable:
-        if "lease" not in observed:
+        if "lease" not in observed or "incarnation" not in claim:
             raise Hold("Missing native lease state")
-        require(observed["lease"] is None, "Read-only native View reports a writer lease")
+        require(observed["lease"] is None and claim["incarnation"] is None,
+                "Read-only native View reports a writer lease")
+        require(not expected_writable, "Lifecycle event requires confirmed writable control")
         return
     require(field(observed, "restored_writer") is True, "Writable View lacks confirmed restored control")
     require(field(observed, "acknowledged_grid") == observed["committed"],
@@ -773,9 +775,10 @@ def validate_registry(verified, expected, sample, *, check_control):
     require(type(remaining) is int and 0 < remaining <= LEASE_TTL_US, "Invalid native lease lifetime")
     if host_checked >= sampled + remaining * 1000:
         raise Hold("Native writer lease expired before original-host corroboration")
+    require(expected_writable, "Lifecycle event requires read-only control")
 
 
-def terminal_samples(run, sample, status_path, *, app, record, record_path, check_control, pre_quit=False):
+def terminal_samples(run, sample, status_path, *, app, record, record_path, expected_writable, pre_quit=False):
     entries = load(status_path)
     if not isinstance(entries, list) or not entries:
         raise Hold("Missing native View binding")
@@ -814,7 +817,7 @@ def terminal_samples(run, sample, status_path, *, app, record, record_path, chec
             and field(sample["tmux"]["process"], "path_digest") == token(str(client_path)),
             "Native View did not own the observed tmux client")
     observed = observe_native(record_path, expected, leg, app_path, app_identity, terminal,
-                              client_identity["pid"], check_control)
+                              client_identity["pid"], expected_writable is not None)
     snapshot = field(observed, "snapshot")
     observed_terminal = field(snapshot, "terminal")
     require(field(snapshot, "schema") == 1 and field(snapshot, "app_pid") == pid
@@ -845,11 +848,11 @@ def terminal_samples(run, sample, status_path, *, app, record, record_path, chec
                 "binary_sha256": binary_digest, "registry": registry}
     if pre_quit:
         verified["saved_tabs"] = saved_tabs(field(entry, "saved_tabs"), sample["operations"], runtime)
-    if check_control:
+    if expected_writable is not None:
         verified["control"] = native_control(field(entry, "read"), status, current)
         verified["authority"] = {name: current[name] for name in ("epoch", "committed")}
         registry["control"] = field(snapshot, "control")
-    validate_registry(verified, expected, sample, check_control=check_control)
+    validate_registry(verified, expected, sample, expected_writable=expected_writable)
     require(process(pid) == (app_path, owner) and executable_witness(app_path, owner) == executable
             and process(client["pid"]) == (client_path, client),
             "Native View app or tmux client changed during capture")
@@ -888,7 +891,8 @@ def capture(event, record, digest, manifest, status_path=None, *, record_path=No
         app = sample["installed"]["app"] if event != "w1_launch" else None
         sample["views"] = terminal_samples(run, selected, status_path, app=app,
                                            record=record, record_path=record_path,
-                                           check_control=event in CONTROL_EVENTS, pre_quit=event == "before_quit")
+                                           expected_writable=EXPECTED_WRITABLE.get(event),
+                                           pre_quit=event == "before_quit")
     return {**sample, "captured_ns": time.time_ns()}
 
 
@@ -929,7 +933,7 @@ def fresh_view(gui, seen):
     return view
 
 
-def checked_view(record, capture, row, expected, *, owner=None):
+def checked_view(record, capture, row, expected):
     views = field(capture, "views")
     observed = field(views, row["runtime"])
     terminal = field(observed, "terminal")
@@ -944,7 +948,7 @@ def checked_view(record, capture, row, expected, *, owner=None):
     event = capture["event"]
     sample = field(capture, "w1" if event in ("w1_launch", "w1_open") else "installed")
     build = build_observer(record, "w1" if event == "w1_launch" else "app")
-    validate_registry(observed, build, sample, check_control=event in CONTROL_EVENTS)
+    validate_registry(observed, build, sample, expected_writable=EXPECTED_WRITABLE.get(event))
     if capture["event"] != "w1_launch":
         installed = capture["installed"]["app"]
         require(app == field(installed, "process") and binary_digest == field(installed["bundle"], "binary_sha256"),
@@ -952,16 +956,6 @@ def checked_view(record, capture, row, expected, *, owner=None):
         for other in field(capture["installed"], "operations").values():
             if other["runtime"] != row["runtime"]:
                 require(not field(other, "clients"), "Unselected Runtime has a live attachment")
-    if owner is not None:
-        control = field(observed, "control")
-        authority = field(observed, "authority")
-        require(field(control, "terminal") == terminal and field(control, "writable") is owner
-                and "incarnation" in control and "epoch" in control and "epoch" in authority
-                and control["epoch"] == authority["epoch"]
-                and field(control, "committed") == field(authority, "committed")
-                and ((owner and identifier(control["incarnation"]) and control["epoch"] is not None)
-                     or (not owner and control["incarnation"] is None)),
-                "Native control did not match the current View")
     return observed
 
 
@@ -1084,7 +1078,7 @@ def validate_events(record, digest, captures, observations):
     true_fields(gui["w1_open"], "history_open", "read_only", "non_model")
     fresh_view(gui["w1_open"], seen)
     checked_view(record, captures["w1_open"], live_provider(captures["w1_open"]["w1"]),
-                 gui["w1_open"]["view"], owner=False)
+                 gui["w1_open"]["view"])
     true_fields(gui["w1_refusal"], "history_retained", "unavailable", "attach_refused")
     require(gui["w1_refusal"]["attached_views"] == [], "Unavailable W1 Open attached a View")
     require(not field(live_provider(captures["w1_resumed"]["w1"]), "clients"),
@@ -1157,7 +1151,7 @@ def validate_events(record, digest, captures, observations):
     restored_view = fresh_view(restored, seen)
     selected_runtime = live_provider(samples["relaunch"], selected)
     selected_client = one_view(selected_runtime)
-    checked_view(record, captures["relaunch"], selected_runtime, restored_view, owner=False)
+    checked_view(record, captures["relaunch"], selected_runtime, restored_view)
     other = next(name for name in PROVIDERS if name != selected)
     require(not field(live_provider(samples["relaunch"], other), "clients"),
             "Unselected restored tab attached")
@@ -1168,7 +1162,7 @@ def validate_events(record, digest, captures, observations):
             "Fresh control did not replace the selected read-only View")
     fresh_view(control, seen)
     checked_view(record, captures["fresh_control"], live_provider(samples["fresh_control"], selected),
-                 control["view"], owner=True)
+                 control["view"])
 
     baseline_launches = managed_launch_set(before_quit)
     for event in EVENTS[EVENTS.index("relaunch"):]:
@@ -1402,7 +1396,7 @@ def fixture():
         if event == "before_quit":
             witness["saved_tabs"] = {"open": [{"sessionId": tab["session"], "runtimeId": tab["runtime"]}
                                               for tab in (claude, codex)], "active": codex["session"]}
-        if event in CONTROL_EVENTS:
+        if event in EXPECTED_WRITABLE:
             authority = {"epoch": {"agent": agent_epoch, "owner": uid()} if writable else None,
                          "committed": {"revision": 1}}
             witness["authority"] = authority
@@ -1564,8 +1558,6 @@ def self_test():
             assert matched["registry"]["terminal"] == expected["terminal"]
             assert matched["registry"]["control"] == registry["control"]
             assert observer.call_args.args[5] == status["terminal"]
-            if event == "relaunch":
-                continue
 
             def rejects(kind, reason):
                 try:
@@ -1574,6 +1566,23 @@ def self_test():
                     assert reason in str(error), str(error)
                 else:
                     raise AssertionError(f"Accepted invalid native evidence ({reason})")
+
+            snapshot = native["snapshot"]
+            if event == "relaunch":
+                epoch = {"agent": status["terminal"]["agent_epoch"], "owner": str(uuid.uuid4())}
+                incarnation = str(uuid.uuid4())
+                with patch.dict(status, epoch=epoch), \
+                        patch.dict(read, writable=True, paste_incarnation=incarnation), \
+                        patch.dict(snapshot["control"], epoch=epoch, writable=True, restored_writer=True,
+                                   acknowledged_grid=status["committed"],
+                                   lease={"epoch": epoch, "incarnation": incarnation,
+                                          "remaining_us": LEASE_TTL_US}):
+                    rejects(Fail, "Lifecycle event requires read-only control")
+                continue
+
+            with patch.dict(read, writable=False, paste_incarnation=None), \
+                    patch.dict(snapshot["control"], writable=False, lease=None):
+                rejects(Fail, "Lifecycle event requires confirmed writable control")
 
             # The pane, client and host echo are otherwise valid for this invented UUID.
             invented = {**status["terminal"], "view_id": str(uuid.uuid4())}
@@ -1590,7 +1599,6 @@ def self_test():
             observer.side_effect = Hold("Native debugger unavailable")
             rejects(Hold, "Native debugger unavailable")
             observer.side_effect = None
-            snapshot = native["snapshot"]
             with patch.dict(snapshot, app_pid=owner["pid"] + 1):
                 rejects(Fail, "contradicted by the live native registration")
             with patch.dict(snapshot, owner_directory=str(run.parent)):
