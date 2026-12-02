@@ -1188,7 +1188,7 @@ def validate_events(record, digest, captures, observations):
             prior_clients.extend(live_provider(samples[previous_event], name)["clients"])
         require(client not in prior_clients,
                 "Durable history Open reused a previous attachment")
-        require(history_row(samples[event], row)["observation"] == "running",
+        require(field(history_row(samples[event], row), "observation") == "running",
                 "Durable history Open did not confirm a running Runtime")
 
     true_fields(gui["repair_unavailable"], "unavailable", "unrelated_tmux")
@@ -1204,30 +1204,49 @@ def validate_events(record, digest, captures, observations):
             "Repair changed the dedicated tmux generation")
     for name in PROVIDERS:
         same_runtime(live_provider(prior, name), live_provider(repaired, name))
+        before_history = history_row(prior, launched[name])
+        after_history = history_row(repaired, launched[name])
+        preserved_fields = ("origin", "title_digest", "title_revision", "observation")
+        before = {key: field(before_history, key) for key in preserved_fields}
+        after = {key: field(after_history, key) for key in preserved_fields}
+        require(before == after and before["origin"] == "managed" and before["observation"] == "running",
+                f"Repair did not preserve the original running {name} History row")
 
     rename = gui["rename"]
-    require(rename["provider"] in PROVIDERS and hex_id(rename["title_digest"]), "Invalid renamed Session witness")
+    title = field(rename, "title_digest")
+    require(rename["provider"] in PROVIDERS and hex_id(title), "Invalid renamed Session witness")
     row = launched[rename["provider"]]
     peer = next(item for item in launched.values() if item != row)
     true_fields(gui["rename_relaunch"], "ordinary")
     require(samples["rename"]["app"]["process"] != samples["rename_relaunch"]["app"]["process"],
             "Rename persistence was not observed across app relaunch")
-    require(history_row(repaired, row)["title_digest"] != rename["title_digest"],
+    require(field(history_row(repaired, row), "title_digest") != title,
             "Rename did not change the stored title")
     for event in ("rename", "rename_relaunch"):
-        require(history_row(samples[event], row)["title_digest"] == rename["title_digest"]
+        require(field(history_row(samples[event], row), "title_digest") == title
                 == gui["rename_relaunch"]["title_digest"], "Renamed title did not persist")
+    for event in ("stop", "natural_exit"):
+        require(field(history_row(samples[event], row), "title_digest") == title,
+                f"Renamed title did not persist at {event}")
     true_fields(gui["stop"], "confirmed", "history_retained")
     stopped = history_row(samples["stop"], row)
-    require(stopped["observation"] == "confirmed_exited" and stopped["stop_status"] == "stopped",
+    if "stop_status" not in stopped:
+        raise Hold("Missing observation field stop_status")
+    require(field(stopped, "observation") == "confirmed_exited" and stopped["stop_status"] == "stopped",
             "Typed history did not confirm the exact stopped Runtime")
     require("pane" not in field(field(samples["stop"], "operations"), row["runtime"]),
             "Stopped Runtime still has a live managed pane")
     same_runtime(peer, live_provider(samples["stop"], peer["provider"]))
+    require(field(history_row(samples["stop"], peer), "observation") == "running",
+            "Stop did not preserve the running peer in History")
     true_fields(gui["natural_exit"], "confirmed", "history_retained")
     exited = history_row(samples["natural_exit"], peer)
-    require(exited["observation"] == "confirmed_exited" and exited["stop_status"] is None
-            and history_row(samples["natural_exit"], row)["stop_status"] == "stopped",
+    retained = history_row(samples["natural_exit"], row)
+    if "stop_status" not in exited or "stop_status" not in retained:
+        raise Hold("Missing observation field stop_status")
+    require(field(exited, "observation") == "confirmed_exited" and exited["stop_status"] is None
+            and field(retained, "observation") == "confirmed_exited"
+            and retained["stop_status"] == "stopped",
             "Natural exit or retained Stop history was not confirmed")
     require(all("pane" not in field(field(samples["natural_exit"], "operations"), item["runtime"])
                 for item in launched.values()), "A Runtime still has a live pane after Stop and natural exit")
@@ -1265,7 +1284,8 @@ def fixture():
 
     def row(runtime, **overrides):
         return {"runtime_id": runtime["runtime"], "operation_id": runtime["operation"],
-                "observation": "running", "title_digest": token(None), **overrides}
+                "origin": "managed", "observation": "running", "title_digest": token(None),
+                "title_revision": 0, "stop_status": None, **overrides}
 
     w1, claude, codex = runtime("codex"), runtime("claude_code"), runtime("codex")
     runtimes = {item["runtime"]: item for item in (claude, codex)}
@@ -1351,8 +1371,8 @@ def fixture():
     title = token("sample title")
     gui["rename"].update(provider="claude_code", title_digest=title)
     gui["rename_relaunch"]["title_digest"] = title
-    for event in ("rename", "rename_relaunch"):
-        sample(event)["history"][claude["session"]]["title_digest"] = title
+    for event in ("rename", "rename_relaunch", "stop", "natural_exit"):
+        sample(event)["history"][claude["session"]].update(title_digest=title, title_revision=1)
     sample("rename_relaunch")["app"]["process"] = identity(13)
     for event in ("stop", "natural_exit"):
         sample(event)["operations"][claude["runtime"]].pop("pane")
@@ -1409,6 +1429,61 @@ def fixture():
             }
         captures[event]["views"] = {item["runtime"]: witness}
     return record, digest, captures, {"run_id": record["run_id"], "producer_sha256": digest, "events": gui}
+
+
+def test_history_grading(record, digest, captures, observations):
+    def history_at(event):
+        changed = copy.deepcopy(captures)
+        return changed, changed[event]["installed"]
+
+    def rejects(changed, expected, reason):
+        try:
+            validate_events(record, digest, changed, observations)
+        except expected as error:
+            assert str(error) == reason, str(error)
+        else:
+            raise AssertionError(f"Expected {expected.__name__}: {reason}")
+
+    renamed = live_provider(captures["repair"]["installed"], "claude_code")["session"]
+    peer = live_provider(captures["repair"]["installed"], "codex")["session"]
+    for event in ("codex_open", "repair"):
+        changed, sample = history_at(event)
+        sample.pop("history")
+        rejects(changed, Hold, "Missing observation field history")
+
+    changed, sample = history_at("codex_open")
+    sample["history"].pop(renamed)
+    rejects(changed, Fail, "Durable Session history row is absent")
+    changed, sample = history_at("repair")
+    sample["history"].pop(peer)
+    rejects(changed, Fail, "Durable Session history row is absent")
+    changed, sample = history_at("repair")
+    sample["history"][str(uuid.uuid4())] = sample["history"].pop(peer)
+    rejects(changed, Fail, "Durable Session history row is absent")
+    for key, replacement in (("runtime_id", str(uuid.uuid4())), ("operation_id", str(uuid.uuid4())),
+                             ("origin", "enrolled_w1"), ("title_digest", token("replacement")),
+                             ("title_revision", 1), ("observation", "unavailable")):
+        changed, sample = history_at("repair")
+        sample["history"][peer][key] = replacement
+        reason = ("History points to a different Runtime or operation"
+                  if key in ("runtime_id", "operation_id")
+                  else "Repair did not preserve the original running codex History row")
+        rejects(changed, Fail, reason)
+    changed, sample = history_at("repair")
+    sample["history"][peer].pop("title_revision")
+    rejects(changed, Hold, "Missing observation field title_revision")
+
+    for event in ("stop", "natural_exit"):
+        changed, sample = history_at(event)
+        sample["history"].pop(peer)
+        rejects(changed, Fail, "Durable Session history row is absent")
+        changed, sample = history_at(event)
+        sample["history"][renamed].pop("title_digest")
+        rejects(changed, Hold, "Missing observation field title_digest")
+        for display_name in ("replacement title", None):
+            changed, sample = history_at(event)
+            sample["history"][renamed]["title_digest"] = token(display_name)
+            rejects(changed, Fail, f"Renamed title did not persist at {event}")
 
 
 def self_test():
@@ -1500,6 +1575,7 @@ def self_test():
     assert validate_events(record, digest, captures, observations)["w3_additional_provider_starts"] == {
         "claude_code": 0, "codex": 0,
     }
+    test_history_grading(record, digest, captures, observations)
 
     for event in ("relaunch", "fresh_control"):
         captured = copy.deepcopy(captures[event])
