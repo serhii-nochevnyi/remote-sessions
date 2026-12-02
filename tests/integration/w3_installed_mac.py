@@ -555,7 +555,7 @@ def selects_native_snapshot(snapshot, selected, client_pid, check_control):
         return False
     if check_control and terminal == selected:
         control = snapshot.get("control")
-        return isinstance(control, dict) and control.get("writable") is not None
+        return isinstance(control, dict) and type(control.get("writable")) is bool
     return True
 
 
@@ -1803,18 +1803,21 @@ def self_test():
         terminal = snapshot["terminal"]
         wrong_runtime = {**terminal, "target": {**terminal["target"], "runtime_id": str(uuid.uuid4())}}
         conflict = {**terminal, "view_id": str(uuid.uuid4())}
-        incomplete = copy.deepcopy(conflict)
-        del incomplete["target"]["process_start"]
         skipped_hits = [
+            None,
             {**snapshot, "client_pid": client["pid"] + 1},
             {**snapshot, "terminal": wrong_runtime},
             {**snapshot, "terminal": conflict, "app_pid": None, "control": None},
             {**snapshot, "terminal": conflict, "schema": True, "control": None},
-            {**snapshot, "terminal": incomplete},
             {**snapshot, "terminal": {**conflict, "view_id": "invalid"}},
             {**snapshot, "terminal": None},
             {**snapshot, "control": None},
+            {**snapshot, "control": {"writable": "unknown"}},
         ]
+        for missing in native_target(runtime):
+            incomplete_target = {key: value for key, value in terminal["target"].items()
+                                 if key != missing}
+            skipped_hits.append({**snapshot, "terminal": {**conflict, "target": incomplete_target}})
         hits = [*skipped_hits, snapshot]
 
         def observe(_record_path, _expected, _leg, _binary, _owner, selected, client_pid, check_control):
@@ -1883,6 +1886,8 @@ def self_test():
                 rejects(Fail, "Lifecycle event requires confirmed writable control")
 
             host_status.reset_mock()
+            hits.clear()
+            rejects(Hold, "Timed out waiting for a settled selected native View")
             hits[:] = skipped_hits
             rejects(Hold, "Timed out waiting for a settled selected native View")
             host_status.assert_not_called()
