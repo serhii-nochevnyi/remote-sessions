@@ -1086,19 +1086,19 @@ export async function runMountedTerminalStream(stream: MountedStream) {
     }
   }
   async function render(sample: Chunk, release?: ConfirmationRecovery) {
+    const issuedGrid = sample.geometry;
     let submitted = false;
     const rendered = await stream.consume(view, sample, async () => {
       if (!permitted(release)) return;
-      if (stream.access() === "draining" && sample.geometry) throw Error("Потік перервано");
       const accept = () => {
         if (!permitted(release)) return false;
         if (stream.acceptRenderer()) return true;
         scope.retire();
         return false;
       };
-      const guardGrid = () => {
+      const guardGrid = (event: Chunk["geometry"]) => {
         // @contract: Settle only this View's issued grid; the native barrier owns the original deadline.
-        if (!accept() || stream.access() === "draining") throw Error("Потік перервано");
+        if (!event || event !== issuedGrid || !accept()) throw Error("Потік перервано");
       };
       await routing.consume(sample, {
         async write(data) {
@@ -1107,12 +1107,12 @@ export async function runMountedTerminalStream(stream: MountedStream) {
           await sink.write(data);
         },
         resize(size) {
-          guardGrid();
+          guardGrid(issuedGrid);
           submitted = true;
           return sink.resize(size);
         },
         acknowledge(event, size) {
-          guardGrid();
+          guardGrid(event);
           return sink.acknowledge(event, size);
         },
       });
@@ -1199,6 +1199,7 @@ export async function runMountedTerminalStream(stream: MountedStream) {
       }
       const checkEligibility = scope.captureReadEligibility();
       const wasArmed = confirmation.armed;
+      const readStartedDraining = stream.access() === "draining";
       const chunk = await stream.read(view);
       if (!active()) return;
       if (confirmation.pending && chunk.closure?.reason === "eof") await confirmation.settled;
@@ -1217,6 +1218,8 @@ export async function runMountedTerminalStream(stream: MountedStream) {
         return;
       }
       validateScope(chunk);
+      // @contract: An in-flight read can carry its issued grid across exit. Drain reads carry final output.
+      if (readStartedDraining && chunk.geometry) throw Error("Потік перервано");
       if (chunk.status) confirmation.corroborateOwner();
       const currentStatus = chunk.geometry?.status ?? chunk.status ?? routing.status;
       const ready = !binding.restoredControl || (routing.applied === currentStatus.committed.revision &&

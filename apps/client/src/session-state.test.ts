@@ -2429,9 +2429,13 @@ for (const boundary of ["close", "replacement", "runtime identity", "detached", 
     await fixture.publish(nativeRuntime);
     const mounted = await connectFixture(fixture, "ordinary");
     const read = fixture.park("terminal_read");
+    const exited = { ...nativeRuntime, exited: true, pane_pid: null };
+    if (boundary === "geometry event") {
+      assert.equal((await fixture.refreshMounted(exited)).outputOnly, mounted.binding);
+    }
     const streaming = mounted.run();
     await read.entered;
-    await fixture.publish({ ...nativeRuntime, exited: true, pane_pid: null });
+    if (boundary !== "geometry event") await fixture.publish(exited);
     if (boundary === "close") fixture.close();
     if (boundary === "replacement") await fixture.publish({ ...nativeRuntime, pane_id: "%3", pane_pid: 43 });
     const sample = nativeAttachment(firstView);
@@ -2779,6 +2783,107 @@ for (const confirmation of ["before EOF", "after EOF"] as const) {
     assert.deepEqual(mutatingCommands(fixture), []);
   });
 }
+
+async function drainAfterIssuedGrid(t: TestContext, exit: "History" | "Stop") {
+  const fixture = mountedNativeFixture(t);
+  const sample = nativeAttachment(firstView);
+  await fixture.publish(nativeRuntime);
+  const mounted = await connectFixture(fixture, "ordinary", sample);
+  const renderer = mounted.displayed;
+  const live = fixture.park("terminal_read");
+  const issued = fixture.park("terminal_read");
+  const ack = fixture.park("terminal_acknowledge_grid");
+  const firstTail = fixture.park("terminal_read");
+  const lastTail = fixture.park("terminal_read");
+  const eof = fixture.park("terminal_read");
+  const stream = mounted.run();
+  const readArgs = { viewId: firstView };
+  assert.deepEqual(await live.entered, readArgs);
+  live.resolve(nativeData([65], sample));
+  assert.deepEqual(await Promise.race([issued.entered, stream]), readArgs);
+  assert.equal(mounted.scope.canWrite, true);
+  assert.equal(renderer.options.disableStdin, false);
+
+  const dimensions = { cols: 100, rows: 30 };
+  const epoch = { agent: nativeAgent, owner: nativeOwner };
+  const status = { ...sample.status, epoch, committed: { size: dimensions, revision: 1, intent: { id: fixtureId(22), epoch } } };
+  const grid = { size: dimensions, sampled_at_us: 1 };
+  const geometry = { status, bridge_pty: grid, client: grid };
+  const acknowledgement = { ...readArgs, acknowledgement: {
+    renderer_id: fixtureId(16), epoch, revision: 1, size: dimensions, focused: false,
+  } };
+  const localGrids: { cols: number; rows: number }[] = [];
+  const resizeListener = renderer.onResize(({ cols, rows }) => {
+    localGrids.push({ cols, rows });
+    if (exit === "Stop") {
+      assert.deepEqual(fixture.counts("terminal_acknowledge_grid"), []);
+      fixture.confirmStop(mounted.binding, {
+        session_id: nativeRuntime.session_id, runtime_id: runtimeId, mutation_id: fixtureId(88),
+      });
+    }
+  });
+  t.after(() => resizeListener.dispose());
+  if (exit === "History") {
+    const draining = fixture.publishHistory({
+      ...w1History, origin: "managed", source_id: null, original_owner: null, observation: "confirmed_exited",
+    });
+    assert.equal(draining.mode, "draining");
+    assert.equal(mounted.scope.canWrite, false);
+    assert.deepEqual(localGrids, []);
+  }
+  issued.resolve({ ...nativeData([]), geometry });
+  assert.deepEqual(await Promise.race([ack.entered, stream]), acknowledgement);
+  const draining = fixture.selected();
+  assert.equal(draining.mode, "draining");
+  assert.equal(draining.outputOnly, mounted.binding);
+  assert.equal(draining.key, mounted.binding.mountKey);
+  assert.equal(draining.intent, undefined);
+  assert.deepEqual(localGrids, [dimensions]);
+  assert.equal(renderer.buffer.active.getLine(0)?.translateToString(true), "A");
+  assert.equal(fixture.counts("terminal_read").length, 2);
+  assert.equal(mounted.scope.canWrite, false);
+  assert.equal(renderer.options.disableStdin, true);
+  assert.equal(await fixture.connect(), undefined);
+  assert.equal(fixture.requestControl(), false);
+  assert.equal(fixture.requestReconnect(), false);
+  await attemptMutations(mounted);
+
+  ack.resolve(geometry);
+  assert.deepEqual(await Promise.race([firstTail.entered, stream]), readArgs);
+  firstTail.resolve({ ...nativeData([66], sample), status });
+  assert.deepEqual(await Promise.race([lastTail.entered, stream]), readArgs);
+  assert.equal(mounted.scope.canWrite, false);
+  await attemptMutations(mounted);
+  lastTail.resolve(nativeData([67]));
+  assert.deepEqual(await Promise.race([eof.entered, stream]), readArgs);
+  eof.resolve(nativeClosure({ reason: "eof" }));
+  await stream;
+
+  assert.equal(mounted.completed(), 1);
+  assert.equal(fixture.state(), "completed");
+  assert.equal(fixture.selected().key, mounted.binding.mountKey);
+  assert.equal(fixture.selected().outputOnly, mounted.binding);
+  assert.equal(mounted.disposals(), 0);
+  assert.deepEqual(mounted.frames, [[65], [66], [67]]);
+  assert.equal(renderer.buffer.active.getLine(0)?.translateToString(true), "ABC");
+  assert.deepEqual(localGrids, [dimensions]);
+  assert.equal(mounted.scope.canWrite, false);
+  assert.equal(renderer.options.disableStdin, true);
+  assert.equal(await fixture.connect(), undefined);
+  await attemptMutations(mounted);
+  assert.deepEqual(fixture.counts("terminal_attach"), [{ runtimeId }]);
+  assert.deepEqual(fixture.counts("terminal_confirm_writer"), [writerAssertions(firstView)]);
+  assert.deepEqual(fixture.counts("terminal_detach"), [{ ...readArgs, failure: undefined }]);
+  assert.deepEqual(mutatingCommands(fixture), [{ command: "terminal_acknowledge_grid", args: acknowledgement }]);
+}
+
+test("T-03-28-T1 settles issued grid and drains final bytes after matching History exit", { timeout: 5000 }, async t => {
+  await drainAfterIssuedGrid(t, "History");
+});
+
+test("T-03-28-T2 settles same issued grid after exact Stop and drains final bytes", { timeout: 5000 }, async t => {
+  await drainAfterIssuedGrid(t, "Stop");
+});
 
 for (const outcome of ["inventory omission", "History loss", "terminal conflict", "invalid grid",
   "incomplete output boundary", "expired acknowledgement"] as const) {
