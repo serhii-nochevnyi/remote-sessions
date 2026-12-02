@@ -536,12 +536,27 @@ def w1_sample(manifest, event):
     return {**result, **operations(lab.catalog, lab.state, tmux)}
 
 
-def matches_selected_view(terminal, snapshot, selected, client_pid):
-    return (
-        terminal["view_id"] == selected["view_id"]
-        and terminal["target"]["runtime_id"] == selected["target"]["runtime_id"]
-        and snapshot["client_pid"] == client_pid
-    )
+def selects_native_snapshot(snapshot, selected, client_pid, check_control):
+    if not isinstance(snapshot, dict):
+        return False
+    if not all(type(snapshot.get(key)) is int and snapshot[key] > 0
+               for key in ("schema", "app_pid", "client_pid")):
+        return False
+    terminal = snapshot.get("terminal")
+    if snapshot["client_pid"] != client_pid or not isinstance(terminal, dict):
+        return False
+    target = terminal.get("target")
+    if not isinstance(target, dict) or target.get("runtime_id") != selected["target"]["runtime_id"]:
+        return False
+    if (not all(identifier(terminal.get(key)) for key in ("view_id", "agent_epoch"))
+            or not identifier(target.get("generation"))
+            or not all(isinstance(target.get(key), str) and target[key] for key in ("session", "window", "pane"))
+            or not all(type(target.get(key)) is int and target[key] > 0 for key in ("pid", "process_start"))):
+        return False
+    if check_control and terminal == selected:
+        control = snapshot.get("control")
+        return isinstance(control, dict) and type(control.get("writable")) is bool
+    return True
 
 
 def lldb_snapshot(debugger, request):
@@ -628,11 +643,8 @@ def lldb_snapshot(debugger, request):
                 if not error.Success() or not payload or len(payload) >= MAX_SNAPSHOT_BYTES - 1:
                     raise Hold("Native read witness payload is unavailable")
                 sampled_ns, snapshot = json.loads(payload)
-                terminal = field(snapshot, "terminal")
-                if not matches_selected_view(terminal, snapshot, selected, request["client_pid"]):
-                    break
-                if (request["check_control"] and terminal == selected
-                        and (snapshot["control"] or {}).get("writable") is None):
+                if not selects_native_snapshot(snapshot, selected, request["client_pid"],
+                                               request["check_control"]):
                     break
                 return {"macho_uuid": loaded.GetUUIDString().lower(), "sampled_ns": sampled_ns,
                         "snapshot": snapshot}
@@ -1788,15 +1800,31 @@ def self_test():
                          "control": copy.deepcopy(registry["control"])},
         }
         snapshot = native["snapshot"]
-        selected = status["terminal"]
-        observed = snapshot["terminal"]
-        assert matches_selected_view(observed, snapshot, selected, client["pid"])
-        with patch.dict(observed, view_id=str(uuid.uuid4())):
-            assert not matches_selected_view(observed, snapshot, selected, client["pid"])
-        with patch.dict(observed["target"], runtime_id=str(uuid.uuid4())):
-            assert not matches_selected_view(observed, snapshot, selected, client["pid"])
-        with patch.dict(snapshot, client_pid=client["pid"] + 1):
-            assert not matches_selected_view(observed, snapshot, selected, client["pid"])
+        terminal = snapshot["terminal"]
+        wrong_runtime = {**terminal, "target": {**terminal["target"], "runtime_id": str(uuid.uuid4())}}
+        conflict = {**terminal, "view_id": str(uuid.uuid4())}
+        skipped_hits = [
+            None,
+            {**snapshot, "client_pid": client["pid"] + 1},
+            {**snapshot, "terminal": wrong_runtime},
+            {**snapshot, "terminal": conflict, "app_pid": None, "control": None},
+            {**snapshot, "terminal": conflict, "schema": True, "control": None},
+            {**snapshot, "terminal": {**conflict, "view_id": "invalid"}},
+            {**snapshot, "terminal": None},
+            {**snapshot, "control": None},
+            {**snapshot, "control": {"writable": "unknown"}},
+        ]
+        for missing in native_target(runtime):
+            incomplete_target = {key: value for key, value in terminal["target"].items()
+                                 if key != missing}
+            skipped_hits.append({**snapshot, "terminal": {**conflict, "target": incomplete_target}})
+        hits = [*skipped_hits, snapshot]
+
+        def observe(_record_path, _expected, _leg, _binary, _owner, selected, client_pid, check_control):
+            for hit in hits:
+                if selects_native_snapshot(hit, selected, client_pid, check_control):
+                    return {**native, "snapshot": hit}
+            raise Hold("Timed out waiting for a settled selected native View")
 
         paths = {owner["pid"]: (APP_PATH / "Contents/MacOS/client", owner),
                  client["pid"]: (tmux_path, client), registry["host"]["pid"]: (run / "agent", registry["host"])}
@@ -1816,8 +1844,8 @@ def self_test():
                 patch(__name__ + ".load", return_value=[entry]), \
                 patch(__name__ + ".process", side_effect=paths.__getitem__), \
                 patch(__name__ + ".executable_witness"), \
-                patch(__name__ + ".observe_native", return_value=native) as observer, \
-                patch(__name__ + ".ipc", side_effect=reply), \
+                patch(__name__ + ".observe_native", side_effect=observe) as observer, \
+                patch(__name__ + ".ipc", side_effect=reply) as host_status, \
                 patch(__name__ + ".health", return_value=registry["host"]["pid"]):
             def collect():
                 return capture(event, record, digest, None, Path("/expected-view.json"),
@@ -1826,7 +1854,12 @@ def self_test():
             matched = collect()
             assert matched["registry"]["terminal"] == expected["terminal"]
             assert matched["registry"]["control"] == registry["control"]
+            assert matched["registry"]["host"] == registry["host"]
+            assert matched["authority"] == expected["authority"]
+            host_status.assert_called_once_with(run / "agent.sock",
+                                               {"op": "terminal_status", "terminal": terminal})
             assert observer.call_args.args[5] == status["terminal"]
+            assert observer.call_args.args[6] == client["pid"]
 
             def rejects(kind, reason):
                 try:
@@ -1852,9 +1885,16 @@ def self_test():
                     patch.dict(snapshot["control"], writable=False, lease=None):
                 rejects(Fail, "Lifecycle event requires confirmed writable control")
 
-            invented = {**status["terminal"], "view_id": str(uuid.uuid4())}
-            with patch.dict(entry, status={**status, "terminal": invented}):
-                rejects(Fail, "contradicted by the live native registration")
+            host_status.reset_mock()
+            hits.clear()
+            rejects(Hold, "Timed out waiting for a settled selected native View")
+            hits[:] = skipped_hits
+            rejects(Hold, "Timed out waiting for a settled selected native View")
+            host_status.assert_not_called()
+            hits.append({**snapshot, "terminal": conflict, "control": None})
+            rejects(Fail, "contradicted by the live native registration")
+            host_status.assert_not_called()
+            hits[:] = [snapshot]
             for key, value, kind, reason in (
                 ("macho_uuid", str(uuid.uuid4()), Fail, "does not match the recorded build"),
                 ("observer", {**native["observer"], "symbols_sha256": "0" * 64}, Fail, "recorded build"),
@@ -1865,7 +1905,7 @@ def self_test():
                     rejects(kind, reason)
             observer.side_effect = Hold("Native debugger unavailable")
             rejects(Hold, "Native debugger unavailable")
-            observer.side_effect = None
+            observer.side_effect = observe
             with patch.dict(snapshot, app_pid=owner["pid"] + 1):
                 rejects(Fail, "contradicted by the live native registration")
             with patch.dict(snapshot, owner_directory=str(run.parent)):
