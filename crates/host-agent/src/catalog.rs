@@ -985,6 +985,7 @@ pub(crate) struct HistoryRecord {
     pub row: SessionHistoryRow,
     pub operation: Option<Operation>,
     pub legacy: Option<LegacyHistoryProof>,
+    pub stop_witness: Option<StopWitness>,
 }
 
 impl HistoryRecord {
@@ -1959,6 +1960,7 @@ impl Catalog {
             row,
             operation,
             legacy,
+            stop_witness: None,
         };
         if let Some(runtime_id) = runtime_id
             && let Some(stop) = self.connection.query_row(
@@ -1967,11 +1969,11 @@ impl Catalog {
                 params![runtime_id.to_string(), session_id.to_string()], read_stop,
             ).optional()?
         {
-            if stop.operation.mutation_id.is_nil()
-                || !stop.witness.as_ref().is_some_and(|witness| history.matches_stop(stop.operation, witness))
-            {
+            let Some(witness) = stop.witness.filter(|witness| {
+                !stop.operation.mutation_id.is_nil() && history.matches_stop(stop.operation, witness)
+            }) else {
                 return Err(invalid(1, io::Error::other("Stop witness changed")));
-            }
+            };
             let status = if stop.disposition == StopDisposition::Stopped {
                 history.row.observation = HistoryObservation::ConfirmedExited;
                 HistoryStopStatus::Stopped
@@ -1980,6 +1982,7 @@ impl Catalog {
                 HistoryStopStatus::Unconfirmed
             };
             history.row.stop_operation = Some(HistoryStop { operation: stop.operation, status });
+            history.stop_witness = Some(witness);
         }
         Ok(history)
     }

@@ -21,19 +21,24 @@ test("history decodes persisted title revisions and keeps the Stop identity sepa
     ...running, observation: "unavailable", can_stop: false,
     stop_operation: { operation: { session_id: id, runtime_id: runtime, mutation_id: mutation }, status: "unconfirmed" },
   };
+  const livePending = { ...pending, observation: "running" };
   const completed = { ...pending, observation: "confirmed_exited",
     stop_operation: { ...pending.stop_operation, status: "stopped" } };
   const migrated = { ...running, display_name: "a".repeat(121), title_revision: 0 };
   const page = (row: unknown) => ({ result: "history", rows: [row], next_cursor: null });
   assert.deepEqual(parseSessionHistory(page(running)), page(running));
   assert.deepEqual(parseSessionHistory(page(pending)), page(pending));
+  assert.deepEqual(parseSessionHistory(page(livePending)), page(livePending));
   assert.deepEqual(parseSessionHistory(page(completed)), page(completed));
   assert.deepEqual(parseSessionHistory(page(migrated)), page(migrated));
   for (const invalid of [
     { ...running, title_revision: -1 }, { ...running, title_revision: undefined }, { ...running, extra: true },
     { ...running, display_name: null }, { ...migrated, title_revision: 1 },
-    { ...pending, can_stop: true }, { ...pending, observation: "running" }, { ...pending, runtime_id: mutation },
+    { ...pending, can_stop: true }, { ...pending, observation: "confirmed_exited" },
+    { ...livePending, can_stop: true }, { ...livePending, runtime_id: mutation }, { ...livePending, session_id: mutation },
+    { ...livePending, origin: "enrolled_w1", source_id: id }, { ...livePending, source_id: id },
     { ...pending, stop_operation: { ...pending.stop_operation, status: "stopped" } },
+    { ...livePending, stop_operation: { ...livePending.stop_operation, status: "stopped" } },
     { ...pending, stop_operation: { ...pending.stop_operation, operation: { ...pending.stop_operation.operation, pane_id: "%1" } } },
   ]) {
     assert.throws(() => parseSessionHistory(page(invalid)));

@@ -14,7 +14,7 @@ import { createdRuntime, PresentationStore, savedTab, zoomFont, zoomShortcut } f
 import type { ZoomAction } from "./presentation-preferences.ts";
 import { localClient, runtimeTitle, TerminalDelivery, validSessionTitle, workspaceIssueText } from "./local-client";
 import type { CreateStatus, DesktopSessionHistoryRow, Inventory, LocalCreate, ProviderReadiness, RuntimeInfo, SessionHistoryRow, StopIdentity } from "./local-client";
-import { localDiagnostics, recoveryActions, sessionDiagnostic } from "./local-product.ts";
+import { historyStopPresentation, localDiagnostics, recoveryActions } from "./local-product.ts";
 import type { LocalServiceStatus } from "./local-product.ts";
 import "./App.css";
 
@@ -53,6 +53,7 @@ const historyStatus = {
   running: "Працює",
   confirmed_exited: "Завершена",
   unavailable: "Тимчасово недоступна",
+  stopped: "Процес зупинено.",
 } as const;
 
 function historyTitle(row: SessionHistoryRow) {
@@ -1129,16 +1130,15 @@ export default function App() {
             {group.rows.map(saved => {
               const row = historyBySession.get(saved.session_id);
               if (!row) return null;
-              const { available, status } = sessionDiagnostic(row, history.fault, row.origin === "enrolled_w1"
-                ? Boolean(selectW1History(row).intent) : Boolean(historyRuntime(row, inventory)));
-              const stop = row.stop_operation?.status === "stopped" ? undefined :
-                row.stop_operation?.operation ?? pendingStops.get(row.session_id);
+              const { available, status, canStop, refreshOperation } = historyStopPresentation(row, history.fault,
+                row.origin === "enrolled_w1" ? Boolean(selectW1History(row).intent) : Boolean(historyRuntime(row, inventory)),
+                pendingStops.get(row.session_id));
               const menuOpen = menuSession === row.session_id;
               return <div className="session-row" key={row.session_id} aria-current={(menuSession ?? activeSessionId) === row.session_id ? "true" : undefined}>
                 <span className="session-icon" aria-hidden="true">›_</span>
                 <div style={{ minWidth: 0 }}><strong>{historyTitle(row)}</strong>
                   <small>{historyProvider(row)} · {row.workspace_label ?? unknownWorkspace}</small>
-                  <small>{row.stop_operation?.status === "stopped" ? "Процес зупинено." : historyStatus[status]}</small>
+                  <small>{historyStatus[status]}</small>
                   {canCreate && available && <button aria-label={`Відкрити ${historyTitle(row)}`} onClick={() => void selectHistory(row.session_id)}>Відкрити</button>}
                   {canCreate && !history.fault && <details open={menuOpen} onKeyDown={event => {
                     if (event.key === "Escape" && menuOpen) {
@@ -1154,14 +1154,14 @@ export default function App() {
                       }}>Дії сесії</summary>
                     <div className="terminal-controls">
                       <button type="button" onClick={event => openSessionAction("rename", row, event.currentTarget)}>Перейменувати сесію…</button>
-                      {available && row.can_stop && !stop &&
+                      {canStop &&
                         <button type="button" style={{ color: "light-dark(#a12626, #f2a5a5)" }}
                           onClick={event => openSessionAction("stop", row, event.currentTarget)}>Зупинити процес…</button>}
                     </div>
                   </details>}
-                  {stop && <div>
+                  {refreshOperation && <div>
                     <p role="status">{stopUnconfirmed}</p>
-                    <button type="button" onClick={() => void readStop(stop, false)}>Оновити стан зупинки</button>
+                    <button type="button" onClick={() => void readStop(refreshOperation, false)}>Оновити стан зупинки</button>
                   </div>}
                 </div>
               </div>;

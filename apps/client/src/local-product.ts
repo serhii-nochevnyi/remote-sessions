@@ -1,4 +1,4 @@
-import type { DesktopSessionHistoryRow, ProviderReadiness } from "./local-client.ts";
+import type { DesktopSessionHistoryRow, ProviderReadiness, StopIdentity } from "./local-client.ts";
 
 type ServiceIssue = "bundle_unavailable" | "tmux_required" | "state_unsafe" | "setup_incomplete" |
   "label_occupied" | "catalog_blocked" | "tmux_unavailable" | "agent_unavailable" |
@@ -51,4 +51,20 @@ export function sessionDiagnostic(row: DesktopSessionHistoryRow, fault: string |
   const available = !fault && row.observation === "running" && verifiedRunning;
   const status = row.observation === "confirmed_exited" ? row.observation : available ? "running" : "unavailable";
   return { available, status } as const;
+}
+
+export function historyStopPresentation(row: DesktopSessionHistoryRow, fault: string | null, verifiedRunning: boolean,
+  pendingStop?: StopIdentity) {
+  const diagnostic = sessionDiagnostic(row, fault, verifiedRunning);
+  const stopped = row.stop_operation?.status === "stopped";
+  const pending = pendingStop && row.source_id === null && pendingStop.session_id === row.session_id &&
+    pendingStop.runtime_id === row.runtime_id ? pendingStop : undefined;
+  const refreshOperation = stopped ? undefined : row.stop_operation?.operation ?? pending;
+  const runningWhileUnconfirmed = !fault && row.observation === "running" && refreshOperation !== undefined;
+  return {
+    available: diagnostic.available,
+    status: stopped ? "stopped" : runningWhileUnconfirmed ? "running" : diagnostic.status,
+    canStop: diagnostic.available && row.can_stop && !refreshOperation,
+    refreshOperation,
+  } as const;
 }
