@@ -984,8 +984,49 @@ mod w1_create_tests {
         assert_eq!(legacy.dispatches(), 0);
         stop(legacy_job).await;
 
+        history_with_live_legacy_page().await;
         #[cfg(target_os = "macos")]
         history_with_admitted_stop().await;
+    }
+
+    async fn history_with_live_legacy_page() {
+        let fixture = Fixture::new();
+        let job = fixture.serve(fixture.lane().await).await;
+        let mut identities = Vec::new();
+        let mut names = String::new();
+        for slot in 10..18 {
+            fixture.set("names", "");
+            let (session, runtime, name) = legacy_fixture(&fixture, slot);
+            let rows = session_history(&fixture).await;
+            assert!(rows.iter().any(|row| row.session_id == session
+                && row.runtime_id == Some(runtime)
+                && row.observation == HistoryObservation::Running));
+            identities.push((session, runtime));
+            names.push_str(&format!("{name}\n"));
+        }
+        fixture.set("names", names);
+        identities.sort_unstable();
+        let DesktopSessionResponse::History {
+            rows,
+            next_cursor: None,
+        } = desktop(
+            &fixture,
+            DesktopSessionRequest::History {
+                cursor: Some(Uuid::from_u128(1).simple().to_string()),
+            },
+        )
+        .await
+        else {
+            panic!("expected a complete retained legacy page");
+        };
+        assert_eq!(rows.len(), identities.len());
+        for (row, (session, runtime)) in rows.iter().zip(identities) {
+            assert_eq!((row.session_id, row.runtime_id), (session, Some(runtime)));
+            assert_eq!(row.origin, model::HistoryOrigin::LegacyManaged);
+            assert_eq!(row.observation, HistoryObservation::Running);
+            assert!(row.can_stop);
+        }
+        stop(job).await;
     }
 
     #[cfg(target_os = "macos")]

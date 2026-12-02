@@ -2721,7 +2721,7 @@ impl Engine {
                         &self.history_runtime_probes
                     };
                     if let Ok(_permit) = permits.acquire().await {
-                        self.enrich_history_row(catalog, record).await;
+                        self.enrich_history_row(catalog, record, deadline).await;
                     }
                 })
             })
@@ -2754,7 +2754,12 @@ impl Engine {
         }
     }
 
-    async fn enrich_history_row(&self, catalog: &CatalogLane, record: &mut HistoryRecord) {
+    async fn enrich_history_row(
+        &self,
+        catalog: &CatalogLane,
+        record: &mut HistoryRecord,
+        deadline: AsyncInstant,
+    ) {
         if let Some(
             stop @ HistoryStop {
                 status: HistoryStopStatus::Unconfirmed,
@@ -2820,7 +2825,7 @@ impl Engine {
             }
         } else if let Some(proof @ LegacyHistoryProof::Local { .. }) = &record.legacy {
             match self
-                .observe_legacy_history(catalog, record.row.session_id, proof)
+                .observe_legacy_history(catalog, record.row.session_id, proof, Some(deadline))
                 .await
             {
                 Ok(false) => {
@@ -2949,10 +2954,22 @@ impl Engine {
         runtime_id: Uuid,
         pane: &str,
         previous: Option<&TerminalTarget>,
+        retry_until: Option<AsyncInstant>,
     ) -> Result<(ServerGeneration, TerminalTarget, bool)> {
-        let records = Self::runtime_catalog(runtime_id, session_id, catalog)
-            .await
-            .map_err(|issue| anyhow::anyhow!("History catalog unavailable: {issue:?}"))?;
+        let records = loop {
+            match Self::runtime_catalog(runtime_id, session_id, catalog).await {
+                Err(ProductIssue::CatalogBusy)
+                    if retry_until.is_some_and(|deadline| AsyncInstant::now() < deadline) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                result => {
+                    break result.map_err(|issue| {
+                        anyhow::anyhow!("History catalog unavailable: {issue:?}")
+                    })?;
+                }
+            }
+        };
         ensure!(
             records.managed.is_none() && records.diagnostic.is_none(),
             "History already has a catalog operation"
@@ -3014,6 +3031,7 @@ impl Engine {
                     runtime.runtime_id,
                     &runtime.pane_id,
                     None,
+                    None,
                 )
                 .await
             else {
@@ -3054,6 +3072,7 @@ impl Engine {
         catalog: &CatalogLane,
         session_id: Uuid,
         proof: &LegacyHistoryProof,
+        retry_until: Option<AsyncInstant>,
     ) -> Result<bool> {
         let LegacyHistoryProof::Local {
             generation,
@@ -3069,6 +3088,7 @@ impl Engine {
                 terminal.runtime_id,
                 &terminal.pane,
                 Some(terminal),
+                retry_until,
             )
             .await?;
         let mut previous = terminal.clone();
@@ -6286,6 +6306,7 @@ impl Engine {
                     operation.runtime_id,
                     &runtime.pane_id,
                     Some(terminal),
+                    None,
                 )
                 .await?;
             let same_generation = current == *generation
@@ -6309,7 +6330,7 @@ impl Engine {
                 );
                 ensure!(
                     !self
-                        .observe_legacy_history(catalog, operation.session_id, proof)
+                        .observe_legacy_history(catalog, operation.session_id, proof, None)
                         .await?,
                     "Stop target exited"
                 );
