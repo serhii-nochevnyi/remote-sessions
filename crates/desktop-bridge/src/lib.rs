@@ -5361,6 +5361,12 @@ mod tests {
 
     #[tokio::test]
     async fn w3_installed_native_registry_witness() {
+        installed_native_registry_snapshot().await;
+        ordered_independent_grids(GridScenario::RestoredWriter).await;
+        ordered_independent_grids(GridScenario::WriterCandidate).await;
+    }
+
+    async fn installed_native_registry_snapshot() {
         let fixture = PasteIpc::new();
         let (view, _producer) = fixture.attach();
         let mut output = view.output.lock().await;
@@ -6917,15 +6923,23 @@ mod tests {
     }
     #[tokio::test]
     async fn w1_resize_w1_terminal_private_ipc_admission_and_ordered_independent_grids() {
-        ordered_independent_grids(false).await;
+        ordered_independent_grids(GridScenario::Ordinary).await;
     }
 
     #[tokio::test]
     async fn w1_resize_w1_terminal_eof_during_pending_geometry() {
-        ordered_independent_grids(true).await;
+        ordered_independent_grids(GridScenario::Eof).await;
     }
 
-    async fn ordered_independent_grids(eof_while_pending: bool) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum GridScenario {
+        Ordinary,
+        Eof,
+        RestoredWriter,
+        WriterCandidate,
+    }
+
+    async fn ordered_independent_grids(scenario: GridScenario) {
         use remote_sessions_host::{
             decode_local_fixture, encode_local_observation,
             model::{CommittedGeometry, ProviderSample, ResizeIntent, TerminalTarget},
@@ -7003,6 +7017,8 @@ esac
         let dispatched = admission_count.clone();
         let provider_reached = Arc::new(AtomicU64::new(0));
         let provider = provider_reached.clone();
+        let successor = Arc::new(AtomicBool::new(false));
+        let successor_committed = successor.clone();
         let server = tokio::spawn(async move {
             let mut status = None;
             loop {
@@ -7079,9 +7095,13 @@ esac
                     Request::TerminalStatus { terminal } => {
                         let current = status.as_mut().unwrap();
                         assert_eq!(terminal, current.terminal);
+                        if successor_committed.load(Ordering::Relaxed) {
+                            current.committed.revision = 2;
+                            current.committed.size.cols = desired.cols + 1;
+                        }
                         if provider.load(Ordering::Relaxed) == 1 {
                             current.provider = Some(ProviderSample {
-                                size: desired,
+                                size: current.committed.size,
                                 sampled_at_us: 2,
                             });
                             current.observation = ObservationState::Observed;
@@ -7130,6 +7150,37 @@ esac
                     .is_err()
             );
             assert_eq!(admission_count.load(Ordering::Relaxed), 0);
+            let live = bridge.view(key).unwrap();
+            let renderer_id = Uuid::new_v4();
+            let restored = matches!(
+                scenario,
+                GridScenario::RestoredWriter | GridScenario::WriterCandidate
+            );
+            let initial_grid = view.status.committed;
+            if restored {
+                bridge.views.lock().unwrap().restored_writers.insert(
+                    live.terminal.view_id,
+                    RestoredWriter {
+                        source: Arc::new(ObserverSource::Local),
+                        upgrade: None,
+                        acknowledged_grid: None,
+                    },
+                );
+                bridge
+                    .acknowledge_grid(
+                        key,
+                        GridAcknowledgement {
+                            renderer_id,
+                            epoch: Some(epoch),
+                            revision: initial_grid.revision,
+                            size: initial_grid.size,
+                            focused: true,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert!(live.mutation_grid_ready());
+            }
             let ResizeResult::Committed { status, .. } = bridge
                 .resize(key, desired, epoch, incarnation)
                 .await
@@ -7141,7 +7192,6 @@ esac
             assert_eq!(status.provider.unwrap().size, initial_size);
             assert_eq!(admission_count.load(Ordering::Relaxed), 1);
 
-            let live = bridge.view(key).unwrap();
             live.output.lock().await.refresh_at = Instant::now();
             let draining = bridge.read(key).await.unwrap();
             assert_eq!(draining.status.unwrap().committed.revision, 1);
@@ -7160,7 +7210,7 @@ esac
                 initial_size
             );
             let acknowledgement = GridAcknowledgement {
-                renderer_id: Uuid::new_v4(),
+                renderer_id,
                 epoch: Some(epoch),
                 revision: 1,
                 size: desired,
@@ -7201,7 +7251,7 @@ esac
                 assert_eq!(live.reader_state.load(Ordering::Acquire), PAUSE);
             }
             assert!(!fixture.0.join("redraw").exists());
-            if eof_while_pending {
+            if scenario == GridScenario::Eof {
                 fs::write(fixture.0.join("end-while-paused"), b"").unwrap();
                 while !fixture.0.join("final-written").exists() {
                     tokio::time::sleep(CLEANUP_POLL).await;
@@ -7238,7 +7288,65 @@ esac
                 return;
             }
             provider_reached.store(1, Ordering::Relaxed);
+            if scenario == GridScenario::WriterCandidate {
+                let mut control = live.control.lock().await;
+                control.lease = None;
+                live.publish_control(&control);
+                bridge.views.lock().unwrap().writer_candidates.insert(
+                    runtime_id,
+                    WriterCandidate {
+                        view_id: live.terminal.view_id,
+                        allocation: live.allocation.clone(),
+                        proof: None,
+                    },
+                );
+            }
+            if scenario == GridScenario::RestoredWriter {
+                successor.store(true, Ordering::Relaxed);
+            }
             let observed = bridge.acknowledge_grid(key, acknowledgement).await.unwrap();
+            let acknowledged_grid = || {
+                bridge.views.lock().unwrap().restored_writers[&live.terminal.view_id]
+                    .acknowledged_grid
+            };
+            if scenario == GridScenario::WriterCandidate {
+                assert_eq!(acknowledged_grid(), Some(initial_grid));
+                assert!(
+                    bridge
+                        .resize(key, desired, epoch, incarnation)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(admission_count.load(Ordering::Relaxed), 1);
+            }
+            if scenario == GridScenario::RestoredWriter {
+                assert_eq!(observed.status.committed, event.status.committed);
+                assert_eq!(acknowledged_grid(), Some(event.status.committed));
+                assert!(!live.mutation_grid_ready());
+                let next = bridge.read(key).await.unwrap();
+                assert!(!next.writable);
+                let next = next.geometry.unwrap();
+                assert_eq!(next.status.committed.revision, 2);
+                assert_eq!(next.status.committed.size.cols, desired.cols + 1);
+                assert!(!live.mutation_grid_ready());
+                let settled = bridge
+                    .acknowledge_grid(
+                        key,
+                        GridAcknowledgement {
+                            revision: next.status.committed.revision,
+                            size: next.status.committed.size,
+                            ..acknowledgement
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(settled.status.committed, next.status.committed);
+                assert_eq!(acknowledged_grid(), Some(next.status.committed));
+                assert!(live.mutation_grid_ready());
+                assert!(bridge.read(key).await.unwrap().writable);
+                bridge.detach(key);
+                return;
+            }
             assert_eq!(observed.status.provider.unwrap().size, desired);
             assert_eq!(observed.bridge_pty.size, desired);
             assert_eq!(observed.client.size, desired);
@@ -7251,6 +7359,9 @@ esac
             while resumed.len() < b"redraw stream".len() {
                 let chunk = bridge.read(key).await.unwrap();
                 assert!(!chunk.closed && chunk.geometry.is_none());
+                if scenario == GridScenario::WriterCandidate {
+                    assert!(!chunk.writable);
+                }
                 resumed.extend(chunk.data);
             }
             assert_eq!(resumed, b"redraw stream");
