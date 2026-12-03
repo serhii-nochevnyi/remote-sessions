@@ -67,6 +67,8 @@ pub struct Engine {
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) stop_after_arm: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     #[cfg(all(test, target_os = "macos"))]
+    pub(crate) stop_after_reply: Option<Arc<StopReplyPause>>,
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) history_owner_fixture: Option<PathBuf>,
 }
 
@@ -84,6 +86,20 @@ enum StopMode {
     Submit,
     Status,
     History,
+}
+
+struct PreparedStop {
+    checked: GeometryReadback,
+    witness: StopWitness,
+    guard: String,
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[derive(Default)]
+pub(crate) struct StopReplyPause {
+    pub(crate) observed: tokio::sync::Notify,
+    pub(crate) proceed: tokio::sync::Notify,
+    pub(crate) waiting: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -1629,6 +1645,8 @@ impl Engine {
             paste_test: PasteTest::default(),
             #[cfg(all(test, target_os = "macos"))]
             stop_after_arm: None,
+            #[cfg(all(test, target_os = "macos"))]
+            stop_after_reply: None,
             #[cfg(all(test, target_os = "macos"))]
             history_owner_fixture: None,
         }
@@ -6194,6 +6212,7 @@ impl Engine {
         operation: StopIdentity,
         mode: StopMode,
     ) -> Result<StopStatus, ProductIssue> {
+        let deadline = AsyncInstant::now() + crate::IO_TIMEOUT;
         if operation.session_id.is_nil()
             || operation.runtime_id.is_nil()
             || operation.mutation_id.is_nil()
@@ -6231,14 +6250,14 @@ impl Engine {
                 StopDisposition::AlreadyExited
             } else if record.row.stop_operation.is_some() {
                 StopDisposition::Conflict
-            } else if let Ok(Ok((checked, witness, guard))) = tokio::time::timeout(
+            } else if let Ok(Ok(prepared)) = tokio::time::timeout(
                 Duration::from_secs(3),
                 self.prepare_product_stop(catalog, &mut lane, operation, &record),
             )
             .await
             {
                 return self
-                    .dispatch_product_stop(catalog, &mut lane, operation, checked, witness, guard)
+                    .dispatch_product_stop(catalog, &mut lane, operation, prepared, deadline)
                     .await;
             } else {
                 StopDisposition::Refused
@@ -6262,7 +6281,7 @@ impl Engine {
         lane: &mut ResizeLane,
         operation: StopIdentity,
         record: &HistoryRecord,
-    ) -> Result<(GeometryReadback, StopWitness, String)> {
+    ) -> Result<PreparedStop> {
         let runtime = self.find(operation.runtime_id).await?;
         ensure!(
             runtime.session_id == operation.session_id && !runtime.exited,
@@ -6354,7 +6373,11 @@ impl Engine {
             checked.target == verified.terminal && checked.state == PaneState::Live,
             "Stop target changed"
         );
-        Ok((checked, verified, guard))
+        Ok(PreparedStop {
+            checked,
+            witness: verified,
+            guard,
+        })
     }
 
     async fn dispatch_product_stop(
@@ -6362,10 +6385,14 @@ impl Engine {
         catalog: &CatalogLane,
         lane: &mut ResizeLane,
         operation: StopIdentity,
-        checked: GeometryReadback,
-        witness: StopWitness,
-        guard: String,
+        prepared: PreparedStop,
+        deadline: AsyncInstant,
     ) -> Result<StopStatus, ProductIssue> {
+        let PreparedStop {
+            checked,
+            witness,
+            guard,
+        } = prepared;
         let saved = witness.clone();
         let printed = format!("rs-stopped-{}", Uuid::new_v4());
         let refused = format!("rs-rejected-{printed}");
@@ -6404,10 +6431,28 @@ impl Engine {
         } else {
             StopDisposition::Settled
         };
-        if !catalog
-            .run(move |db, _| db.advance_stop(operation, StopDisposition::Armed, disposition))
-            .await?
-        {
+        #[cfg(all(test, target_os = "macos"))]
+        if let Some(pause) = &self.stop_after_reply {
+            pause.observed.notify_one();
+            pause.proceed.notified().await;
+        }
+
+        let advance = catalog.persist_stop_reply(operation, witness.clone(), disposition, deadline);
+        #[cfg(all(test, target_os = "macos"))]
+        let advance = async {
+            tokio::pin!(advance);
+            poll_fn(|cx| {
+                let result = advance.as_mut().poll(cx);
+                if result.is_pending()
+                    && let Some(pause) = &self.stop_after_reply
+                {
+                    pause.waiting.notify_one();
+                }
+                result
+            })
+            .await
+        };
+        if !advance.await? {
             return Ok(StopStatus::Unconfirmed);
         }
         self.reconcile_stop(
@@ -6457,7 +6502,7 @@ impl Engine {
             return Ok(StopStatus::Unconfirmed);
         };
         if catalog
-            .run(move |db, _| db.advance_stop(operation, prior, disposition))
+            .run(move |db, _| db.advance_stop(operation, &witness, prior, disposition))
             .await?
         {
             Ok(disposition.status())
