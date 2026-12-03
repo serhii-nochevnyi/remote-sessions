@@ -133,6 +133,7 @@ export type TerminalClosure = { readonly reason: "overflow"; readonly high_water
   | { readonly reason: "eof" | "detached" | "geometry_timeout" };
 export interface Chunk {
   readonly writable: boolean;
+  readonly observer_ready?: boolean;
   readonly data: readonly number[];
   readonly closed: boolean;
   readonly status?: TerminalStatus | null;
@@ -464,9 +465,14 @@ export function parseAttachment(value: unknown): Attachment {
 export function parseChunk(value: unknown): Chunk {
   const item = record(value);
   if (typeof item.writable !== "boolean" || typeof item.closed !== "boolean" || !Array.isArray(item.data) || item.data.length > 8192) throw Error("Некоректний потік термінала");
-  const chunk = { writable: item.writable, closed: item.closed, data: item.data.map((byte: unknown) => integer(byte, 0, 255)) };
+  const observerField = "observer_ready" in item;
+  if ((observerField && typeof item.observer_ready !== "boolean") ||
+    (item.observer_ready === true && (item.closed || item.writable))) throw Error("Некоректний стан спостерігача термінала");
+  const chunk = { writable: item.writable, closed: item.closed, data: item.data.map((byte: unknown) => integer(byte, 0, 255)),
+    ...(observerField ? { observer_ready: item.observer_ready === true } : {}) };
+  const fields = ["writable", "closed", "data", "status", "geometry", ...(observerField ? ["observer_ready"] : [])];
   if ("closure" in item) {
-    expectKeys(item, "writable", "closed", "data", "status", "geometry", "closure");
+    expectKeys(item, ...fields, "closure");
     if (!chunk.closed || chunk.writable || chunk.data.length || item.status !== null || item.geometry !== null) {
       throw Error("Некоректне закриття потоку термінала");
     }
@@ -490,7 +496,7 @@ export function parseChunk(value: unknown): Chunk {
   }
   if (!("status" in item) && !("geometry" in item)) return chunk;
   const optional = ["paste_incarnation", "paste_completion", "paste_admission"].filter(key => key in item);
-  expectKeys(item, "writable", "closed", "data", "status", "geometry", ...optional);
+  expectKeys(item, ...fields, ...optional);
   const status = item.status === null ? null : parseTerminalStatus(item.status);
   const geometry = item.geometry === null ? null : parseGeometryEvent(item.geometry);
   if (geometry && (chunk.closed || chunk.data.length || status)) throw Error("Некоректна межа зміни розміру");
