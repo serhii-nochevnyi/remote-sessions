@@ -1068,9 +1068,16 @@ mod w1_create_tests {
             fixture.set("names", "");
             let (session, runtime, name) = legacy_fixture(&fixture, slot);
             let rows = session_history(&fixture).await;
-            assert!(rows.iter().any(|row| row.session_id == session
-                && row.runtime_id == Some(runtime)
-                && row.observation == HistoryObservation::Running));
+            let row = rows
+                .iter()
+                .find(|row| row.session_id == session)
+                .unwrap_or_else(|| panic!("legacy fixture slot {slot} is missing from History"));
+            assert_eq!(row.runtime_id, Some(runtime), "legacy fixture slot {slot}");
+            assert_eq!(
+                row.observation,
+                HistoryObservation::Running,
+                "legacy fixture slot {slot}"
+            );
             identities.push((session, runtime));
             names.push_str(&format!("{name}\n"));
         }
@@ -1112,17 +1119,32 @@ mod w1_create_tests {
         use model::HISTORY_PAGE_LIMIT;
 
         let fixture = Fixture::new();
-        let mut healthy = [legacy_fixture(&fixture, 10), legacy_fixture(&fixture, 12)];
-        healthy.sort_unstable_by_key(|(session, _, _)| *session);
+        let mut healthy = [
+            (legacy_fixture(&fixture, 10), 10),
+            (legacy_fixture(&fixture, 12), 12),
+        ];
+        healthy.sort_unstable_by_key(|((session, _, _), _)| *session);
         let (stalled, _, stalled_name) = legacy_fixture(&fixture, 11);
         let [
-            (first, first_runtime, first_name),
-            (second, second_runtime, second_name),
+            ((first, first_runtime, first_name), first_pane),
+            ((second, second_runtime, second_name), second_pane),
         ] = healthy;
-        fixture.set(
-            "names",
-            format!("{second_name}\n{stalled_name}\n{first_name}\n"),
-        );
+        let mut inventory = String::new();
+        let pid = std::process::id();
+        inventory.push_str(&format!(
+            "{second_name}\t%{second_pane}\t{pid}\t0\t100\t30\tfixture\n"
+        ));
+        inventory.push_str(&format!(
+            "{stalled_name}\t%11\t{pid}\t0\t100\t30\tfixture\n"
+        ));
+        for pane in 20..20 + HISTORY_PAGE_LIMIT - 2 {
+            let name = tmux_name(Uuid::new_v4(), Uuid::new_v4());
+            inventory.push_str(&format!("{name}\t%{pane}\t\t0\t100\t30\tfixture\n"));
+        }
+        inventory.push_str(&format!(
+            "{first_name}\t%{first_pane}\t{pid}\t0\t100\t30\tfixture\n"
+        ));
+        fixture.set("history-inventory", inventory);
         let anchor = "        if test \"$#\" = 24; then\n";
         assert_eq!(TMUX.matches(anchor).count(), 1);
         let stall = r#"        if test "$#" = 24 && test -f "$name.history-stall"; then
@@ -1130,7 +1152,16 @@ mod w1_create_tests {
           exec /bin/sleep 20
         fi
 "#;
-        let tmux = TMUX.replacen(anchor, &format!("{stall}{anchor}"), 1);
+        let list_panes = "  list-panes)\n";
+        assert_eq!(TMUX.matches(list_panes).count(), 1);
+        let inventory_override = r#"    if test "$5" = -a && test -s names; then
+      cat history-inventory
+      exit
+    fi
+"#;
+        let tmux = TMUX
+            .replacen(anchor, &format!("{stall}{anchor}"), 1)
+            .replacen(list_panes, &format!("{list_panes}{inventory_override}"), 1);
         tests::fixture_program(&fixture.root.join("tmux"), &tmux);
         fixture.set(&format!("{stalled_name}.history-stall"), "");
 
@@ -1195,6 +1226,22 @@ mod w1_create_tests {
                 .trim(),
             stalled_name
         );
+        lane.run(move |db, _| {
+            assert!(db.history_exact(stalled)?.is_none());
+            for (session, runtime) in [(first, first_runtime), (second, second_runtime)] {
+                let record = db
+                    .history_exact(session)?
+                    .unwrap_or_else(|| panic!("completed legacy proof missing for {session}"));
+                assert!(matches!(
+                    record.legacy,
+                    Some(catalog::LegacyHistoryProof::Local { terminal, .. })
+                        if terminal.runtime_id == runtime
+                ));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
         assert_eq!(
             rows.iter().map(|row| row.session_id).collect::<Vec<_>>(),
             order[..HISTORY_PAGE_LIMIT]
@@ -1209,20 +1256,6 @@ mod w1_create_tests {
             cursor,
             Some(order[HISTORY_PAGE_LIMIT - 1].simple().to_string())
         );
-        lane.run(move |db, _| {
-            assert!(db.history_exact(stalled)?.is_none());
-            for (session, runtime) in [(first, first_runtime), (second, second_runtime)] {
-                let record = db.history_exact(session)?.unwrap();
-                assert!(matches!(
-                    record.legacy,
-                    Some(catalog::LegacyHistoryProof::Local { terminal, .. })
-                        if terminal.runtime_id == runtime
-                ));
-            }
-            Ok(())
-        })
-        .await
-        .unwrap();
         let (continuation, end) = read_page(cursor.clone()).await;
         assert_eq!(end, None);
         assert_eq!(continuation.len(), 1);

@@ -6,12 +6,12 @@ use crate::{
     },
     model::{
         CommittedGeometry, CreateState, DesktopSessionRequest, DesktopSessionResponse,
-        HISTORY_PAGE_LIMIT, HistoryObservation, HistoryOrigin, HistoryStop, HistoryStopStatus,
-        INPUT_CHUNK_LIMIT, INPUT_LEASE_TTL, LaunchOutcome, ObservationState, PASTE_LIMIT,
-        PaneLiveness, PasteAdmission, PasteBinding, PasteResult, ProductIssue, ProviderProfile,
-        ProviderSample, Request, ResizeEpoch, ResizeIntent, ResizeResult, Response, Runtime,
-        RuntimeOrigin, SessionHistoryRow, StopIdentity, StopStatus, TerminalSize, TerminalStatus,
-        TerminalTarget, TerminalView, parse_name, tmux_name,
+        HistoryObservation, HistoryOrigin, HistoryStop, HistoryStopStatus, INPUT_CHUNK_LIMIT,
+        INPUT_LEASE_TTL, LaunchOutcome, ObservationState, PASTE_LIMIT, PaneLiveness,
+        PasteAdmission, PasteBinding, PasteResult, ProductIssue, ProviderProfile, ProviderSample,
+        Request, ResizeEpoch, ResizeIntent, ResizeResult, Response, Runtime, RuntimeOrigin,
+        SessionHistoryRow, StopIdentity, StopStatus, TerminalSize, TerminalStatus, TerminalTarget,
+        TerminalView, parse_name, tmux_name,
     },
     product_launch::{
         LAUNCH_COMMAND, LaunchGuard, NONCE_ENV, TICKET_ENV, read_setup_fault, workspace_locator,
@@ -3048,19 +3048,24 @@ impl Engine {
         else {
             return Vec::new();
         };
-        let mut discovered = [const { None }; HISTORY_PAGE_LIMIT];
+        let mut discovered = Vec::new();
         let mut probes: Vec<_> = inventory
             .into_iter()
             .map(|(runtime, _)| runtime)
             .filter(|runtime| {
-                !runtime.exited && !runtime.session_id.is_nil() && !runtime.runtime_id.is_nil()
+                !runtime.exited
+                    && runtime.pane_pid.is_some()
+                    && !runtime.session_id.is_nil()
+                    && !runtime.runtime_id.is_nil()
             })
-            .zip(discovered.iter_mut())
-            .map(|(runtime, proof)| {
+            .enumerate()
+            .map(|(index, runtime)| {
                 Box::pin(async move {
-                    if let Ok(_permit) = self.history_runtime_probes.acquire().await {
-                        *proof = self.probe_legacy_history(catalog, runtime, deadline).await;
-                    }
+                    let _permit = self.history_runtime_probes.acquire().await.ok()?;
+                    let proof = self
+                        .probe_legacy_history(catalog, runtime, deadline)
+                        .await?;
+                    Some((index, proof))
                 })
             })
             .collect();
@@ -3068,7 +3073,13 @@ impl Engine {
             biased;
             _ = tokio::time::sleep_until(deadline) => {}
             _ = poll_fn(|cx| {
-                probes.retain_mut(|probe| probe.as_mut().poll(cx).is_pending());
+                probes.retain_mut(|probe| match probe.as_mut().poll(cx) {
+                    Poll::Pending => true,
+                    Poll::Ready(proof) => {
+                        discovered.extend(proof);
+                        false
+                    }
+                });
                 if probes.is_empty() {
                     Poll::Ready(())
                 } else {
@@ -3077,7 +3088,8 @@ impl Engine {
             }) => {}
         }
         drop(probes);
-        discovered.into_iter().flatten().collect()
+        discovered.sort_unstable_by_key(|(index, _)| *index);
+        discovered.into_iter().map(|(_, proof)| proof).collect()
     }
 
     async fn probe_legacy_history(
