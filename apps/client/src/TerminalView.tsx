@@ -384,7 +384,7 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
             effect.binding = binding = accepted;
             previousRef.current = accepted;
             return true;
-          }, detached.current, localClient);
+          }, detached.current, localClient, admission?.cancelled);
           if (!candidate) {
             if (scope.active) scope.retire({ error: Error("Очікуємо підтвердження термінала") });
             return;
@@ -418,6 +418,7 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
           await runMountedTerminalStream({
             ...streamEligibility, binding: candidate.binding, routing: ordered, sink, confirmation, observerReadiness: readiness,
             waitForWriterAdmission: upgrade !== undefined, inventory: localClient.inventory,
+            admissionCancelled: admission?.cancelled,
             acceptRenderer() {
               if (rendererOpened) return true;
               if (!acceptMountedRenderer(current(), candidate.binding, attachmentMode, delivery.mayRestore,

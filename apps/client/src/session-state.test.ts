@@ -517,7 +517,7 @@ function mountedNativeFixture(t: TestContext, row = nativeRuntime, historyContex
         if (!updateBinding(next, proofOnly ? "proved" : "bound", previous)) return false;
         effect.binding = accepted = next;
         return true;
-      }, detached, localClient);
+      }, detached, localClient, admission?.cancelled);
     } catch (error) {
       replacement = error instanceof TerminalAttachmentIdentityError && error.replacement;
       scope.retire();
@@ -574,6 +574,7 @@ function mountedNativeFixture(t: TestContext, row = nativeRuntime, historyContex
         await runMountedTerminalStream({
           ...eligibility, binding: bound, routing: ordered, confirmation: confirmationState, observerReadiness,
           waitForWriterAdmission: request !== undefined,
+          admissionCancelled: admission?.cancelled,
           inventory: localClient.inventory,
           acceptRenderer() {
             if (rendererOpened) return true;
@@ -3324,6 +3325,7 @@ test("readiness loss during the candidate grid ACK settles control and permits a
   fixture.setReady(false);
   assert.equal(candidate.scope.active, false);
   assert.equal(observer.scope.active, true);
+  await candidateStream;
   fixture.setReady(true);
   await attemptMutations(observer);
   const nextRead = fixture.park("terminal_read");
@@ -3349,7 +3351,7 @@ test("readiness loss during the candidate grid ACK settles control and permits a
   const controlling = controller.run();
   await freshAck.entered;
   ack.resolve(initialGridReply(sample));
-  await candidateStream;
+  await new Promise<void>(resolve => setImmediate(resolve));
   assert.deepEqual(fixture.counts("terminal_confirm_writer"), []);
   assert.equal(fixture.binding(), observer.binding);
   assert.equal(observer.disposals(), 0);
@@ -3369,6 +3371,49 @@ test("readiness loss during the candidate grid ACK settles control and permits a
   assert.equal(controller.scope.canWrite, true);
   end.resolve(nativeClosure({ reason: "eof" }));
   await controlling;
+});
+
+test("readiness loss detaches a candidate while its attachment proof is parked", { timeout: 5000 }, async t => {
+  const fixture = restoredFixture(t);
+  const { observer, pending, stream, request } = await runningObserver(t, fixture);
+  const sample = nativeAttachment(firstView);
+  const opening = await fixture.beginAttach("ordinary", sample, request);
+  fixture.setReady(false);
+  assert.equal(await opening.connected, undefined);
+  fixture.setReady(true);
+  opening.status.resolve(sample.status);
+  assert.equal(fixture.binding(), observer.binding);
+  assert.equal(observer.scope.active, true);
+  assert.deepEqual(fixture.counts("terminal_detach"), [{ viewId: firstView, failure: undefined }]);
+  assert.deepEqual(fixture.counts("terminal_confirm_writer"), []);
+  assert.deepEqual(mutatingCommands(fixture), []);
+  pending.resolve(nativeClosure({ reason: "eof" }));
+  await stream;
+});
+
+test("the original control deadline settles a parked initial grid ACK", { timeout: 5000 }, async t => {
+  const fixture = restoredFixture(t);
+  const { observer, pending, stream, request } = await runningObserver(t, fixture);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const sample = nativeAttachment(firstView);
+  const opening = await fixture.beginAttach("ordinary", sample, request);
+  opening.status.resolve(sample.status);
+  const candidate = await opening.connected;
+  assert.ok(candidate);
+  const ack = fixture.park("terminal_acknowledge_grid");
+  const candidateStream = candidate.run();
+  await ack.entered;
+  t.mock.timers.tick(10_000);
+  await candidateStream;
+  assert.equal(candidate.scope.active, false);
+  assert.equal(fixture.binding(), observer.binding);
+  assert.equal(observer.scope.active, true);
+  assert.deepEqual(fixture.counts("terminal_detach"), [{ viewId: firstView, failure: undefined }]);
+  ack.reject(Error("late native ACK refusal"));
+  t.mock.timers.reset();
+  pending.resolve(nativeClosure({ reason: "eof" }));
+  await stream;
+  assert.deepEqual(fixture.counts("terminal_confirm_writer"), []);
 });
 
 async function decodedHistory(fixture: MountedFixture, row: SessionHistoryRow, stop_operation: unknown = null) {
@@ -3405,8 +3450,9 @@ for (const outcome of ["exit with unconfirmed Stop", "confirmed Stop"] as const)
     assert.equal(candidate.scope.active, false);
     await attemptMutations(observer);
     assert.deepEqual(fixture.counts("terminal_detach"), [{ viewId: firstView, failure: undefined }]);
-    grant.resolve(undefined);
     await candidateStream;
+    grant.resolve(undefined);
+    await candidate.confirmation.settled;
     assert.equal(fixture.binding(), observer.binding);
     const tail = fixture.park("terminal_read");
     const eof = fixture.park("terminal_read");
@@ -3996,7 +4042,7 @@ test("the sidebar, saved restore and mounted renderer use the checked production
   assert.match(view, /mountedTerminalEntry\(initial, retainedRenderer.current\?\.binding, delivery.mayRestore\) !== mode/);
   assert.match(view, /admission.admit\(\(\) => onBinding\(accepted, "bound", previous, attempt\)\)[\s\S]+stopMounted\(\);\s+ownsRenderer = true/);
   assert.match(view, /makeRefusedWriterReconnect\(scope,[\s\S]+onBinding\(accepted, "view-closed", accepted, attempt\)[\s\S]+scope.retire\(\);\s+onReconnectClosed\(runtimeId, accepted, attempt\)[\s\S]+if \(confirmation\?\.refused\) \{\s+if \(binding\) void reconnectRefused\(binding, confirmation\)/);
-  assert.match(view, /adoptCurrentTerminal\(runtimeId, previous, attachmentMode,[\s\S]+terminalProofOnly\(current\(\), attachmentMode[\s\S]+onBinding\(accepted, proofOnly \? "proved" : "bound", previous, attempt\)[\s\S]+detached.current, localClient\)/);
+  assert.match(view, /adoptCurrentTerminal\(runtimeId, previous, attachmentMode,[\s\S]+terminalProofOnly\(current\(\), attachmentMode[\s\S]+onBinding\(accepted, proofOnly \? "proved" : "bound", previous, attempt\)[\s\S]+detached\.current, localClient, admission\?\.cancelled\)/);
   assert.match(view, /if \(proofOnly\) \{\s*scope.retire\(\);\s*return;\s*\}[\s\S]+confirmMountedWriter\(candidate,[\s\S]+await runMountedTerminalStream\(\{[\s\S]+localClient.read\(view\)[\s\S]+if \(!chunk.writable\) revokeMutations\(\);\s*return protocol.consume\(scope, view, chunk, \(\) => \{\s*if \(!chunk.writable\) report\(\);\s*return render\(\);/);
   assert.match(view, /const authority = scope.canWrite \? "Ви керуєте" : owner \? `Режим перегляду/);
   assert.match(view, /acceptMountedRenderer\(current\(\), candidate.binding,[\s\S]+onBinding\(candidate.binding, "rendered", candidate.binding, attempt\)[\s\S]+retainedAtEntry\?\.dispose\(\)[\s\S]+openRenderer\(\)[\s\S]+eof\(state\) \{\s+retained = onBinding\(candidate.binding, state/);
