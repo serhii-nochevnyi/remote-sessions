@@ -7281,7 +7281,7 @@ mod tests {
             };
             let event = GeometryEvent {
                 status: output.status.clone(),
-                bridge_pty: grid.clone(),
+                bridge_pty: grid,
                 client: grid,
             };
             output.renderer_id = Some(renderer_id);
