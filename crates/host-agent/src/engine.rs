@@ -6627,8 +6627,7 @@ impl Engine {
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
             let mut owners = self.owners();
             // @invariant: Check expiry at launch and exact target in the guarded tmux branch.
-            if AsyncInstant::now() < effect_deadline {
-                let child = command.spawn();
+            if AsyncInstant::now() < effect_deadline && let Ok(child) = command.spawn() {
                 owners.revoke(operation.runtime_id);
                 Some(child)
             } else {
@@ -6638,8 +6637,9 @@ impl Engine {
             None
         };
         let disposition = if let Some(child) = child {
-            let output = async { child?.wait_with_output().await };
-            let Ok(reply) = Self::collect_tmux_output(output, TMUX_COMMAND_TIMEOUT).await else {
+            let Ok(reply) =
+                Self::collect_tmux_output(child.wait_with_output(), TMUX_COMMAND_TIMEOUT).await
+            else {
                 return Ok(StopStatus::Unconfirmed);
             };
             #[cfg(all(test, target_os = "macos"))]
@@ -6713,19 +6713,18 @@ impl Engine {
             return Ok(StopStatus::Unconfirmed);
         }
         let probe_deadline = AsyncInstant::now() + STOP_RECONCILIATION_BUDGET;
+        // @invariant: The catalog witness binds the observed pane to the exact launch attempt.
         if let (Some(managed), Some(attempt)) = (&current.operation, &witness.attempt)
-            && matches!(
-                timeout_at(
-                    probe_deadline,
-                    self.history_retained_exit(managed, &witness.terminal)
-                )
-                .await,
-                Ok(Ok(()))
-            )
+            && let Ok(Ok(observed)) = timeout_at(probe_deadline, self.observe(managed)).await
         {
-            self.retain_managed_history_exit(catalog, attempt.clone())
-                .await;
-            return Ok(StopStatus::Unconfirmed);
+            if observed.identity != attempt.pane {
+                return Ok(StopStatus::Unconfirmed);
+            }
+            if observed.runtime.exited {
+                self.retain_managed_history_exit(catalog, attempt.clone())
+                    .await;
+                return Ok(StopStatus::Unconfirmed);
+            }
         }
         self.reconcile_stop_effect(catalog, saved, admitted, probe_deadline)
             .await

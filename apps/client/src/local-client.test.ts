@@ -60,6 +60,8 @@ test("history decodes persisted title revisions and keeps the Stop identity sepa
     { ...pending, can_stop: true }, { ...exitedPending, can_stop: true },
     { ...exitedPending, runtime_id: null },
     { ...exitedPending, runtime_id: mutation }, { ...exitedPending, session_id: mutation },
+    { ...exitedPending, origin: "enrolled_w1", source_id: id },
+    { ...completed, runtime_id: mutation },
     ...(["session_id", "runtime_id", "mutation_id"] as const).map(field => ({
       ...exitedPending,
       stop_operation: {

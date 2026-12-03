@@ -587,17 +587,21 @@ mod w1_create_tests {
 
         let pane_file = format!("{target}.pane");
         let original_pane = fs::read(fixture.root.join(&pane_file)).unwrap();
+        let tmux = fixture.root.join("tmux");
+        let paused_tmux = tmux.with_extension("paused");
         #[derive(Clone, Copy)]
         enum DispatchCase {
             Expired,
             PaneChanged,
             GuardChanged,
+            SpawnFailed,
             Normal,
         }
         for case in [
             DispatchCase::Expired,
             DispatchCase::PaneChanged,
             DispatchCase::GuardChanged,
+            DispatchCase::SpawnFailed,
             DispatchCase::Normal,
         ] {
             let operation = identity();
@@ -618,19 +622,29 @@ mod w1_create_tests {
                 _ => {}
             }
             proceed.notify_one();
-            if matches!(case, DispatchCase::Expired | DispatchCase::Normal) {
+            if matches!(
+                case,
+                DispatchCase::Expired | DispatchCase::SpawnFailed | DispatchCase::Normal
+            ) {
                 tokio::select! {
                     result = &mut reply => panic!("Stop returned before its final target proof: {result:?}"),
                     result = timeout(IO_TIMEOUT, proved.notified()) => result.unwrap(),
                 }
-                if matches!(case, DispatchCase::Normal) {
-                    dispatch.notify_one();
-                    tokio::select! {
-                        result = &mut reply => panic!("Stop returned before its reply pause: {result:?}"),
-                        result = timeout(IO_TIMEOUT, conclusive_reply.observed.notified()) => result.unwrap(),
+                match case {
+                    DispatchCase::SpawnFailed => {
+                        fs::rename(&tmux, &paused_tmux).unwrap();
+                        dispatch.notify_one();
                     }
-                    tokio::time::sleep_until(expired_after).await;
-                    conclusive_reply.proceed.notify_one();
+                    DispatchCase::Normal => {
+                        dispatch.notify_one();
+                        tokio::select! {
+                            result = &mut reply => panic!("Stop returned before its reply pause: {result:?}"),
+                            result = timeout(IO_TIMEOUT, conclusive_reply.observed.notified()) => result.unwrap(),
+                        }
+                        tokio::time::sleep_until(expired_after).await;
+                        conclusive_reply.proceed.notify_one();
+                    }
+                    _ => {}
                 }
             }
             let status = if matches!(case, DispatchCase::Normal) {
@@ -652,6 +666,9 @@ mod w1_create_tests {
                 DispatchCase::PaneChanged => fixture.set(&pane_file, &original_pane),
                 DispatchCase::GuardChanged => {
                     fs::remove_file(fixture.root.join("epoch")).unwrap();
+                }
+                DispatchCase::SpawnFailed => {
+                    fs::rename(&paused_tmux, &tmux).unwrap();
                 }
                 _ => {}
             }
@@ -1276,19 +1293,30 @@ mod w1_create_tests {
         assert_eq!(legacy.dispatches(), 0);
         stop(legacy_job).await;
 
-        for disposition in [
-            catalog::StopDisposition::Armed,
-            catalog::StopDisposition::Settled,
-            catalog::StopDisposition::Witnessed,
+        use catalog::StopDisposition;
+        for (disposition, projection) in [
+            (StopDisposition::Armed, ExitProjection::StopStatus),
+            (StopDisposition::Armed, ExitProjection::History),
+            (StopDisposition::Settled, ExitProjection::ExactRow),
+            (StopDisposition::Witnessed, ExitProjection::StopStatus),
         ] {
-            history_with_unconfirmed_stop_exit(disposition).await;
+            history_with_unconfirmed_stop_exit(disposition, projection).await;
         }
         history_with_live_legacy_page().await;
         #[cfg(target_os = "macos")]
         history_with_admitted_stop().await;
     }
 
-    async fn history_with_unconfirmed_stop_exit(disposition: catalog::StopDisposition) {
+    enum ExitProjection {
+        StopStatus,
+        History,
+        ExactRow,
+    }
+
+    async fn history_with_unconfirmed_stop_exit(
+        disposition: catalog::StopDisposition,
+        projection: ExitProjection,
+    ) {
         use catalog::StopDisposition;
 
         let fixture = stop_fixture();
@@ -1393,12 +1421,12 @@ mod w1_create_tests {
             vec![original.row.clone()],
             "conflicting retained pane changed the History row"
         );
+        assert_saved_unverified("conflicting retained pane").await;
         assert_eq!(
             followup_samples(),
             prior_samples,
             "conflicting retained pane must leave the exit unverified"
         );
-        assert_saved_unverified("conflicting retained pane").await;
 
         fixture.set(&stamp_file, stamp);
         fixture.set(&pane_file, &retained_pane);
@@ -1408,15 +1436,18 @@ mod w1_create_tests {
         };
         assert!(!exited.can_stop);
         let prior_samples = followup_samples();
-        match disposition {
-            StopDisposition::Armed | StopDisposition::Witnessed => {
+        match projection {
+            ExitProjection::StopStatus => {
                 assert_eq!(
                     desktop(&fixture, stop_request(operation, false)).await,
                     unconfirmed
                 );
                 assert_eq!(saved(&lane).await.0.row, exited, "exit seen by Stop status");
             }
-            StopDisposition::Settled => {
+            ExitProjection::History => {
+                assert_eq!(session_history(&fixture).await, vec![exited.clone()]);
+            }
+            ExitProjection::ExactRow => {
                 let (mut exact, _) = saved(&lane).await;
                 fixture
                     .engine()
@@ -1428,7 +1459,6 @@ mod w1_create_tests {
                     .await;
                 assert_eq!(exact.row, exited, "exact History row");
             }
-            _ => unreachable!("fixture requires an unconfirmed Stop"),
         }
         fs::remove_file(fixture.root.join(&pane_file)).unwrap();
         assert_eq!(
