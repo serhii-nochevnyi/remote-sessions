@@ -2211,10 +2211,12 @@ impl Engine {
             .output(),
             TMUX_COMMAND_TIMEOUT,
         )
-        .await?;
-        let has_evidence = !output.stdout.is_empty();
+        .await
+        .context(UnverifiedPaneEvidence)?;
+        // @invariant: Interrupted or partial pane reads cannot authorize Stop absence reconciliation.
+        let unverified_on_error = output.status.code().is_none() || !output.stdout.is_empty();
         let output = Self::decode_tmux_output(output).map_err(|error| {
-            if has_evidence {
+            if unverified_on_error {
                 error.context(UnverifiedPaneEvidence)
             } else {
                 error

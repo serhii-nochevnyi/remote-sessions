@@ -228,7 +228,8 @@ mod w1_create_tests {
             )
             .replace(
                 "    pane=$(cat \"$name.pane\")",
-                r#"    grep -Fxq "$name" names || exit 1
+                r#"    test ! -f stop-pane-interrupted || kill -TERM "$$"
+    grep -Fxq "$name" names || exit 1
     if test ! -f "$name.pane"; then
       printf 'RS_CREATE_NONCE=%s\n' "$nonce"
       test ! -f stop-pane-read-failed || exit 1
@@ -1457,6 +1458,24 @@ mod w1_create_tests {
             "partial session evidence must not use the Stop absence check"
         );
         fs::remove_file(fixture.root.join("stop-pane-read-failed")).unwrap();
+
+        if disposition == StopDisposition::Witnessed {
+            fixture.set("stop-pane-interrupted", "");
+            fixture.set("names", "");
+            assert_eq!(
+                session_history(&fixture).await,
+                vec![original.row.clone()],
+                "an interrupted pane read changed the History row"
+            );
+            assert_saved_unverified("interrupted pane read").await;
+            assert_eq!(
+                followup_samples(),
+                prior_samples,
+                "an interrupted pane read must not use the Stop absence check"
+            );
+            fs::remove_file(fixture.root.join("stop-pane-interrupted")).unwrap();
+            fixture.set("names", format!("{target}\n"));
+        }
 
         fixture.set(
             &pane_file,
