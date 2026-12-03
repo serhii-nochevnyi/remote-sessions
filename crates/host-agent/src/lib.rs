@@ -1430,7 +1430,6 @@ mod w1_create_tests {
             }
             _ => unreachable!("fixture requires an unconfirmed Stop"),
         }
-        // The next History request must use durable evidence, even before restart.
         fs::remove_file(fixture.root.join(&pane_file)).unwrap();
         assert_eq!(
             session_history(&fixture).await,
