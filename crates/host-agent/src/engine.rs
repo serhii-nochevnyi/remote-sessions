@@ -28,7 +28,7 @@ use std::{
         unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Output, Stdio},
     sync::{Arc, Mutex},
     task::Poll,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -1864,12 +1864,23 @@ impl Engine {
     }
 
     async fn collect_tmux_output(
-        output: impl Future<Output = std::io::Result<std::process::Output>>,
+        output: impl Future<Output = std::io::Result<Output>>,
         wait: Duration,
     ) -> Result<String> {
+        Self::decode_tmux_output(Self::wait_tmux_output(output, wait).await?)
+    }
+
+    async fn wait_tmux_output(
+        output: impl Future<Output = std::io::Result<Output>>,
+        wait: Duration,
+    ) -> Result<Output> {
         let output = tokio::time::timeout(wait, output)
             .await
             .context("tmux command timed out; outcome may be unknown, reconcile before retry")??;
+        Ok(output)
+    }
+
+    fn decode_tmux_output(output: Output) -> Result<String> {
         ensure!(
             output.status.success(),
             "tmux unavailable or operation failed: {}",
@@ -2183,8 +2194,8 @@ impl Engine {
     ) -> Result<PaneEvidence> {
         let session_target = format!("={name}");
         let window_target = format!("{session_target}:0");
-        let output = self
-            .command(&[
+        let output = Self::wait_tmux_output(
+            self.tmux_command(&[
                 "show-environment",
                 "-t",
                 &session_target,
@@ -2197,7 +2208,19 @@ impl Engine {
                 "-F",
                 EVIDENCE_FORMAT,
             ])
-            .await?;
+            .output(),
+            TMUX_COMMAND_TIMEOUT,
+        )
+        .await?;
+        // A combined command can print session evidence before the pane read fails.
+        let has_evidence = !output.stdout.is_empty();
+        let output = Self::decode_tmux_output(output).map_err(|error| {
+            if has_evidence {
+                error.context(UnverifiedPaneEvidence)
+            } else {
+                error
+            }
+        })?;
         let mut lines = output.lines();
         ensure!(
             lines.next() == Some(&format!("{NONCE_ENV}={nonce}")),
@@ -6748,7 +6771,10 @@ impl Engine {
                 Ok(Err(error)) if error.is::<UnverifiedPaneEvidence>() => {
                     return Ok(StopStatus::Unconfirmed);
                 }
-                _ => {}
+                Err(_) => {
+                    return Ok(StopStatus::Unconfirmed);
+                }
+                Ok(_) => {}
             }
         }
         self.reconcile_stop_effect(catalog, saved, admitted, probe_deadline)

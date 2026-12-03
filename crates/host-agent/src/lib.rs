@@ -231,6 +231,7 @@ mod w1_create_tests {
                 r#"    grep -Fxq "$name" names || exit 1
     if test ! -f "$name.pane"; then
       printf 'RS_CREATE_NONCE=%s\n' "$nonce"
+      test ! -f stop-pane-read-failed || exit 1
       exit 0
     fi
     pane=$(cat "$name.pane")"#,
@@ -1442,6 +1443,20 @@ mod w1_create_tests {
             prior_samples,
             "a retained session without pane proof must not use the Stop absence check"
         );
+
+        fixture.set("stop-pane-read-failed", "");
+        assert_eq!(
+            session_history(&fixture).await,
+            vec![original.row.clone()],
+            "a failed pane read after the nonce changed the History row"
+        );
+        assert_saved_unverified("failed pane read").await;
+        assert_eq!(
+            followup_samples(),
+            prior_samples,
+            "partial session evidence must not use the Stop absence check"
+        );
+        fs::remove_file(fixture.root.join("stop-pane-read-failed")).unwrap();
 
         fixture.set(
             &pane_file,
