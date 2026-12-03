@@ -1,9 +1,9 @@
 use crate::{
     StopGuard,
     catalog::{
-        CatalogLane, DiagnosticCreate, HistoryRecord, LegacyHistoryProof, Operation,
-        OperationStage, PaneIdentity, ServerGeneration, StopDisposition, StopRecord, StopWitness,
-        StoredOutcome,
+        AttemptIdentity, CatalogLane, DiagnosticCreate, HistoryRecord, LegacyHistoryProof,
+        Operation, OperationStage, PaneIdentity, ServerGeneration, StopDisposition, StopRecord,
+        StopWitness, StoredOutcome,
     },
     model::{
         CommittedGeometry, CreateState, DesktopSessionRequest, DesktopSessionResponse,
@@ -83,6 +83,7 @@ const HISTORY_DISCOVERY_BUDGET: Duration = Duration::from_millis(450);
 const HISTORY_DISCOVERY_RETENTION_BUDGET: Duration = Duration::from_millis(150);
 const HISTORY_RUNTIME_PROBES: usize = 8;
 const HISTORY_STOP_PROBES: usize = 4;
+const STOP_RECONCILIATION_BUDGET: Duration = Duration::from_millis(850);
 const TMUX_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(target_os = "macos")]
 const HISTORY_OWNER_PROBES: usize = 4;
@@ -2841,13 +2842,7 @@ impl Engine {
             match self.observe(operation).await {
                 Ok(observed) if observed.identity == attempt.pane && observed.runtime.exited => {
                     // @invariant: Persist exact Runtime exit before attempting Stop reconciliation.
-                    self.owners().revoke(attempt.runtime_id);
-                    if matches!(
-                        catalog
-                            .run(move |db, _| db.confirm_history_exit(attempt, history_time()))
-                            .await,
-                        Ok(true)
-                    ) {
+                    if self.retain_managed_history_exit(catalog, attempt).await {
                         record.row.observation = HistoryObservation::ConfirmedExited;
                         record.row.can_stop = false;
                     }
@@ -2870,7 +2865,12 @@ impl Engine {
                     .as_ref()
                     .is_some_and(|witness| record.has_stop_witness(saved.operation, witness))
             {
-                match self.reconcile_stop(catalog, saved, None).await {
+                let probe_deadline =
+                    deadline.min(AsyncInstant::now() + STOP_RECONCILIATION_BUDGET);
+                match self
+                    .reconcile_stop_effect(catalog, saved, None, probe_deadline)
+                    .await
+                {
                     Ok(StopStatus::Stopped) => {
                         record.row.observation = HistoryObservation::ConfirmedExited;
                         record.row.can_stop = false;
@@ -3010,7 +3010,20 @@ impl Engine {
         Ok(read.target)
     }
 
-    #[cfg(target_os = "macos")]
+    async fn retain_managed_history_exit(
+        &self,
+        catalog: &CatalogLane,
+        attempt: AttemptIdentity,
+    ) -> bool {
+        self.owners().revoke(attempt.runtime_id);
+        matches!(
+            catalog
+                .run(move |db, _| db.confirm_history_exit(attempt, history_time()))
+                .await,
+            Ok(true)
+        )
+    }
+
     pub(crate) async fn history_retained_exit(
         &self,
         operation: &Operation,
@@ -6680,8 +6693,7 @@ impl Engine {
         admitted: Option<&StopGuard>,
     ) -> Result<StopStatus, ProductIssue> {
         let prior = saved.disposition;
-        // @invariant: Reconciliation requires a completed command response before sampling the Runtime.
-        if !matches!(prior, StopDisposition::Witnessed | StopDisposition::Settled) {
+        if prior.status() != StopStatus::Unconfirmed {
             return Ok(prior.status());
         }
         let witness = saved
@@ -6700,8 +6712,44 @@ impl Engine {
         {
             return Ok(StopStatus::Unconfirmed);
         }
+        let probe_deadline = AsyncInstant::now() + STOP_RECONCILIATION_BUDGET;
+        if let (Some(managed), Some(attempt)) = (&current.operation, &witness.attempt)
+            && matches!(
+                timeout_at(
+                    probe_deadline,
+                    self.history_retained_exit(managed, &witness.terminal)
+                )
+                .await,
+                Ok(Ok(()))
+            )
+        {
+            self.retain_managed_history_exit(catalog, attempt.clone())
+                .await;
+            return Ok(StopStatus::Unconfirmed);
+        }
+        self.reconcile_stop_effect(catalog, saved, admitted, probe_deadline)
+            .await
+    }
+
+    async fn reconcile_stop_effect(
+        &self,
+        catalog: &CatalogLane,
+        saved: StopRecord,
+        admitted: Option<&StopGuard>,
+        probe_deadline: AsyncInstant,
+    ) -> Result<StopStatus, ProductIssue> {
+        let prior = saved.disposition;
+        // @invariant: Stop effect reconciliation requires a completed command response.
+        if !matches!(prior, StopDisposition::Witnessed | StopDisposition::Settled) {
+            return Ok(prior.status());
+        }
+        let witness = saved
+            .witness
+            .as_ref()
+            .ok_or(ProductIssue::CatalogUnavailable)?;
+        let operation = saved.operation;
         let name = tmux_name(operation.session_id, operation.runtime_id);
-        let outcome = tokio::time::timeout(Duration::from_millis(850), async {
+        let outcome = timeout_at(probe_deadline, async {
             if self.stop_target_absent(&name, witness).await? {
                 ensure!(
                     prior == StopDisposition::Witnessed,

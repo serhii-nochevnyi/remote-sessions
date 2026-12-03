@@ -1408,16 +1408,30 @@ mod w1_create_tests {
         };
         assert!(!exited.can_stop);
         let prior_samples = followup_samples();
-        let (mut exact, _) = saved(&lane).await;
-        fixture
-            .engine()
-            .enrich_history_row(
-                &lane,
-                &mut exact,
-                tokio::time::Instant::now() + engine::HISTORY_PAGE_BUDGET,
-            )
-            .await;
-        assert_eq!(exact.row, exited, "exact History row");
+        match disposition {
+            StopDisposition::Armed | StopDisposition::Witnessed => {
+                assert_eq!(
+                    desktop(&fixture, stop_request(operation, false)).await,
+                    unconfirmed
+                );
+                assert_eq!(saved(&lane).await.0.row, exited, "exit seen by Stop status");
+            }
+            StopDisposition::Settled => {
+                let (mut exact, _) = saved(&lane).await;
+                fixture
+                    .engine()
+                    .enrich_history_row(
+                        &lane,
+                        &mut exact,
+                        tokio::time::Instant::now() + engine::HISTORY_PAGE_BUDGET,
+                    )
+                    .await;
+                assert_eq!(exact.row, exited, "exact History row");
+            }
+            _ => unreachable!("fixture requires an unconfirmed Stop"),
+        }
+        // The next History request must use durable evidence, even before restart.
+        fs::remove_file(fixture.root.join(&pane_file)).unwrap();
         assert_eq!(
             session_history(&fixture).await,
             vec![exited.clone()],
@@ -1441,7 +1455,6 @@ mod w1_create_tests {
         drop(lane);
 
         fixture.set("names", "");
-        fs::remove_file(fixture.root.join(&pane_file)).unwrap();
         fixture.wait_restart_released().await;
         let lane = fixture.lane().await;
         let job = fixture.serve(lane.clone()).await;
