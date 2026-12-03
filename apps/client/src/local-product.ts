@@ -43,7 +43,7 @@ export function localDiagnostics(service: LocalServiceStatus | null, providers: 
     },
     rows: history.rows ?? [],
     historyFault: history.fault,
-    actions: { ...recoveryActions(service), recheck: true, historyRecheck: canReadHistory },
+    actions: { ...recoveryActions(service), recheck: true, historyRecheck: canReadHistory && history.fault !== null },
   };
 }
 

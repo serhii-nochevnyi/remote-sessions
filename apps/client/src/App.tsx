@@ -224,7 +224,9 @@ export default function App() {
   const canObserveInventory = canCreate || (localDesktop && catalogOnlyFault(services));
   const actionsReady = useCallback(() => localDesktop && serviceReady(currentServices.current) &&
     (!serviceRequest.current || serviceRequest.current.action === "check"), [localDesktop]);
-  const inspectServices = useCallback(async (action: ServiceAction, background = false) => {
+  const diagnosticInventory = useRef(false);
+  const inspectServices = useCallback(async (action: ServiceAction, mode: "foreground" | "background" | "initial" = "foreground") => {
+    const background = mode === "background";
     const allowed = recoveryActions(currentServices.current);
     if ((action === "setup" && !allowed.setup) ||
         (action === "repair" && (!allowed.repair || createDialogActive.current))) return;
@@ -240,6 +242,11 @@ export default function App() {
     try {
       const status = await invoke<LocalServiceStatus>(serviceCommands[action]);
       if (serviceRequest.current !== request) return;
+      if (action === "check" && mode === "foreground" &&
+          !serviceReady(currentServices.current) && !catalogOnlyFault(currentServices.current) &&
+          (serviceReady(status) || catalogOnlyFault(status))) {
+        diagnosticInventory.current = true;
+      }
       currentServices.current = status;
       setServices(status);
       setServiceFault(false);
@@ -269,7 +276,7 @@ export default function App() {
     if (providerRequest.current === request) setProviders(readiness);
   }, []);
   useEffect(() => {
-    if (localDesktop) void inspectServices("check");
+    if (localDesktop) void inspectServices("check", "initial");
     return () => {
       serviceRequest.current = null;
       providerRequest.current = null;
@@ -277,7 +284,7 @@ export default function App() {
   }, [localDesktop, inspectServices]);
   useEffect(() => {
     if (!canObserveInventory || services?.setup !== "complete") return;
-    const timer = setInterval(() => void inspectServices("check", true), 5000);
+    const timer = setInterval(() => void inspectServices("check", "background"), 5000);
     return () => clearInterval(timer);
   }, [canObserveInventory, services?.setup, inspectServices]);
   const [store] = useState(() => new PresentationStore());
@@ -305,13 +312,35 @@ export default function App() {
     attachmentsRef.current = next;
     setAttachments(next);
   }, []);
+  const verifyRestored = useCallback((id: string, observed: Inventory | null) => {
+    const tab = savedTab(store.current, id);
+    const exposure = store.exposure(id);
+    return currentServices.current?.setup === "lab"
+      ? verifiedLabSavedTab(tab, observed, exposure, externalRef.current.get(id))
+      : verifiedSavedTab(tab, historyCurrent.current, observed, exposure);
+  }, [store]);
+  const migrateSavedTabs = useCallback(() => {
+    if (!actionsReady()) return;
+    const lab = currentServices.current?.setup === "lab";
+    const before = store.current;
+    for (const id of before.views.open) {
+      if (lab && id !== before.views.active) continue;
+      if (!store.isRestored(id)) continue;
+      const tab = savedTab(before, id);
+      if (tab.sessionId !== null) continue;
+      const verified = verifyRestored(id, inventoryRef.current);
+      if (verified) store.remember(verified.runtime);
+    }
+    if (store.current !== before) setPreferences(store.current);
+  }, [actionsReady, store, verifyRestored]);
   const refreshHistory = useCallback(async (background = false) => {
-    if (background && historyRequest.current) return null;
+    const inLab = () => currentServices.current?.setup === "lab";
+    if (inLab() || (background && historyRequest.current)) return null;
     const request = {};
     historyRequest.current = request;
     try {
       const loaded = await localClient.history();
-      if (request !== historyRequest.current) return null;
+      if (request !== historyRequest.current || inLab()) return null;
       const rows = loaded.map(row => row.origin === "enrolled_w1" ? { ...row, ...selectW1History(row).row } : row);
       const current = new Map(rows.map(row => [row.session_id, row]));
       historyCurrent.current = current;
@@ -335,9 +364,10 @@ export default function App() {
         if (next !== record) updateAttachment(id, next);
       }
       setHistory({ rows, fault: null });
+      migrateSavedTabs();
       return current;
     } catch (error) {
-      if (request !== historyRequest.current) return null;
+      if (request !== historyRequest.current || inLab()) return null;
       historyCurrent.current = null;
       setHistory(previous => ({ ...previous, fault: error instanceof Error ? error.message :
         "Не вдалося завантажити історію сесій. Перевірте локальні служби й повторіть перевірку." }));
@@ -345,9 +375,9 @@ export default function App() {
     } finally {
       if (request === historyRequest.current) historyRequest.current = null;
     }
-  }, [updateAttachment]);
+  }, [migrateSavedTabs, updateAttachment]);
   useEffect(() => {
-    if (!installed) return;
+    if (!localDesktop) return;
     void refreshHistory();
     const timer = setInterval(() => void refreshHistory(true), 5000);
     return () => {
@@ -355,7 +385,7 @@ export default function App() {
       historyRequest.current = null;
       historyCurrent.current = null;
     };
-  }, [installed, canCreate, refreshHistory]);
+  }, [localDesktop, refreshHistory]);
   const advanceSelection = useCallback(() => {
     const selection = ++selectionRevision.current;
     setMenuSession(null);
@@ -392,13 +422,6 @@ export default function App() {
   const savedOperation = !expected && activeRuntime
     ? `${activeRuntime.runtime_id}:${activeRuntime.session_id}:${activeRuntime.origin}:${activeRuntime.operation_id ?? ""}` : null;
   const inventory = online ? { agent_pid: agentPid, runtimes } : null;
-  const verifyRestored = useCallback((id: string, observed: Inventory | null) => {
-    const tab = savedTab(store.current, id);
-    const exposure = store.exposure(id);
-    return currentServices.current?.setup === "lab"
-      ? verifiedLabSavedTab(tab, observed, exposure, externalRef.current.get(id))
-      : verifiedSavedTab(tab, historyCurrent.current, observed, exposure);
-  }, [store]);
   const panelFor = useCallback((id: string, record: TerminalRecord | undefined): MountedTerminal => {
     const { views } = store.current;
     const ready = actionsReady();
@@ -419,19 +442,6 @@ export default function App() {
     if (!record?.binding && row?.runtime_id === id && row.observation === "confirmed_exited" && !mounted.outputOnly) return { mode: "exited" };
     return mounted;
   }, [actionsReady, store, verifyRestored]);
-  useEffect(() => {
-    if (!canCreate) return;
-    const before = store.current;
-    for (const id of before.views.open) {
-      if (!installed && id !== before.views.active) continue;
-      if (!store.isRestored(id)) continue;
-      const tab = savedTab(before, id);
-      if (tab.sessionId !== null) continue;
-      const verified = verifyRestored(id, inventoryRef.current);
-      if (verified) store.remember(verified.runtime);
-    }
-    if (store.current !== before) setPreferences(store.current);
-  }, [canCreate, installed, history, online, runtimes, agentPid, preferences, external, store, verifyRestored]);
   const panels = views.open.map(id => {
     const attachment = attachments.get(id);
     const previousBinding = attachment?.binding ?? null;
@@ -512,7 +522,7 @@ export default function App() {
     updateAttachment(id, next);
     return true;
   }, [store, currentAttachment, updateAttachment]);
-  const publishInventory = useCallback((sample: number, inventory: Inventory | null) => {
+  const publishInventory = useCallback((sample: number, inventory: Inventory | null, origin: "lifecycle" | "recheck" = "lifecycle") => {
     if (sample < appliedInventory.current) return false;
     appliedInventory.current = sample;
     inventoryRef.current = inventory;
@@ -529,9 +539,10 @@ export default function App() {
       }
       setRuntimes(inventory.runtimes);
       setAgentPid(inventory.agent_pid);
+      if (origin === "lifecycle") migrateSavedTabs();
     }
     return true;
-  }, [store, updateAttachment]);
+  }, [migrateSavedTabs, store, updateAttachment]);
   useEffect(() => {
     if (!canObserveInventory) {
       publishInventory(++inventorySequence.current, null);
@@ -539,11 +550,15 @@ export default function App() {
     }
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    async function refresh() {
+    async function refresh(observational = false) {
       const sample = ++inventorySequence.current;
       try {
         const inventory = await localClient.inventory();
-        if (!disposed && publishInventory(sample, inventory)) setMessage("Mac підключено");
+        if (disposed) return;
+        const published = observational
+          ? publishInventory(sample, inventory, "recheck")
+          : publishInventory(sample, inventory);
+        if (published) setMessage("Mac підключено");
       } catch (error) {
         if (!disposed && publishInventory(sample, null)) {
           setMessage(`Агент недоступний · повторюємо підключення. ${String(error)}`);
@@ -551,7 +566,10 @@ export default function App() {
       }
       if (!disposed) timer = setTimeout(() => void refresh(), 1000);
     }
-    void refresh();
+    // Keep the request origin even when the status check has already finished.
+    const observational = diagnosticInventory.current;
+    diagnosticInventory.current = false;
+    void refresh(observational);
     return () => { disposed = true; clearTimeout(timer); };
   }, [canObserveInventory, publishInventory]);
   const focusTerminal = useCallback(() => {
@@ -649,32 +667,49 @@ export default function App() {
     externalRef.current = next;
     setExternal(next);
   }, []);
+  const createConnection = useRef<{ pid: number; installed: boolean } | null>(null);
+  const savedRecovery = useRef<object | null>(null);
+  useLayoutEffect(() => {
+    createConnection.current = connection ? { pid: connection, installed } : null;
+    return () => { createConnection.current = null; };
+  }, [connection, installed]);
+  useLayoutEffect(() => {
+    savedRecovery.current = connection && !createOpen ? {} : null;
+    return () => { savedRecovery.current = null; };
+  }, [connection, createOpen, installed, savedOperation]);
   useEffect(() => {
-    if (!canCreate || createOpen || !connection) return;
+    if (!localDesktop) return;
     let disposed = false;
-    const selection = selectionRevision.current;
-    function restoreSaved(status: CreateStatus | null) {
-      if (!store.refresh()) {
-        setNotice("Не вдалося прочитати збережені вкладки. Повторіть відкриття з попередніх спроб.");
-        return false;
+    let timer: ReturnType<typeof setTimeout>;
+    let lastRecovery: object | null = null;
+    let recovering = false;
+    let acknowledging = false;
+
+    async function recoverSaved(installed: boolean, current: () => boolean) {
+      const selection = selectionRevision.current;
+      function restoreSaved(status: CreateStatus | null) {
+        if (!store.refresh()) {
+          setNotice("Не вдалося прочитати збережені вкладки. Повторіть відкриття з попередніх спроб.");
+          return false;
+        }
+        setPreferences(store.current);
+        const { active, open } = store.current.views;
+        const ids = installed ? open : active && selection === selectionRevision.current ? [active] : [];
+        for (const id of ids) {
+          const exposure = store.exposure(id);
+          if (exposure?.state === "presented") continue;
+          const observed = savedInventoryRuntime(savedTab(store.current, id), inventoryRef.current);
+          if (!observed) continue;
+          const decision = inventoryOpen(status, observed, exposure, "saved");
+          if (decision === "inventory") approveExternal(observed);
+          else if (decision !== "blocked") showCreated(decision, "saved");
+        }
+        if (!installed) migrateSavedTabs();
+        return true;
       }
-      setPreferences(store.current);
-      const { active, open } = store.current.views;
-      const ids = installed ? open : active && selection === selectionRevision.current ? [active] : [];
-      for (const id of ids) {
-        const exposure = store.exposure(id);
-        if (exposure?.state === "presented") continue;
-        const observed = savedInventoryRuntime(savedTab(store.current, id), inventoryRef.current);
-        if (!observed) continue;
-        const decision = inventoryOpen(status, observed, exposure, "saved");
-        if (decision === "inventory") approveExternal(observed);
-        else if (decision !== "blocked") showCreated(decision, "saved");
-      }
-      return true;
-    }
-    restoreSaved(null);
-    void localClient.createStatus().catch(() => null).then(status => {
-      if (disposed || !actionsReady() || createDialogActive.current || !restoreSaved(status)) return;
+      restoreSaved(null);
+      const status = await localClient.createStatus().catch(() => null);
+      if (!current() || !restoreSaved(status)) return;
       for (const operation of status && !status.issue ? status.operations : []) {
         const result = operation.disposition;
         if (!operation.presented &&
@@ -688,22 +723,15 @@ export default function App() {
         operation.disposition.result === "unknown" || operation.disposition.result === "pending")) {
         setNotice("Є незавершені спроби створення. Їхній стан доступний у вікні створення сесії.");
       }
-    }).catch(() => {
-      if (!disposed && !createDialogActive.current) setNotice("Не вдалося відновити записи створення.");
-    });
-    return () => { disposed = true; };
-  }, [actionsReady, canCreate, connection, createOpen, installed, showCreated, store, approveExternal, savedOperation]);
-  useEffect(() => {
-    if (!canCreate || !connection) return;
-    let disposed = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    async function reconcile() {
+    }
+
+    async function reconcile(installed: boolean, current: () => boolean) {
       for (const exposure of store.unsettled()) {
-        if (!actionsReady()) break;
+        if (!current()) return;
         if (!store.unsettled().includes(exposure)) continue;
         try {
           const status = await localClient.acknowledgeCreate(exposure.reference);
-          if (disposed) return;
+          if (!current()) return;
           const result = store.settle(exposure, status);
           if (result === "settled") {
             setPreferences(store.current);
@@ -713,15 +741,37 @@ export default function App() {
             setNotice("Вкладку ще не підтверджено для відновлення. Повторюємо перевірку.");
           }
         } catch {
-          if (disposed) return;
+          if (!current()) return;
           if (store.unsettled().includes(exposure)) setNotice("Вкладку ще не підтверджено для відновлення. Повторюємо перевірку.");
         }
       }
-      if (!disposed) timer = setTimeout(() => void reconcile(), 1000);
     }
-    void reconcile();
+
+    function tick() {
+      timer = setTimeout(tick, 1000);
+      const scope = createConnection.current;
+      const current = () => !disposed && scope !== null && createConnection.current === scope &&
+        actionsReady() && inventoryRef.current?.agent_pid === scope.pid;
+      if (!scope || !current()) return;
+      const recovery = savedRecovery.current;
+      if (recovery && recovery !== lastRecovery && !recovering && !createDialogActive.current) {
+        const dialog = dialogRevision.current;
+        const recoveryCurrent = () => current() && savedRecovery.current === recovery &&
+          !createDialogActive.current && dialogRevision.current === dialog;
+        lastRecovery = recovery;
+        recovering = true;
+        void recoverSaved(scope.installed, recoveryCurrent).catch(() => {
+          if (recoveryCurrent()) setNotice("Не вдалося відновити записи створення.");
+        }).finally(() => { recovering = false; });
+      }
+      if (!acknowledging) {
+        acknowledging = true;
+        void reconcile(scope.installed, current).finally(() => { acknowledging = false; });
+      }
+    }
+    timer = setTimeout(tick, 1000);
     return () => { disposed = true; clearTimeout(timer); };
-  }, [actionsReady, canCreate, connection, installed, refreshHistory, store]);
+  }, [actionsReady, approveExternal, localDesktop, migrateSavedTabs, refreshHistory, showCreated, store]);
   useLayoutEffect(() => {
     if (!canCreate && createDialogActive.current) {
       dialogRevision.current++;
@@ -1076,10 +1126,7 @@ export default function App() {
   const serviceControls = (setup: boolean) => <div className="terminal-controls" style={{ justifyContent: setup ? "center" : undefined }}>
     {diagnostics.actions.setup && <button style={{ background: "var(--active)", color: "var(--accent)", maxWidth: "100%", overflowWrap: "anywhere" }}
       disabled={serviceAction !== null} onClick={() => void inspectServices("setup")}>Налаштувати локальні служби</button>}
-    {diagnostics.actions.recheck && <button disabled={serviceAction !== null} onClick={() => {
-      void inspectServices("check");
-      if (diagnostics.actions.historyRecheck) void refreshHistory();
-    }}>Перевірити знову</button>}
+    {diagnostics.actions.recheck && <button disabled={serviceAction !== null} onClick={() => void inspectServices("check")}>Перевірити знову</button>}
     {diagnostics.actions.repair && <button disabled={serviceAction !== null || createOpen} onClick={() => void inspectServices("repair")}>Відновити агент</button>}
   </div>;
   const groups = historyWorkspaceGroups(history.rows ?? []);
@@ -1124,7 +1171,11 @@ export default function App() {
         </button>}
         {installed ? <div aria-label="Історія сесій" style={{ minHeight: 0, maxHeight: "max(12rem, 55vh)", overflowY: "auto", overflowWrap: "anywhere" }}>
           {history.rows === null && !history.fault && <p role="status">Завантажуємо історію сесій…</p>}
-          {history.fault && <p role="status">{history.fault}</p>}
+          {diagnostics.historyFault !== null && <div>
+            <p role="status">{diagnostics.historyFault}</p>
+            {diagnostics.actions.historyRecheck &&
+              <button type="button" onClick={() => void refreshHistory()}>Повторити завантаження історії</button>}
+          </div>}
           {groups.map(group => <section key={group.workspaceId ?? "unavailable"}>
             {(history.rows?.length ?? 0) > 1 && <h2>{group.label ?? unknownWorkspace}</h2>}
             {group.rows.map(saved => {
