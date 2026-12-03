@@ -74,6 +74,7 @@ pub struct Engine {
 
 pub(crate) const HISTORY_PAGE_BUDGET: Duration = Duration::from_millis(2400);
 const HISTORY_DISCOVERY_BUDGET: Duration = Duration::from_millis(450);
+const HISTORY_DISCOVERY_RETENTION_BUDGET: Duration = Duration::from_millis(150);
 const HISTORY_RUNTIME_PROBES: usize = 8;
 const HISTORY_STOP_PROBES: usize = 4;
 #[cfg(target_os = "macos")]
@@ -2689,21 +2690,22 @@ impl Engine {
                 };
             }
         };
-        let discovery_deadline = (AsyncInstant::now() + HISTORY_DISCOVERY_BUDGET).min(deadline);
-        if first
-            && let Ok(Ok(discovered)) =
-                timeout_at(discovery_deadline, self.discover_legacy_history(catalog)).await
-            && !discovered.is_empty()
-            && let Ok(Ok(updated)) = timeout_at(
-                discovery_deadline,
-                catalog.run(move |db, _| {
-                    db.retain_history(discovered)?;
-                    db.history(None)
-                }),
-            )
-            .await
-        {
-            page = updated;
+        if first {
+            let discovery_deadline = (AsyncInstant::now() + HISTORY_DISCOVERY_BUDGET).min(deadline);
+            let probe_deadline = discovery_deadline - HISTORY_DISCOVERY_RETENTION_BUDGET;
+            let discovered = self.discover_legacy_history(catalog, probe_deadline).await;
+            if !discovered.is_empty()
+                && let Ok(Ok(updated)) = timeout_at(
+                    discovery_deadline,
+                    catalog.run(move |db, _| {
+                        db.retain_history(discovered)?;
+                        db.history(None)
+                    }),
+                )
+                .await
+            {
+                page = updated;
+            }
         }
 
         #[cfg(target_os = "macos")]
@@ -3036,53 +3038,103 @@ impl Engine {
     async fn discover_legacy_history(
         &self,
         catalog: &CatalogLane,
-    ) -> Result<Vec<(SessionHistoryRow, LegacyHistoryProof)>> {
-        let mut discovered = Vec::new();
-        for (runtime, _) in self.list_runtimes(false, None).await? {
-            if runtime.exited || runtime.session_id.is_nil() || runtime.runtime_id.is_nil() {
-                continue;
-            }
-            let Ok((generation, terminal, false)) = self
-                .local_history_target(
-                    catalog,
-                    runtime.session_id,
-                    runtime.runtime_id,
-                    &runtime.pane_id,
-                    None,
-                    None,
-                )
-                .await
-            else {
-                continue;
-            };
-            if Some(terminal.pid) != runtime.pane_pid {
-                continue;
-            }
-            let row = SessionHistoryRow {
-                session_id: runtime.session_id,
-                runtime_id: Some(runtime.runtime_id),
-                workspace_id: None,
-                workspace_label: None,
-                display_name: None,
-                title_revision: 0,
-                can_stop: false,
-                stop_operation: None,
-                provider: None,
-                operation_id: None,
-                origin: HistoryOrigin::LegacyManaged,
-                observation: HistoryObservation::Running,
-                source_id: None,
-                original_owner: None,
-            };
-            discovered.push((
-                row,
-                LegacyHistoryProof::Local {
-                    generation,
-                    terminal,
-                },
-            ));
+        deadline: AsyncInstant,
+    ) -> Vec<(SessionHistoryRow, LegacyHistoryProof)> {
+        if AsyncInstant::now() >= deadline {
+            return Vec::new();
         }
-        Ok(discovered)
+        let Ok(Ok(inventory)) =
+            timeout_at(deadline, self.list_runtimes(false, Some(deadline))).await
+        else {
+            return Vec::new();
+        };
+        let mut discovered = Vec::new();
+        let mut probes: Vec<_> = inventory
+            .into_iter()
+            .map(|(runtime, _)| runtime)
+            .filter(|runtime| {
+                !runtime.exited
+                    && runtime.pane_pid.is_some()
+                    && !runtime.session_id.is_nil()
+                    && !runtime.runtime_id.is_nil()
+            })
+            .enumerate()
+            .map(|(index, runtime)| {
+                Box::pin(async move {
+                    let _permit = self.history_runtime_probes.acquire().await.ok()?;
+                    let proof = self
+                        .probe_legacy_history(catalog, runtime, deadline)
+                        .await?;
+                    Some((index, proof))
+                })
+            })
+            .collect();
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => {}
+            _ = poll_fn(|cx| {
+                probes.retain_mut(|probe| match probe.as_mut().poll(cx) {
+                    Poll::Pending => true,
+                    Poll::Ready(proof) => {
+                        discovered.extend(proof);
+                        false
+                    }
+                });
+                if probes.is_empty() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }) => {}
+        }
+        drop(probes);
+        discovered.sort_unstable_by_key(|(index, _)| *index);
+        discovered.into_iter().map(|(_, proof)| proof).collect()
+    }
+
+    async fn probe_legacy_history(
+        &self,
+        catalog: &CatalogLane,
+        runtime: Runtime,
+        deadline: AsyncInstant,
+    ) -> Option<(SessionHistoryRow, LegacyHistoryProof)> {
+        let (generation, terminal, exited) = self
+            .local_history_target(
+                catalog,
+                runtime.session_id,
+                runtime.runtime_id,
+                &runtime.pane_id,
+                None,
+                Some(deadline),
+            )
+            .await
+            .ok()?;
+        if exited || Some(terminal.pid) != runtime.pane_pid {
+            return None;
+        }
+        let row = SessionHistoryRow {
+            session_id: runtime.session_id,
+            runtime_id: Some(runtime.runtime_id),
+            workspace_id: None,
+            workspace_label: None,
+            display_name: None,
+            title_revision: 0,
+            can_stop: false,
+            stop_operation: None,
+            provider: None,
+            operation_id: None,
+            origin: HistoryOrigin::LegacyManaged,
+            observation: HistoryObservation::Running,
+            source_id: None,
+            original_owner: None,
+        };
+        Some((
+            row,
+            LegacyHistoryProof::Local {
+                generation,
+                terminal,
+            },
+        ))
     }
 
     async fn observe_legacy_history(
