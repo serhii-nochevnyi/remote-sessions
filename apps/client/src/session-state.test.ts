@@ -3426,6 +3426,39 @@ async function decodedHistory(fixture: MountedFixture, row: SessionHistoryRow, s
   return decoded;
 }
 
+test("exact exit settles a parked writer attach and discards its late candidate", { timeout: 5000 }, async t => {
+  const fixture = restoredFixture(t);
+  const { observer, pending, stream, request } = await runningObserver(t, fixture);
+  const attach = fixture.park("terminal_attach");
+  const opening = fixture.connect("ordinary", request);
+  await attach.entered;
+
+  const operation = { session_id: nativeRuntime.session_id, runtime_id: runtimeId, mutation_id: fixtureId(92) };
+  const exited = await decodedHistory(fixture, { ...fixture.historyRow, observation: "confirmed_exited" },
+    { operation, status: "unconfirmed" });
+  assert.equal(fixture.publishHistory(exited).outputOnly, observer.binding);
+  assert.equal(await opening, undefined);
+  assert.deepEqual(fixture.counts("terminal_detach"), []);
+
+  const detach = fixture.park("terminal_detach");
+  attach.resolve(nativeAttachment(firstView));
+  assert.deepEqual(await detach.entered, { viewId: firstView, failure: undefined });
+  assert.equal(fixture.binding(), observer.binding);
+  assert.equal(observer.disposals(), 0);
+  const eof = fixture.park("terminal_read");
+  pending.resolve(nativeData([66]));
+  assert.deepEqual(await eof.entered, { viewId: observedView });
+  eof.resolve(nativeClosure({ reason: "eof" }));
+  await stream;
+  detach.resolve(undefined);
+  assert.equal(observer.completed(), 1);
+  assert.equal(observer.displayed.buffer.active.getLine(0)?.translateToString(true), "AB");
+  assert.deepEqual(fixture.counts("terminal_detach"), [
+    { viewId: firstView, failure: undefined }, { viewId: observedView, failure: undefined },
+  ]);
+  assert.deepEqual(mutatingCommands(fixture), []);
+});
+
 for (const outcome of ["exit with unconfirmed Stop", "confirmed Stop"] as const) {
   test(`the original observer drains through typed EOF after ${outcome} during writer admission`, { timeout: 5000 }, async t => {
     const fixture = restoredFixture(t);

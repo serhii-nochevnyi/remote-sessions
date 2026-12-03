@@ -1203,6 +1203,7 @@ export const localClient = {
   attach: async (runtimeId: string, options?: TerminalAttachOptions) =>
     parseLiveAttachment(await invoke<unknown>("terminal_attach", { runtimeId, ...options })),
   retainObserverForConfirmation(observer: string, candidate: string) {
+    if (observer === candidate || observerHandoffs.has(candidate)) return;
     observerHandoffs.set(candidate, { observer, releaseRequested: false });
   },
   confirmWriter: async (terminal: TerminalScope, expected: TerminalInventoryBinding) => {

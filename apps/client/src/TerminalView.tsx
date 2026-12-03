@@ -482,6 +482,7 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
 
     stopMounted = startStream(mode, previous);
     requestControl.current = request => {
+      if (controlAttempt.current || activeEffect.current?.binding !== request.observer) return;
       let stopCandidate: (() => void) | undefined;
       const admission = mountedControlAttempt(request,
         () => currentAttachment(runtimeId, request.observer, attempt), () => delivery.mayRestore, admitted => {
@@ -492,6 +493,7 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
         });
       controlAttempt.current = admission;
       setRequestingControl(true);
+      observerReadiness.current?.clear();
       stopCandidate = startStream("ordinary", request.observer, request, admission);
     };
     return () => {
@@ -515,7 +517,6 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
         const request = beginRestoredControl(current, readiness, delivery.mayRestore);
         if (!request) return;
         element.current?.focus();
-        readiness.clear();
         requestControl.current?.(request);
       }}>Запросити керування</button>}
     <button type="button"

@@ -537,6 +537,11 @@ export function cancelTerminalReconnect(record: TerminalRecord | undefined): Ter
 export function refreshTerminalRecord(record: TerminalRecord, inventory: Inventory | null, history?: SessionHistoryRow): TerminalRecord {
   if (!record.binding) return record;
   const { binding, reconnectFrom } = record;
+  const { identity, terminal } = binding;
+  if (history && identity.historySourceId && history.origin !== "enrolled_w1" &&
+      (history.session_id === identity.sessionId || history.runtime_id === terminal.target.runtime_id)) {
+    return { binding: reconnectFrom ?? binding, state: "changed", attempt: record.attempt };
+  }
   if (inventory?.sourceId !== binding.identity.historySourceId) inventory = null;
   const row = inventory?.runtimes.find(runtime => runtime.runtime_id === binding.terminal.target.runtime_id);
   if (reconnectFrom && row && inventoryConflicts(row, binding.identity, binding)) {
@@ -547,12 +552,7 @@ export function refreshTerminalRecord(record: TerminalRecord, inventory: Invento
     const retained = { binding: reconnectFrom, state: "view-closed" as const, attempt: record.attempt };
     return history ? refreshTerminalRecord(retained, inventory, history) : retained;
   }
-  const { identity, terminal } = binding;
   const source = identity.historySourceId ?? null;
-  if (history && identity.historySourceId && history.origin !== "enrolled_w1" &&
-      (history.session_id === identity.sessionId || history.runtime_id === terminal.target.runtime_id)) {
-    return { binding, state: "changed", attempt: record.attempt };
-  }
   if (history && history.session_id === identity.sessionId &&
       ((history.source_id !== null && history.source_id !== source) ||
         (identity.historySourceId && history.original_owner &&
@@ -603,6 +603,8 @@ export function updateTerminalRecord(
   if (state === "bound" || state === "proved") {
     const intent = mounted.intent;
     if (!intent || !sameInventoryIdentity(intent.identity, binding.identity) || !matchesPane(intent.runtime, binding.terminal)) return;
+    if (binding.restoredControl && (record?.state !== "bound" || mounted.observerControl?.binding !== previous ||
+        mounted.observerControl?.selection !== selection || binding.controlFromViewId !== previous?.terminal.view_id)) return;
     return { binding, state, attempt, ...(reconnectFrom ? { reconnectFrom } : {}) };
   }
   if (state === "rendered") {
@@ -757,7 +759,7 @@ export async function attachCurrentTerminal(
             : !sameInventoryIdentity(previous.identity, intent.identity))))) return;
     return intent;
   };
-  await detached;
+  if (await (cancelled ? Promise.race([detached, cancelled]) : detached) === false) return;
   const intent = admissible();
   if (!intent) return;
   const { identity } = intent;
@@ -785,9 +787,19 @@ export async function attachCurrentTerminal(
     options = { restoration: { previous: previous.terminal, agent_pid: identity.agentPid,
       session_id: identity.sessionId, operation_id: identity.operationId } };
   }
-  const attachment = await client.attach(runtimeId, options).catch((error: unknown) => {
+  const attaching = client.attach(runtimeId, options).catch((error: unknown) => {
     if (stillCurrent()) throw error;
   });
+  const discard = async (attachment: Awaited<typeof attaching>) => {
+    if (attachment && attachment.view_id !== previous?.terminal.view_id) {
+      await client.detach(attachment.view_id).catch(() => undefined);
+    }
+  };
+  const attachment = await (cancelled ? Promise.race([attaching, cancelled]) : attaching);
+  if (attachment === false) {
+    void attaching.then(discard, () => undefined);
+    return;
+  }
   if (!attachment) return;
   const terminal = attachment.status.terminal;
   const rollover = intent.mode === "rollover";
@@ -815,7 +827,7 @@ export async function attachCurrentTerminal(
   const exactScope = !restored || (checkedStatus && sameTerminal(terminal, checkedStatus.terminal));
   const latest = stillCurrent();
   if (!latest || !proofMatches || !corroborated || !exactScope) {
-    if (attachment.view_id !== previous?.terminal.view_id) await client.detach(attachment.view_id).catch(() => undefined);
+    await discard(attachment);
     if (latest && stillCurrent()) {
       if (!proofMatches) throw new TerminalAttachmentIdentityError(!sameTarget);
       if (fresh?.agent_pid === identity.agentPid && freshRow && inventoryConflicts(freshRow, identity, previous)) {
@@ -978,7 +990,7 @@ export function confirmMountedWriter(
     evidenceTimer = undefined;
   }
   function updateEligibility(access: StreamAccess) {
-    if (access === "draining" && binding.readOnly) {
+    if (access === "draining" && (binding.readOnly || binding.restoredControl)) {
       drainTimer ??= setTimeout(() => scope.retire(), terminalDrainTimeout);
     }
     if (access === "retaining") {
