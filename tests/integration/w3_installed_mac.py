@@ -269,9 +269,37 @@ def definition(label, pid):
     return path, identity, plist
 
 
-def registration_reply(run, registration):
-    endpoint = run / ("p" + uuid.UUID(registration).hex[:20])
-    return ipc(endpoint, AGENT_IDENTIFY)[1]
+def registration_job(run, agent, name, endpoint):
+    path, identity, plist = definition(LABELS[0], agent["pid"])
+    expected = run.parent / "helpers" / f"host-agent-{agent['helper_sha256']}"
+    if path != expected or any(identity[key] != agent[key]
+                               for key in ("pid", "birth", "ppid", "path_digest")):
+        raise Hold("Installed agent process or registration changed during capture")
+    if field(field(field(plist, "Sockets"), name), "SockPathName") != str(endpoint):
+        raise Hold("LaunchAgent registration socket mapping changed")
+    return executable_witness(path, identity)
+
+
+def registration_reply(run, agent):
+    registration = uuid.UUID(agent["registration"]).hex
+    name = "rs-" + registration
+    endpoint = run / ("p" + registration[:20])
+    try:
+        before = registration_job(run, agent, name, endpoint)
+        peer, reply = ipc(endpoint, AGENT_IDENTIFY)
+        after = registration_job(run, agent, name, endpoint)
+    except (OSError, Fail, subprocess.SubprocessError, plistlib.InvalidFileException) as error:
+        raise Hold("Pinned installed agent binding became unavailable") from error
+    if peer != 1:
+        raise Hold("Registration socket peer is not launchd")
+    if before != after:
+        raise Hold("Installed agent process or registration changed during capture")
+    installed = field(reply, "installed")
+    proof = field(installed, "identity")
+    if (field(installed, "result") != "identity"
+            or any(field(proof, key) != agent[key] for key in ("pid", "birth", "registration", "instance"))):
+        raise Hold("Installed agent process or registration changed during capture")
+    return reply
 
 
 def agent_sample(run, record):
@@ -286,17 +314,16 @@ def agent_sample(run, record):
     require(installed["result"] == "identity" and installed["identity"]["pid"] == pid
             and peer == pid, "Installed identity disagrees with typed health")
     proof = installed["identity"]
-    checked = registration_reply(run, proof["registration"])
-    require(checked == reply and proof["birth"] == identity["birth"]
-            and process(pid) == (path, identity)
-            and executable_witness(path, identity) == executable, "Live registration changed")
+    agent = {**identity, "registration": proof["registration"], "instance": proof["instance"],
+             "helper_sha256": expected, "tmux_file": proof["tmux"]}
+    checked = registration_reply(run, agent)
+    if checked != reply or executable_witness(path, identity) != executable:
+        raise Hold("Live registration changed")
     for name, file in (("support", run.parent), ("run", run), ("helper", path)):
         metadata = file.stat()
         require(proof[name] == {"device": metadata.st_dev, "inode": metadata.st_ino},
                 "Registration file identity changed")
-    return {**identity, "birth": proof["birth"], "registration": proof["registration"],
-            "instance": proof["instance"], "helper_sha256": expected,
-            "tmux_file": proof["tmux"]}, plist["EnvironmentVariables"]
+    return agent, plist["EnvironmentVariables"]
 
 
 def installed_ipc(run, agent, request):
@@ -304,16 +331,10 @@ def installed_ipc(run, agent, request):
         peer, reply = ipc(run / "agent.sock", request)
         if peer != agent["pid"]:
             raise Hold("Installed agent peer changed during capture")
-        checked = registration_reply(run, agent["registration"])
-        _, process_identity = process(peer)
+        checked = registration_reply(run, agent)
     except (OSError, Fail) as error:
         raise Hold("Pinned installed agent binding became unavailable") from error
-    installed = field(checked, "installed")
-    proof = field(installed, "identity")
-    if (installed["result"] != "identity"
-            or any(field(proof, key) != agent[key] for key in ("pid", "birth", "registration", "instance"))
-            or any(field(process_identity, key) != agent[key] for key in ("pid", "birth", "ppid", "path_digest"))
-            or (request == AGENT_IDENTIFY and reply != checked)):
+    if request == AGENT_IDENTIFY and reply != checked:
         raise Hold("Installed agent process or registration changed during capture")
     return reply
 
@@ -1599,7 +1620,7 @@ def test_history_pagination(record, digest):
             (peer, {"product": {"result": "desktop_session", "response": page}}), (1, registered))]
 
     def read_history():
-        with patch(__name__ + ".process", return_value=(run / "host-agent", process_identity)):
+        with patch(__name__ + ".registration_job"):
             return history(run, agent)
 
     with patch(__name__ + ".ipc", side_effect=responses([first, last])) as transport:
@@ -1659,7 +1680,6 @@ def test_installed_agent_identity(directory, producer_path, record, digest, firs
         launch_agents = support / "Library/LaunchAgents"
         launch_agents.mkdir(parents=True)
         tmux_args = [str(tmux), "-D", "-S", str(run / "tmux.sock")]
-        (launch_agents / f"{LABELS[1]}.plist").write_bytes(plistlib.dumps({"ProgramArguments": tmux_args}))
 
         birth = helper.stat().st_ctime_ns // 1000 + 1
         initial = {"pid": 42, "birth": birth, "ppid": 1, "path_digest": token(str(helper))}
@@ -1677,14 +1697,26 @@ def test_installed_agent_identity(directory, producer_path, record, digest, firs
         requests = []
 
         def process_agent(pid):
-            if active is None or pid != active["pid"]:
+            if pid != 10 and (active is None or pid != active["pid"]):
                 raise Hold("OS did not provide the process birth")
-            return helper, {key: active[key] for key in initial}
+            if pid == 10:
+                return tmux, {}
+            return active.get("executable", helper), {key: active[key] for key in initial}
 
-        def service_definition(label, pid):
-            if label == LABELS[1]:
-                return tmux, {}, {"ProgramArguments": tmux_args}
-            return (*process_agent(pid), {"EnvironmentVariables": {}})
+        agent_plist = launch_agents / f"{LABELS[0]}.plist"
+        socket_name = "rs-" + registration.hex
+        service = {"Label": LABELS[0], "ProgramArguments": [str(helper)], "EnvironmentVariables": {},
+                   "Sockets": {socket_name: {"SockPathName": str(endpoint)}}}
+        agent_plist.write_bytes(plistlib.dumps(service))
+        (launch_agents / f"{LABELS[1]}.plist").write_bytes(
+            plistlib.dumps({"Label": LABELS[1], "ProgramArguments": tmux_args}))
+
+        def run_command(program, *args):
+            if program == "/bin/launchctl":
+                label = args[-1].rsplit("/", 1)[-1]
+                pid = 10 if label == LABELS[1] else active.get("job_pid", active["pid"])
+                return f"pid = {pid}"
+            return "fixture"
 
         def respond(path, request):
             nonlocal active
@@ -1698,13 +1730,17 @@ def test_installed_agent_identity(directory, producer_path, record, digest, firs
             requests.append((op, cursor))
             if (op, cursor, requests.count((op, cursor))) == switch_at:
                 active = replacement
+                if active and active.get("socket_path"):
+                    agent_plist.write_bytes(plistlib.dumps({
+                        **service, "Sockets": {socket_name: {"SockPathName": active["socket_path"]}},
+                    }))
             if active is None:
                 raise ConnectionRefusedError
             pid = active["pid"]
             if op in ("identify", "registration"):
                 identity = {key: active[key] for key in ("pid", "birth", "registration", "instance")}
                 identity["birth"] = active.get("reported_birth", identity["birth"])
-                return (1 if path == endpoint else pid,
+                return (active.get("registration_peer", 1) if path == endpoint else pid,
                         {"installed": {"result": "identity", "identity": {**identity, **files}}})
             if op == "health":
                 return pid, {"result": "health", "agent_pid": pid, "remote_execution_enabled": False}
@@ -1718,12 +1754,11 @@ def test_installed_agent_identity(directory, producer_path, record, digest, firs
                 patch(__name__ + ".pwd.getpwuid") as account, \
                 patch(__name__ + ".installed_run", return_value=run), \
                 patch(__name__ + ".process", side_effect=process_agent), \
-                patch(__name__ + ".definition", side_effect=service_definition), \
                 patch(__name__ + ".ipc", side_effect=respond), \
                 patch(__name__ + ".sha256", return_value=helper_digest), \
                 patch(__name__ + ".tmux_sample", return_value={"pid": 10}), \
                 patch(__name__ + ".app_sample", return_value={"fixture": True}), \
-                patch(__name__ + ".command", return_value="fixture"), \
+                patch(__name__ + ".command", side_effect=run_command), \
                 patch(__name__ + ".operation_rows", return_value=[]), \
                 patch(__name__ + ".tmux_command", return_value=""), \
                 patch(__name__ + ".w1_sample", return_value={"tmux": {"pid": 11}}):
@@ -1754,6 +1789,10 @@ def test_installed_agent_identity(directory, producer_path, record, digest, firs
 
             peer_changed = "Installed agent peer changed during capture"
             proof_changed = "Installed agent process or registration changed during capture"
+            binding_unavailable = "Pinned installed agent binding became unavailable"
+            wrong_peer = {**original, "registration_peer": original["pid"]}
+            wrong_job = {**original, "job_pid": repaired["pid"]}
+            wrong_path = {**original, "socket_path": str(run / "other")}
             for name, op, cursor, count, replacement, reason in (
                 ("before-first-page", "history", None, 1, repaired, peer_changed),
                 ("between-pages", "history", "next", 1, repaired, peer_changed),
@@ -1766,8 +1805,23 @@ def test_installed_agent_identity(directory, producer_path, record, digest, firs
                 ("inventory", "list", None, 1, repaired, peer_changed),
                 ("event-recheck", "identify", None, 2, repaired, peer_changed),
                 ("registration", "registration", None, 6, {**original, "registration": str(uuid.uuid4())}, proof_changed),
+                ("initial-registration-peer", "registration", None, 1, wrong_peer,
+                 "Registration socket peer is not launchd"),
+                ("final-registration-peer", "registration", None, 6, wrong_peer,
+                 "Registration socket peer is not launchd"),
+                ("job-before-registration", "identify", None, 1, wrong_job, binding_unavailable),
+                ("job-after-registration", "registration", None, 6, wrong_job, binding_unavailable),
+                ("mapping-before-registration", "identify", None, 1, wrong_path,
+                 "LaunchAgent registration socket mapping changed"),
+                ("mapping-after-registration", "registration", None, 6, wrong_path,
+                 "LaunchAgent registration socket mapping changed"),
+                ("executable-after-registration", "registration", None, 6,
+                 {**original, "executable": tmux}, binding_unavailable),
+                ("birth-after-registration", "registration", None, 6,
+                 {**original, "birth": birth + 1}, proof_changed),
             ):
                 active = original
+                agent_plist.write_bytes(plistlib.dumps(service))
                 switch_at = (op, cursor, count)
                 requests.clear()
                 grade(name, 2, reason)
@@ -2162,6 +2216,7 @@ def self_test():
                 patch(__name__ + ".load", return_value=[entry]), \
                 patch(__name__ + ".process", side_effect=paths.__getitem__), \
                 patch(__name__ + ".executable_witness"), \
+                patch(__name__ + ".registration_job"), \
                 patch(__name__ + ".observe_native", side_effect=observe) as observer, \
                 patch(__name__ + ".ipc", side_effect=reply) as host_status:
             def collect():
