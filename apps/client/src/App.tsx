@@ -415,7 +415,7 @@ export default function App() {
     const mounted = restoring
       ? restoredTerminalPanel(views, tab, canObserve ? verifyRestored(id, observed) : undefined, record, selected, observed, ready)
       : terminalPanel(views, id, w1 && canObserve ? w1HistoryInventory(row, w1) : observed, expected,
-        record, exposure?.state === "closed", selected, ready);
+        record, exposure?.state === "closed", selected, ready, w1);
     if (!record?.binding && row?.runtime_id === id && row.observation === "confirmed_exited" && !mounted.outputOnly) return { mode: "exited" };
     return mounted;
   }, [actionsReady, store, verifyRestored]);
