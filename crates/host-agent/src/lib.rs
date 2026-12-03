@@ -206,14 +206,29 @@ mod w1_create_tests {
             .replace(
                 "if test -f names; then cat names; fi\n      if test -p capacity-gate",
                 r#"if test "${10-}" = '#{session_id}|#{session_name}'; then
+        printf 'sample\n' >> stop-followup-samples
         test ! -f stop-followup-unavailable || exit 1
         for name in $(cat names); do
-          printf '%s|%s\n' "$(cut -d '|' -f 1 "$name.pane")" "$name"
+          if test -f "$name.pane"; then
+            session=$(cut -d '|' -f 1 "$name.pane")
+          else
+            session=$(cut -d ':' -f 1 "$name.stamp")
+          fi
+          printf '%s|%s\n' "$session" "$name"
         done
         exit 0
       fi
       if test -f names; then cat names; fi
       if test -p capacity-gate"#,
+            )
+            .replace(
+                "          name=${9##*kill-session -t =}",
+                r#"          name=${9##*kill-session -t =}
+          printf '%s\n' "$name" >> stop-invoked"#,
+            )
+            .replace(
+                "    pane=$(cat \"$name.pane\")",
+                "    grep -Fxq \"$name\" names || exit 1\n    pane=$(cat \"$name.pane\")",
             )
             .replace(
                 "if test -f reject-stop; then exit 0; fi",
@@ -223,7 +238,11 @@ mod w1_create_tests {
           fi
           if test -f stop-intact; then exit 0; fi
           printf '%s\n' "$name" >> stop-dispatched
-          test ! -f stop-reply-lost-before-effect || exit 1"#,
+          test ! -f stop-reply-lost-before-effect || exit 1
+          if test -f stop-witness-before-effect; then
+            printf '%s\n' "$9" | awk '{print $6}'
+            exit 0
+          fi"#,
             )
             .replace(
                 r#"printf '%s\n' "$9" | awk '{print $6}' ;;"#,
@@ -479,10 +498,173 @@ mod w1_create_tests {
         stop(job).await;
         #[cfg(target_os = "macos")]
         {
+            stop_before_dispatch_deadline().await;
             stop_during_repair(RepairStopCase::TemporaryContention).await;
             stop_during_repair(RepairStopCase::DeadlineExhausted).await;
+            stop_during_repair(RepairStopCase::TransactionCommit).await;
+            stop_during_repair(RepairStopCase::TransactionRollback).await;
             stop_during_repair(RepairStopCase::LostReply).await;
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn stop_before_dispatch_deadline() {
+        use tokio::{sync::Notify, time::timeout};
+
+        let fixture = stop_fixture();
+        let lane = fixture.lane().await;
+        let seed = fixture.serve(lane.clone()).await;
+        let workspace = fixture.register().await;
+        let CreateState::Confirmed { outcome, .. } =
+            fixture.call(&create(Uuid::new_v4(), workspace, None)).await
+        else {
+            panic!("fixture did not settle its launch");
+        };
+        let runtime = outcome.runtime;
+        let (session_id, runtime_id, target) =
+            (runtime.session_id, runtime.runtime_id, runtime.tmux_name);
+        stop(seed).await;
+        let armed = Arc::new(Notify::new());
+        let proceed = Arc::new(Notify::new());
+        let proved = Arc::new(Notify::new());
+        let dispatch = Arc::new(Notify::new());
+        let conclusive_reply = Arc::new(engine::StopReplyPause::default());
+        let mut engine = fixture.engine();
+        engine.stop_after_arm = Some((armed.clone(), proceed.clone()));
+        engine.stop_after_target_proof = Some((proved.clone(), dispatch.clone()));
+        engine.stop_after_reply = Some(conclusive_reply.clone());
+        let runtime_lane = engine.hold_runtime_lane_fixture(runtime_id).await;
+        let job = fixture.serve_engine(engine, lane.clone()).await;
+        assert!(session_history(&fixture).await[0].can_stop);
+
+        let submit = async |operation| {
+            let mut peer = connect_agent(&fixture.root).await.unwrap();
+            let mut request = serde_json::to_vec(&ProductEnvelope {
+                product: ProductRequest::DesktopSession {
+                    request: stop_request(operation, true),
+                },
+            })
+            .unwrap();
+            request.push(b'\n');
+            timeout(IO_TIMEOUT, peer.write_all(&request))
+                .await
+                .unwrap()
+                .unwrap();
+            let mut response = Vec::new();
+            timeout(
+                IO_TIMEOUT * 2,
+                BufReader::new(peer).read_until(b'\n', &mut response),
+            )
+            .await
+            .expect("Stop did not return after its pre-effect deadline")
+            .unwrap();
+            serde_json::from_slice::<ProductEnvelope<ProductResponse>>(&response)
+                .unwrap()
+                .product
+        };
+        let identity = || StopIdentity {
+            session_id,
+            runtime_id,
+            mutation_id: Uuid::new_v4(),
+        };
+        let queued = identity();
+        assert_eq!(
+            submit(queued).await,
+            ProductResponse::DesktopSession {
+                response: DesktopSessionResponse::Blocked {
+                    issue: ProductIssue::PendingUnavailable,
+                },
+            }
+        );
+        assert!(
+            lane.run(move |db, _| db.stop_record(queued.mutation_id))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(runtime_lane);
+        assert!(!fixture.root.join("stop-invoked").exists());
+
+        let pane_file = format!("{target}.pane");
+        let original_pane = fs::read(fixture.root.join(&pane_file)).unwrap();
+        #[derive(Clone, Copy)]
+        enum DispatchCase {
+            Expired,
+            PaneChanged,
+            GuardChanged,
+            Normal,
+        }
+        for case in [
+            DispatchCase::Expired,
+            DispatchCase::PaneChanged,
+            DispatchCase::GuardChanged,
+            DispatchCase::Normal,
+        ] {
+            let operation = identity();
+            let reply = submit(operation);
+            tokio::pin!(reply);
+            tokio::select! {
+                result = &mut reply => panic!("Stop returned before its journal pause: {result:?}"),
+                result = timeout(IO_TIMEOUT, armed.notified()) => result.unwrap(),
+            }
+            let expired_after = tokio::time::Instant::now() + IO_TIMEOUT;
+            match case {
+                DispatchCase::PaneChanged => {
+                    fixture.set(&pane_file, format!("$1|@1|%999|{}\n", std::process::id()));
+                }
+                DispatchCase::GuardChanged => {
+                    fixture.set("epoch", format!("{}:{}", Uuid::new_v4(), Uuid::new_v4()));
+                }
+                _ => {}
+            }
+            proceed.notify_one();
+            if matches!(case, DispatchCase::Expired | DispatchCase::Normal) {
+                tokio::select! {
+                    result = &mut reply => panic!("Stop returned before its final target proof: {result:?}"),
+                    result = timeout(IO_TIMEOUT, proved.notified()) => result.unwrap(),
+                }
+                if matches!(case, DispatchCase::Normal) {
+                    dispatch.notify_one();
+                    tokio::select! {
+                        result = &mut reply => panic!("Stop returned before its reply pause: {result:?}"),
+                        result = timeout(IO_TIMEOUT, conclusive_reply.observed.notified()) => result.unwrap(),
+                    }
+                    tokio::time::sleep_until(expired_after).await;
+                    conclusive_reply.proceed.notify_one();
+                }
+            }
+            let status = if matches!(case, DispatchCase::Normal) {
+                StopStatus::Stopped
+            } else {
+                StopStatus::Refused
+            };
+            assert_eq!(
+                reply.await,
+                ProductResponse::DesktopSession {
+                    response: DesktopSessionResponse::Stop { operation, status },
+                }
+            );
+            assert_eq!(
+                desktop(&fixture, stop_request(operation, false)).await,
+                DesktopSessionResponse::Stop { operation, status },
+            );
+            match case {
+                DispatchCase::PaneChanged => fixture.set(&pane_file, &original_pane),
+                DispatchCase::GuardChanged => {
+                    fs::remove_file(fixture.root.join("epoch")).unwrap();
+                }
+                _ => {}
+            }
+            if status == StopStatus::Refused {
+                assert!(!fixture.root.join("stop-invoked").exists());
+                assert!(session_history(&fixture).await[0].can_stop);
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("stop-invoked")).unwrap(),
+            format!("{target}\n")
+        );
+        stop(job).await;
     }
 
     #[cfg(target_os = "macos")]
@@ -490,6 +672,8 @@ mod w1_create_tests {
     enum RepairStopCase {
         TemporaryContention,
         DeadlineExhausted,
+        TransactionCommit,
+        TransactionRollback,
         LostReply,
     }
 
@@ -499,12 +683,20 @@ mod w1_create_tests {
             InstalledAgentIdentity, InstalledAgentMessage, InstalledAgentReply,
             InstalledAgentRequest, LocalFileIdentity,
         };
-        use tokio::sync::Notify;
+        use tokio::{sync::Notify, time::timeout};
 
         let fixture = stop_fixture();
         let armed = Arc::new(Notify::new());
         let proceed = Arc::new(Notify::new());
         let reply_lost_before_effect = case == RepairStopCase::LostReply;
+        let transaction_in_flight = matches!(
+            case,
+            RepairStopCase::TransactionCommit | RepairStopCase::TransactionRollback
+        );
+        let witness_committed = matches!(
+            case,
+            RepairStopCase::TemporaryContention | RepairStopCase::TransactionCommit
+        );
         let after_reply =
             (!reply_lost_before_effect).then(|| Arc::new(engine::StopReplyPause::default()));
         let mut engine = fixture.engine();
@@ -587,6 +779,11 @@ mod w1_create_tests {
         assert!(
             matches!(identified.installed, InstalledAgentReply::Identity { identity: observed } if observed == identity)
         );
+        let transaction = if transaction_in_flight {
+            Some(lane.pause_stop_commit_fixture().await)
+        } else {
+            None
+        };
         let mut release_catalog = if let Some(pause) = &after_reply {
             proceed.notify_one();
             tokio::time::timeout(IO_TIMEOUT, pause.observed.notified())
@@ -596,14 +793,18 @@ mod w1_create_tests {
                 fs::read_to_string(&killed).unwrap(),
                 format!("{}\n", runtime.tmux_name)
             );
-            let release = lane.hold_full_for_stop_fixture().await;
-            assert_eq!(
-                lane.call(ProductRequest::CatalogReadiness {}).await,
-                ProductResponse::Blocked {
-                    issue: ProductIssue::CatalogBusy
-                }
-            );
-            Some(release)
+            if transaction_in_flight {
+                None
+            } else {
+                let release = lane.hold_full_for_stop_fixture().await;
+                assert_eq!(
+                    lane.call(ProductRequest::CatalogReadiness {}).await,
+                    ProductResponse::Blocked {
+                        issue: ProductIssue::CatalogBusy
+                    }
+                );
+                Some(release)
+            }
         } else {
             None
         };
@@ -633,7 +834,7 @@ mod w1_create_tests {
             pause.proceed.notify_one();
             tokio::time::timeout(IO_TIMEOUT, pause.waiting.notified())
                 .await
-                .expect("Stop did not wait for the full catalog lane");
+                .expect("Stop did not wait for catalog settlement");
             assert!(!job.0.is_finished());
             if case == RepairStopCase::TemporaryContention {
                 release_catalog.take().unwrap().send(()).unwrap();
@@ -645,6 +846,28 @@ mod w1_create_tests {
             );
             assert!(!dispatch_log.exists());
             proceed.notify_one();
+        }
+        if let Some((entered, release)) = transaction {
+            timeout(IO_TIMEOUT, entered)
+                .await
+                .expect("Stop did not enter its settlement transaction")
+                .unwrap();
+            assert_eq!(
+                submit.await.unwrap(),
+                ProductResponse::DesktopSession {
+                    response: DesktopSessionResponse::Stop {
+                        operation,
+                        status: StopStatus::Unconfirmed,
+                    },
+                }
+            );
+            assert!(
+                timeout(Duration::from_millis(100), &mut job.0)
+                    .await
+                    .is_err(),
+                "Repair finished while the Stop transaction was still open"
+            );
+            release.send(witness_committed).unwrap();
         }
         tokio::time::timeout(IO_TIMEOUT, &mut job.0)
             .await
@@ -663,7 +886,7 @@ mod w1_create_tests {
         assert_eq!(persisted.witness, original.witness);
         assert_eq!(
             persisted.disposition,
-            if case == RepairStopCase::TemporaryContention {
+            if witness_committed {
                 catalog::StopDisposition::Witnessed
             } else {
                 catalog::StopDisposition::Armed
@@ -674,7 +897,7 @@ mod w1_create_tests {
             fs::remove_file(fixture.root.join("stop-reply-lost-before-effect")).unwrap();
         } else {
             fs::remove_file(fixture.root.join("stop-followup-unavailable")).unwrap();
-            if case == RepairStopCase::TemporaryContention {
+            if witness_committed {
                 fixture.set("replacement-server", "");
             }
         }
@@ -705,7 +928,7 @@ mod w1_create_tests {
                 status: model::HistoryStopStatus::Unconfirmed
             })
         );
-        if case != RepairStopCase::TemporaryContention {
+        if !witness_committed {
             for submit in [false, true] {
                 assert_eq!(
                     desktop(&fixture, stop_request(operation, submit)).await,
@@ -755,7 +978,7 @@ mod w1_create_tests {
             fixture.set("names", format!("{}\n", runtime.tmux_name));
             assert_eq!(history().await, pending);
             assert!(!killed.exists());
-        } else if case == RepairStopCase::TemporaryContention {
+        } else if witness_committed {
             fs::remove_file(fixture.root.join("replacement-server")).unwrap();
             assert_eq!(
                 history().await,
@@ -1053,9 +1276,237 @@ mod w1_create_tests {
         assert_eq!(legacy.dispatches(), 0);
         stop(legacy_job).await;
 
+        for disposition in [
+            catalog::StopDisposition::Armed,
+            catalog::StopDisposition::Settled,
+            catalog::StopDisposition::Witnessed,
+        ] {
+            history_with_unconfirmed_stop_exit(disposition).await;
+        }
         history_with_live_legacy_page().await;
         #[cfg(target_os = "macos")]
         history_with_admitted_stop().await;
+    }
+
+    async fn history_with_unconfirmed_stop_exit(disposition: catalog::StopDisposition) {
+        use catalog::StopDisposition;
+
+        let fixture = stop_fixture();
+        let lane = fixture.lane().await;
+        let job = fixture.serve(lane.clone()).await;
+        let workspace = fixture.register().await;
+        let CreateState::Confirmed { outcome, .. } =
+            fixture.call(&create(Uuid::new_v4(), workspace, None)).await
+        else {
+            panic!("fixture did not settle its launch");
+        };
+        let runtime = outcome.runtime;
+        let operation = StopIdentity {
+            session_id: runtime.session_id,
+            runtime_id: runtime.runtime_id,
+            mutation_id: Uuid::new_v4(),
+        };
+        let unconfirmed = DesktopSessionResponse::Stop {
+            operation,
+            status: StopStatus::Unconfirmed,
+        };
+        let faults: &[&str] = match disposition {
+            StopDisposition::Armed => &["stop-reply-lost-before-effect"],
+            StopDisposition::Settled => &["stop-intact", "stop-followup-unavailable"],
+            StopDisposition::Witnessed => {
+                &["stop-witness-before-effect", "stop-followup-unavailable"]
+            }
+            _ => unreachable!("fixture requires an unconfirmed Stop"),
+        };
+        for fault in faults {
+            fixture.set(fault, "");
+        }
+        assert_eq!(
+            desktop(&fixture, stop_request(operation, true)).await,
+            unconfirmed
+        );
+        for fault in faults {
+            fs::remove_file(fixture.root.join(fault)).unwrap();
+        }
+
+        let saved = async |lane: &CatalogLane| {
+            lane.run(move |db, _| {
+                Ok((
+                    db.history_exact(operation.session_id)?.unwrap(),
+                    db.stop_record(operation.mutation_id)?.unwrap(),
+                ))
+            })
+            .await
+            .unwrap()
+        };
+        let (original, journal) = saved(&lane).await;
+        assert_eq!(journal.disposition, disposition);
+        assert_eq!(journal.operation, operation);
+        let expected_stop = Some(model::HistoryStop {
+            operation,
+            status: model::HistoryStopStatus::Unconfirmed,
+        });
+        assert_eq!(original.row.stop_operation, expected_stop);
+        let launch = original.operation.unwrap().launched_identity().unwrap();
+        let pane = launch.pane;
+        let target = &runtime.tmux_name;
+        let pane_file = format!("{target}.pane");
+        let stamp_file = format!("{target}.stamp");
+        let stamp = fs::read(fixture.root.join(&stamp_file)).unwrap();
+        fixture.set(&format!("{target}.dead"), "1\n");
+        let retained_pane = format!("{}|{}|{}|\n", pane.session, pane.window, pane.pane);
+        let followup_log = fixture.root.join("stop-followup-samples");
+        let followup_samples = || fs::read(&followup_log).unwrap_or_default();
+
+        // @invariant: The session stays in inventory while its pane proof is missing.
+        fs::remove_file(fixture.root.join(&pane_file)).unwrap();
+        let assert_saved_unverified = async |reason: &str| {
+            let (record, stop) = saved(&lane).await;
+            assert_eq!(record.row, original.row, "{reason} changed durable History");
+            assert_eq!(stop.operation, journal.operation);
+            assert_eq!(stop.disposition, journal.disposition);
+            assert_eq!(stop.witness, journal.witness);
+            assert_eq!(
+                desktop(&fixture, stop_request(operation, false)).await,
+                unconfirmed,
+                "{reason} changed Stop status"
+            );
+        };
+        assert_eq!(
+            session_history(&fixture).await,
+            vec![original.row.clone()],
+            "missing pane changed the History row"
+        );
+        assert_saved_unverified("missing pane").await;
+
+        fixture.set(
+            &pane_file,
+            format!("{}|{}|%999|\n", pane.session, pane.window),
+        );
+        fixture.set(
+            &stamp_file,
+            format!("{}:{}:%999:{}\n", pane.session, pane.window, pane.pid),
+        );
+        let prior_samples = followup_samples();
+        assert_eq!(
+            session_history(&fixture).await,
+            vec![original.row.clone()],
+            "conflicting retained pane changed the History row"
+        );
+        assert_eq!(
+            followup_samples(),
+            prior_samples,
+            "conflicting retained pane must leave the exit unverified"
+        );
+        assert_saved_unverified("conflicting retained pane").await;
+
+        fixture.set(&stamp_file, stamp);
+        fixture.set(&pane_file, &retained_pane);
+        let exited = SessionHistoryRow {
+            observation: HistoryObservation::ConfirmedExited,
+            ..original.row.clone()
+        };
+        assert!(!exited.can_stop);
+        let prior_samples = followup_samples();
+        let (mut exact, _) = saved(&lane).await;
+        fixture
+            .engine()
+            .enrich_history_row(
+                &lane,
+                &mut exact,
+                tokio::time::Instant::now() + engine::HISTORY_PAGE_BUDGET,
+            )
+            .await;
+        assert_eq!(exact.row, exited, "exact History row");
+        assert_eq!(
+            session_history(&fixture).await,
+            vec![exited.clone()],
+            "exact retained pane"
+        );
+        assert_eq!(
+            followup_samples(),
+            prior_samples,
+            "exact exit must not depend on Stop reconciliation"
+        );
+        assert_eq!(
+            saved(&lane).await.0.row,
+            exited,
+            "exact exit was not persisted"
+        );
+        assert_eq!(
+            desktop(&fixture, stop_request(operation, false)).await,
+            unconfirmed
+        );
+        stop(job).await;
+        drop(lane);
+
+        fixture.set("names", "");
+        fs::remove_file(fixture.root.join(&pane_file)).unwrap();
+        fixture.wait_restart_released().await;
+        let lane = fixture.lane().await;
+        let job = fixture.serve(lane.clone()).await;
+        assert_eq!(
+            session_history(&fixture).await,
+            vec![exited.clone()],
+            "exact exit after restart"
+        );
+        let (persisted, stop_record) = saved(&lane).await;
+        assert_eq!(persisted.row, exited);
+        assert_eq!(stop_record.operation, operation);
+        assert_eq!(stop_record.disposition, journal.disposition);
+        assert_eq!(stop_record.witness, journal.witness);
+        for submit in [false, true] {
+            assert_eq!(
+                desktop(&fixture, stop_request(operation, submit)).await,
+                unconfirmed
+            );
+        }
+        assert_eq!(
+            followup_samples(),
+            prior_samples,
+            "saved exit must supersede later absence as Runtime evidence"
+        );
+        let (after_refresh, after_stop) = saved(&lane).await;
+        assert_eq!(after_refresh.row, exited);
+        assert_eq!(after_stop.disposition, disposition);
+        if disposition == StopDisposition::Witnessed {
+            let witness = after_stop.witness.unwrap();
+            assert!(
+                !lane
+                    .run(move |db, _| {
+                        db.advance_stop(operation, &witness, disposition, StopDisposition::Stopped)
+                    })
+                    .await
+                    .unwrap(),
+                "reconciliation with stale History must respect the persisted exit"
+            );
+        }
+        let later = StopIdentity {
+            mutation_id: Uuid::new_v4(),
+            ..operation
+        };
+        assert_eq!(
+            desktop(&fixture, stop_request(later, true)).await,
+            DesktopSessionResponse::Stop {
+                operation: later,
+                status: StopStatus::Conflict,
+            },
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("stop-invoked")).unwrap(),
+            format!("{target}\n")
+        );
+        let dispatched = fixture.root.join("stop-dispatched");
+        if disposition != StopDisposition::Settled {
+            assert_eq!(
+                fs::read_to_string(dispatched).unwrap(),
+                format!("{target}\n")
+            );
+        } else {
+            assert!(!dispatched.exists());
+        }
+        assert!(!fixture.root.join("stopped").exists());
+        stop(job).await;
     }
 
     async fn history_with_live_legacy_page() {
@@ -1432,6 +1883,7 @@ mod w1_create_tests {
         let armed = Arc::new(Notify::new());
         let proceed = Arc::new(Notify::new());
         let mut engine = fixture.engine();
+        engine.stop_pre_effect_budget_fixture = Some(IO_TIMEOUT * 2 + HISTORY_RESPONSE_LIMIT * 5);
         engine.stop_after_arm = Some((armed.clone(), proceed.clone()));
         let lane = fixture.lane().await;
         let job = fixture.serve_engine(engine, lane.clone()).await;
@@ -1549,13 +2001,16 @@ mod w1_create_tests {
                 .checked_sub(1)
                 .map(|previous| order[previous].simple().to_string());
             let end = (offset + HISTORY_PAGE_LIMIT).min(order.len());
-            let DesktopSessionResponse::History { rows, next_cursor } = timeout(
+            let response = timeout(
                 HISTORY_RESPONSE_LIMIT,
                 desktop(&fixture, DesktopSessionRequest::History { cursor }),
             )
             .await
-            .expect("an admitted Stop exceeded the History response budget") else {
-                panic!("expected a History page while Stop holds its Runtime lane");
+            .unwrap_or_else(|_| panic!("History page at offset {offset} exceeded its budget"));
+            let DesktopSessionResponse::History { rows, next_cursor } = response else {
+                panic!(
+                    "expected a History page at offset {offset} while Stop is armed: {response:?}"
+                );
             };
             assert_eq!(
                 rows.iter().map(|row| row.session_id).collect::<Vec<_>>(),
@@ -1663,7 +2118,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
-    sync::{Mutex, RwLock, RwLockReadGuard, Semaphore},
+    sync::{Mutex, OwnedRwLockReadGuard, RwLock, Semaphore},
     task::JoinSet,
 };
 
@@ -3004,14 +3459,16 @@ async fn serve_local(
 #[derive(Default)]
 pub(crate) struct StopAdmission {
     closed: AtomicBool,
-    active: RwLock<()>,
+    active: Arc<RwLock<()>>,
 }
 
+pub(crate) type StopGuard = Arc<OwnedRwLockReadGuard<()>>;
+
 impl StopAdmission {
-    pub(crate) fn admit(&self) -> Option<RwLockReadGuard<'_, ()>> {
+    pub(crate) fn admit(&self) -> Option<StopGuard> {
         // @invariant: Register the reader before checking admission so Repair can drain accepted Stops.
-        let guard = self.active.try_read().ok()?;
-        (!self.closed.load(Ordering::Acquire)).then_some(guard)
+        let guard = self.active.clone().try_read_owned().ok()?;
+        (!self.closed.load(Ordering::Acquire)).then(|| Arc::new(guard))
     }
 
     #[cfg(target_os = "macos")]

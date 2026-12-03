@@ -1,4 +1,5 @@
 use crate::{
+    StopGuard,
     catalog::{
         CatalogLane, DiagnosticCreate, HistoryRecord, LegacyHistoryProof, Operation,
         OperationStage, PaneIdentity, ServerGeneration, StopDisposition, StopRecord, StopWitness,
@@ -67,6 +68,11 @@ pub struct Engine {
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) stop_after_arm: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     #[cfg(all(test, target_os = "macos"))]
+    pub(crate) stop_after_target_proof:
+        Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) stop_pre_effect_budget_fixture: Option<Duration>,
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) stop_after_reply: Option<Arc<StopReplyPause>>,
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) history_owner_fixture: Option<PathBuf>,
@@ -77,16 +83,15 @@ const HISTORY_DISCOVERY_BUDGET: Duration = Duration::from_millis(450);
 const HISTORY_DISCOVERY_RETENTION_BUDGET: Duration = Duration::from_millis(150);
 const HISTORY_RUNTIME_PROBES: usize = 8;
 const HISTORY_STOP_PROBES: usize = 4;
+const TMUX_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(target_os = "macos")]
 const HISTORY_OWNER_PROBES: usize = 4;
 #[cfg(target_os = "macos")]
 const HISTORY_OWNER_SAMPLE_BUDGET: Duration = Duration::from_millis(1200);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StopMode {
-    Submit,
+enum StopMode<'a> {
+    Submit(&'a StopGuard),
     Status,
-    History,
 }
 
 struct PreparedStop {
@@ -1647,6 +1652,10 @@ impl Engine {
             #[cfg(all(test, target_os = "macos"))]
             stop_after_arm: None,
             #[cfg(all(test, target_os = "macos"))]
+            stop_after_target_proof: None,
+            #[cfg(all(test, target_os = "macos"))]
+            stop_pre_effect_budget_fixture: None,
+            #[cfg(all(test, target_os = "macos"))]
             stop_after_reply: None,
             #[cfg(all(test, target_os = "macos"))]
             history_owner_fixture: None,
@@ -1791,6 +1800,11 @@ impl Engine {
             .clone()
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) async fn hold_runtime_lane_fixture(&self, runtime: Uuid) -> impl Send + use<> {
+        self.lane(runtime).lock_owned().await
+    }
+
     fn existing_lane(&self, runtime: Uuid) -> Option<Arc<tokio::sync::Mutex<ResizeLane>>> {
         self.lanes
             .lock()
@@ -1800,7 +1814,7 @@ impl Engine {
     }
 
     async fn command(&self, args: &[&str]) -> Result<String> {
-        self.bounded_command(args, Duration::from_secs(3)).await
+        self.bounded_command(args, TMUX_COMMAND_TIMEOUT).await
     }
 
     async fn geometry_command(&self, args: &[&str]) -> Result<String> {
@@ -1821,20 +1835,29 @@ impl Engine {
     }
 
     async fn bounded_command(&self, args: &[&str], wait: Duration) -> Result<String> {
+        Self::collect_tmux_output(self.tmux_command(args).output(), wait).await
+    }
+
+    fn tmux_command(&self, args: &[&str]) -> Command {
         // Never start tmux here: its lifetime belongs to a separate launchd job.
-        let output = tokio::time::timeout(
-            wait,
-            Command::new(&self.tmux)
-                .args(["-N", "-S"])
-                .arg(&self.socket)
-                .args(args)
-                .env_remove("TMUX")
-                .stdin(Stdio::null())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .context("tmux command timed out; outcome may be unknown, reconcile before retry")??;
+        let mut command = Command::new(&self.tmux);
+        command
+            .args(["-N", "-S"])
+            .arg(&self.socket)
+            .args(args)
+            .env_remove("TMUX")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        command
+    }
+
+    async fn collect_tmux_output(
+        output: impl Future<Output = std::io::Result<std::process::Output>>,
+        wait: Duration,
+    ) -> Result<String> {
+        let output = tokio::time::timeout(wait, output)
+            .await
+            .context("tmux command timed out; outcome may be unknown, reconcile before retry")??;
         ensure!(
             output.status.success(),
             "tmux unavailable or operation failed: {}",
@@ -2637,7 +2660,7 @@ impl Engine {
                 expected_runtime_id,
                 mutation_id,
             } => {
-                let Some(_admitted) = self.stops.admit() else {
+                let Some(admitted) = self.stops.admit() else {
                     return DesktopSessionResponse::Blocked {
                         issue: ProductIssue::PendingUnavailable,
                     };
@@ -2647,7 +2670,7 @@ impl Engine {
                     runtime_id: expected_runtime_id,
                     mutation_id,
                 };
-                self.product_stop(catalog, operation, StopMode::Submit)
+                self.product_stop(catalog, operation, StopMode::Submit(&admitted))
                     .await
                     .map(|status| DesktopSessionResponse::Stop { operation, status })
             }
@@ -2774,74 +2797,118 @@ impl Engine {
         }
     }
 
-    async fn enrich_history_row(
+    pub(crate) async fn enrich_history_row(
         &self,
         catalog: &CatalogLane,
         record: &mut HistoryRecord,
         deadline: AsyncInstant,
     ) {
-        if let Some(
-            stop @ HistoryStop {
-                status: HistoryStopStatus::Unconfirmed,
-                ..
-            },
-        ) = record.row.stop_operation
+        if record.row.observation == HistoryObservation::ConfirmedExited
+            || AsyncInstant::now() >= deadline
         {
-            match self
-                .product_stop(catalog, stop.operation, StopMode::History)
-                .await
-            {
-                Ok(StopStatus::Stopped) => {
-                    record.row.observation = HistoryObservation::ConfirmedExited;
-                    record.row.stop_operation = Some(HistoryStop {
-                        status: HistoryStopStatus::Stopped,
-                        ..stop
-                    });
-                    return;
-                }
-                Ok(StopStatus::NotStopped | StopStatus::Refused) => {
-                    record.row.stop_operation = None;
-                }
-                Ok(StopStatus::Unconfirmed) => {
-                    if let Some(witness) = &record.stop_witness
-                        && self
-                            .observe_live_stop_target(catalog, stop.operation, witness)
-                            .await
-                            .is_ok()
-                    {
-                        record.row.observation = HistoryObservation::Running;
-                    }
-                    return;
-                }
-                _ => return,
-            }
+            return;
         }
-        if let Some(operation) = &record.operation {
+        let _ = timeout_at(
+            deadline,
+            self.observe_history_row(catalog, record, deadline),
+        )
+        .await;
+    }
+
+    async fn observe_history_row(
+        &self,
+        catalog: &CatalogLane,
+        record: &mut HistoryRecord,
+        deadline: AsyncInstant,
+    ) {
+        let pending_stop = record
+            .row
+            .stop_operation
+            .filter(|stop| stop.status == HistoryStopStatus::Unconfirmed);
+        // @invariant: Hold the Runtime lane across pane observation and pending Stop reconciliation.
+        let _stop_lane = if let Some(stop) = pending_stop {
+            let Ok(lane) = self.lane(stop.operation.runtime_id).try_lock_owned() else {
+                return;
+            };
+            Some(lane)
+        } else {
+            None
+        };
+        let managed_live = if let Some(operation) = &record.operation {
             let Some(attempt) = operation.launched_identity() else {
                 return;
             };
-            let Ok(observed) = self.observe(operation).await else {
-                return;
-            };
-            if observed.identity != attempt.pane {
-                return;
-            }
-            if observed.runtime.exited {
-                if matches!(
-                    catalog
-                        .run(move |db, _| db.confirm_history_exit(attempt, history_time()))
-                        .await,
-                    Ok(true)
-                ) {
-                    record.row.observation = HistoryObservation::ConfirmedExited;
+            match self.observe(operation).await {
+                Ok(observed) if observed.identity == attempt.pane && observed.runtime.exited => {
+                    // @invariant: Persist exact Runtime exit before attempting Stop reconciliation.
+                    self.owners().revoke(attempt.runtime_id);
+                    if matches!(
+                        catalog
+                            .run(move |db, _| db.confirm_history_exit(attempt, history_time()))
+                            .await,
+                        Ok(true)
+                    ) {
+                        record.row.observation = HistoryObservation::ConfirmedExited;
+                        record.row.can_stop = false;
+                    }
+                    return;
                 }
-            } else if self
-                .history_live_target(operation, &observed.runtime)
-                .await
-                .is_ok()
+                Ok(observed) if observed.identity == attempt.pane => {
+                    Some((operation, observed.runtime))
+                }
+                Ok(_) => return,
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        if let Some(stop) = pending_stop {
+            let mutation = stop.operation.mutation_id;
+            if let Ok(Some(saved)) = catalog.run(move |db, _| db.stop_record(mutation)).await
+                && saved
+                    .witness
+                    .as_ref()
+                    .is_some_and(|witness| record.has_stop_witness(saved.operation, witness))
             {
+                match self.reconcile_stop(catalog, saved, None).await {
+                    Ok(StopStatus::Stopped) => {
+                        record.row.observation = HistoryObservation::ConfirmedExited;
+                        record.row.can_stop = false;
+                        record.row.stop_operation = Some(HistoryStop {
+                            status: HistoryStopStatus::Stopped,
+                            ..stop
+                        });
+                        return;
+                    }
+                    Ok(StopStatus::NotStopped | StopStatus::Refused) => {
+                        record.row.stop_operation = None;
+                        record.stop_witness = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if record.operation.is_some() && managed_live.is_none() {
+            return;
+        }
+        if record.row.stop_operation.is_none()
+            && let Some((operation, runtime)) = managed_live
+        {
+            if self.history_live_target(operation, &runtime).await.is_ok() {
                 record.row.observation = HistoryObservation::Running;
                 record.row.can_stop = true;
+            }
+            return;
+        }
+        if let Some(stop) = record.row.stop_operation {
+            if let Some(witness) = &record.stop_witness
+                && self
+                    .observe_live_stop_target(catalog, stop.operation, witness)
+                    .await
+                    .is_ok()
+            {
+                record.row.observation = HistoryObservation::Running;
+                record.row.can_stop = false;
             }
         } else if let Some(proof @ LegacyHistoryProof::Local { .. }) = &record.legacy {
             match self
@@ -6230,18 +6297,22 @@ impl Engine {
         authorize(&read, false).await?;
         let checked = self.prepare_paste_stop(lane, read, &snapshot).await?;
         let birth = authorize(&checked, false).await?;
-        let guard = format_all(
+        let guard = Self::stop_guard(&checked, birth.as_ref());
+        Ok((checked, guard))
+    }
+
+    fn stop_guard(read: &GeometryReadback, birth: Option<&ManagedProvenance>) -> String {
+        format_all(
             [
-                checked.guard(checked.epoch),
-                format_equal(PASTE_LAUNCH_OPTION, checked.launch()),
-                format_equal(PASTE_OPTION, &checked.paste_marker),
+                read.guard(read.epoch),
+                format_equal(PASTE_LAUNCH_OPTION, read.launch()),
+                format_equal(PASTE_OPTION, &read.paste_marker),
                 format_equal("after-if-shell", ""),
                 format_equal("after-kill-session", ""),
             ]
             .into_iter()
-            .chain(birth.as_ref().map(ManagedProvenance::guard)),
-        );
-        Ok((checked, guard))
+            .chain(birth.map(ManagedProvenance::guard)),
+        )
     }
 
     fn settle_stop_lane(lane: &mut ResizeLane, checked: &GeometryReadback) {
@@ -6262,9 +6333,12 @@ impl Engine {
         &self,
         catalog: &CatalogLane,
         operation: StopIdentity,
-        mode: StopMode,
+        mode: StopMode<'_>,
     ) -> Result<StopStatus, ProductIssue> {
-        let deadline = AsyncInstant::now() + crate::IO_TIMEOUT;
+        let budget = crate::IO_TIMEOUT;
+        #[cfg(all(test, target_os = "macos"))]
+        let budget = self.stop_pre_effect_budget_fixture.unwrap_or(budget);
+        let effect_deadline = AsyncInstant::now() + budget;
         if operation.session_id.is_nil()
             || operation.runtime_id.is_nil()
             || operation.mutation_id.is_nil()
@@ -6272,44 +6346,73 @@ impl Engine {
             return Err(ProductIssue::InvalidRequest);
         }
         let lock = self.lane(operation.runtime_id);
-        let mut lane = if mode == StopMode::History {
-            lock.try_lock()
-                .map_err(|_| ProductIssue::PendingUnavailable)?
-        } else {
-            lock.lock().await
+        let mut lane = timeout_at(effect_deadline, lock.lock())
+            .await
+            .map_err(|_| ProductIssue::PendingUnavailable)?;
+        if AsyncInstant::now() >= effect_deadline {
+            return Err(ProductIssue::PendingUnavailable);
+        }
+        let admitted = match mode {
+            StopMode::Submit(admitted) => Some(admitted),
+            StopMode::Status => None,
         };
-        if let Some(saved) = catalog
-            .run(move |db, _| db.stop_record(operation.mutation_id))
-            .await?
+        if let Some(saved) = timeout_at(
+            effect_deadline,
+            catalog.run(move |db, _| db.stop_record(operation.mutation_id)),
+        )
+        .await
+        .map_err(|_| ProductIssue::WorkspaceCheckTimedOut)??
         {
             if saved.operation != operation {
                 return Ok(StopStatus::Conflict);
             }
-            return self.reconcile_stop(catalog, saved).await;
+            return self.reconcile_stop(catalog, saved, admitted).await;
         }
-        if mode != StopMode::Submit {
+        let Some(admitted) = admitted else {
             return Ok(StopStatus::Unconfirmed);
-        }
-        let record = catalog
-            .run(move |db, _| db.history_exact(operation.session_id))
-            .await?;
+        };
+        let record = timeout_at(
+            effect_deadline,
+            catalog.run(move |db, _| db.history_exact(operation.session_id)),
+        )
+        .await
+        .map_err(|_| ProductIssue::WorkspaceCheckTimedOut)??;
         let record = record.filter(|record| {
             record.row.runtime_id == Some(operation.runtime_id)
                 && record.row.origin != HistoryOrigin::EnrolledW1
         });
+        let preparation_deadline =
+            effect_deadline.min(AsyncInstant::now() + Duration::from_secs(3));
         let disposition = if let Some(record) = record {
-            if record.row.observation == HistoryObservation::ConfirmedExited {
-                StopDisposition::AlreadyExited
-            } else if record.row.stop_operation.is_some() {
+            if record
+                .row
+                .stop_operation
+                .is_some_and(|stop| stop.status == HistoryStopStatus::Unconfirmed)
+            {
                 StopDisposition::Conflict
-            } else if let Ok(Ok(prepared)) = tokio::time::timeout(
-                Duration::from_secs(3),
-                self.prepare_product_stop(catalog, &mut lane, operation, &record),
+            } else if record.row.observation == HistoryObservation::ConfirmedExited {
+                StopDisposition::AlreadyExited
+            } else if let Ok(Ok(prepared)) = timeout_at(
+                preparation_deadline,
+                self.prepare_product_stop(
+                    catalog,
+                    &mut lane,
+                    operation,
+                    &record,
+                    preparation_deadline,
+                ),
             )
             .await
             {
                 return self
-                    .dispatch_product_stop(catalog, &mut lane, operation, prepared, deadline)
+                    .dispatch_product_stop(
+                        catalog,
+                        &mut lane,
+                        operation,
+                        prepared,
+                        effect_deadline,
+                        admitted,
+                    )
                     .await;
             } else {
                 StopDisposition::Refused
@@ -6317,8 +6420,13 @@ impl Engine {
         } else {
             StopDisposition::Refused
         };
+        if AsyncInstant::now() >= effect_deadline {
+            return Err(ProductIssue::PendingUnavailable);
+        }
         let inserted = catalog
-            .run(move |db, _| db.record_stop(operation, None, disposition))
+            .run_stop(admitted, effect_deadline, move |db| {
+                db.record_stop(operation, None, disposition)
+            })
             .await?;
         Ok(if inserted {
             disposition.status()
@@ -6333,7 +6441,9 @@ impl Engine {
         lane: &mut ResizeLane,
         operation: StopIdentity,
         record: &HistoryRecord,
+        deadline: AsyncInstant,
     ) -> Result<PreparedStop> {
+        ensure!(AsyncInstant::now() < deadline, "Stop preparation expired");
         let runtime = self.find(operation.runtime_id).await?;
         ensure!(
             runtime.session_id == operation.session_id && !runtime.exited,
@@ -6420,11 +6530,13 @@ impl Engine {
             .geometry_for_runtime(&runtime, verified.generation)
             .await?;
         ensure!(read.target == verified.terminal, "Stop process changed");
+        ensure!(AsyncInstant::now() < deadline, "Stop preparation expired");
         let (checked, guard) = self.prepare_stop(lane, read, Some(catalog)).await?;
         ensure!(
             checked.target == verified.terminal && checked.state == PaneState::Live,
             "Stop target changed"
         );
+        ensure!(AsyncInstant::now() < deadline, "Stop preparation expired");
         Ok(PreparedStop {
             checked,
             witness: verified,
@@ -6438,7 +6550,8 @@ impl Engine {
         lane: &mut ResizeLane,
         operation: StopIdentity,
         prepared: PreparedStop,
-        deadline: AsyncInstant,
+        effect_deadline: AsyncInstant,
+        admitted: &StopGuard,
     ) -> Result<StopStatus, ProductIssue> {
         let PreparedStop {
             checked,
@@ -6451,45 +6564,94 @@ impl Engine {
         let pane = &witness.terminal.pane;
         let branch = stop_branch(pane, &checked.name, &printed);
         let otherwise = rejection_witness(pane, &refused);
+        if AsyncInstant::now() >= effect_deadline {
+            return Err(ProductIssue::PendingUnavailable);
+        }
         if !catalog
-            .run(move |db, _| db.record_stop(operation, Some(saved), StopDisposition::Armed))
+            .run_stop(admitted, effect_deadline, move |db| {
+                db.record_stop(operation, Some(saved), StopDisposition::Armed)
+            })
             .await?
         {
             let disposition = StopDisposition::Conflict;
             catalog
-                .run(move |db, _| db.record_stop(operation, None, disposition))
+                .run_stop(admitted, effect_deadline, move |db| {
+                    db.record_stop(operation, None, disposition)
+                })
                 .await?;
             return Ok(disposition.status());
         }
 
-        #[cfg(all(test, target_os = "macos"))]
-        if let Some((armed, proceed)) = &self.stop_after_arm {
-            armed.notify_one();
-            proceed.notified().await;
-        }
+        let ready = timeout_at(effect_deadline, async {
+            #[cfg(all(test, target_os = "macos"))]
+            if let Some((armed, proceed)) = &self.stop_after_arm {
+                armed.notify_one();
+                proceed.notified().await;
+            }
 
-        self.owners().revoke(operation.runtime_id);
-        let Ok(reply) = self
-            .command(&["if-shell", "-F", "-t", pane, &guard, &branch, &otherwise])
-            .await
-        else {
-            return Ok(StopStatus::Unconfirmed);
-        };
-        let disposition = if reply.trim_end() == printed {
-            Self::settle_stop_lane(lane, &checked);
-            StopDisposition::Witnessed
-        } else if reply.trim_end() == refused {
-            StopDisposition::Refused
+            ensure!(
+                AsyncInstant::now() < effect_deadline,
+                "Stop dispatch expired"
+            );
+            let (read, birth) = self
+                .observe_live_stop_target(catalog, operation, &witness)
+                .await?;
+            ensure!(
+                Self::stop_guard(&read, birth.as_ref()) == guard,
+                "Stop guard changed"
+            );
+            #[cfg(all(test, target_os = "macos"))]
+            if let Some((observed, proceed)) = &self.stop_after_target_proof {
+                observed.notify_one();
+                proceed.notified().await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+        let child = if matches!(ready, Ok(Ok(()))) {
+            let mut command =
+                self.tmux_command(&["if-shell", "-F", "-t", pane, &guard, &branch, &otherwise]);
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut owners = self.owners();
+            // @invariant: Check expiry at launch and exact target in the guarded tmux branch.
+            if AsyncInstant::now() < effect_deadline {
+                let child = command.spawn();
+                owners.revoke(operation.runtime_id);
+                Some(child)
+            } else {
+                None
+            }
         } else {
-            StopDisposition::Settled
+            None
         };
-        #[cfg(all(test, target_os = "macos"))]
-        if let Some(pause) = &self.stop_after_reply {
-            pause.observed.notify_one();
-            pause.proceed.notified().await;
-        }
+        let disposition = if let Some(child) = child {
+            let output = async { child?.wait_with_output().await };
+            let Ok(reply) = Self::collect_tmux_output(output, TMUX_COMMAND_TIMEOUT).await else {
+                return Ok(StopStatus::Unconfirmed);
+            };
+            #[cfg(all(test, target_os = "macos"))]
+            if let Some(pause) = &self.stop_after_reply {
+                pause.observed.notify_one();
+                pause.proceed.notified().await;
+            }
+            if reply.trim_end() == printed {
+                Self::settle_stop_lane(lane, &checked);
+                StopDisposition::Witnessed
+            } else if reply.trim_end() == refused {
+                StopDisposition::Refused
+            } else {
+                StopDisposition::Settled
+            }
+        } else {
+            StopDisposition::Refused
+        };
 
-        let advance = catalog.persist_stop_reply(operation, witness.clone(), disposition, deadline);
+        let mut saved = StopRecord {
+            operation,
+            witness: Some(witness),
+            disposition: StopDisposition::Armed,
+        };
+        let advance = catalog.persist_stop_reply(&saved, disposition, admitted);
         #[cfg(all(test, target_os = "macos"))]
         let advance = async {
             tokio::pin!(advance);
@@ -6504,48 +6666,50 @@ impl Engine {
             })
             .await
         };
-        if !advance.await? {
+        if !matches!(advance.await, Ok(true)) {
             return Ok(StopStatus::Unconfirmed);
         }
-        self.reconcile_stop(
-            catalog,
-            StopRecord {
-                operation,
-                witness: Some(witness),
-                disposition,
-            },
-        )
-        .await
+        saved.disposition = disposition;
+        self.reconcile_stop(catalog, saved, Some(admitted)).await
     }
 
     async fn reconcile_stop(
         &self,
         catalog: &CatalogLane,
         saved: StopRecord,
+        admitted: Option<&StopGuard>,
     ) -> Result<StopStatus, ProductIssue> {
         let prior = saved.disposition;
         // @invariant: Reconciliation requires a completed command response before sampling the Runtime.
         if !matches!(prior, StopDisposition::Witnessed | StopDisposition::Settled) {
             return Ok(prior.status());
         }
-        let witness = saved.witness.ok_or(ProductIssue::CatalogUnavailable)?;
+        let witness = saved
+            .witness
+            .as_ref()
+            .ok_or(ProductIssue::CatalogUnavailable)?;
         let operation = saved.operation;
-        let current = catalog
+        let Ok(Some(current)) = catalog
             .run(move |db, _| db.history_exact(operation.session_id))
-            .await?;
-        if !current.is_some_and(|record| record.matches_stop(operation, &witness)) {
+            .await
+        else {
+            return Ok(StopStatus::Unconfirmed);
+        };
+        if !current.has_stop_witness(operation, witness)
+            || current.row.observation == HistoryObservation::ConfirmedExited
+        {
             return Ok(StopStatus::Unconfirmed);
         }
         let name = tmux_name(operation.session_id, operation.runtime_id);
         let outcome = tokio::time::timeout(Duration::from_millis(850), async {
-            if self.stop_target_absent(&name, &witness).await? {
+            if self.stop_target_absent(&name, witness).await? {
                 ensure!(
                     prior == StopDisposition::Witnessed,
                     "Stop guard witness unavailable"
                 );
                 return Ok::<_, anyhow::Error>(StopDisposition::Stopped);
             }
-            self.observe_live_stop_target(catalog, operation, &witness)
+            self.observe_live_stop_target(catalog, operation, witness)
                 .await?;
             Ok(StopDisposition::NotStopped)
         })
@@ -6553,10 +6717,20 @@ impl Engine {
         let Ok(Ok(disposition)) = outcome else {
             return Ok(StopStatus::Unconfirmed);
         };
-        if catalog
-            .run(move |db, _| db.advance_stop(operation, &witness, prior, disposition))
-            .await?
-        {
+        let reconciliation = if admitted.is_none() {
+            self.stops.admit()
+        } else {
+            None
+        };
+        let Some(admitted) = admitted.or(reconciliation.as_ref()) else {
+            return Ok(StopStatus::Unconfirmed);
+        };
+        if matches!(
+            catalog
+                .persist_stop_reply(&saved, disposition, admitted)
+                .await,
+            Ok(true)
+        ) {
             Ok(disposition.status())
         } else {
             Ok(StopStatus::Unconfirmed)
@@ -6568,7 +6742,7 @@ impl Engine {
         catalog: &CatalogLane,
         operation: StopIdentity,
         witness: &StopWitness,
-    ) -> Result<()> {
+    ) -> Result<(GeometryReadback, Option<ManagedProvenance>)> {
         let read = self
             .geometry(operation.runtime_id, &witness.terminal.pane)
             .await?;
@@ -6579,9 +6753,10 @@ impl Engine {
                 && read.state == PaneState::Live,
             "Stop target changed"
         );
-        self.authorize_terminal_mutation(&read, Some(catalog), false)
+        let birth = self
+            .authorize_terminal_mutation(&read, Some(catalog), false)
             .await?;
-        Ok(())
+        Ok((read, birth))
     }
 
     async fn stop_target_absent(&self, name: &str, witness: &StopWitness) -> Result<bool> {

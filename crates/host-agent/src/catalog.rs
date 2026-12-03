@@ -1,4 +1,5 @@
 use crate::{
+    StopGuard,
     model::{
         DesktopSessionResponse, HISTORY_PAGE_LIMIT, HistoryObservation, HistoryOrigin, HistoryStop,
         HistoryStopStatus, LaunchOutcome, ProductIssue, ProductRequest, ProductResponse,
@@ -18,6 +19,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -31,10 +33,7 @@ use std::time::Instant;
 #[cfg(test)]
 use std::{
     cell::RefCell,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 const APPLICATION_ID: i32 = 0x5253_4341;
@@ -992,6 +991,14 @@ pub(crate) struct HistoryRecord {
 }
 
 impl HistoryRecord {
+    pub(crate) fn has_stop_witness(&self, operation: StopIdentity, witness: &StopWitness) -> bool {
+        self.stop_witness.as_ref() == Some(witness)
+            && self
+                .row
+                .stop_operation
+                .is_some_and(|stop| stop.operation == operation)
+    }
+
     pub(crate) fn matches_stop(&self, operation: StopIdentity, witness: &StopWitness) -> bool {
         let terminal = &witness.terminal;
         if self.row.session_id != operation.session_id
@@ -1236,6 +1243,8 @@ pub(crate) struct Catalog {
     lock: CatalogLock,
     files: CatalogFiles,
     provision_id: Uuid,
+    #[cfg(all(test, target_os = "macos"))]
+    stop_before_commit: Option<(oneshot::Sender<()>, oneshot::Receiver<bool>)>,
 }
 
 impl Catalog {
@@ -1310,6 +1319,8 @@ impl Catalog {
             lock,
             files,
             provision_id,
+            #[cfg(all(test, target_os = "macos"))]
+            stop_before_commit: None,
         })
     }
 
@@ -1758,7 +1769,7 @@ impl Catalog {
     }
 
     pub(crate) fn advance_stop(
-        &self,
+        &mut self,
         operation: StopIdentity,
         witness: &StopWitness,
         from: StopDisposition,
@@ -1768,11 +1779,9 @@ impl Catalog {
             .map_err(database_error)?;
         let current = self.history_exact(operation.session_id)?;
         if !current.is_some_and(|record| {
-            record.stop_witness.as_ref() == Some(witness)
-                && record
-                    .row
-                    .stop_operation
-                    .is_some_and(|stop| stop.operation == operation)
+            record.has_stop_witness(operation, witness)
+                && (!matches!(to, StopDisposition::Stopped | StopDisposition::NotStopped)
+                    || record.row.observation != HistoryObservation::ConfirmedExited)
         }) {
             return Ok(false);
         }
@@ -1789,6 +1798,15 @@ impl Catalog {
                 ],
             )
             .map_err(database_error)?;
+        #[cfg(all(test, target_os = "macos"))]
+        if changed == 1
+            && let Some((entered, release)) = self.stop_before_commit.take()
+        {
+            let _ = entered.send(());
+            if !matches!(release.blocking_recv(), Ok(true)) {
+                return Ok(false);
+            }
+        }
         tx.commit().map_err(database_error)?;
         Ok(changed == 1)
     }
@@ -1985,7 +2003,6 @@ impl Catalog {
                 history.row.observation = HistoryObservation::ConfirmedExited;
                 HistoryStopStatus::Stopped
             } else {
-                history.row.observation = HistoryObservation::Unavailable;
                 HistoryStopStatus::Unconfirmed
             };
             history.row.stop_operation = Some(HistoryStop { operation: stop.operation, status });
@@ -1999,6 +2016,9 @@ impl Catalog {
         attempt: AttemptIdentity,
         observed_at: u64,
     ) -> CatalogResult<bool> {
+        if observed_at == 0 {
+            return Ok(false);
+        }
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2019,12 +2039,12 @@ impl Catalog {
             return Ok(false);
         }
         let id = attempt.runtime_id;
-        tx.execute(
+        let changed = tx.execute(
             "UPDATE runtime_attempts SET confirmed_exit = COALESCE(confirmed_exit, ?1) WHERE id = ?2",
             params![json(&ConfirmedExit { attempt, observed_at })?, id.to_string()],
         ).map_err(database_error)?;
         tx.commit().map_err(database_error)?;
-        Ok(true)
+        Ok(changed == 1)
     }
 
     #[cfg(target_os = "macos")]
@@ -2297,6 +2317,21 @@ pub(crate) struct CatalogLane {
 
 impl CatalogLane {
     #[cfg(all(test, target_os = "macos"))]
+    pub(super) async fn pause_stop_commit_fixture(
+        &self,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
+        let (entered, running) = oneshot::channel();
+        let (release, held) = oneshot::channel();
+        self.run(move |catalog, _| {
+            catalog.stop_before_commit = Some((entered, held));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        (running, release)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
     pub(super) async fn hold_full_for_stop_fixture(&self) -> oneshot::Sender<()> {
         let (entered, running) = oneshot::channel();
         let (release, held) = oneshot::channel();
@@ -2425,24 +2460,37 @@ impl CatalogLane {
 
     pub(crate) async fn persist_stop_reply(
         &self,
-        operation: StopIdentity,
-        witness: StopWitness,
+        saved: &StopRecord,
         disposition: StopDisposition,
-        stop_deadline: AsyncInstant,
+        admitted: &StopGuard,
     ) -> CatalogResult<bool> {
-        let deadline = stop_deadline.min(AsyncInstant::now() + PRODUCT_TIMEOUT);
-        self.submit(Some(deadline), move |catalog, _, reply| {
-            if reply.is_closed() || AsyncInstant::now() >= deadline {
-                return Err(ProductIssue::WorkspaceCheckTimedOut);
-            }
-            catalog.advance_stop(operation, &witness, StopDisposition::Armed, disposition)
+        let operation = saved.operation;
+        let witness = saved
+            .witness
+            .clone()
+            .ok_or(ProductIssue::CatalogUnavailable)?;
+        let prior = saved.disposition;
+        let settlement_deadline = AsyncInstant::now() + PRODUCT_TIMEOUT;
+        self.run_stop(admitted, settlement_deadline, move |catalog| {
+            catalog.advance_stop(operation, &witness, prior, disposition)
         })
         .await
     }
 
+    pub(crate) async fn run_stop<T: Send + 'static>(
+        &self,
+        admitted: &StopGuard,
+        deadline: AsyncInstant,
+        action: impl FnOnce(&mut Catalog) -> CatalogResult<T> + Send + 'static,
+    ) -> CatalogResult<T> {
+        let deadline = deadline.min(AsyncInstant::now() + PRODUCT_TIMEOUT);
+        self.submit(Some((admitted, deadline)), move |catalog, _, _| action(catalog))
+            .await
+    }
+
     async fn submit<T: Send + 'static>(
         &self,
-        admission_deadline: Option<AsyncInstant>,
+        stop: Option<(&StopGuard, AsyncInstant)>,
         action: impl FnOnce(
             &mut Catalog,
             &ServiceProfiles,
@@ -2452,19 +2500,30 @@ impl CatalogLane {
         + 'static,
     ) -> CatalogResult<T> {
         let (reply, response) = oneshot::channel();
+        let admission_deadline = stop.map(|(_, deadline)| deadline);
+        let stop = stop.map(|(admitted, deadline)| (Arc::downgrade(admitted), deadline));
         let job = Box::new(
             move |slot: &mut CatalogResult<Catalog>, profiles: &ServiceProfiles| {
                 if reply.is_closed() {
                     return;
                 }
+                let mut active_stop = None;
                 let result = match slot {
                     Ok(catalog) => catalog
                         .validate_files()
-                        .and_then(|()| action(catalog, profiles, &reply))
-                        .and_then(|value| {
+                        .and_then(|()| {
+                            if let Some((admitted, deadline)) = stop {
+                                let guard = admitted
+                                    .upgrade()
+                                    .filter(|_| !reply.is_closed() && AsyncInstant::now() < deadline)
+                                    .ok_or(ProductIssue::WorkspaceCheckTimedOut)?;
+                                active_stop = Some(guard);
+                            }
+                            let result = action(catalog, profiles, &reply);
                             if !catalog.connection.is_autocommit() {
                                 return Err(ProductIssue::CatalogUnavailable);
                             }
+                            let value = result?;
                             catalog.validate_files()?;
                             Ok(value)
                         }),
@@ -2479,6 +2538,8 @@ impl CatalogLane {
                 {
                     *slot = Err(*issue);
                 }
+                // @invariant: Keep Repair fenced through transaction verification and catalog quarantine.
+                drop(active_stop);
                 let _ = reply.send(result);
             },
         );

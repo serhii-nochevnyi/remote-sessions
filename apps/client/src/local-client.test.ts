@@ -3,6 +3,7 @@ import test from "node:test";
 import { localClient, parseInventory, parseAttachment, parseChunk, parseCreateSubmission, parseSessionHistory, parseProviderReadiness,
   TerminalDelivery, TerminalViewScope, validSessionTitle } from "./local-client.ts";
 import type { GeometryEvent, TerminalStatus } from "./local-client.ts";
+import { historyStopPresentation } from "./local-product.ts";
 import { OrderedGeometry } from "./terminal-geometry.ts";
 import { closeView, openView } from "./session-state.ts";
 const id = "11111111-1111-4111-8111-111111111111";
@@ -22,23 +23,54 @@ test("history decodes persisted title revisions and keeps the Stop identity sepa
     stop_operation: { operation: { session_id: id, runtime_id: runtime, mutation_id: mutation }, status: "unconfirmed" },
   };
   const livePending = { ...pending, observation: "running" };
-  const completed = { ...pending, observation: "confirmed_exited",
+  const exitedPending = { ...pending, observation: "confirmed_exited" };
+  const completed = { ...exitedPending,
     stop_operation: { ...pending.stop_operation, status: "stopped" } };
   const migrated = { ...running, display_name: "a".repeat(121), title_revision: 0 };
+  const legacyExit = {
+    ...exitedPending, origin: "legacy_managed", provider: null, operation_id: null, workspace_id: null,
+  };
   const page = (row: unknown) => ({ result: "history", rows: [row], next_cursor: null });
   assert.deepEqual(parseSessionHistory(page(running)), page(running));
   assert.deepEqual(parseSessionHistory(page(pending)), page(pending));
   assert.deepEqual(parseSessionHistory(page(livePending)), page(livePending));
-  assert.deepEqual(parseSessionHistory(page(completed)), page(completed));
+  const decodedExit = parseSessionHistory(page(exitedPending));
+  assert.deepEqual(decodedExit, page(exitedPending));
+  assert.ok(decodedExit.result === "history");
+  const [exitedRow] = decodedExit.rows;
+  assert.ok(exitedRow);
+  const stalePending = { ...exitedPending.stop_operation.operation, mutation_id: create };
+  assert.deepEqual(historyStopPresentation(exitedRow, null, true, stalePending), {
+    available: false, status: "confirmed_exited", canStop: false,
+    refreshOperation: exitedPending.stop_operation.operation,
+  });
+  const decodedStop = parseSessionHistory(page(completed));
+  assert.deepEqual(decodedStop, page(completed));
+  assert.ok(decodedStop.result === "history");
+  const [stoppedRow] = decodedStop.rows;
+  assert.ok(stoppedRow);
+  assert.deepEqual(historyStopPresentation(stoppedRow, null, true), {
+    available: false, status: "stopped", canStop: false, refreshOperation: undefined,
+  });
   assert.deepEqual(parseSessionHistory(page(migrated)), page(migrated));
+  assert.deepEqual(parseSessionHistory(page(legacyExit)), page(legacyExit));
   for (const invalid of [
     { ...running, title_revision: -1 }, { ...running, title_revision: undefined }, { ...running, extra: true },
     { ...running, display_name: null }, { ...migrated, title_revision: 1 },
-    { ...pending, can_stop: true }, { ...pending, observation: "confirmed_exited" },
+    { ...pending, can_stop: true }, { ...exitedPending, can_stop: true },
+    { ...exitedPending, runtime_id: mutation }, { ...exitedPending, session_id: mutation },
+    ...(["session_id", "runtime_id", "mutation_id"] as const).map(field => ({
+      ...exitedPending,
+      stop_operation: {
+        ...exitedPending.stop_operation,
+        operation: { ...exitedPending.stop_operation.operation, [field]: "00000000-0000-0000-0000-000000000000" },
+      },
+    })),
     { ...livePending, can_stop: true }, { ...livePending, runtime_id: mutation }, { ...livePending, session_id: mutation },
     { ...livePending, origin: "enrolled_w1", source_id: id }, { ...livePending, source_id: id },
     { ...pending, stop_operation: { ...pending.stop_operation, status: "stopped" } },
     { ...livePending, stop_operation: { ...livePending.stop_operation, status: "stopped" } },
+    { ...exitedPending, stop_operation: { ...exitedPending.stop_operation, status: "not_stopped" } },
     { ...pending, stop_operation: { ...pending.stop_operation, operation: { ...pending.stop_operation.operation, pane_id: "%1" } } },
   ]) {
     assert.throws(() => parseSessionHistory(page(invalid)));

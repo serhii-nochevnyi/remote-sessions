@@ -357,9 +357,11 @@ export function parseSessionHistory(value: unknown): SessionHistoryPage {
       expectKeys(stop, "operation", "status");
       const operation = parseStopIdentity(stop.operation);
       const { status } = stop;
-      if ((status !== "unconfirmed" && status !== "stopped") || origin === "enrolled_w1" ||
-          (status === "stopped") !== (observation === "confirmed_exited") ||
+      if (origin === "enrolled_w1" ||
           operation.session_id !== session_id || operation.runtime_id !== runtime_id) {
+        throw Error("Некоректний запис зупинки процесу");
+      }
+      if (status !== "unconfirmed" && (status !== "stopped" || observation !== "confirmed_exited")) {
         throw Error("Некоректний запис зупинки процесу");
       }
       stop_operation = { operation, status };
