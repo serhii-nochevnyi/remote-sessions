@@ -2212,7 +2212,6 @@ impl Engine {
             TMUX_COMMAND_TIMEOUT,
         )
         .await?;
-        // A combined command can print session evidence before the pane read fails.
         let has_evidence = !output.stdout.is_empty();
         let output = Self::decode_tmux_output(output).map_err(|error| {
             if has_evidence {
