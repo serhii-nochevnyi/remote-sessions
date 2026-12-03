@@ -1060,16 +1060,24 @@ mod w1_create_tests {
 
     async fn history_with_live_legacy_page() {
         let fixture = Fixture::new();
-        let job = fixture.serve(fixture.lane().await).await;
+        let lane = fixture.lane().await;
+        let job = fixture.serve(lane.clone()).await;
         let mut identities = Vec::new();
         let mut names = String::new();
         for slot in 10..18 {
             fixture.set("names", "");
             let (session, runtime, name) = legacy_fixture(&fixture, slot);
             let rows = session_history(&fixture).await;
-            assert!(rows.iter().any(|row| row.session_id == session
-                && row.runtime_id == Some(runtime)
-                && row.observation == HistoryObservation::Running));
+            let row = rows
+                .iter()
+                .find(|row| row.session_id == session)
+                .unwrap_or_else(|| panic!("legacy fixture slot {slot} is missing from History"));
+            assert_eq!(row.runtime_id, Some(runtime), "legacy fixture slot {slot}");
+            assert_eq!(
+                row.observation,
+                HistoryObservation::Running,
+                "legacy fixture slot {slot}"
+            );
             identities.push((session, runtime));
             names.push_str(&format!("{name}\n"));
         }
@@ -1089,16 +1097,195 @@ mod w1_create_tests {
             panic!("expected a complete retained legacy page");
         };
         assert_eq!(rows.len(), identities.len());
+        let retained_session = identities[0].0;
         for (row, (session, runtime)) in rows.iter().zip(identities) {
             assert_eq!((row.session_id, row.runtime_id), (session, Some(runtime)));
             assert_eq!(row.origin, model::HistoryOrigin::LegacyManaged);
             assert_eq!(row.observation, HistoryObservation::Running);
             assert!(row.can_stop);
         }
+        let retained = lane
+            .run(move |db, _| Ok(db.history_exact(retained_session)?.unwrap()))
+            .await
+            .unwrap();
+        stop(job).await;
+        history_with_stalled_legacy_discovery(retained.row, retained.legacy.unwrap()).await;
+    }
+
+    async fn history_with_stalled_legacy_discovery(
+        reference: SessionHistoryRow,
+        proof: catalog::LegacyHistoryProof,
+    ) {
+        use model::HISTORY_PAGE_LIMIT;
+
+        let fixture = Fixture::new();
+        let mut healthy = [
+            (legacy_fixture(&fixture, 10), 10),
+            (legacy_fixture(&fixture, 12), 12),
+        ];
+        healthy.sort_unstable_by_key(|((session, _, _), _)| *session);
+        let (stalled, _, stalled_name) = legacy_fixture(&fixture, 11);
+        let [
+            ((first, first_runtime, first_name), first_pane),
+            ((second, second_runtime, second_name), second_pane),
+        ] = healthy;
+        let mut inventory = String::new();
+        let pid = std::process::id();
+        inventory.push_str(&format!(
+            "{second_name}\t%{second_pane}\t{pid}\t0\t100\t30\tfixture\n"
+        ));
+        inventory.push_str(&format!(
+            "{stalled_name}\t%11\t{pid}\t0\t100\t30\tfixture\n"
+        ));
+        for pane in 20..20 + HISTORY_PAGE_LIMIT - 2 {
+            let name = tmux_name(Uuid::new_v4(), Uuid::new_v4());
+            inventory.push_str(&format!("{name}\t%{pane}\t\t0\t100\t30\tfixture\n"));
+        }
+        inventory.push_str(&format!(
+            "{first_name}\t%{first_pane}\t{pid}\t0\t100\t30\tfixture\n"
+        ));
+        fixture.set("history-inventory", inventory);
+        let anchor = "        if test \"$#\" = 24; then\n";
+        assert_eq!(TMUX.matches(anchor).count(), 1);
+        let stall = r#"        if test "$#" = 24 && test -f "$name.history-stall"; then
+          printf '%s\n' "$name" > history-stalled
+          exec /bin/sleep 20
+        fi
+"#;
+        let list_panes = "  list-panes)\n";
+        assert_eq!(TMUX.matches(list_panes).count(), 1);
+        let inventory_override = r#"    if test "$5" = -a && test -s names; then
+      cat history-inventory
+      exit
+    fi
+"#;
+        let tmux = TMUX
+            .replacen(anchor, &format!("{stall}{anchor}"), 1)
+            .replacen(list_panes, &format!("{list_panes}{inventory_override}"), 1);
+        tests::fixture_program(&fixture.root.join("tmux"), &tmux);
+        fixture.set(&format!("{stalled_name}.history-stall"), "");
+
+        let lane = fixture.lane().await;
+        let fillers: Vec<_> = (0..HISTORY_PAGE_LIMIT - 1)
+            .rev()
+            .map(|index| Uuid::from_u128(u128::MAX - index as u128))
+            .collect();
+        let seed_ids = fillers.clone();
+        lane.run(move |db, _| {
+            let catalog::LegacyHistoryProof::Local {
+                generation,
+                terminal,
+            } = proof
+            else {
+                panic!("expected a local legacy proof");
+            };
+            let seed: Vec<_> = seed_ids
+                .into_iter()
+                .map(|session_id| {
+                    let runtime_id = Uuid::new_v4();
+                    let row = SessionHistoryRow {
+                        session_id,
+                        runtime_id: Some(runtime_id),
+                        ..reference.clone()
+                    };
+                    let proof = catalog::LegacyHistoryProof::Local {
+                        generation,
+                        terminal: model::TerminalTarget {
+                            runtime_id,
+                            ..terminal.clone()
+                        },
+                    };
+                    (row, proof)
+                })
+                .collect();
+            assert_eq!(db.retain_history(seed.clone())?, seed.len());
+            for (row, proof) in seed {
+                assert!(db.confirm_legacy_exit(row.session_id, &proof, 1)?);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let job = fixture.serve(lane.clone()).await;
+        let read_page = async |cursor| {
+            let DesktopSessionResponse::History { rows, next_cursor } = tokio::time::timeout(
+                HISTORY_RESPONSE_LIMIT,
+                desktop(&fixture, DesktopSessionRequest::History { cursor }),
+            )
+            .await
+            .expect("stalled legacy candidate exceeded the History response budget") else {
+                panic!("expected a catalog History page");
+            };
+            (rows, next_cursor)
+        };
+        let order: Vec<_> = [first, second].into_iter().chain(fillers).collect();
+        let (rows, cursor) = read_page(None).await;
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("history-stalled"))
+                .unwrap()
+                .trim(),
+            stalled_name
+        );
+        lane.run(move |db, _| {
+            assert!(db.history_exact(stalled)?.is_none());
+            for (session, runtime) in [(first, first_runtime), (second, second_runtime)] {
+                let record = db
+                    .history_exact(session)?
+                    .unwrap_or_else(|| panic!("completed legacy proof missing for {session}"));
+                assert!(matches!(
+                    record.legacy,
+                    Some(catalog::LegacyHistoryProof::Local { terminal, .. })
+                        if terminal.runtime_id == runtime
+                ));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.session_id).collect::<Vec<_>>(),
+            order[..HISTORY_PAGE_LIMIT]
+        );
+        for (row, runtime) in rows.iter().zip([first_runtime, second_runtime]) {
+            assert_eq!(row.runtime_id, Some(runtime));
+            assert_eq!(row.origin, model::HistoryOrigin::LegacyManaged);
+            assert_eq!(row.observation, HistoryObservation::Running);
+            assert!(row.can_stop);
+        }
+        assert_eq!(
+            cursor,
+            Some(order[HISTORY_PAGE_LIMIT - 1].simple().to_string())
+        );
+        let (continuation, end) = read_page(cursor.clone()).await;
+        assert_eq!(end, None);
+        assert_eq!(continuation.len(), 1);
+        assert_eq!(continuation[0].session_id, order[HISTORY_PAGE_LIMIT]);
+        assert_eq!(
+            continuation[0].observation,
+            HistoryObservation::ConfirmedExited
+        );
+
+        fixture.set("names", "");
+        let (retained, next_cursor) = read_page(None).await;
+        assert_eq!(next_cursor, cursor);
+        assert_eq!(retained.len(), rows.len());
+        for (row, previous) in retained.iter().zip(rows) {
+            if [first, second].contains(&previous.session_id) {
+                assert_eq!(
+                    *row,
+                    SessionHistoryRow {
+                        observation: HistoryObservation::Unavailable,
+                        can_stop: false,
+                        ..previous
+                    }
+                );
+            } else {
+                assert_eq!(*row, previous);
+            }
+        }
         stop(job).await;
     }
 
-    #[cfg(target_os = "macos")]
     const HISTORY_RESPONSE_LIMIT: Duration =
         engine::HISTORY_PAGE_BUDGET.saturating_add(Duration::from_millis(600));
 
