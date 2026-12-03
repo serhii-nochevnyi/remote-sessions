@@ -1244,7 +1244,6 @@ export const localClient = {
       handoff.releaseRequested = true;
       return;
     }
-    // Remove this candidate's handoff even if native teardown is delayed.
     const handoffFinished = finishObserverHandoff(viewId, observerHandoffs.get(viewId));
     try {
       await invoke("terminal_detach", { viewId, failure });

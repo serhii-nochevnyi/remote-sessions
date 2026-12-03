@@ -401,7 +401,6 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
             streamEligibility, report, localClient, admission && (() => {
               const accepted = candidate.binding;
               if (!admission.admit(() => onBinding(accepted, "bound", previous, attempt))) return false;
-              // The original still owns the mounted stream until this exact grant is admitted.
               stopMounted();
               ownsRenderer = true;
               activeEffect.current = effect;
