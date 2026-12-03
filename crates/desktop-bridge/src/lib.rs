@@ -209,16 +209,15 @@ pub use remote_sessions_host::model::{
 use remote_sessions_host::{
     engine::set_local_pty_nonblocking,
     model::{
-        CommittedGeometry, HistoryObservation, HistoryOrigin, HistoryStopStatus, INPUT_CHUNK_LIMIT,
-        INPUT_LEASE_TTL, PasteAdmission, PasteBinding, ProductRequest, ProductResponse, Request,
-        Response, Runtime, RuntimeOrigin,
+        CommittedGeometry, INPUT_CHUNK_LIMIT, INPUT_LEASE_TTL, PasteAdmission, PasteBinding,
+        ProductRequest, ProductResponse, Request, Response, Runtime, RuntimeOrigin,
     },
     product_launch::workspace_locator,
     product_request, request,
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     io::{ErrorKind, Read},
     os::fd::BorrowedFd,
     path::{Path, PathBuf},
@@ -560,7 +559,7 @@ struct Views {
     writer_candidates: HashMap<Uuid, WriterCandidate>,
     observers: HashMap<Uuid, Arc<ObserverSource>>,
     latest_inventory: Option<Inventory>,
-    history_bindings: HashMap<Uuid, TerminalInventoryBinding>,
+    history_bindings: HashMap<Uuid, HistoryBinding>,
     restored_writers: HashMap<Uuid, RestoredWriter>,
     drains: HashMap<Uuid, EofDrain>,
     notices: VecDeque<ClosureNotice>,
@@ -695,29 +694,15 @@ async fn fixture_exchange<R: serde::de::DeserializeOwned>(
     remote_sessions_host::decode_local_fixture(frame.as_bytes()).map(Some)
 }
 
-async fn view_product_request(view: &View, request: &ProductRequest) -> Result<ProductResponse> {
-    #[cfg(test)]
-    {
-        #[derive(Serialize, Deserialize)]
-        struct Envelope<T> {
-            product: T,
-        }
-        if let Some(reply) = fixture_exchange::<Envelope<ProductResponse>>(
-            &view.views,
-            &Envelope { product: request },
-        )
-        .await?
-        {
-            return Ok(reply.product);
-        }
-    }
-    product_request(&view.directory, request).await
-}
-
 struct ClosureNotice {
     view: Uuid,
     closure: TerminalClosure,
     expires: Instant,
+}
+
+enum HistoryBinding {
+    Attached(TerminalInventoryBinding),
+    Draining(Instant),
 }
 
 struct EofDrain {
@@ -1053,6 +1038,7 @@ enum PtyEvent {
 enum PtyRead<'a> {
     Bytes(&'a [u8]),
     Boundary,
+    CheckDeadline,
 }
 const RESUME: u64 = 0;
 const DRAIN: u64 = 1;
@@ -1180,12 +1166,10 @@ impl Output {
 
     fn drain_eof(&mut self) -> Result<Chunk> {
         ensure!(
-            self.drain_started.is_none()
-                && !matches!(
-                    &self.pending,
-                    Some(GridBarrier::Issued(_) | GridBarrier::Successor(_))
-                )
-                && self.status.committed.revision == self.applied_revision,
+            !matches!(
+                &self.pending,
+                Some(GridBarrier::Issued(_) | GridBarrier::Successor(_))
+            ) && self.status.committed.revision == self.applied_revision,
             DRAIN_TIMEOUT_ERROR
         );
         match self.receiver.try_recv() {
@@ -1288,12 +1272,27 @@ impl View {
         matches!(*self.retirement.borrow(), Some(Retirement::Eof))
     }
 
+    fn historical_drain_expired(&self, views: &Views) -> bool {
+        self.reader_state.load(Ordering::Acquire) == EXIT_DRAIN
+            && matches!(
+                views.history_bindings.get(&self.terminal.view_id),
+                Some(HistoryBinding::Draining(deadline)) if Instant::now() >= *deadline
+            )
+    }
+
     fn publish(&self, publisher: &mut PtyPublisher, event: PtyRead<'_>) -> bool {
         let Some(registry) = self.views.upgrade() else {
             return false;
         };
         let mut views = registry.lock().unwrap();
         if self.closed() {
+            return false;
+        }
+        if self.historical_drain_expired(&views) {
+            self.retire_locked(
+                &mut views,
+                Retirement::Typed(TerminalClosure::GeometryTimeout),
+            );
             return false;
         }
         let Some(reason) = publisher.publish(event) else {
@@ -1338,17 +1337,26 @@ impl View {
             if !views.live.contains_key(&id) {
                 return None;
             }
-            match self.reader_state.load(Ordering::Acquire) {
-                PAUSE | PAUSE_EOF | CHECK_EXIT if views.history_bindings.contains_key(&id) => {
-                    self.reader_state.store(PAUSE_EOF, Ordering::Release);
-                    return None;
-                }
-                _ => match self.reader_state.swap(CLOSE, Ordering::AcqRel) {
-                    DRAIN | PAUSE | CHECK_EXIT => {
-                        Retirement::Typed(TerminalClosure::GeometryTimeout)
+            if self.historical_drain_expired(views) {
+                Retirement::Typed(TerminalClosure::GeometryTimeout)
+            } else {
+                match self.reader_state.load(Ordering::Acquire) {
+                    PAUSE | PAUSE_EOF | CHECK_EXIT
+                        if matches!(
+                            views.history_bindings.get(&id),
+                            Some(HistoryBinding::Attached(_))
+                        ) =>
+                    {
+                        self.reader_state.store(PAUSE_EOF, Ordering::Release);
+                        return None;
                     }
-                    _ => reason,
-                },
+                    _ => match self.reader_state.swap(CLOSE, Ordering::AcqRel) {
+                        DRAIN | PAUSE | CHECK_EXIT => {
+                            Retirement::Typed(TerminalClosure::GeometryTimeout)
+                        }
+                        _ => reason,
+                    },
+                }
             }
         } else {
             reason
@@ -1356,6 +1364,7 @@ impl View {
         if matches!(reason, Retirement::Eof) {
             let allocation = self.allocation.upgrade()?;
             let view = views.live.remove(&id)?;
+            self.drain_revision.store(0, Ordering::Relaxed);
             let expires = Instant::now() + EOF_TTL;
             views.drains.insert(
                 id,
@@ -1661,6 +1670,7 @@ impl PtyPublisher {
                 self.tail = Weak::new();
                 PtyEvent::Boundary
             }
+            PtyRead::CheckDeadline => return None,
         };
         match self.sender.try_send(event) {
             Ok(()) => None,
@@ -1684,7 +1694,11 @@ fn read_pty(
     let mut carry = 0;
     let mut vt = VtState::Ground;
     loop {
-        match state.load(Ordering::Acquire) {
+        let current = state.load(Ordering::Acquire);
+        if current == EXIT_DRAIN && !publish(PtyRead::CheckDeadline) {
+            return;
+        }
+        match current {
             CLOSE | PAUSE_EOF => return,
             PAUSE | CHECK_EXIT => std::thread::sleep(CLEANUP_POLL),
             _ => match reader.read(&mut bytes[carry..]) {
@@ -2394,62 +2408,41 @@ async fn confirm_issued_grid_exit(
     started: Option<Instant>,
     now: &impl Fn() -> Instant,
 ) -> Result<()> {
-    let runtime_id = view.terminal.target.runtime_id;
-    let mut cursor = None;
-    let mut visited = HashSet::new();
-    let mut confirmed = false;
-    loop {
-        drain_budget(started, now())?;
-        let request = ProductRequest::DesktopSession {
-            request: DesktopSessionRequest::History { cursor },
-        };
-        let ProductResponse::DesktopSession {
-            response: DesktopSessionResponse::History { rows, next_cursor },
-        } = view_product_request(view, &request).await?
-        else {
-            bail!("Terminal History unavailable");
-        };
-        for row in rows.into_iter().filter(|row| {
-            row.session_id == binding.session_id || row.runtime_id == Some(runtime_id)
-        }) {
-            ensure!(
-                !confirmed
-                    && row.session_id == binding.session_id
-                    && row.runtime_id == Some(runtime_id)
-                    && row.origin == HistoryOrigin::Managed
-                    && binding.operation_id.is_some()
-                    && row.operation_id == binding.operation_id
-                    && row.workspace_id == binding.workspace_id,
-                "Terminal History identity changed or ambiguous"
-            );
-            if let Some(stop) = row.stop_operation {
-                ensure!(
-                    stop.operation.session_id == row.session_id
-                        && Some(stop.operation.runtime_id) == row.runtime_id
-                        && !stop.operation.mutation_id.is_nil(),
-                    "Terminal History Stop identity changed"
-                );
-            }
-            ensure!(
-                row.observation == HistoryObservation::ConfirmedExited
-                    || (row.observation != HistoryObservation::Running
-                        && row
-                            .stop_operation
-                            .is_some_and(|stop| stop.status == HistoryStopStatus::Stopped)),
-                "Terminal History exit unconfirmed"
-            );
-            confirmed = true;
+    let remaining = drain_budget(started, now())?.context(DRAIN_TIMEOUT_ERROR)?;
+    let budget_ms = remaining.as_millis() as u64;
+    ensure!(budget_ms != 0, DRAIN_TIMEOUT_ERROR);
+    let operation_id = binding.operation_id.context("Missing History operation")?;
+    let workspace_id = binding.workspace_id.context("Missing History workspace")?;
+    let reply = view
+        .agent_request(&Request::ExactHistoryExit {
+            terminal: view.terminal.clone(),
+            session_id: binding.session_id,
+            operation_id,
+            workspace_id,
+            budget_ms,
+        })
+        .await;
+    drain_budget(started, now())?;
+    match reply? {
+        Response::ExactHistoryExit {
+            terminal,
+            session_id,
+            operation_id: operation,
+            workspace_id: workspace,
+            stop_operation,
+        } if terminal == view.terminal
+            && session_id == binding.session_id
+            && operation == operation_id
+            && workspace == workspace_id
+            && stop_operation.is_none_or(|stop| {
+                stop.operation.session_id == session_id
+                    && stop.operation.runtime_id == terminal.target.runtime_id
+                    && !stop.operation.mutation_id.is_nil()
+            }) =>
+        {
+            Ok(())
         }
-        drain_budget(started, now())?;
-        let Some(next) = next_cursor else {
-            ensure!(confirmed, "Terminal History exit missing");
-            return Ok(());
-        };
-        ensure!(
-            next.len() == 32 && Uuid::try_parse(&next).is_ok() && visited.insert(next.clone()),
-            "Terminal History cursor invalid"
-        );
-        cursor = Some(next);
+        _ => bail!("Exact terminal History exit unavailable or changed"),
     }
 }
 
@@ -2669,6 +2662,17 @@ fn expire_drain(registry: &Mutex<Views>, id: Uuid, revision: u64) {
     }
 }
 
+fn arm_drain_timeout(view: &View, deadline: Instant, revision: u64) {
+    let active = view.views.clone();
+    let id = view.terminal.view_id;
+    view.handle.spawn(async move {
+        tokio::time::sleep_until(deadline.into()).await;
+        if let Some(views) = active.upgrade() {
+            expire_drain(&views, id, revision);
+        }
+    });
+}
+
 async fn issue_grid(
     view: &View,
     output: &mut Output,
@@ -2733,15 +2737,7 @@ async fn poll_output(
                     output.drain_started = Some(draining_at);
                     let revision = output.status.committed.revision;
                     view.drain_revision.store(revision, Ordering::Relaxed);
-                    let deadline = draining_at + DRAIN_TIMEOUT;
-                    let active = view.views.clone();
-                    let id = view.terminal.view_id;
-                    view.handle.spawn(async move {
-                        tokio::time::sleep_until(deadline.into()).await;
-                        if let Some(views) = active.upgrade() {
-                            expire_drain(&views, id, revision);
-                        }
-                    });
+                    arm_drain_timeout(view, draining_at + DRAIN_TIMEOUT, revision);
                 }
                 Err(CLOSE) => bail!(DRAIN_TIMEOUT_ERROR),
                 Err(_) => {}
@@ -3032,6 +3028,15 @@ impl DesktopBridge {
                 issue: ProductIssue::InvalidRequest,
             };
         }
+        #[cfg(target_os = "macos")]
+        if let Some(installed) = &self.installed
+            && matches!(
+                &request,
+                DesktopSessionRequest::Rename { .. } | DesktopSessionRequest::Stop { .. }
+            )
+        {
+            return installed.fresh_desktop_session(request).await;
+        }
         let Ok(directory) = self.directory() else {
             return DesktopSessionResponse::Blocked {
                 issue: ProductIssue::CatalogUnconfigured,
@@ -3072,29 +3077,57 @@ impl DesktopBridge {
         runtime_id: &str,
         target: HistoryTarget,
     ) -> Result<Attachment> {
-        ensure!(
-            self.installed.is_some(),
-            "W1 history requires installed services"
-        );
+        let installed = self
+            .installed
+            .as_ref()
+            .context("W1 history requires installed services")?;
         let generation = self.generation.load(Ordering::SeqCst);
+        let runtime = Uuid::parse_str(runtime_id)?;
+        let check_generation = || -> Result<()> {
+            ensure!(
+                generation == self.generation.load(Ordering::SeqCst),
+                "View context changed"
+            );
+            Ok(())
+        };
+        let action = installed
+            .fresh_action()
+            .await
+            .map_err(|issue| anyhow::anyhow!("Installed W1 History unavailable ({issue:?})"))?;
+        check_generation()?;
         let catalog = self.directory()?.clone();
-        let pin = remote_sessions_host::w1_history::resolve(
-            &catalog,
-            target.session_id,
-            Uuid::parse_str(runtime_id)?,
-        )
-        .await?;
-        ensure!(
-            generation == self.generation.load(Ordering::SeqCst),
-            "View context changed"
-        );
+        let pin = installed
+            .resolve_history(&action, target.session_id, runtime, check_generation)
+            .await?;
+        check_generation()?;
         let route = HistoryRoute::new(catalog, target.session_id, pin)?;
-        self.attach_view(
+        self.attach_view_with_source(
             runtime_id,
             AttachmentMode::Observer,
             Some(AttachmentSource::Observer(Arc::new(
                 ObserverSource::History(route),
             ))),
+            async |_, view_id, _, source| {
+                let Some(ObserverSource::History(route)) =
+                    source.map(|source| source.owner().as_ref())
+                else {
+                    bail!("Original W1 route unavailable");
+                };
+                route
+                    .pin
+                    .open_checked(view_id, async || {
+                        installed
+                            .check_history_open(
+                                &action,
+                                &route.pin,
+                                target.session_id,
+                                runtime,
+                                check_generation,
+                            )
+                            .await
+                    })
+                    .await
+            },
         )
         .await
     }
@@ -3725,7 +3758,9 @@ impl DesktopBridge {
                     })
                     .filter(|identity| identity.operation_id.is_some())
             {
-                views.history_bindings.insert(view_id, identity);
+                views
+                    .history_bindings
+                    .insert(view_id, HistoryBinding::Attached(identity));
             }
         }
         if let Some(binding) = binding {
@@ -4160,6 +4195,7 @@ impl DesktopBridge {
         };
         ensure!(
             !view.closed()
+                && event.status.terminal == view.terminal
                 && !acknowledgement.renderer_id.is_nil()
                 && output
                     .renderer_id
@@ -4169,6 +4205,7 @@ impl DesktopBridge {
                 && acknowledgement.size == event.status.committed.size,
             "Terminal renderer acknowledgement is stale or mismatched"
         );
+        let retirement_generation = view.drain_revision.load(Ordering::Relaxed);
         let redraw = async {
             let remaining =
                 drain_budget(output.drain_started, now())?.context(DRAIN_TIMEOUT_ERROR)?;
@@ -4176,14 +4213,15 @@ impl DesktopBridge {
                 match status_reply(&view).await {
                     Ok(current) if !view.output_only() => {
                         let (event, pending) = redraw_view(&view, event, current).await?;
-                        Ok((event, pending, false))
+                        Ok((event, pending, None))
                     }
                     Ok(_) => bail!("Terminal status conflicts with attachment EOF"),
                     Err(StatusFailure::Changed) => Err(StatusFailure::Changed.into_error()),
                     Err(StatusFailure::Unavailable(error)) => {
                         let binding = {
                             let views = self.views.lock().unwrap();
-                            let Some(binding) = views.history_bindings.get(&view.terminal.view_id)
+                            let Some(HistoryBinding::Attached(binding)) =
+                                views.history_bindings.get(&view.terminal.view_id)
                             else {
                                 return Err(error);
                             };
@@ -4196,7 +4234,11 @@ impl DesktopBridge {
                         };
                         confirm_issued_grid_exit(&view, binding, output.drain_started, &now)
                             .await?;
-                        Ok((event.clone(), None, true))
+                        Ok((
+                            event.clone(),
+                            None,
+                            Some((binding, view.control.lock().await)),
+                        ))
                     }
                 }
             })
@@ -4229,8 +4271,12 @@ impl DesktopBridge {
         }
         let mut views = self.views.lock().unwrap();
         let reader = view.reader_state.load(Ordering::Acquire);
-        let boundary_current = if historical {
+        let boundary_current = if let Some((binding, _)) = &historical {
             matches!(reader, CHECK_EXIT | PAUSE_EOF)
+                && matches!(
+                    views.history_bindings.get(&view.terminal.view_id),
+                    Some(HistoryBinding::Attached(current)) if current == binding
+                )
         } else {
             reader == PAUSE
         };
@@ -4239,6 +4285,7 @@ impl DesktopBridge {
             .get(&view.terminal.view_id)
             .is_some_and(|live| Arc::ptr_eq(live, &view))
             || !boundary_current
+            || view.drain_revision.load(Ordering::Relaxed) != retirement_generation
         {
             view.retire_locked(&mut views, Retirement::Failed);
             return Err(boundary_unavailable());
@@ -4250,11 +4297,8 @@ impl DesktopBridge {
             );
             return Err(error);
         }
-        if !matches!(&pending, Some(GridBarrier::Successor(_))) {
-            view.reader_state.store(
-                if historical { EXIT_DRAIN } else { RESUME },
-                Ordering::Release,
-            );
+        if historical.is_none() && !matches!(&pending, Some(GridBarrier::Successor(_))) {
+            view.reader_state.store(RESUME, Ordering::Release);
             output.drain_started = None;
             view.drain_revision.store(0, Ordering::Relaxed);
         }
@@ -4262,13 +4306,19 @@ impl DesktopBridge {
         output.applied_revision = acknowledgement.revision;
         output.renderer_id = Some(acknowledgement.renderer_id);
         let terminal = &view.terminal;
-        if historical {
+        if let Some((_, mut control)) = historical {
+            let deadline = output.drain_started.context(DRAIN_TIMEOUT_ERROR)? + DRAIN_TIMEOUT;
+            control.lease = None;
             output.writable = false;
+            views
+                .history_bindings
+                .insert(terminal.view_id, HistoryBinding::Draining(deadline));
             views.paste_holds.remove(&terminal.view_id);
             views.control_samples.remove(&terminal.view_id);
             views.observers.remove(&terminal.view_id);
             views.restored_writers.remove(&terminal.view_id);
             views.forget_writer_candidate(terminal);
+            view.reader_state.store(EXIT_DRAIN, Ordering::Release);
             if reader == PAUSE_EOF {
                 view.retire_locked(&mut views, Retirement::Eof);
             }
@@ -7204,7 +7254,8 @@ mod tests {
     async fn w3_issued_grid_history_exit_eof() {
         for proof in [
             GridExitProof::History,
-            GridExitProof::Duplicate,
+            GridExitProof::WrongView,
+            GridExitProof::Live,
             GridExitProof::WrongOperation,
             GridExitProof::Missing,
             GridExitProof::Blocked,
@@ -7222,7 +7273,7 @@ mod tests {
             GridExitProof::Stop,
             GridExitProof::LateChangedStatus,
             GridExitProof::WrongStop,
-            GridExitProof::UnconfirmedStop,
+            GridExitProof::IndependentExit,
         ] {
             issued_grid_exit(proof).await;
         }
@@ -7231,7 +7282,8 @@ mod tests {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum GridExitProof {
         History,
-        Duplicate,
+        WrongView,
+        Live,
         WrongOperation,
         Missing,
         Blocked,
@@ -7241,16 +7293,67 @@ mod tests {
         Stop,
         LateChangedStatus,
         WrongStop,
-        UnconfirmedStop,
+        IndependentExit,
+        Deadline,
+    }
+
+    #[tokio::test]
+    async fn w3_issued_grid_historical_drain_retires_at_original_deadline() {
+        issued_grid_exit(GridExitProof::Deadline).await;
+    }
+
+    #[tokio::test]
+    async fn historical_idle_reader_retires_without_watchdog_poll() {
+        let ipc = PasteIpc::new();
+        let (view, sender) = ipc.attach();
+        let size = view.output.lock().await.status.committed.size;
+        let pair = native_pty_system().openpty(pty_size(size)).unwrap();
+        let fd = pair.master.as_raw_fd().unwrap();
+        set_local_pty_nonblocking(unsafe { BorrowedFd::borrow_raw(fd) }).unwrap();
+        let reader = pair.master.try_clone_reader().unwrap();
+        let deadline = Instant::now() + Duration::from_millis(30);
+        ipc.bridge
+            .views
+            .lock()
+            .unwrap()
+            .history_bindings
+            .insert(view.terminal.view_id, HistoryBinding::Draining(deadline));
+        view.reader_state.store(EXIT_DRAIN, Ordering::Release);
+
+        let active = view.clone();
+        let (done, retired) = tokio::sync::oneshot::channel();
+        let worker = std::thread::spawn(move || {
+            let mut publisher = PtyPublisher::new(sender);
+            read_pty(
+                reader,
+                &active.reader_state,
+                |event| active.publish(&mut publisher, event),
+                |reason| active.retire(reason),
+            );
+            let _ = done.send(());
+        });
+        let result =
+            tokio::time::timeout_at((deadline + Duration::from_secs(1)).into(), retired).await;
+        if result.is_err() {
+            view.retire(Retirement::Failed);
+        }
+        drop(pair.slave);
+        worker.join().unwrap();
+        result
+            .expect("idle historical reader outlived its deadline")
+            .unwrap();
+        assert_eq!(
+            ipc.bridge
+                .read(&view.terminal.view_id.to_string())
+                .await
+                .unwrap()
+                .closure,
+            Some(TerminalClosure::GeometryTimeout)
+        );
     }
 
     async fn issued_grid_exit(proof: GridExitProof) {
-        use remote_sessions_host::model::{HistoryStop, SessionHistoryRow, StopIdentity};
-
-        #[derive(Deserialize)]
-        struct HistoryQuery {
-            product: ProductRequest,
-        }
+        use remote_sessions_host::model::{HistoryStop, HistoryStopStatus, StopIdentity};
 
         let ipc = PasteIpc::new();
         let allocation = ipc.bridge.reserve(0, None).unwrap();
@@ -7268,7 +7371,7 @@ mod tests {
             .lock()
             .unwrap()
             .history_bindings
-            .insert(view.terminal.view_id, identity);
+            .insert(view.terminal.view_id, HistoryBinding::Attached(identity));
         let renderer_id = Uuid::new_v4();
         let started = Instant::now();
         let event = {
@@ -7291,6 +7394,9 @@ mod tests {
             view.reader_state.store(PAUSE, Ordering::Release);
             event
         };
+        if proof == GridExitProof::Deadline {
+            arm_drain_timeout(&view, started + DRAIN_TIMEOUT, 1);
+        }
         let acknowledgement = GridAcknowledgement {
             renderer_id,
             epoch: Some(epoch),
@@ -7361,114 +7467,100 @@ mod tests {
                     PasteIpc::reply(peer, Response::TerminalChanged {});
                     return;
                 }
+                if proof == GridExitProof::Live {
+                    // With EOF already observed, a live reply cannot settle this ACK.
+                    view.retire(Retirement::Eof);
+                    PasteIpc::reply(
+                        peer,
+                        Response::TerminalStatus {
+                            status: event.status.clone(),
+                        },
+                    );
+                    return;
+                }
                 PasteIpc::reply(
                     peer,
                     Response::Error {
                         message: "Terminal pane has exited".into(),
                     },
                 );
-                let cursor = Uuid::new_v4().simple().to_string();
-                let two_pages = matches!(proof, GridExitProof::History | GridExitProof::Duplicate);
-                let runtime_id = view.terminal.target.runtime_id;
-                let stop = matches!(
+                let (peer, request) = ipc.receive().await;
+                let Request::ExactHistoryExit {
+                    mut terminal,
+                    session_id,
+                    mut operation_id,
+                    workspace_id,
+                    budget_ms,
+                } = request
+                else {
+                    panic!("Expected an exact History exit request");
+                };
+                assert_eq!(terminal, view.terminal);
+                assert_eq!(session_id, identity.session_id);
+                assert_eq!(Some(operation_id), identity.operation_id);
+                assert_eq!(Some(workspace_id), identity.workspace_id);
+                assert!((1..=DRAIN_TIMEOUT.as_millis() as u64).contains(&budget_ms));
+                if matches!(proof, GridExitProof::Stop | GridExitProof::Deadline) {
+                    assert_eq!(view.reader_state.load(Ordering::Acquire), CHECK_EXIT);
+                    assert!(
+                        ipc.bridge
+                            .input(&key, b"x".to_vec(), &incarnation.to_string(), false)
+                            .await
+                            .is_err()
+                    );
+                    assert!(
+                        ipc.bridge
+                            .resize(&key, event.client.size, epoch, incarnation)
+                            .await
+                            .is_err()
+                    );
+                    assert!(!refresh_control_attempt(&view, false, Instant::now).await);
+                }
+                if proof == GridExitProof::WrongOperation {
+                    operation_id = Uuid::new_v4();
+                }
+                if proof == GridExitProof::WrongView {
+                    terminal.view_id = Uuid::new_v4();
+                }
+                let stop_operation = matches!(
                     proof,
                     GridExitProof::Stop
                         | GridExitProof::LateChangedStatus
                         | GridExitProof::WrongStop
-                        | GridExitProof::UnconfirmedStop
-                );
-                let row = SessionHistoryRow {
-                    session_id: identity.session_id,
-                    runtime_id: Some(runtime_id),
-                    operation_id: if proof == GridExitProof::WrongOperation {
-                        Some(Uuid::new_v4())
-                    } else {
-                        identity.operation_id
-                    },
-                    workspace_id: identity.workspace_id,
-                    provider: None,
-                    workspace_label: None,
-                    display_name: None,
-                    title_revision: 0,
-                    can_stop: false,
-                    stop_operation: stop.then(|| HistoryStop {
-                        operation: StopIdentity {
-                            session_id: identity.session_id,
-                            runtime_id: if proof == GridExitProof::WrongStop {
-                                Uuid::new_v4()
-                            } else {
-                                runtime_id
-                            },
-                            mutation_id: Uuid::new_v4(),
-                        },
-                        status: if proof == GridExitProof::UnconfirmedStop {
-                            HistoryStopStatus::Unconfirmed
+                        | GridExitProof::IndependentExit
+                )
+                .then(|| HistoryStop {
+                    operation: StopIdentity {
+                        session_id,
+                        runtime_id: if proof == GridExitProof::WrongStop {
+                            Uuid::new_v4()
                         } else {
-                            HistoryStopStatus::Stopped
+                            terminal.target.runtime_id
                         },
-                    }),
-                    origin: HistoryOrigin::Managed,
-                    observation: if stop {
-                        HistoryObservation::Unavailable
-                    } else {
-                        HistoryObservation::ConfirmedExited
+                        mutation_id: Uuid::new_v4(),
                     },
-                    source_id: None,
-                    original_owner: None,
-                };
-                for expected in [None]
-                    .into_iter()
-                    .chain(two_pages.then(|| Some(cursor.clone())))
-                {
-                    let frame = ipc.receive_frame().await;
-                    let query: HistoryQuery =
-                        remote_sessions_host::decode_local_fixture(frame.request.as_bytes())
-                            .unwrap();
-                    assert!(matches!(query.product, ProductRequest::DesktopSession {
-                    request: DesktopSessionRequest::History { cursor: actual },
-                } if actual == expected));
-                    if proof == GridExitProof::Stop {
-                        assert_eq!(view.reader_state.load(Ordering::Acquire), CHECK_EXIT);
-                        assert!(
-                            ipc.bridge
-                                .input(&key, b"x".to_vec(), &incarnation.to_string(), false)
-                                .await
-                                .is_err()
-                        );
-                        assert!(
-                            ipc.bridge
-                                .resize(&key, event.client.size, epoch, incarnation)
-                                .await
-                                .is_err()
-                        );
-                        assert!(!refresh_control_attempt(&view, false, Instant::now).await);
-                    }
-                    let response = if proof == GridExitProof::Blocked {
-                        DesktopSessionResponse::Blocked {
-                            issue: ProductIssue::CatalogUnavailable,
-                        }
+                    status: if proof == GridExitProof::IndependentExit {
+                        HistoryStopStatus::Unconfirmed
                     } else {
-                        DesktopSessionResponse::History {
-                            rows: if proof == GridExitProof::Missing
-                                || (proof == GridExitProof::History && expected.is_none())
-                            {
-                                vec![]
-                            } else {
-                                vec![row.clone()]
-                            },
-                            next_cursor: (two_pages && expected.is_none()).then(|| cursor.clone()),
-                        }
-                    };
-                    let wire =
-                        HashMap::from([("product", ProductResponse::DesktopSession { response })]);
-                    if proof == GridExitProof::ExpiredDuringHistory {
-                        history_expired.store(true, Ordering::Relaxed);
-                    }
-                    frame
-                        .reply
-                        .send(encode_local_observation(&wire).unwrap() + "\n")
-                        .unwrap();
+                        HistoryStopStatus::Stopped
+                    },
+                });
+                let reply = match proof {
+                    GridExitProof::Blocked | GridExitProof::Missing => Response::Error {
+                        message: "Exact History unavailable".into(),
+                    },
+                    _ => Response::ExactHistoryExit {
+                        terminal,
+                        session_id,
+                        operation_id,
+                        workspace_id,
+                        stop_operation,
+                    },
+                };
+                if proof == GridExitProof::ExpiredDuringHistory {
+                    history_expired.store(true, Ordering::Relaxed);
                 }
+                PasteIpc::reply(peer, reply);
             }
         );
 
@@ -7478,7 +7570,13 @@ mod tests {
             assert!(views.live.contains_key(&view.terminal.view_id));
             assert!(!arbitrate_status(&mut views, &view, &Err(StatusFailure::Changed)).unwrap());
             assert!(views.readable_view(&view.terminal.view_id).is_none());
-        } else if matches!(proof, GridExitProof::History | GridExitProof::Stop) {
+        } else if matches!(
+            proof,
+            GridExitProof::History
+                | GridExitProof::Stop
+                | GridExitProof::IndependentExit
+                | GridExitProof::Deadline
+        ) {
             let settled = settled.unwrap();
             assert_eq!(settled.status, event.status);
             assert_eq!(settled.client.size, event.client.size);
@@ -7503,8 +7601,11 @@ mod tests {
                     .is_err()
             );
             assert!(!refresh_control_attempt(&view, false, Instant::now).await);
+            assert!(view.control.lock().await.lease.is_none());
             let mut tail = Vec::new();
-            if proof == GridExitProof::Stop {
+            if proof != GridExitProof::History {
+                assert_eq!(view.output.lock().await.drain_started, Some(started));
+                assert_eq!(view.drain_revision.load(Ordering::Relaxed), 1);
                 let chunk = ipc.bridge.read(&key).await.unwrap();
                 assert!(
                     !chunk.writable
@@ -7513,6 +7614,42 @@ mod tests {
                         && chunk.status.is_none()
                 );
                 tail.extend(chunk.data);
+                if proof == GridExitProof::Deadline {
+                    assert_eq!(tail, b"final ");
+                    let pair = native_pty_system()
+                        .openpty(pty_size(acknowledgement.size))
+                        .unwrap();
+                    let fd = pair.master.as_raw_fd().unwrap();
+                    set_local_pty_nonblocking(unsafe { BorrowedFd::borrow_raw(fd) }).unwrap();
+                    let reader = pair.master.try_clone_reader().unwrap();
+                    let active = view.clone();
+                    let (done, retired) = tokio::sync::oneshot::channel();
+                    let reader = std::thread::spawn(move || {
+                        read_pty(
+                            reader,
+                            &active.reader_state,
+                            |event| active.publish(&mut publisher, event),
+                            |reason| active.retire(reason),
+                        );
+                        let _ = done.send(());
+                    });
+                    tokio::time::timeout_at(
+                        (started + DRAIN_TIMEOUT + Duration::from_secs(1)).into(),
+                        retired,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    reader.join().unwrap();
+                    assert!(view.closed());
+                    assert!(ipc.bridge.view(&key).is_err());
+                    assert_eq!(
+                        ipc.bridge.read(&key).await.unwrap().closure,
+                        Some(TerminalClosure::GeometryTimeout)
+                    );
+                    ipc.no_request().await;
+                    return;
+                }
                 read_pty(
                     Box::new(std::io::Cursor::new(b"bytes")),
                     &view.reader_state,

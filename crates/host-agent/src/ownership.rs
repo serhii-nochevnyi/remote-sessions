@@ -166,6 +166,21 @@ impl Ownership {
             .and_then(|lease| lease.epoch)
     }
 
+    pub(crate) fn holds_terminal(
+        &self,
+        terminal: &TerminalView,
+        epoch: ResizeEpoch,
+        now: Instant,
+    ) -> bool {
+        self.leases
+            .get(&terminal.target.runtime_id)
+            .is_some_and(|lease| {
+                lease.deadline > now
+                    && lease.terminal.as_ref() == Some(terminal)
+                    && lease.epoch == Some(epoch)
+            })
+    }
+
     fn paste_lease(&mut self, binding: &PasteBinding, now: Instant) -> Option<&mut Lease> {
         let lease = self.leases.get_mut(&binding.terminal.target.runtime_id)?;
         if lease.token != binding.token {
@@ -305,7 +320,41 @@ impl Ownership {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::TerminalTarget;
     use std::time::Duration;
+
+    #[test]
+    fn terminal_ownership_observation_expires_at_lease_deadline() {
+        let mut owners = Ownership::default();
+        let runtime_id = Uuid::new_v4();
+        let terminal = TerminalView {
+            target: TerminalTarget {
+                runtime_id,
+                generation: Uuid::new_v4(),
+                session: "$1".into(),
+                window: "@1".into(),
+                pane: "%1".into(),
+                pid: 1,
+                process_start: 1,
+            },
+            view_id: Uuid::new_v4(),
+            agent_epoch: Uuid::new_v4(),
+        };
+        let epoch = ResizeEpoch {
+            agent: terminal.agent_epoch,
+            owner: Uuid::new_v4(),
+        };
+        let now = Instant::now();
+        let token = owners
+            .grant(runtime_id, Some(terminal.clone()), Some(epoch), now)
+            .unwrap();
+        assert!(owners.holds_terminal(&terminal, epoch, now));
+        assert!(!owners.holds_terminal(&terminal, epoch, now + TTL));
+        assert_eq!(owners.deadline(runtime_id, token), Some(now + TTL));
+        owners.release(runtime_id, token);
+        assert!(!owners.holds_terminal(&terminal, epoch, now));
+    }
+
     #[test]
     fn exclusive_expiring_leases_reject_stale_release_and_replayed_input() {
         let mut owners = Ownership::default();
