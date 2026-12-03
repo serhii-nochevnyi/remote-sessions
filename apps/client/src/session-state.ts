@@ -484,6 +484,41 @@ export function withRestoredControl(mounted: MountedTerminal, control: RestoredC
   return { ...mounted, intent: { ...intent, controlFrom: control.observer } };
 }
 
+export function mountedControlAttempt(
+  request: RestoredControl,
+  current: () => MountedTerminal,
+  mayRestore: () => boolean,
+  settled: (admitted: boolean) => void,
+) {
+  const deadline = performance.now() + 10_000;
+  let pending = true;
+  function finish(admitted: boolean) {
+    if (!pending) return;
+    pending = false;
+    clearTimeout(timer);
+    settled(admitted);
+  }
+  const timer = setTimeout(() => finish(false), Math.max(0, Math.ceil(deadline - performance.now())));
+  function check() {
+    if (!pending) return false;
+    const mounted = current();
+    if (performance.now() >= deadline || !mayRestore() ||
+        mounted.observerControl?.binding !== request.observer ||
+        withRestoredControl(mounted, request).intent?.controlFrom !== request.observer) finish(false);
+    return pending;
+  }
+  return {
+    check,
+    cancel: () => finish(false),
+    admit(commit: () => boolean) {
+      if (!check()) return false;
+      const admitted = commit();
+      finish(admitted);
+      return admitted;
+    },
+  };
+}
+
 export function beginTerminalReconnect(mounted: MountedTerminal, binding: BoundTerminal, attempt: number): TerminalRecord | undefined {
   if (explicitClosedReconnect(mounted) === binding) return { binding, state: "view-closed", attempt, reconnectFrom: binding };
 }
@@ -510,6 +545,10 @@ export function refreshTerminalRecord(record: TerminalRecord, inventory: Invento
   }
   const { identity, terminal } = binding;
   const source = identity.historySourceId ?? null;
+  if (history && identity.historySourceId && history.origin !== "enrolled_w1" &&
+      (history.session_id === identity.sessionId || history.runtime_id === terminal.target.runtime_id)) {
+    return { binding, state: "changed", attempt: record.attempt };
+  }
   if (history && history.session_id === identity.sessionId &&
       ((history.source_id !== null && history.source_id !== source) ||
         (identity.historySourceId && history.original_owner &&
@@ -899,6 +938,7 @@ export function confirmMountedWriter(
   stream: Pick<MountedStream, "scope" | "access" | "revokeMutations" | "identityChanged">,
   recovering: () => void,
   client: Pick<typeof localClient, "confirmWriter" | "inventory" | "terminalStatus">,
+  admit?: () => boolean,
 ): MountedConfirmation {
   const { scope } = stream;
   const { binding, runtime } = candidate;
@@ -1011,6 +1051,10 @@ export function confirmMountedWriter(
     if (!scope.owns(terminal.view_id)) return;
     const access = updateMountedStream(stream);
     if (access === "stale") return;
+    if (admit && (!canConfirm() || !admit())) {
+      scope.retire();
+      return;
+    }
     confirmed = true;
     updateEligibility(access);
   }
@@ -1078,6 +1122,7 @@ interface MountedStream {
   readonly sink: Parameters<OrderedGeometry["consume"]>[1];
   readonly confirmation: MountedConfirmation;
   readonly observerReadiness?: ReturnType<typeof mountedObserverReadiness>;
+  readonly waitForWriterAdmission?: boolean;
   inventory(): Promise<Inventory>;
   access(): ReturnType<typeof terminalStreamAccess>;
   acceptRenderer(): boolean;
@@ -1242,7 +1287,7 @@ export async function runMountedTerminalStream(stream: MountedStream) {
 
   try {
     if (binding.restoredControl) {
-      if (!active() || !stream.acceptRenderer()) {
+      if (!active() || (!stream.waitForWriterAdmission && !stream.acceptRenderer())) {
         scope.retire();
         return;
       }
@@ -1252,6 +1297,13 @@ export async function runMountedTerminalStream(stream: MountedStream) {
         await stream.acknowledgeInitialGrid(routing.status);
         if (!active()) return;
         confirmation.acknowledgeRestoredGrid();
+      }
+      if (stream.waitForWriterAdmission) {
+        await confirmation.settled;
+        if (!confirmation.confirmed || !active() || !stream.acceptRenderer()) {
+          scope.retire();
+          return;
+        }
       }
     }
     while (active()) {

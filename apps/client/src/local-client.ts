@@ -1242,10 +1242,12 @@ export const localClient = {
       handoff.releaseRequested = true;
       return;
     }
+    // Remove this candidate's handoff even if native teardown is delayed.
+    const handoffFinished = finishObserverHandoff(viewId);
     try {
       await invoke("terminal_detach", { viewId, failure });
     } finally {
-      await finishObserverHandoff(viewId);
+      await handoffFinished;
     }
   },
 };
