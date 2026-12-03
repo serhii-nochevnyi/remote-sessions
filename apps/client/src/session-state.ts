@@ -169,6 +169,7 @@ export interface BoundTerminal {
   readonly mountKey: string;
   readonly readOnly?: true;
   readonly restoredControl?: true;
+  readonly controlFromViewId?: string;
   readonly ownerInventory?: () => Promise<Inventory | null>;
 }
 
@@ -235,6 +236,7 @@ export interface MountedTerminal {
   readonly awaitingEvidence?: true;
   readonly outputOnly?: BoundTerminal;
   readonly reconnectFrom?: BoundTerminal;
+  readonly observerControl?: { readonly binding: BoundTerminal; readonly selection: number };
 }
 
 export type TerminalRecord = {
@@ -370,6 +372,7 @@ export function terminalPanel(
   closed: boolean,
   selection: number,
   ready = true,
+  historyObserver?: W1HistoryIntent,
 ): MountedTerminal {
   if (closed || record?.state === "closed" || !views.open.includes(id)) return { mode: "missing" };
   const reconnectFrom = record?.reconnectFrom;
@@ -390,7 +393,10 @@ export function terminalPanel(
       ...(mounted.intent ? { intent: { ...mounted.intent, reconnect: true } } : {}),
     };
   }
-  if (views.active === id) return mounted;
+  if (views.active === id) {
+    return historyObserver && mounted.intent?.identity.historySourceId === historyObserver.historySourceId
+      ? withObserverControl(mounted, current, selection) : mounted;
+  }
   return mounted.outputOnly
     ? { mode: mounted.mode, key: mounted.outputOnly.mountKey, outputOnly: mounted.outputOnly } : { mode: "inactive" };
 }
@@ -413,15 +419,56 @@ export function restoredTerminalPanel(
   const mounted = terminalPanel(views, id, exact?.inventory ?? observedInventory, exact?.identity ?? bound?.identity,
     record, false, selection, ready && exact !== undefined);
   if (!mounted.intent) return mounted;
-  return { ...mounted, intent: { ...mounted.intent, restoredSelection: selection } };
+  return withObserverControl({ ...mounted, intent: { ...mounted.intent, restoredSelection: selection } }, record, selection);
 }
 
-export function beginRestoredControl(mounted: MountedTerminal, observer: BoundTerminal) {
+function withObserverControl(mounted: MountedTerminal, record: TerminalRecord | undefined, selection: number): MountedTerminal {
   const intent = mounted.intent;
-  if (observer.readOnly && intent?.mode === "live" && intent.restoredSelection !== undefined && !intent.reconnect &&
-      sameInventoryIdentity(intent.identity, observer.identity) && matchesPane(intent.runtime, observer.terminal)) {
-    return { observer, selection: intent.restoredSelection, runtime: intent.runtime };
+  const binding = record?.binding;
+  return intent?.mode === "live" && !intent.reconnect && record?.state === "bound" &&
+    binding && (binding.readOnly || binding.restoredControl) &&
+    sameInventoryIdentity(intent.identity, binding.identity) && matchesPane(intent.runtime, binding.terminal)
+    ? { ...mounted, observerControl: { binding, selection } } : mounted;
+}
+
+export function mountedObserverReadiness(binding: BoundTerminal, current: () => MountedTerminal, changed: (ready: boolean) => void) {
+  let observed: { readonly selection: number } | undefined;
+  let ready = false;
+  function setReady(next: boolean) {
+    if (ready === next) return;
+    ready = next;
+    changed(next);
   }
+  function refresh(mounted = current()) {
+    const target = mounted.observerControl;
+    const selection = target?.binding === binding ? target.selection : undefined;
+    if (observed?.selection !== selection) {
+      observed = selection === undefined ? undefined : { selection };
+      setReady(false);
+    }
+    return observed;
+  }
+  return {
+    refresh,
+    clear() { observed = undefined; setReady(false); },
+    capture() {
+      const read = refresh();
+      return () => { if (read && refresh() === read) setReady(true); };
+    },
+    isReady(mounted: MountedTerminal) {
+      return ready && mounted.observerControl?.binding === binding && mounted.observerControl.selection === observed?.selection;
+    },
+  };
+}
+
+export function beginRestoredControl(
+  mounted: MountedTerminal,
+  readiness: ReturnType<typeof mountedObserverReadiness> | undefined,
+  mayRestore: boolean,
+) {
+  if (!mayRestore || !mounted.intent || !mounted.observerControl || !readiness?.isReady(mounted)) return;
+  const { binding: observer, selection } = mounted.observerControl;
+  return { observer, selection, runtime: mounted.intent.runtime };
 }
 
 export type RestoredControl = NonNullable<ReturnType<typeof beginRestoredControl>>;
@@ -429,8 +476,11 @@ export type RestoredControl = NonNullable<ReturnType<typeof beginRestoredControl
 export function withRestoredControl(mounted: MountedTerminal, control: RestoredControl | undefined): MountedTerminal {
   if (!control || !mounted.intent) return mounted;
   const { intent } = mounted;
-  const current = beginRestoredControl(mounted, control.observer);
-  if (!current || current.selection !== control.selection || !sameRuntime(current.runtime, control.runtime)) return { mode: "pending" };
+  const current = mounted.observerControl;
+  if (!current || current.selection !== control.selection || !sameRuntime(intent.runtime, control.runtime) ||
+      (current.binding !== control.observer && current.binding.controlFromViewId !== control.observer.terminal.view_id)) {
+    return { mode: "pending" };
+  }
   return { ...mounted, intent: { ...intent, controlFrom: control.observer } };
 }
 
@@ -572,8 +622,8 @@ export function desiredTerminalMode(
   mayRestore: boolean,
 ): AttachmentMode | undefined {
   if (!intent) return;
-  if (intent.restoredSelection !== undefined) return intent.controlFrom ? (mayRestore ? "ordinary" : undefined) : "observer";
-  if (intent.identity.historySourceId) return "observer";
+  if (intent.controlFrom) return mayRestore ? "ordinary" : undefined;
+  if (intent.restoredSelection !== undefined || intent.identity.historySourceId) return "observer";
   return intent.mode === "live" && (mayRestore || (active === "ordinary" && !intent.reconnect)) ? "ordinary" : "observer";
 }
 
@@ -589,7 +639,8 @@ export function mountedTerminalEffect(
   mayRestore: boolean,
 ): { mode: AttachmentMode | undefined; agent: number | undefined } {
   if (mounted.intent) return {
-    mode: desiredTerminalMode(mounted.intent, active?.mode, mayRestore),
+    mode: active?.mode === "ordinary" && active.binding?.restoredControl && mounted.observerControl?.binding === active.binding
+      ? "ordinary" : desiredTerminalMode(mounted.intent, active?.mode, mayRestore),
     agent: mounted.intent.identity.agentPid,
   };
   if (mounted.outputOnly || (active?.binding &&
@@ -701,7 +752,7 @@ export async function attachCurrentTerminal(
   const matchesAttempt = attachment.view_id === terminal.view_id && (!previous ||
     (terminal.view_id !== previous.terminal.view_id && rollover === (terminal.agent_epoch !== previous.terminal.agent_epoch)));
   const proofMatches = matchesPane(intent.runtime, terminal) && sameTarget && matchesAttempt;
-  const restored = intent.restoredSelection !== undefined;
+  const restored = intent.restoredSelection !== undefined || intent.controlFrom !== undefined;
   const needsFreshInventory = rollover || intent.reconnect || restored;
   const ownerInventory = identity.historySourceId
     ? async () => {
@@ -730,7 +781,7 @@ export async function attachCurrentTerminal(
   const binding: BoundTerminal = {
     identity, terminal, mountKey: previous?.mountKey ?? `${runtimeId}:${identity.agentPid}`,
     ...(mode === "observer" && (restored || identity.historySourceId) ? { readOnly: true as const } : {}),
-    ...(intent.controlFrom ? { restoredControl: true as const } : {}),
+    ...(intent.controlFrom ? { restoredControl: true as const, controlFromViewId: intent.controlFrom.terminal.view_id } : {}),
     ...(ownerInventory ? { ownerInventory } : {}),
   };
   return { attachment, runtime: intent.runtime, binding, isCurrent: () => {
@@ -788,6 +839,7 @@ interface MountedConfirmation {
   readonly recovery: ConfirmationRecovery | undefined;
   readonly settled: Promise<void>;
   acknowledgeRestoredGrid(): void;
+  loseControl(): void;
   corroborateOwner(): void;
   resumeObservation(): void;
   updateEligibility(access: StreamAccess): void;
@@ -855,7 +907,7 @@ export function confirmMountedWriter(
   const restored = initialIntent?.controlFrom;
   const canConfirm = () => {
     const intent = current().intent;
-    return mode === "ordinary" && !binding.readOnly && scope.owns(terminal.view_id) && stream.access() === "attached" &&
+    return !lost && mode === "ordinary" && !binding.readOnly && scope.owns(terminal.view_id) && stream.access() === "attached" &&
       mayRestore() && intent?.mode === "live" &&
       intent.controlFrom === restored && (intent.restoredSelection === undefined || restored !== undefined) &&
       intent.restoredSelection === initialIntent?.restoredSelection &&
@@ -867,6 +919,7 @@ export function confirmMountedWriter(
   let settled = Promise.resolve();
   let confirmed = false;
   let armed = false;
+  let lost = false;
   let refused = false;
   let recovery: ConfirmationRecovery | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -975,6 +1028,13 @@ export function confirmMountedWriter(
     get recovery() { return recovery; },
     get settled() { return settled; },
     acknowledgeRestoredGrid: startConfirmation,
+    loseControl() {
+      if (!binding.restoredControl || lost) return;
+      lost = true;
+      armed = false;
+      scope.setInputEligible(false);
+      stream.revokeMutations();
+    },
     resumeObservation() {
       clearTimeout(timer);
       recovery = undefined;
@@ -1006,7 +1066,8 @@ export function terminalStreamAccess(
   if (mounted.intent && (!mounted.outputOnly || mounted.reconnectFrom === mounted.outputOnly) &&
       sameInventoryIdentity(mounted.intent.identity, binding.identity) &&
       matchesPane(mounted.intent.runtime, binding.terminal) &&
-      desiredTerminalMode(mounted.intent, attached, mayRestore) === attached) return "attached";
+      (desiredTerminalMode(mounted.intent, attached, mayRestore) === attached ||
+        (attached === "ordinary" && binding.restoredControl && mounted.observerControl?.binding === binding))) return "attached";
   return "stale";
 }
 
@@ -1016,6 +1077,7 @@ interface MountedStream {
   readonly routing: OrderedGeometry;
   readonly sink: Parameters<OrderedGeometry["consume"]>[1];
   readonly confirmation: MountedConfirmation;
+  readonly observerReadiness?: ReturnType<typeof mountedObserverReadiness>;
   inventory(): Promise<Inventory>;
   access(): ReturnType<typeof terminalStreamAccess>;
   acceptRenderer(): boolean;
@@ -1116,7 +1178,7 @@ export async function runMountedTerminalStream(stream: MountedStream) {
           return sink.acknowledge(event, size);
         },
       });
-      if (sample.writable && sample.paste_incarnation) accept();
+      if (sample.observer_ready || (sample.writable && sample.paste_incarnation)) accept();
     });
     if (rendered && permitted(release)) stream.rendered(sample);
     return { rendered, submitted };
@@ -1200,8 +1262,11 @@ export async function runMountedTerminalStream(stream: MountedStream) {
       const checkEligibility = scope.captureReadEligibility();
       const wasArmed = confirmation.armed;
       const readStartedDraining = stream.access() === "draining";
+      const observe = stream.observerReadiness?.capture();
       const chunk = await stream.read(view);
       if (!active()) return;
+      const observerReady = chunk.observer_ready === true;
+      if (!observerReady) stream.observerReadiness?.clear();
       if (confirmation.pending && chunk.closure?.reason === "eof") await confirmation.settled;
       if (!active()) return;
       if (confirmation.recovery) {
@@ -1218,6 +1283,7 @@ export async function runMountedTerminalStream(stream: MountedStream) {
         return;
       }
       validateScope(chunk);
+      if (observerReady) confirmation.loseControl();
       // @contract: An in-flight read can carry its issued grid across exit. Drain reads carry final output.
       if (readStartedDraining && chunk.geometry) throw Error("Потік перервано");
       if (chunk.status) confirmation.corroborateOwner();
@@ -1229,6 +1295,7 @@ export async function runMountedTerminalStream(stream: MountedStream) {
         ? readOnly(chunk) : chunk;
       const { rendered, submitted } = await render(sample);
       if (!active()) return;
+      if (rendered && observerReady) observe?.();
       if (confirmation.recovery) {
         if (!await recover(confirmation.recovery, submitted ? undefined : chunk)) return;
         continue;
@@ -1236,6 +1303,7 @@ export async function runMountedTerminalStream(stream: MountedStream) {
       if (!rendered) return;
     }
   } finally {
+    stream.observerReadiness?.clear();
     confirmation.stop();
   }
 }

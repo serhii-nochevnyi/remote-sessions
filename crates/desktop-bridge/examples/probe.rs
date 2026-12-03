@@ -2336,6 +2336,7 @@ root=$(dirname "$0")
         let mut chunk = Chunk {
             data: b"RSBRIDGEKEPT".to_vec(),
             writable: true,
+            observer_ready: false,
             closed: false,
             status: Some(baseline.clone()),
             geometry: None,
