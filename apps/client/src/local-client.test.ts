@@ -8,7 +8,7 @@ import { OrderedGeometry } from "./terminal-geometry.ts";
 import { closeView, openView } from "./session-state.ts";
 const id = "11111111-1111-4111-8111-111111111111";
 
-test("history decodes persisted title revisions and keeps the Stop identity separate from create", () => {
+test("history decodes persisted title revisions and refreshes the original Stop after exit", async (t) => {
   const runtime = "22222222-2222-4222-8222-222222222222";
   const create = "33333333-3333-4333-8333-333333333333";
   const mutation = "44444444-4444-4444-8444-444444444444";
@@ -40,7 +40,8 @@ test("history decodes persisted title revisions and keeps the Stop identity sepa
   const [exitedRow] = decodedExit.rows;
   assert.ok(exitedRow);
   const stalePending = { ...exitedPending.stop_operation.operation, mutation_id: create };
-  assert.deepEqual(historyStopPresentation(exitedRow, null, true, stalePending), {
+  const presentation = historyStopPresentation(exitedRow, null, true, stalePending);
+  assert.deepEqual(presentation, {
     available: false, status: "confirmed_exited", canStop: false,
     refreshOperation: exitedPending.stop_operation.operation,
   });
@@ -80,6 +81,29 @@ test("history decodes persisted title revisions and keeps the Stop identity sepa
   }
   assert.ok(validSessionTitle(` ${title} `));
   assert.ok(!validSessionTitle(`${title}a`) && !validSessionTitle("title\n"));
+
+  const original = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const requests: unknown[] = [];
+  const reply = { result: "stop", ...exitedPending.stop_operation };
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { __TAURI_INTERNALS__: {
+      invoke(command: string, args: unknown) {
+        assert.equal(command, "local_session_product");
+        requests.push(args);
+        return Promise.resolve(reply);
+      },
+    } },
+  });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "window", original);
+    else Reflect.deleteProperty(globalThis, "window");
+  });
+  assert.ok(presentation.refreshOperation);
+  assert.deepEqual(await localClient.stopStatus(presentation.refreshOperation), reply);
+  assert.deepEqual(requests, [{ request: {
+    op: "stop_status", session_id: id, expected_runtime_id: runtime, mutation_id: mutation,
+  } }]);
 });
 
 test("real view identities survive disconnection and close only removes the view", () => {

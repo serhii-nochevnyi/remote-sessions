@@ -1024,6 +1024,17 @@ struct Observation {
     runtime: Runtime,
 }
 
+#[derive(Debug)]
+struct UnverifiedPaneEvidence;
+
+impl std::fmt::Display for UnverifiedPaneEvidence {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Managed pane evidence does not establish its launch identity")
+    }
+}
+
+impl std::error::Error for UnverifiedPaneEvidence {}
+
 enum ManagedProvenance {
     Birth(OriginalBirth),
     Historical(HistoricalProof),
@@ -2154,6 +2165,16 @@ impl Engine {
         })
     }
 
+    async fn observe_history_attempt(
+        &self,
+        operation: &Operation,
+        attempt: &AttemptIdentity,
+    ) -> Result<Observation> {
+        let observed = self.observe(operation).await?;
+        ensure!(observed.identity == attempt.pane, UnverifiedPaneEvidence);
+        Ok(observed)
+    }
+
     async fn observe_pane(
         &self,
         name: &str,
@@ -2180,9 +2201,9 @@ impl Engine {
         let mut lines = output.lines();
         ensure!(
             lines.next() == Some(&format!("{NONCE_ENV}={nonce}")),
-            "missing session launch nonce"
+            UnverifiedPaneEvidence
         );
-        Self::decode_pane_evidence(name, server, nonce, lines)
+        Self::decode_pane_evidence(name, server, nonce, lines).context(UnverifiedPaneEvidence)
     }
 
     fn decode_pane_evidence<'a>(
@@ -2839,8 +2860,8 @@ impl Engine {
             let Some(attempt) = operation.launched_identity() else {
                 return;
             };
-            match self.observe(operation).await {
-                Ok(observed) if observed.identity == attempt.pane && observed.runtime.exited => {
+            match self.observe_history_attempt(operation, &attempt).await {
+                Ok(observed) if observed.runtime.exited => {
                     // @invariant: Persist exact Runtime exit before attempting Stop reconciliation.
                     if self.retain_managed_history_exit(catalog, attempt).await {
                         record.row.observation = HistoryObservation::ConfirmedExited;
@@ -2848,10 +2869,8 @@ impl Engine {
                     }
                     return;
                 }
-                Ok(observed) if observed.identity == attempt.pane => {
-                    Some((operation, observed.runtime))
-                }
-                Ok(_) => return,
+                Ok(observed) => Some((operation, observed.runtime)),
+                Err(error) if error.is::<UnverifiedPaneEvidence>() => return,
                 Err(_) => None,
             }
         } else {
@@ -3032,10 +3051,9 @@ impl Engine {
         let attempt = operation
             .launched_identity()
             .context("History launch unresolved")?;
-        let observed = self.observe(operation).await?;
+        let observed = self.observe_history_attempt(operation, &attempt).await?;
         ensure!(
             observed.runtime.exited
-                && observed.identity == attempt.pane
                 && attempt.generation.token == target.generation
                 && attempt.pane.pid == target.pid
                 && attempt.pane.session == target.session
@@ -6714,16 +6732,22 @@ impl Engine {
         }
         let probe_deadline = AsyncInstant::now() + STOP_RECONCILIATION_BUDGET;
         // @invariant: The catalog witness binds the observed pane to the exact launch attempt.
-        if let (Some(managed), Some(attempt)) = (&current.operation, &witness.attempt)
-            && let Ok(Ok(observed)) = timeout_at(probe_deadline, self.observe(managed)).await
-        {
-            if observed.identity != attempt.pane {
-                return Ok(StopStatus::Unconfirmed);
-            }
-            if observed.runtime.exited {
-                self.retain_managed_history_exit(catalog, attempt.clone())
-                    .await;
-                return Ok(StopStatus::Unconfirmed);
+        if let (Some(managed), Some(attempt)) = (&current.operation, &witness.attempt) {
+            match timeout_at(
+                probe_deadline,
+                self.observe_history_attempt(managed, attempt),
+            )
+            .await
+            {
+                Ok(Ok(observed)) if observed.runtime.exited => {
+                    self.retain_managed_history_exit(catalog, attempt.clone())
+                        .await;
+                    return Ok(StopStatus::Unconfirmed);
+                }
+                Ok(Err(error)) if error.is::<UnverifiedPaneEvidence>() => {
+                    return Ok(StopStatus::Unconfirmed);
+                }
+                _ => {}
             }
         }
         self.reconcile_stop_effect(catalog, saved, admitted, probe_deadline)

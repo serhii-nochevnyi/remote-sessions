@@ -1775,12 +1775,21 @@ impl Catalog {
         from: StopDisposition,
         to: StopDisposition,
     ) -> CatalogResult<bool> {
+        use StopDisposition::{Armed, NotStopped, Refused, Settled, Stopped, Witnessed};
+        if !matches!(
+            (from, to),
+            (Armed, Refused | Settled | Witnessed)
+                | (Witnessed, Stopped | NotStopped)
+                | (Settled, NotStopped)
+        ) {
+            return Ok(false);
+        }
         let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)
             .map_err(database_error)?;
         let current = self.history_exact(operation.session_id)?;
         if !current.is_some_and(|record| {
             record.has_stop_witness(operation, witness)
-                && (!matches!(to, StopDisposition::Stopped | StopDisposition::NotStopped)
+                && (!matches!(to, Stopped | NotStopped)
                     || record.row.observation != HistoryObservation::ConfirmedExited)
         }) {
             return Ok(false);
@@ -2332,7 +2341,7 @@ impl CatalogLane {
     }
 
     #[cfg(all(test, target_os = "macos"))]
-    pub(super) async fn hold_full_for_stop_fixture(&self) -> oneshot::Sender<()> {
+    pub(super) async fn hold_stop_worker_fixture(&self, spare_slots: usize) -> oneshot::Sender<()> {
         let (entered, running) = oneshot::channel();
         let (release, held) = oneshot::channel();
         assert!(
@@ -2347,7 +2356,7 @@ impl CatalogLane {
             .await
             .expect("catalog fixture did not occupy the writer")
             .unwrap();
-        for _ in 0..self.jobs.max_capacity() {
+        for _ in 0..self.jobs.max_capacity() - spare_slots {
             assert!(self.jobs.try_send(Box::new(|_, _| {})).is_ok());
         }
         release

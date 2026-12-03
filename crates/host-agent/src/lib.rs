@@ -228,7 +228,12 @@ mod w1_create_tests {
             )
             .replace(
                 "    pane=$(cat \"$name.pane\")",
-                "    grep -Fxq \"$name\" names || exit 1\n    pane=$(cat \"$name.pane\")",
+                r#"    grep -Fxq "$name" names || exit 1
+    if test ! -f "$name.pane"; then
+      printf 'RS_CREATE_NONCE=%s\n' "$nonce"
+      exit 0
+    fi
+    pane=$(cat "$name.pane")"#,
             )
             .replace(
                 "if test -f reject-stop; then exit 0; fi",
@@ -501,6 +506,7 @@ mod w1_create_tests {
             stop_before_dispatch_deadline().await;
             stop_during_repair(RepairStopCase::TemporaryContention).await;
             stop_during_repair(RepairStopCase::DeadlineExhausted).await;
+            stop_during_repair(RepairStopCase::QueuedExpired).await;
             stop_during_repair(RepairStopCase::TransactionCommit).await;
             stop_during_repair(RepairStopCase::TransactionRollback).await;
             stop_during_repair(RepairStopCase::LostReply).await;
@@ -689,6 +695,7 @@ mod w1_create_tests {
     enum RepairStopCase {
         TemporaryContention,
         DeadlineExhausted,
+        QueuedExpired,
         TransactionCommit,
         TransactionRollback,
         LostReply,
@@ -813,13 +820,16 @@ mod w1_create_tests {
             if transaction_in_flight {
                 None
             } else {
-                let release = lane.hold_full_for_stop_fixture().await;
-                assert_eq!(
-                    lane.call(ProductRequest::CatalogReadiness {}).await,
-                    ProductResponse::Blocked {
-                        issue: ProductIssue::CatalogBusy
-                    }
-                );
+                let spare_slots = (case == RepairStopCase::QueuedExpired) as usize;
+                let release = lane.hold_stop_worker_fixture(spare_slots).await;
+                if spare_slots == 0 {
+                    assert_eq!(
+                        lane.call(ProductRequest::CatalogReadiness {}).await,
+                        ProductResponse::Blocked {
+                            issue: ProductIssue::CatalogBusy
+                        }
+                    );
+                }
                 Some(release)
             }
         } else {
@@ -855,6 +865,14 @@ mod w1_create_tests {
             assert!(!job.0.is_finished());
             if case == RepairStopCase::TemporaryContention {
                 release_catalog.take().unwrap().send(()).unwrap();
+            } else if case == RepairStopCase::QueuedExpired {
+                assert_eq!(
+                    lane.call(ProductRequest::CatalogReadiness {}).await,
+                    ProductResponse::Blocked {
+                        issue: ProductIssue::CatalogBusy
+                    },
+                    "the queued Stop must occupy the last slot before its deadline"
+                );
             }
         } else {
             assert_eq!(
@@ -1370,6 +1388,18 @@ mod w1_create_tests {
         let (original, journal) = saved(&lane).await;
         assert_eq!(journal.disposition, disposition);
         assert_eq!(journal.operation, operation);
+        if disposition != StopDisposition::Witnessed {
+            let witness = journal.witness.clone().unwrap();
+            assert!(
+                !lane
+                    .run(move |db, _| {
+                        db.advance_stop(operation, &witness, disposition, StopDisposition::Stopped)
+                    })
+                    .await
+                    .unwrap(),
+                "the journal must require the guarded command witness before recording Stopped"
+            );
+        }
         let expected_stop = Some(model::HistoryStop {
             operation,
             status: model::HistoryStopStatus::Unconfirmed,
@@ -1385,20 +1415,21 @@ mod w1_create_tests {
         let retained_pane = format!("{}|{}|{}|\n", pane.session, pane.window, pane.pane);
         let followup_log = fixture.root.join("stop-followup-samples");
         let followup_samples = || fs::read(&followup_log).unwrap_or_default();
+        let prior_samples = followup_samples();
 
         // @invariant: The session stays in inventory while its pane proof is missing.
         fs::remove_file(fixture.root.join(&pane_file)).unwrap();
         let assert_saved_unverified = async |reason: &str| {
-            let (record, stop) = saved(&lane).await;
-            assert_eq!(record.row, original.row, "{reason} changed durable History");
-            assert_eq!(stop.operation, journal.operation);
-            assert_eq!(stop.disposition, journal.disposition);
-            assert_eq!(stop.witness, journal.witness);
             assert_eq!(
                 desktop(&fixture, stop_request(operation, false)).await,
                 unconfirmed,
                 "{reason} changed Stop status"
             );
+            let (record, stop) = saved(&lane).await;
+            assert_eq!(record.row, original.row, "{reason} changed durable History");
+            assert_eq!(stop.operation, journal.operation);
+            assert_eq!(stop.disposition, journal.disposition);
+            assert_eq!(stop.witness, journal.witness);
         };
         assert_eq!(
             session_history(&fixture).await,
@@ -1406,6 +1437,11 @@ mod w1_create_tests {
             "missing pane changed the History row"
         );
         assert_saved_unverified("missing pane").await;
+        assert_eq!(
+            followup_samples(),
+            prior_samples,
+            "a retained session without pane proof must not use the Stop absence check"
+        );
 
         fixture.set(
             &pane_file,
@@ -1415,7 +1451,6 @@ mod w1_create_tests {
             &stamp_file,
             format!("{}:{}:%999:{}\n", pane.session, pane.window, pane.pid),
         );
-        let prior_samples = followup_samples();
         assert_eq!(
             session_history(&fixture).await,
             vec![original.row.clone()],
@@ -1428,8 +1463,20 @@ mod w1_create_tests {
             "conflicting retained pane must leave the exit unverified"
         );
 
-        fixture.set(&stamp_file, stamp);
         fixture.set(&pane_file, &retained_pane);
+        assert_eq!(
+            session_history(&fixture).await,
+            vec![original.row.clone()],
+            "conflicting launch stamp changed the History row"
+        );
+        assert_saved_unverified("conflicting launch stamp").await;
+        assert_eq!(
+            followup_samples(),
+            prior_samples,
+            "conflicting launch stamp must leave the exit unverified"
+        );
+
+        fixture.set(&stamp_file, stamp);
         let exited = SessionHistoryRow {
             observation: HistoryObservation::ConfirmedExited,
             ..original.row.clone()
