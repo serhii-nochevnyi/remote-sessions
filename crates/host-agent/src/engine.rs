@@ -2884,8 +2884,7 @@ impl Engine {
                     .as_ref()
                     .is_some_and(|witness| record.has_stop_witness(saved.operation, witness))
             {
-                let probe_deadline =
-                    deadline.min(AsyncInstant::now() + STOP_RECONCILIATION_BUDGET);
+                let probe_deadline = deadline.min(AsyncInstant::now() + STOP_RECONCILIATION_BUDGET);
                 match self
                     .reconcile_stop_effect(catalog, saved, None, probe_deadline)
                     .await
@@ -6645,7 +6644,9 @@ impl Engine {
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
             let mut owners = self.owners();
             // @invariant: Check expiry at launch and exact target in the guarded tmux branch.
-            if AsyncInstant::now() < effect_deadline && let Ok(child) = command.spawn() {
+            if AsyncInstant::now() < effect_deadline
+                && let Ok(child) = command.spawn()
+            {
                 owners.revoke(operation.runtime_id);
                 Some(child)
             } else {

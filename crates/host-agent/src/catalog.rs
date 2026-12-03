@@ -2493,8 +2493,10 @@ impl CatalogLane {
         action: impl FnOnce(&mut Catalog) -> CatalogResult<T> + Send + 'static,
     ) -> CatalogResult<T> {
         let deadline = deadline.min(AsyncInstant::now() + PRODUCT_TIMEOUT);
-        self.submit(Some((admitted, deadline)), move |catalog, _, _| action(catalog))
-            .await
+        self.submit(Some((admitted, deadline)), move |catalog, _, _| {
+            action(catalog)
+        })
+        .await
     }
 
     async fn submit<T: Send + 'static>(
@@ -2518,24 +2520,22 @@ impl CatalogLane {
                 }
                 let mut active_stop = None;
                 let result = match slot {
-                    Ok(catalog) => catalog
-                        .validate_files()
-                        .and_then(|()| {
-                            if let Some((admitted, deadline)) = stop {
-                                let guard = admitted
-                                    .upgrade()
-                                    .filter(|_| !reply.is_closed() && AsyncInstant::now() < deadline)
-                                    .ok_or(ProductIssue::WorkspaceCheckTimedOut)?;
-                                active_stop = Some(guard);
-                            }
-                            let result = action(catalog, profiles, &reply);
-                            if !catalog.connection.is_autocommit() {
-                                return Err(ProductIssue::CatalogUnavailable);
-                            }
-                            let value = result?;
-                            catalog.validate_files()?;
-                            Ok(value)
-                        }),
+                    Ok(catalog) => catalog.validate_files().and_then(|()| {
+                        if let Some((admitted, deadline)) = stop {
+                            let guard = admitted
+                                .upgrade()
+                                .filter(|_| !reply.is_closed() && AsyncInstant::now() < deadline)
+                                .ok_or(ProductIssue::WorkspaceCheckTimedOut)?;
+                            active_stop = Some(guard);
+                        }
+                        let result = action(catalog, profiles, &reply);
+                        if !catalog.connection.is_autocommit() {
+                            return Err(ProductIssue::CatalogUnavailable);
+                        }
+                        let value = result?;
+                        catalog.validate_files()?;
+                        Ok(value)
+                    }),
                     Err(issue) => Err(*issue),
                 };
                 if let Err(
