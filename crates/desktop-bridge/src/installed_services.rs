@@ -3987,7 +3987,9 @@ exec "$tmux" "${{args[@]}}"
             std::slice::from_ref(peer)
         );
         Fixture::open(&fixture.bridge, peer).await;
-        fixture.reject_writer_after_admission_change(peer, None).await;
+        fixture
+            .reject_writer_after_admission_change(peer, None)
+            .await;
         fixture
             .reject_writer_after_admission_change(peer, Some(Uuid::new_v4()))
             .await;

@@ -3416,7 +3416,8 @@ impl DesktopBridge {
                         );
                         check_upgrade()?;
                     }
-                    Some(ObserverSource::Local) | None => {
+                    Some(ObserverSource::Local) | None =>
+                    {
                         #[cfg(target_os = "macos")]
                         if let Some(installed) = &self.installed {
                             installed
