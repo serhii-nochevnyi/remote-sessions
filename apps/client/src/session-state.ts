@@ -484,6 +484,45 @@ export function withRestoredControl(mounted: MountedTerminal, control: RestoredC
   return { ...mounted, intent: { ...intent, controlFrom: control.observer } };
 }
 
+export function mountedControlAttempt(
+  request: RestoredControl,
+  current: () => MountedTerminal,
+  mayRestore: () => boolean,
+  settled: (admitted: boolean) => void,
+) {
+  const deadline = performance.now() + 10_000;
+  let pending = true;
+  let cancelWait!: (result: false) => void;
+  const cancelled = new Promise<false>(resolve => { cancelWait = resolve; });
+  function finish(admitted: boolean) {
+    if (!pending) return;
+    pending = false;
+    clearTimeout(timer);
+    if (!admitted) cancelWait(false);
+    settled(admitted);
+  }
+  const timer = setTimeout(() => finish(false), Math.max(0, Math.ceil(deadline - performance.now())));
+  function check() {
+    if (!pending) return false;
+    const mounted = current();
+    if (performance.now() >= deadline || !mayRestore() ||
+        mounted.observerControl?.binding !== request.observer ||
+        withRestoredControl(mounted, request).intent?.controlFrom !== request.observer) finish(false);
+    return pending;
+  }
+  return {
+    check,
+    cancelled,
+    cancel: () => finish(false),
+    admit(commit: () => boolean) {
+      if (!check()) return false;
+      const admitted = commit();
+      finish(admitted);
+      return admitted;
+    },
+  };
+}
+
 export function beginTerminalReconnect(mounted: MountedTerminal, binding: BoundTerminal, attempt: number): TerminalRecord | undefined {
   if (explicitClosedReconnect(mounted) === binding) return { binding, state: "view-closed", attempt, reconnectFrom: binding };
 }
@@ -498,6 +537,11 @@ export function cancelTerminalReconnect(record: TerminalRecord | undefined): Ter
 export function refreshTerminalRecord(record: TerminalRecord, inventory: Inventory | null, history?: SessionHistoryRow): TerminalRecord {
   if (!record.binding) return record;
   const { binding, reconnectFrom } = record;
+  const { identity, terminal } = binding;
+  if (history && identity.historySourceId && history.origin !== "enrolled_w1" &&
+      (history.session_id === identity.sessionId || history.runtime_id === terminal.target.runtime_id)) {
+    return { binding: reconnectFrom ?? binding, state: "changed", attempt: record.attempt };
+  }
   if (inventory?.sourceId !== binding.identity.historySourceId) inventory = null;
   const row = inventory?.runtimes.find(runtime => runtime.runtime_id === binding.terminal.target.runtime_id);
   if (reconnectFrom && row && inventoryConflicts(row, binding.identity, binding)) {
@@ -508,7 +552,6 @@ export function refreshTerminalRecord(record: TerminalRecord, inventory: Invento
     const retained = { binding: reconnectFrom, state: "view-closed" as const, attempt: record.attempt };
     return history ? refreshTerminalRecord(retained, inventory, history) : retained;
   }
-  const { identity, terminal } = binding;
   const source = identity.historySourceId ?? null;
   if (history && history.session_id === identity.sessionId &&
       ((history.source_id !== null && history.source_id !== source) ||
@@ -560,6 +603,8 @@ export function updateTerminalRecord(
   if (state === "bound" || state === "proved") {
     const intent = mounted.intent;
     if (!intent || !sameInventoryIdentity(intent.identity, binding.identity) || !matchesPane(intent.runtime, binding.terminal)) return;
+    if (binding.restoredControl && (record?.state !== "bound" || mounted.observerControl?.binding !== previous ||
+        mounted.observerControl?.selection !== selection || binding.controlFromViewId !== previous?.terminal.view_id)) return;
     return { binding, state, attempt, ...(reconnectFrom ? { reconnectFrom } : {}) };
   }
   if (state === "rendered") {
@@ -697,6 +742,7 @@ export async function attachCurrentTerminal(
   active: () => boolean,
   detached: Promise<void>,
   client: AttachmentClient,
+  cancelled?: Promise<false>,
 ) {
   const admissible = () => {
     const intent = current();
@@ -713,7 +759,7 @@ export async function attachCurrentTerminal(
             : !sameInventoryIdentity(previous.identity, intent.identity))))) return;
     return intent;
   };
-  await detached;
+  if (await (cancelled ? Promise.race([detached, cancelled]) : detached) === false) return;
   const intent = admissible();
   if (!intent) return;
   const { identity } = intent;
@@ -741,9 +787,19 @@ export async function attachCurrentTerminal(
     options = { restoration: { previous: previous.terminal, agent_pid: identity.agentPid,
       session_id: identity.sessionId, operation_id: identity.operationId } };
   }
-  const attachment = await client.attach(runtimeId, options).catch((error: unknown) => {
+  const attaching = client.attach(runtimeId, options).catch((error: unknown) => {
     if (stillCurrent()) throw error;
   });
+  const discard = async (attachment: Awaited<typeof attaching>) => {
+    if (attachment && attachment.view_id !== previous?.terminal.view_id) {
+      await client.detach(attachment.view_id).catch(() => undefined);
+    }
+  };
+  const attachment = await (cancelled ? Promise.race([attaching, cancelled]) : attaching);
+  if (attachment === false) {
+    void attaching.then(discard, () => undefined);
+    return;
+  }
   if (!attachment) return;
   const terminal = attachment.status.terminal;
   const rollover = intent.mode === "rollover";
@@ -759,17 +815,19 @@ export async function attachCurrentTerminal(
       const inventory = await client.historyOwner?.(identity.sessionId).catch(() => null);
       return inventory && inventory.sourceId === identity.historySourceId ? inventory : null;
     } : undefined;
-  const [fresh, checkedStatus] = needsFreshInventory && proofMatches && stillCurrent() ? await Promise.all([
+  const proof = needsFreshInventory && proofMatches && stillCurrent() ? Promise.all([
     (ownerInventory ? ownerInventory() : client.inventory().catch(() => null)) ?? null,
     restored ? client.terminalStatus?.(attachment.view_id).catch(() => null) : null,
-  ]) : [null, null];
+  ] as const) : null;
+  const proofResult = proof && await (cancelled ? Promise.race([proof, cancelled]) : proof);
+  const [fresh, checkedStatus] = proofResult || ([null, null] as const);
   const freshRow = fresh?.runtimes.find(runtime => runtime.runtime_id === runtimeId);
   const corroborated = !needsFreshInventory || (fresh !== null && fresh.agent_pid === identity.agentPid &&
     fresh.sourceId === identity.historySourceId && freshRow !== undefined && sameRuntime(freshRow, intent.runtime));
   const exactScope = !restored || (checkedStatus && sameTerminal(terminal, checkedStatus.terminal));
   const latest = stillCurrent();
   if (!latest || !proofMatches || !corroborated || !exactScope) {
-    if (attachment.view_id !== previous?.terminal.view_id) await client.detach(attachment.view_id).catch(() => undefined);
+    await discard(attachment);
     if (latest && stillCurrent()) {
       if (!proofMatches) throw new TerminalAttachmentIdentityError(!sameTarget);
       if (fresh?.agent_pid === identity.agentPid && freshRow && inventoryConflicts(freshRow, identity, previous)) {
@@ -800,10 +858,11 @@ export async function adoptCurrentTerminal(
   accept: (binding: BoundTerminal) => boolean,
   detached: Promise<void>,
   client: AttachmentClient,
+  cancelled?: Promise<false>,
 ) {
   scope.setInputEligible(false);
   const candidate = await attachCurrentTerminal(runtimeId, previous, mode, () => current(previous).intent,
-    mayRestore, () => scope.active, detached, client);
+    mayRestore, () => scope.active, detached, client, cancelled);
   if (!candidate) return;
   const { binding } = candidate;
   const { terminal } = binding;
@@ -899,6 +958,7 @@ export function confirmMountedWriter(
   stream: Pick<MountedStream, "scope" | "access" | "revokeMutations" | "identityChanged">,
   recovering: () => void,
   client: Pick<typeof localClient, "confirmWriter" | "inventory" | "terminalStatus">,
+  admit?: () => boolean,
 ): MountedConfirmation {
   const { scope } = stream;
   const { binding, runtime } = candidate;
@@ -924,11 +984,15 @@ export function confirmMountedWriter(
   let recovery: ConfirmationRecovery | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let evidenceTimer: ReturnType<typeof setTimeout> | undefined;
+  let drainTimer: ReturnType<typeof setTimeout> | undefined;
   function resetEvidenceTimer() {
     clearTimeout(evidenceTimer);
     evidenceTimer = undefined;
   }
   function updateEligibility(access: StreamAccess) {
+    if (access === "draining" && (binding.readOnly || binding.restoredControl)) {
+      drainTimer ??= setTimeout(() => scope.retire(), terminalDrainTimeout);
+    }
     if (access === "retaining") {
       evidenceTimer ??= setTimeout(() => scope.retire(), terminalDrainTimeout);
     } else {
@@ -1011,6 +1075,10 @@ export function confirmMountedWriter(
     if (!scope.owns(terminal.view_id)) return;
     const access = updateMountedStream(stream);
     if (access === "stale") return;
+    if (admit && (!canConfirm() || !admit())) {
+      scope.retire();
+      return;
+    }
     confirmed = true;
     updateEligibility(access);
   }
@@ -1049,6 +1117,7 @@ export function confirmMountedWriter(
     stop() {
       clearTimeout(timer);
       resetEvidenceTimer();
+      clearTimeout(drainTimer);
     },
   };
 }
@@ -1078,6 +1147,8 @@ interface MountedStream {
   readonly sink: Parameters<OrderedGeometry["consume"]>[1];
   readonly confirmation: MountedConfirmation;
   readonly observerReadiness?: ReturnType<typeof mountedObserverReadiness>;
+  readonly waitForWriterAdmission?: boolean;
+  readonly admissionCancelled?: Promise<false> | undefined;
   inventory(): Promise<Inventory>;
   access(): ReturnType<typeof terminalStreamAccess>;
   acceptRenderer(): boolean;
@@ -1242,16 +1313,25 @@ export async function runMountedTerminalStream(stream: MountedStream) {
 
   try {
     if (binding.restoredControl) {
-      if (!active() || !stream.acceptRenderer()) {
+      if (!active() || (!stream.waitForWriterAdmission && !stream.acceptRenderer())) {
         scope.retire();
         return;
       }
       if (stream.access() === "attached") {
         const { size } = routing.status.committed;
         if (!sameSize(sink.resize(size), size)) throw Error("Розміри відображення не збігаються");
-        await stream.acknowledgeInitialGrid(routing.status);
-        if (!active()) return;
+        const ack = stream.acknowledgeInitialGrid(routing.status);
+        const result = await (stream.admissionCancelled ? Promise.race([ack, stream.admissionCancelled]) : ack);
+        if (result === false || !active()) return;
         confirmation.acknowledgeRestoredGrid();
+      }
+      if (stream.waitForWriterAdmission) {
+        await (stream.admissionCancelled
+          ? Promise.race([confirmation.settled, stream.admissionCancelled]) : confirmation.settled);
+        if (!confirmation.confirmed || !active() || !stream.acceptRenderer()) {
+          scope.retire();
+          return;
+        }
       }
     }
     while (active()) {
