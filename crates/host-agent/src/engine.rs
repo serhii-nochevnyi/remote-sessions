@@ -743,7 +743,7 @@ fn valid_paste(data: &[u8], expected: usize) -> bool {
 #[cfg(test)]
 #[derive(Default)]
 struct PasteTest {
-    now: Mutex<Option<Instant>>,
+    now: Arc<Mutex<Option<Instant>>>,
     custody_claim: Mutex<Option<Arc<PasteBarrier>>>,
     admission: Mutex<Option<Arc<PasteBarrier>>>,
     sender_fixture: bool,
@@ -1698,6 +1698,11 @@ impl Engine {
     pub(crate) fn with_fixture_sender(mut self) -> Self {
         self.paste_test.sender_fixture = true;
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_clock(&self) -> Arc<Mutex<Option<Instant>>> {
+        self.paste_test.now.clone()
     }
 
     #[cfg(test)]
@@ -2859,6 +2864,77 @@ impl Engine {
             self.observe_history_row(catalog, record, deadline),
         )
         .await;
+    }
+
+    async fn exact_history_exit(
+        &self,
+        catalog: Option<&CatalogLane>,
+        terminal: TerminalView,
+        session_id: Uuid,
+        operation_id: Uuid,
+        workspace_id: Uuid,
+        budget: Duration,
+    ) -> Result<Response> {
+        if terminal.agent_epoch != self.agent_epoch {
+            return Ok(Response::TerminalChanged {});
+        }
+        ensure!(
+            !terminal.view_id.is_nil()
+                && !session_id.is_nil()
+                && !operation_id.is_nil()
+                && !workspace_id.is_nil()
+                && terminal.target.process_start > 0
+                && !budget.is_zero(),
+            "Invalid terminal History scope"
+        );
+        let catalog = catalog.context("Terminal History unavailable")?;
+        let deadline = AsyncInstant::now() + budget.min(HISTORY_PAGE_BUDGET);
+        timeout_at(deadline, async {
+            let runtime_id = terminal.target.runtime_id;
+            let mut record = catalog
+                .run(move |db, _| db.managed_history_exact(session_id, runtime_id))
+                .await
+                .map_err(|issue| anyhow::anyhow!("Terminal History unavailable ({issue:?})"))?
+                .context("Terminal History missing or ambiguous")?;
+            let attempt = record
+                .operation
+                .as_ref()
+                .and_then(Operation::launched_identity)
+                .context("Managed terminal attempt unavailable")?;
+            let target = &terminal.target;
+            if attempt.session_id != session_id
+                || attempt.runtime_id != runtime_id
+                || attempt.operation_id != operation_id
+                || attempt.workspace_id != workspace_id
+                || attempt.generation.token != target.generation
+                || attempt.pane.session != target.session
+                || attempt.pane.window != target.window
+                || attempt.pane.pane != target.pane
+                || attempt.pane.pid != target.pid
+                || record
+                    .stop_witness
+                    .as_ref()
+                    .is_some_and(|stop| stop.terminal != *target)
+            {
+                return Ok(Response::TerminalChanged {});
+            }
+            self.enrich_history_row(catalog, &mut record, deadline)
+                .await;
+            ensure!(
+                AsyncInstant::now() < deadline
+                    && record.row.observation == HistoryObservation::ConfirmedExited,
+                "Terminal History exit unconfirmed"
+            );
+            Ok(Response::ExactHistoryExit {
+                terminal,
+                session_id,
+                operation_id,
+                workspace_id,
+                stop_operation: record.row.stop_operation,
+            })
+        })
+        .await
+        .context("Terminal History observation timed out")?
     }
 
     async fn observe_history_row(
@@ -4416,11 +4492,11 @@ impl Engine {
         Self::verify_provider_sample(before, &after, sample, device)
     }
 
-    async fn observe_terminal_status(
+    async fn observe_terminal_scope(
         &self,
-        terminal: TerminalView,
+        terminal: &TerminalView,
         catalog: Option<&CatalogLane>,
-    ) -> Result<TerminalStatus, TerminalStatusFailure> {
+    ) -> Result<(GeometryReadback, bool), TerminalStatusFailure> {
         if terminal.agent_epoch != self.agent_epoch {
             return Err(TerminalStatusFailure::Changed);
         }
@@ -4431,8 +4507,17 @@ impl Engine {
             .status_geometry(&terminal.target, None, catalog)
             .await?;
         let tty_matches = self
-            .observe_status_identity(&before.identity(), catalog, Some(&terminal))
+            .observe_status_identity(&before.identity(), catalog, Some(terminal))
             .await?;
+        Ok((before, tty_matches))
+    }
+
+    async fn observe_terminal_status(
+        &self,
+        terminal: TerminalView,
+        catalog: Option<&CatalogLane>,
+    ) -> Result<TerminalStatus, TerminalStatusFailure> {
+        let (before, tty_matches) = self.observe_terminal_scope(&terminal, catalog).await?;
         let measurement = tty_matches.then(|| self.measure_provider(&before));
         let after = self
             .status_geometry(&terminal.target, Some(before.server), catalog)
@@ -7273,6 +7358,43 @@ impl Engine {
                     }
                     Err(TerminalStatusFailure::Unavailable(error)) => Err(error),
                 }
+            }
+            Request::TerminalOwnership { terminal, epoch } => {
+                if epoch.agent != self.agent_epoch {
+                    return Ok(Response::TerminalChanged {});
+                }
+                match self.observe_terminal_scope(&terminal, catalog).await {
+                    Ok((read, true)) => {
+                        let held = read.epoch == Some(epoch)
+                            && self.owners().holds_terminal(&terminal, epoch, self.now());
+                        Ok(Response::TerminalOwnership {
+                            terminal,
+                            epoch,
+                            held,
+                        })
+                    }
+                    Err(TerminalStatusFailure::Changed) => Ok(Response::TerminalChanged {}),
+                    Ok((_, false)) | Err(TerminalStatusFailure::Unavailable(_)) => {
+                        bail!("Terminal ownership scope unavailable")
+                    }
+                }
+            }
+            Request::ExactHistoryExit {
+                terminal,
+                session_id,
+                operation_id,
+                workspace_id,
+                budget_ms,
+            } => {
+                self.exact_history_exit(
+                    catalog,
+                    terminal,
+                    session_id,
+                    operation_id,
+                    workspace_id,
+                    Duration::from_millis(budget_ms),
+                )
+                .await
             }
             Request::ResizeTerminal {
                 terminal,

@@ -33,6 +33,17 @@ pub enum Request {
     TerminalStatus {
         terminal: TerminalView,
     },
+    TerminalOwnership {
+        terminal: TerminalView,
+        epoch: ResizeEpoch,
+    },
+    ExactHistoryExit {
+        terminal: TerminalView,
+        session_id: Uuid,
+        operation_id: Uuid,
+        workspace_id: Uuid,
+        budget_ms: u64,
+    },
     ResizeTerminal {
         terminal: TerminalView,
         token: Uuid,
@@ -267,6 +278,18 @@ pub enum Response {
     },
     TerminalStatus {
         status: TerminalStatus,
+    },
+    TerminalOwnership {
+        terminal: TerminalView,
+        epoch: ResizeEpoch,
+        held: bool,
+    },
+    ExactHistoryExit {
+        terminal: TerminalView,
+        session_id: Uuid,
+        operation_id: Uuid,
+        workspace_id: Uuid,
+        stop_operation: Option<HistoryStop>,
     },
     TerminalChanged {},
     ControlRecovering {
