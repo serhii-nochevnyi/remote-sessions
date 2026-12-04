@@ -1292,6 +1292,30 @@ impl View {
             .is_some_and(|deadline| Instant::now() >= *deadline)
     }
 
+    fn bound_observer_drain(&self, views: &mut Views) {
+        let id = self.terminal.view_id;
+        let deadline = Instant::now() + DRAIN_TIMEOUT;
+        views.output_drains.insert(id, deadline);
+        views.control_samples.remove(&id);
+        views.paste_holds.remove(&id);
+
+        let registry = self.views.clone();
+        self.handle.spawn(async move {
+            tokio::time::sleep_until(deadline.into()).await;
+            if let Some(registry) = registry.upgrade() {
+                let mut views = registry.lock().unwrap();
+                if views.output_drains.get(&id) == Some(&deadline)
+                    && let Some(view) = views.live.get(&id).cloned()
+                {
+                    view.retire_locked(
+                        &mut views,
+                        Retirement::Typed(TerminalClosure::GeometryTimeout),
+                    );
+                }
+            }
+        });
+    }
+
     fn publish(&self, publisher: &mut PtyPublisher, event: PtyRead<'_>) -> bool {
         let Some(registry) = self.views.upgrade() else {
             return false;
@@ -2424,12 +2448,7 @@ fn arbitrate_status(
                 .compare_exchange(RESUME, EXIT_DRAIN, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
-            // The exact PTY can still deliver bytes after status is lost.
-            views
-                .output_drains
-                .insert(id, Instant::now() + DRAIN_TIMEOUT);
-            views.control_samples.remove(&id);
-            views.paste_holds.remove(&id);
+            view.bound_observer_drain(views);
         } else if !(matches!(
             view.reader_state.load(Ordering::Acquire),
             PAUSE | PAUSE_EOF | CHECK_EXIT
@@ -3397,12 +3416,11 @@ impl DesktopBridge {
                         );
                         check_upgrade()?;
                     }
-                    Some(ObserverSource::Local) | None =>
-                    {
+                    Some(ObserverSource::Local) | None => {
                         #[cfg(target_os = "macos")]
                         if let Some(installed) = &self.installed {
                             installed
-                                .check_local_writer_admission(expected.agent_pid)
+                                .check_local_writer_admission(view, expected.agent_pid)
                                 .await?;
                             self.check_generation(generation)?;
                             check_upgrade()?;
@@ -3426,14 +3444,17 @@ impl DesktopBridge {
                 }
                 Ok(())
             },
-            async |view, writer, epoch| {
+            async |view, observer, writer, epoch| {
                 let grid = client_grid(view).await?;
                 let status = terminal_status(view).await?;
                 ensure!(
                     status.epoch == Some(epoch),
                     "Fresh terminal control unavailable"
                 );
-                writer.check_grid(status.committed, grid.size)
+                writer.check_grid(status.committed, grid.size)?;
+                observable_status(observer).await?;
+                client_grid(observer).await?;
+                Ok(())
             },
         )
         .await
@@ -3444,7 +3465,7 @@ impl DesktopBridge {
         terminal: TerminalView,
         expected: TerminalInventoryBinding,
         corroborate: impl AsyncFnOnce(&View, Option<&RestoredWriter>) -> Result<()>,
-        corroborate_grant: impl AsyncFnOnce(&View, &RestoredWriter, ResizeEpoch) -> Result<()>,
+        corroborate_grant: impl AsyncFnOnce(&View, &View, &RestoredWriter, ResizeEpoch) -> Result<()>,
     ) -> Result<()> {
         let generation = self.generation.load(Ordering::SeqCst);
         let mut pending_upgrade;
@@ -3550,7 +3571,7 @@ impl DesktopBridge {
         expected: TerminalInventoryBinding,
         writer: &RestoredWriter,
         expires: Instant,
-        corroborate_grant: impl AsyncFnOnce(&View, &RestoredWriter, ResizeEpoch) -> Result<()>,
+        corroborate_grant: impl AsyncFnOnce(&View, &View, &RestoredWriter, ResizeEpoch) -> Result<()>,
     ) -> Result<()> {
         let mut control = tokio::time::timeout_at(expires.into(), view.control.lock())
             .await
@@ -3602,7 +3623,7 @@ impl DesktopBridge {
                     biased;
                     _ = view.retired() => Err(anyhow::anyhow!("Terminal candidate is no longer current")),
                     _ = observer.retired() => Err(anyhow::anyhow!("Terminal observer is no longer current")),
-                    proof = tokio::time::timeout_at(deadline.into(), corroborate_grant(view, writer, epoch)) => {
+                    proof = tokio::time::timeout_at(deadline.into(), corroborate_grant(view, observer, writer, epoch)) => {
                         proof.context("Terminal candidate expired").and_then(|result| result)
                     }
                 }
@@ -6319,7 +6340,7 @@ mod tests {
                         }
                         writer.check_grid(current, size)
                     },
-                    async |_, writer, granted_epoch| {
+                    async |_, _, writer, granted_epoch| {
                         assert!(
                             scenario != Confirmation::ReplacedDuringGrant,
                             "Stale upgrade reached grid proof"
@@ -7526,6 +7547,27 @@ mod tests {
         );
         assert!(candidate.closed());
         assert!(!observer.closed() && observer.output_only());
+        let incarnation = Uuid::new_v4();
+        assert!(
+            ipc.input(&observer, incarnation, b'x')
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            ipc.bridge
+                .resize(
+                    &id,
+                    grid.size,
+                    ResizeEpoch {
+                        agent: terminal.agent_epoch,
+                        owner: Uuid::new_v4(),
+                    },
+                    incarnation,
+                )
+                .await
+                .is_err()
+        );
         let second = ipc.bridge.read(&id).await.unwrap();
         assert_eq!(second.data, b"second");
         assert!(!second.closed && !second.writable && !second.observer_ready);
@@ -7546,6 +7588,73 @@ mod tests {
         assert!(eof.closed && eof.data.is_empty());
         assert!(ipc.bridge.read(&id).await.is_err());
         ipc.no_request().await;
+    }
+
+    #[tokio::test]
+    async fn w3_issued_grid_observer_drain_expires_without_reader_progress() {
+        let ipc = PasteIpc::new();
+        let allocation = ipc.bridge.reserve(0, None).unwrap();
+        let (observer, sender) = ipc.attach_with_allocation(Arc::downgrade(&allocation));
+        let mut publisher = PtyPublisher::new(sender);
+        assert!(observer.publish(&mut publisher, PtyRead::Bytes(b"queued")));
+        {
+            let mut views = ipc.bridge.views.lock().unwrap();
+            views
+                .observers
+                .insert(observer.terminal.view_id, Arc::new(ObserverSource::Local));
+            let unavailable = Err(StatusFailure::Unavailable(anyhow::anyhow!(
+                "Status unavailable"
+            )));
+            assert!(
+                arbitrate_status(&mut views, &observer, &unavailable)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(observer.output_only());
+        tokio::time::timeout(DRAIN_TIMEOUT + Duration::from_secs(1), observer.retired())
+            .await
+            .expect("Observer drain outlived its deadline");
+
+        let id = observer.terminal.view_id.to_string();
+        let queued = ipc.bridge.read(&id).await.unwrap();
+        assert_eq!(queued.data, b"queued");
+        assert!(!queued.closed && !queued.writable && !queued.observer_ready);
+        let closed = ipc.bridge.read(&id).await.unwrap();
+        assert_eq!(closed.closure, Some(TerminalClosure::GeometryTimeout));
+        assert!(closed.closed && closed.data.is_empty());
+        assert!(ipc.bridge.read(&id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn w3_issued_grid_observer_drain_retires_on_identity_conflict() {
+        let ipc = PasteIpc::new();
+        let (observer, sender) = ipc.attach();
+        let id = observer.terminal.view_id.to_string();
+        let mut publisher = PtyPublisher::new(sender);
+        assert!(observer.publish(&mut publisher, PtyRead::Bytes(b"queued")));
+        {
+            let mut views = ipc.bridge.views.lock().unwrap();
+            views
+                .observers
+                .insert(observer.terminal.view_id, Arc::new(ObserverSource::Local));
+            let unavailable = Err(StatusFailure::Unavailable(anyhow::anyhow!(
+                "Status unavailable"
+            )));
+            assert!(
+                arbitrate_status(&mut views, &observer, &unavailable)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(observer.output_only());
+            assert!(
+                arbitrate_status(&mut views, &observer, &Err(StatusFailure::Changed))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(observer.closed());
+        assert!(ipc.bridge.read(&id).await.is_err());
     }
 
     #[tokio::test]

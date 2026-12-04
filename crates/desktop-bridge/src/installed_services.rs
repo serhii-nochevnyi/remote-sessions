@@ -1711,13 +1711,24 @@ impl InstalledServices {
         self.fresh_action_on(&System, &scope).await
     }
 
-    pub(crate) async fn check_local_writer_admission(&self, agent_pid: u32) -> Result<()> {
+    pub(super) async fn check_local_writer_admission(
+        &self,
+        view: &super::View,
+        agent_pid: u32,
+    ) -> Result<()> {
         let action = self.fresh_action().await.map_err(|issue| {
             anyhow::anyhow!("Installed terminal admission unavailable ({issue:?})")
         })?;
         ensure!(
             action.instance.agent.pid == agent_pid,
             "Installed terminal agent changed"
+        );
+        let paths = self.paths()?;
+        ensure!(
+            paths.run == view.directory
+                && paths.tmux()? == &view.tmux
+                && action.instance.tmux.generation == Some(view.terminal.target.generation),
+            "Installed terminal tmux scope changed"
         );
         Ok(())
     }
@@ -3146,7 +3157,11 @@ exec "$tmux" "${{args[@]}}"
             bridge.detach(&attached.view_id);
         }
 
-        async fn reject_writer_after_catalog_failure(&self, runtime: &LiveRuntime) {
+        async fn reject_writer_after_admission_change(
+            &self,
+            runtime: &LiveRuntime,
+            tmux_generation: Option<Uuid>,
+        ) {
             let bridge = &self.bridge;
             let runtime = runtime.runtime.to_string();
             let observer = bridge.attach_observer(&runtime).await.unwrap();
@@ -3188,18 +3203,22 @@ exec "$tmux" "${{args[@]}}"
 
             let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
             bridge.views.lock().unwrap().paste_fixture = Some(requests);
-            self.machine
-                .observations
-                .lock()
-                .unwrap()
-                .fault_catalog_probe = true;
+            {
+                let mut observed = self.machine.observations.lock().unwrap();
+                observed.fault_catalog_probe = tmux_generation.is_none();
+                observed.changed_tmux_generation = tmux_generation;
+            }
             let error = bridge
                 .confirm_writer(status.terminal.clone(), expected)
                 .await
                 .unwrap_err();
             assert_eq!(
                 error.to_string(),
-                "Installed terminal admission unavailable (CatalogUnavailable)"
+                if tmux_generation.is_some() {
+                    "Installed terminal tmux scope changed"
+                } else {
+                    "Installed terminal admission unavailable (CatalogUnavailable)"
+                }
             );
             assert!(bridge.view(&candidate.view_id).is_err());
             assert!(
@@ -3253,12 +3272,12 @@ exec "$tmux" "${{args[@]}}"
                 }
             })
             .await
-            .expect("Original observer lost PTY output during catalog failure");
-            self.machine
-                .observations
-                .lock()
-                .unwrap()
-                .fault_catalog_probe = false;
+            .expect("Original observer lost PTY output after writer rejection");
+            {
+                let mut observed = self.machine.observations.lock().unwrap();
+                observed.fault_catalog_probe = false;
+                observed.changed_tmux_generation = None;
+            }
             bridge.detach(&observer.view_id);
         }
     }
@@ -3968,7 +3987,10 @@ exec "$tmux" "${{args[@]}}"
             std::slice::from_ref(peer)
         );
         Fixture::open(&fixture.bridge, peer).await;
-        fixture.reject_writer_after_catalog_failure(peer).await;
+        fixture.reject_writer_after_admission_change(peer, None).await;
+        fixture
+            .reject_writer_after_admission_change(peer, Some(Uuid::new_v4()))
+            .await;
         assert_eq!(
             tmux_server(machine, scope, intent).await.unwrap(),
             before_tmux
