@@ -7,7 +7,7 @@ import type { FullscreenExitFocus } from "./TerminalToolbar";
 import { CreateSessionDialog } from "./CreateSessionDialog";
 import { SessionTabs } from "./SessionTabs";
 import { beginTerminalReconnect, cancelTerminalReconnect, canRestoreTerminalFocus, explicitTerminalOpen, historyRuntime, historyWorkspaceGroups, inventoryOpen, moveView, openView,
-  confirmTerminalStop, refreshTerminalRecord, requiresTerminalReopen, restoredTerminalPanel, restoreFullscreenExitFocus, sameRuntime, savedInventoryRuntime, terminalPanel,
+  confirmTerminalStop, refreshTerminalRecord, requiresTerminalReopen, restoredTerminalPanel, restoreFullscreenExitFocus, sameRuntime, savedInventoryRuntime, terminalHistoryRow, terminalPanel,
   updateTerminalRecord, selectW1History, verifiedLabSavedTab, verifiedSavedTab, viewAvailability, w1HistoryInventory } from "./session-state.ts";
 import type { BoundTerminal, MountedTerminal, SessionViews, TerminalBindingState, TerminalFocusTarget, TerminalRecord, W1HistoryIntent } from "./session-state.ts";
 import { createdRuntime, PresentationStore, savedTab, zoomFont, zoomShortcut } from "./presentation-preferences.ts";
@@ -299,6 +299,7 @@ export default function App() {
   const [history, setHistory] = useState<{ rows: readonly DesktopSessionHistoryRow[] | null; fault: string | null }>({ rows: null, fault: null });
   const historyCurrent = useRef<ReadonlyMap<string, DesktopSessionHistoryRow> | null>(null);
   const historyRequest = useRef<object | null>(null);
+  const recheckRestoration = useRef<{ runtimeId: string; selection: number } | null>(null);
   const [w1Intents, setW1Intents] = useState<ReadonlyMap<string, W1HistoryIntent>>(() => new Map());
   const w1IntentsRef = useRef(w1Intents);
   const [external, setExternal] = useState<ReadonlyMap<string, { operationId: string | null; sessionId: string }>>(() => new Map());
@@ -315,9 +316,12 @@ export default function App() {
   const verifyRestored = useCallback((id: string, observed: Inventory | null) => {
     const tab = savedTab(store.current, id);
     const exposure = store.exposure(id);
-    return currentServices.current?.setup === "lab"
+    const verified = currentServices.current?.setup === "lab"
       ? verifiedLabSavedTab(tab, observed, exposure, externalRef.current.get(id))
       : verifiedSavedTab(tab, historyCurrent.current, observed, exposure);
+    const deferred = recheckRestoration.current;
+    if (verified?.inventory.sourceId && deferred?.runtimeId === id && deferred.selection === selectionRevision.current) return;
+    return verified;
   }, [store]);
   const migrateSavedTabs = useCallback(() => {
     if (!actionsReady()) return;
@@ -341,9 +345,19 @@ export default function App() {
     try {
       const loaded = await localClient.history();
       if (request !== historyRequest.current || inLab()) return null;
+      const originalRows = new Map(loaded.map(row => [row.session_id, row]));
+      for (const [id, record] of attachmentsRef.current) {
+        const binding = record.binding;
+        if (!binding) continue;
+        const row = terminalHistoryRow(binding, originalRows);
+        const owner = binding.identity.historySourceId ? row?.original_owner ?? null : inventoryRef.current;
+        const next = refreshTerminalRecord(record, owner, row);
+        if (next !== record) updateAttachment(id, next);
+      }
       const rows = loaded.map(row => row.origin === "enrolled_w1" ? { ...row, ...selectW1History(row).row } : row);
       const current = new Map(rows.map(row => [row.session_id, row]));
       historyCurrent.current = current;
+      recheckRestoration.current = null;
       for (const row of rows) {
         if (row.stop_operation?.status === "stopped") stopBindings.current.delete(row.stop_operation.operation.mutation_id);
       }
@@ -354,15 +368,6 @@ export default function App() {
         resolved.forEach(id => next.delete(id));
         return next;
       });
-      const originalRows = new Map(loaded.map(row => [row.session_id, row]));
-      for (const [id, record] of attachmentsRef.current) {
-        const identity = record.binding?.identity;
-        if (!identity) continue;
-        const row = originalRows.get(identity.sessionId);
-        const owner = identity.historySourceId ? row?.original_owner ?? null : inventoryRef.current;
-        const next = refreshTerminalRecord(record, owner, row);
-        if (next !== record) updateAttachment(id, next);
-      }
       setHistory({ rows, fault: null });
       migrateSavedTabs();
       return current;
@@ -566,7 +571,6 @@ export default function App() {
       }
       if (!disposed) timer = setTimeout(() => void refresh(), 1000);
     }
-    // Keep the request origin even when the status check has already finished.
     const observational = diagnosticInventory.current;
     diagnosticInventory.current = false;
     void refresh(observational);
@@ -1123,10 +1127,17 @@ export default function App() {
     : serviceFault ? "Не вдалося перевірити локальні служби. Повторіть перевірку."
     : services?.issue ? serviceIssues[services.issue]
     : serviceResult;
+  function recheckServices() {
+    const id = store.current.views.active;
+    if (id && store.isRestored(id) && !attachmentsRef.current.get(id)?.binding) {
+      recheckRestoration.current = { runtimeId: id, selection: selectionRevision.current };
+    }
+    void inspectServices("check");
+  }
   const serviceControls = (setup: boolean) => <div className="terminal-controls" style={{ justifyContent: setup ? "center" : undefined }}>
     {diagnostics.actions.setup && <button style={{ background: "var(--active)", color: "var(--accent)", maxWidth: "100%", overflowWrap: "anywhere" }}
       disabled={serviceAction !== null} onClick={() => void inspectServices("setup")}>Налаштувати локальні служби</button>}
-    {diagnostics.actions.recheck && <button disabled={serviceAction !== null} onClick={() => void inspectServices("check")}>Перевірити знову</button>}
+    {diagnostics.actions.recheck && <button disabled={serviceAction !== null} onClick={recheckServices}>Перевірити знову</button>}
     {diagnostics.actions.repair && <button disabled={serviceAction !== null || createOpen} onClick={() => void inspectServices("repair")}>Відновити агент</button>}
   </div>;
   const groups = historyWorkspaceGroups(history.rows ?? []);

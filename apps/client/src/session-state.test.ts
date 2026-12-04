@@ -10,7 +10,7 @@ import type { CreateExposure } from "./presentation-preferences.ts";
 import { acceptMountedRenderer, acknowledgeInitialTerminalGrid, adoptCurrentTerminal, attachCurrentTerminal, beginRestoredControl, beginTerminalReconnect, cancelTerminalReconnect,
   canRestoreTerminalFocus, closeView, confirmMountedWriter, demoSessions, focusAfterClose, explicitClosedReconnect,
   explicitTerminalOpen, historyRuntime, historyWorkspaceGroups, inventoryOpen, makeRefusedWriterReconnect, mountedControlAttempt, mountedObserverReadiness, mountedTerminal, mountedTerminalEffect, mountedTerminalEntry, moveView, openView, parseScaffoldStatus,
-  confirmTerminalStop, refreshTerminalRecord, restoredTerminalPanel, restoreFullscreenExitFocus, runMountedTerminalStream, selectW1History, tabKey, tabStop, terminalPanel, terminalProofOnly,
+  confirmTerminalStop, refreshTerminalRecord, restoredTerminalPanel, restoreFullscreenExitFocus, runMountedTerminalStream, selectW1History, tabKey, tabStop, terminalHistoryRow, terminalPanel, terminalProofOnly,
   terminalStreamAccess, TerminalAttachmentIdentityError, updateMountedStream, updateTerminalRecord, verifiedLabSavedTab, verifiedSavedTab,
   w1HistoryInventory, withRestoredControl } from "./session-state.ts";
 import type { ActiveTerminalEffect, AttachmentMode, BoundTerminal, MountedTerminal, RestoredControl, SessionViews, TerminalBindingState, TerminalRecord, W1HistoryIntent } from "./session-state.ts";
@@ -667,7 +667,10 @@ function mountedNativeFixture(t: TestContext, row = nativeRuntime, historyContex
     },
     publishHistory(row: SessionHistoryRow) {
       history?.set(row.session_id, row);
-      if (record) record = refreshTerminalRecord(record, latest, row);
+      if (record) {
+        const evidence = record.binding?.identity.historySourceId && history ? terminalHistoryRow(record.binding, history) : row;
+        record = refreshTerminalRecord(record, latest, evidence);
+      }
       syncMountedEffect?.();
       return selected();
     },
@@ -3504,27 +3507,30 @@ for (const outcome of ["exit with unconfirmed Stop", "confirmed Stop"] as const)
   });
 }
 
-test("decoded local claims retire W1 observation while absent owner evidence permits retaining", { timeout: 5000 }, async t => {
-  const fixture = restoredFixture(t, w1History);
-  const { observer, pending, stream } = await runningObserver(t, fixture);
-  fixture.loseHistory();
-  assert.equal(observer.update(), "retaining");
-  const unavailable = await decodedHistory(fixture, { ...w1History, observation: "unavailable", original_owner: null });
-  assert.equal(fixture.publishHistory(unavailable).observation, observer.binding);
-  assert.equal(observer.update(), "retaining");
-  await attemptMutations(observer);
-  assert.equal(fixture.canRequestControl(), false);
-  const local = await decodedHistory(fixture, { ...w1History, origin: "managed", source_id: null, original_owner: null });
-  assert.equal(refreshTerminalRecord(fixture.record()!, null, { ...local, session_id: secondTab }).state, "changed");
-  assert.equal(refreshTerminalRecord(fixture.record()!, null, { ...local, runtime_id: null }).state, "changed");
-  fixture.publishHistory(local);
-  assert.equal(fixture.state(), "changed");
-  assert.equal(observer.scope.active, false);
-  pending.resolve(nativeClosure({ reason: "eof" }));
-  await stream;
-  assert.deepEqual(fixture.counts("terminal_detach"), [{ viewId: observedView, failure: undefined }]);
-  assert.deepEqual(mutatingCommands(fixture), []);
-});
+for (const claim of ["Session", "Runtime"] as const) {
+  test(`decoded local ${claim} claim retires a retained W1 reader`, { timeout: 5000 }, async t => {
+    const fixture = restoredFixture(t, w1History);
+    const { observer, pending, stream } = await runningObserver(t, fixture);
+    fixture.loseHistory();
+    assert.equal(observer.update(), "retaining");
+    const unavailable = await decodedHistory(fixture, { ...w1History, observation: "unavailable", original_owner: null });
+    assert.equal(fixture.publishHistory(unavailable).observation, observer.binding);
+    assert.equal(observer.update(), "retaining");
+    await attemptMutations(observer);
+    assert.equal(fixture.canRequestControl(), false);
+    const local = await decodedHistory(fixture, { ...w1History, origin: "managed", source_id: null, original_owner: null,
+      session_id: claim === "Runtime" ? secondTab : w1History.session_id,
+      runtime_id: claim === "Session" ? null : w1History.runtime_id,
+    });
+    fixture.publishHistory(local);
+    assert.equal(fixture.state(), "changed");
+    assert.equal(observer.scope.active, false);
+    pending.resolve(nativeClosure({ reason: "eof" }));
+    await stream;
+    assert.deepEqual(fixture.counts("terminal_detach"), [{ viewId: observedView, failure: undefined }]);
+    assert.deepEqual(mutatingCommands(fixture), []);
+  });
+}
 
 test("T-03-30-T2 requests control from a read-only W1 History observer", { timeout: 5000 }, async t => {
   const fixture = restoredFixture(t, w1History, true);

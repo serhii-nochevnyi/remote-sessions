@@ -534,12 +534,25 @@ export function cancelTerminalReconnect(record: TerminalRecord | undefined): Ter
   return record;
 }
 
+function localHistoryClaimsW1(row: SessionHistoryRow, binding: BoundTerminal): boolean {
+  return Boolean(binding.identity.historySourceId) && row.origin !== "enrolled_w1" &&
+    (row.session_id === binding.identity.sessionId || row.runtime_id === binding.terminal.target.runtime_id);
+}
+
+export function terminalHistoryRow(binding: BoundTerminal, rows: ReadonlyMap<string, SessionHistoryRow>): SessionHistoryRow | undefined {
+  if (binding.identity.historySourceId) {
+    for (const row of rows.values()) {
+      if (localHistoryClaimsW1(row, binding)) return row;
+    }
+  }
+  return rows.get(binding.identity.sessionId);
+}
+
 export function refreshTerminalRecord(record: TerminalRecord, inventory: Inventory | null, history?: SessionHistoryRow): TerminalRecord {
   if (!record.binding) return record;
   const { binding, reconnectFrom } = record;
   const { identity, terminal } = binding;
-  if (history && identity.historySourceId && history.origin !== "enrolled_w1" &&
-      (history.session_id === identity.sessionId || history.runtime_id === terminal.target.runtime_id)) {
+  if (history && localHistoryClaimsW1(history, binding)) {
     return { binding: reconnectFrom ?? binding, state: "changed", attempt: record.attempt };
   }
   if (inventory?.sourceId !== binding.identity.historySourceId) inventory = null;
