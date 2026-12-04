@@ -1372,22 +1372,28 @@ pub(crate) struct FreshAction {
 
 impl FreshAction {
     async fn check_instance(&self, machine: &impl Machine, scope: &Scope) -> Result<()> {
-        let (tmux, jobs) = tokio::try_join!(
-            tmux_server(machine, scope, &self.record.intent),
+        let intent = &self.record.intent;
+        let (tmux, jobs, agent) = tokio::try_join!(
+            tmux_server(machine, scope, intent),
             jobs(machine, scope),
+            prove_agent(machine, scope, intent),
         )?;
         ensure!(
             tmux == self.instance.tmux
                 && jobs.tmux == Job::Loaded(Some(tmux.pid))
-                && jobs.agent == Job::Loaded(Some(self.instance.agent.pid)),
+                && jobs.agent == Job::Loaded(Some(agent.identity.pid))
+                && agent.identity == self.instance.agent,
             "Installed service instance changed"
         );
         Ok(())
     }
 
     fn check_record(&self, scope: &Scope) -> Result<()> {
+        let intent = &self.record.intent;
         ensure!(
             read_record(scope)?.as_ref() == Some(&self.record)
+                && definition_exists(scope, AGENT, &intent.agent_definition)?
+                && definition_exists(scope, TMUX, &intent.tmux_definition)?
                 && self.record.catalog.as_ref()
                     == Some(&CatalogIdentity::read(&self.catalog_path)?),
             "Installed catalog or service record changed"
@@ -2455,6 +2461,7 @@ mod tests {
         TmuxBirth,
         TmuxGeneration,
         AgentJob,
+        AgentRegistration,
     }
 
     #[derive(Default)]
@@ -2748,6 +2755,9 @@ mod tests {
                         observed.changed_tmux_generation = Some(Uuid::new_v4());
                     }
                     Some(ProbeServiceChange::AgentJob) => observed.hide_agent_job = true,
+                    Some(ProbeServiceChange::AgentRegistration) => {
+                        observed.withhold_registration_proof = true;
+                    }
                     None => {}
                 }
                 observed.clear_catalog_journal_on_probe.take()
@@ -3228,12 +3238,14 @@ exec "$tmux" "${{args[@]}}"
             observed.changed_birth = None;
             observed.changed_tmux_generation = None;
             observed.hide_agent_job = false;
+            observed.withhold_registration_proof = false;
             observed.change_service_on_probe = change;
         };
         for change in [
             ProbeServiceChange::TmuxBirth,
             ProbeServiceChange::TmuxGeneration,
             ProbeServiceChange::AgentJob,
+            ProbeServiceChange::AgentRegistration,
         ] {
             for request in [rename(), stop(active_stop)] {
                 change_service(Some(change));
