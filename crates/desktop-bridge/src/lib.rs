@@ -2206,7 +2206,6 @@ impl Views {
 
 #[cfg(target_os = "macos")]
 struct HistoryRoute {
-    catalog: PathBuf,
     source_id: Uuid,
     binding: TerminalInventoryBinding,
     pin: Box<remote_sessions_host::w1_history::Route>,
@@ -2245,11 +2244,7 @@ struct HistoryPinAttempt {
 
 #[cfg(target_os = "macos")]
 impl HistoryRoute {
-    fn new(
-        catalog: PathBuf,
-        session_id: Uuid,
-        pin: Box<remote_sessions_host::w1_history::Route>,
-    ) -> Result<Self> {
+    fn new(session_id: Uuid, pin: Box<remote_sessions_host::w1_history::Route>) -> Result<Self> {
         // @contract: Read observer ownership from the native catalog route.
         let wire = encode_local_observation(pin.as_ref())?;
         let identity: HistoryPinIdentity =
@@ -2264,7 +2259,6 @@ impl HistoryRoute {
             "Original W1 source unavailable"
         );
         Ok(Self {
-            catalog,
             source_id,
             pin,
             binding: TerminalInventoryBinding {
@@ -2278,23 +2272,42 @@ impl HistoryRoute {
 
     async fn open_current(
         &self,
+        installed: &installed_services::InstalledServices,
         runtime_id: Uuid,
         view_id: Uuid,
-        before_open: impl FnOnce() -> Result<()>,
+        check_current: impl Fn() -> Result<()>,
     ) -> Result<(PathBuf, PathBuf, TerminalStatus)> {
-        let current = remote_sessions_host::w1_history::resolve(
-            &self.catalog,
-            self.binding.session_id,
-            runtime_id,
-        )
-        .await?;
-        ensure!(
-            encode_local_observation(current.as_ref())?
-                == encode_local_observation(self.pin.as_ref())?,
-            "Original W1 reference changed"
-        );
-        before_open()?;
-        current.open(view_id).await
+        check_current()?;
+        let action = installed
+            .fresh_action()
+            .await
+            .map_err(|issue| anyhow::anyhow!("Installed W1 History unavailable ({issue:?})"))?;
+        self.open_admitted(installed, &action, runtime_id, view_id, check_current)
+            .await
+    }
+
+    async fn open_admitted(
+        &self,
+        installed: &installed_services::InstalledServices,
+        action: &installed_services::FreshAction,
+        runtime_id: Uuid,
+        view_id: Uuid,
+        check_current: impl Fn() -> Result<()>,
+    ) -> Result<(PathBuf, PathBuf, TerminalStatus)> {
+        check_current()?;
+        self.pin
+            .open_checked(view_id, async || {
+                installed
+                    .check_history_open(
+                        action,
+                        &self.pin,
+                        self.binding.session_id,
+                        runtime_id,
+                        check_current,
+                    )
+                    .await
+            })
+            .await
     }
 }
 
@@ -3117,24 +3130,17 @@ impl DesktopBridge {
             .context("W1 history requires installed services")?;
         let generation = self.generation.load(Ordering::SeqCst);
         let runtime = Uuid::parse_str(runtime_id)?;
-        let check_generation = || -> Result<()> {
-            ensure!(
-                generation == self.generation.load(Ordering::SeqCst),
-                "View context changed"
-            );
-            Ok(())
-        };
+        let check_generation = || self.check_generation(generation);
         let action = installed
             .fresh_action()
             .await
             .map_err(|issue| anyhow::anyhow!("Installed W1 History unavailable ({issue:?})"))?;
         check_generation()?;
-        let catalog = self.directory()?.clone();
         let pin = installed
             .resolve_history(&action, target.session_id, runtime, check_generation)
             .await?;
         check_generation()?;
-        let route = HistoryRoute::new(catalog, target.session_id, pin)?;
+        let route = HistoryRoute::new(target.session_id, pin)?;
         self.attach_view_with_source(
             runtime_id,
             AttachmentMode::Observer,
@@ -3148,22 +3154,20 @@ impl DesktopBridge {
                     bail!("Original W1 route unavailable");
                 };
                 route
-                    .pin
-                    .open_checked(view_id, async || {
-                        installed
-                            .check_history_open(
-                                &action,
-                                &route.pin,
-                                target.session_id,
-                                runtime,
-                                check_generation,
-                            )
-                            .await
-                    })
+                    .open_admitted(installed, &action, runtime, view_id, check_generation)
                     .await
             },
         )
         .await
+    }
+
+    #[cfg(target_os = "macos")]
+    fn check_generation(&self, generation: u64) -> Result<()> {
+        ensure!(
+            generation == self.generation.load(Ordering::SeqCst),
+            "View context changed"
+        );
+        Ok(())
     }
 
     pub async fn inventory(&self) -> Result<Inventory> {
@@ -3313,6 +3317,8 @@ impl DesktopBridge {
         terminal: TerminalView,
         expected: TerminalInventoryBinding,
     ) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        let generation = self.generation.load(Ordering::SeqCst);
         self.confirm_writer_with(
             terminal,
             expected,
@@ -3329,11 +3335,19 @@ impl DesktopBridge {
                 match restored.map(|writer| writer.source.as_ref()) {
                     #[cfg(target_os = "macos")]
                     Some(ObserverSource::History(route)) => {
+                        let installed = self
+                            .installed
+                            .as_ref()
+                            .context("W1 history requires installed services")?;
                         let (directory, tmux, status) = route
                             .open_current(
+                                installed,
                                 view.terminal.target.runtime_id,
                                 view.terminal.view_id,
-                                check_upgrade,
+                                || {
+                                    self.check_generation(generation)?;
+                                    check_upgrade()
+                                },
                             )
                             .await?;
                         ensure!(
@@ -3555,6 +3569,8 @@ impl DesktopBridge {
         mode: AttachmentMode,
         source: Option<AttachmentSource>,
     ) -> Result<Attachment> {
+        #[cfg(target_os = "macos")]
+        let generation = self.generation.load(Ordering::SeqCst);
         self.attach_view_with_source(
             runtime_id,
             mode,
@@ -3565,22 +3581,23 @@ impl DesktopBridge {
                 if let Some(ObserverSource::History(route)) =
                     source.map(|source| source.owner().as_ref())
                 {
-                    return if _mode.is_candidate() {
-                        route
-                            .open_current(runtime_id, view_id, || {
-                                if let Some(source) = upgrade {
-                                    source.current_for_candidate(
-                                        &self.views.lock().unwrap(),
-                                        runtime_id,
-                                        view_id,
-                                    )?;
-                                }
-                                Ok(())
-                            })
-                            .await
-                    } else {
-                        route.pin.open(view_id).await
-                    };
+                    let installed = self
+                        .installed
+                        .as_ref()
+                        .context("W1 history requires installed services")?;
+                    return route
+                        .open_current(installed, runtime_id, view_id, || {
+                            self.check_generation(generation)?;
+                            if let Some(source) = upgrade {
+                                source.current_for_candidate(
+                                    &self.views.lock().unwrap(),
+                                    runtime_id,
+                                    view_id,
+                                )?;
+                            }
+                            Ok(())
+                        })
+                        .await;
                 }
                 if let Some(source) = upgrade {
                     let observer = source.current_for_candidate(
@@ -5598,7 +5615,7 @@ mod tests {
                 "terminal":{target}}}}}"#,
         );
         let pin = remote_sessions_host::decode_local_fixture(wire.as_bytes()).unwrap();
-        let route = HistoryRoute::new("/enrollment".into(), id, pin).unwrap();
+        let route = HistoryRoute::new(id, pin).unwrap();
         let owner = Arc::new(ObserverSource::History(route));
         ipc.bridge
             .views
@@ -5665,7 +5682,7 @@ mod tests {
                     let ObserverSource::History(route) = source.owner.as_ref() else {
                         panic!("Expected original enrolled W1 owner");
                     };
-                    assert_eq!(route.catalog, Path::new("/enrollment"));
+                    assert_eq!(route.binding.session_id, id);
                     assert_eq!(route.source_id, source_id);
                     assert_eq!(runtime, ipc.target.runtime_id);
                     assert_ne!(view, observer.terminal.view_id);

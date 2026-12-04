@@ -1370,6 +1370,22 @@ pub(crate) struct FreshAction {
 }
 
 impl FreshAction {
+    fn check_tmux(&self, machine: &impl Machine, scope: &Scope) -> Result<()> {
+        let intent = &self.record.intent;
+        let expected = &self.instance.tmux;
+        let socket = scope.run().join("tmux.sock");
+        check_owned_tmux(scope, intent)?;
+        private_socket(&socket, scope.uid, &[0o600, 0o700])?;
+        let process = machine.process(expected.pid)?;
+        ensure!(
+            file_identity(&fs::symlink_metadata(&socket)?) == expected.socket
+                && process.birth == expected.birth
+                && process.executable == intent.tmux,
+            "Installed tmux instance changed"
+        );
+        Ok(())
+    }
+
     fn check_record(&self, scope: &Scope) -> Result<()> {
         ensure!(
             read_record(scope)?.as_ref() == Some(&self.record)
@@ -1674,6 +1690,9 @@ impl InstalledServices {
         action
             .check_record(scope)
             .map_err(|_| ProductIssue::CatalogUnsafe)?;
+        action
+            .check_tmux(machine, scope)
+            .map_err(|_| ProductIssue::CatalogUnavailable)?;
         Ok(action)
     }
 
@@ -1700,6 +1719,7 @@ impl InstalledServices {
             timeout(
                 Duration::from_secs(5),
                 desktop_session_on_instance(machine, scope, action.instance.agent, request, || {
+                    action.check_tmux(machine, scope)?;
                     action.check_record(scope)
                 }),
             )
@@ -1735,11 +1755,13 @@ impl InstalledServices {
             check_generation: impl Fn() -> Result<()>,
         ) -> Result<Box<remote_sessions_host::w1_history::Route>> {
             let mut stream = connect_to_instance(machine, scope, action.instance.agent).await?;
+            action.check_tmux(machine, scope)?;
             action.check_record(scope)?;
             check_generation()?;
             let route =
                 remote_sessions_host::w1_history::resolve_on(&mut stream, session_id, runtime_id)
                     .await?;
+            action.check_tmux(machine, scope)?;
             action.check_record(scope)?;
             check_generation()?;
             Ok(route)
@@ -1782,13 +1804,13 @@ impl InstalledServices {
             .map_err(|issue| anyhow::anyhow!("Installed W1 History unavailable ({issue:?})"))?;
         ensure!(current == *action, "Installed W1 History context changed");
         let current_pin = self
-            .resolve_history(&current, session_id, runtime_id, check_generation)
+            .resolve_history(&current, session_id, runtime_id, &check_generation)
             .await?;
         ensure!(
             encode(current_pin.as_ref())? == encode(pin)?,
             "Original W1 reference changed"
         );
-        Ok(())
+        check_generation()
     }
 
     pub async fn setup(&self) -> ServiceStatus {
@@ -2429,6 +2451,7 @@ mod tests {
         binary_version: Option<&'static str>,
         withhold_registration_proof: bool,
         fault_catalog_probe: bool,
+        change_tmux_birth_on_probe: bool,
         clear_catalog_journal_on_probe: Option<PathBuf>,
         agent_without_health: bool,
         tmux: Option<Tmux>,
@@ -2690,6 +2713,11 @@ mod tests {
                     return Ok(ProductResponse::Blocked {
                         issue: ProductIssue::CatalogUnavailable,
                     });
+                }
+                if observed.change_tmux_birth_on_probe {
+                    observed.changed_birth =
+                        Some((observed.restarts, observed.tmux.as_ref().unwrap().0.id()));
+                    observed.change_tmux_birth_on_probe = false;
                 }
                 observed.clear_catalog_journal_on_probe.take()
             };
@@ -3110,10 +3138,11 @@ exec "$tmux" "${{args[@]}}"
             &pin,
         )
         .unwrap();
+        let route = crate::HistoryRoute::new(w1_session, Box::new(pin)).unwrap();
         let installed = bridge.installed.as_ref().unwrap();
         let admission = installed.fresh_action().await.unwrap();
         installed
-            .check_history_open(&admission, &pin, w1_session, w1_runtime, || Ok(()))
+            .check_history_open(&admission, &route.pin, w1_session, w1_runtime, || Ok(()))
             .await
             .unwrap();
         let mutation_id = Uuid::new_v4();
@@ -3163,6 +3192,33 @@ exec "$tmux" "${{args[@]}}"
         };
         assert_eq!(open_w1().await, "Invalid W1 source identity");
 
+        for request in [rename(), stop(active_stop)] {
+            fixture
+                .machine
+                .observations
+                .lock()
+                .unwrap()
+                .change_tmux_birth_on_probe = true;
+            assert_eq!(
+                bridge.local_session_product(request).await,
+                DesktopSessionResponse::Blocked {
+                    issue: ProductIssue::CatalogUnavailable
+                }
+            );
+            fixture.machine.observations.lock().unwrap().changed_birth = None;
+        }
+        fixture
+            .machine
+            .observations
+            .lock()
+            .unwrap()
+            .change_tmux_birth_on_probe = true;
+        assert_eq!(
+            open_w1().await,
+            "Installed W1 History unavailable (CatalogUnavailable)"
+        );
+        fixture.machine.observations.lock().unwrap().changed_birth = None;
+
         for issue in [
             ProductIssue::CatalogUnavailable,
             ProductIssue::CatalogUnsafe,
@@ -3193,9 +3249,17 @@ exec "$tmux" "${{args[@]}}"
             );
             assert!(
                 installed
-                    .check_history_open(&admission, &pin, w1_session, w1_runtime, || Ok(()))
+                    .check_history_open(&admission, &route.pin, w1_session, w1_runtime, || Ok(()))
                     .await
                     .is_err()
+            );
+            assert_eq!(
+                route
+                    .open_current(installed, w1_runtime, Uuid::new_v4(), || Ok(()))
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                format!("Installed W1 History unavailable ({issue:?})")
             );
             assert_eq!(
                 bridge.local_session_product(status(settled)).await,

@@ -1858,7 +1858,8 @@ impl Catalog {
         let conflicts: bool = snapshot
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM runtime_attempts WHERE id = ?2 AND session_id <> ?1)
-                     OR EXISTS(SELECT 1 FROM legacy_history WHERE session_id = ?1 OR runtime_id = ?2)",
+                     OR EXISTS(SELECT 1 FROM legacy_history WHERE session_id = ?1 OR runtime_id = ?2)
+                     OR EXISTS(SELECT 1 FROM diagnostic_creates WHERE session_id = ?1 OR runtime_id = ?2)",
                 params![session_id.to_string(), runtime_id.to_string()],
                 |row| row.get(0),
             )

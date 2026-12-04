@@ -534,6 +534,32 @@ mod w1_create_tests {
             )
             .unwrap();
         }
+        for (alias_session, alias_runtime) in [
+            (session_id, Uuid::new_v4()),
+            (Uuid::new_v4(), runtime.runtime_id),
+        ] {
+            let db = rusqlite::Connection::open(fixture.catalog.join("catalog.sqlite3")).unwrap();
+            db.execute(
+                "INSERT INTO diagnostic_creates (session_id, runtime_id, target, nonce, generation)
+                 VALUES (?1, ?2, ?3, ?4, '{}')",
+                rusqlite::params![
+                    alias_session.to_string(),
+                    alias_runtime.to_string(),
+                    tmux_name(alias_session, alias_runtime),
+                    Uuid::new_v4().to_string(),
+                ],
+            )
+            .unwrap();
+            assert!(matches!(
+                local(observe(terminal.clone())).await,
+                Err(error) if error.to_string() == "Terminal History missing or ambiguous"
+            ));
+            db.execute(
+                "DELETE FROM diagnostic_creates WHERE runtime_id = ?1",
+                [alias_runtime.to_string()],
+            )
+            .unwrap();
+        }
     }
 
     #[tokio::test]
