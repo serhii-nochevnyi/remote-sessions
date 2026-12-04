@@ -9,9 +9,9 @@ use remote_sessions_host::{
     },
     model::{
         DesktopSessionRequest, DesktopSessionResponse, HistoryObservation, HistoryOrigin,
-        HistoryStopStatus, InstalledAgentIdentity, InstalledAgentMessage, InstalledAgentReply,
-        InstalledAgentRequest, LocalFileIdentity, ProductIssue, ProductRequest, ProductResponse,
-        Request, Response, Runtime, RuntimeOrigin,
+        InstalledAgentIdentity, InstalledAgentMessage, InstalledAgentReply, InstalledAgentRequest,
+        LocalFileIdentity, ProductIssue, ProductRequest, ProductResponse, Request, Response,
+        Runtime, RuntimeOrigin,
     },
     product_catalog_directory, validate_directory,
 };
@@ -1226,17 +1226,29 @@ async fn managed_runtimes(
         bail!("Current managed runtime observations unavailable");
     };
     let mut live = Vec::new();
+    let mut matched = Vec::new();
     for runtime in runtimes {
-        let originals = || {
-            original
-                .iter()
-                .filter(|row| row.shares_identity_with(&runtime))
-        };
-        if runtime.origin != RuntimeOrigin::Managed || runtime.exited {
+        let mut originals = original
+            .iter()
+            .filter(|row| row.shares_identity_with(&runtime));
+        let previous = originals.next();
+        if let Some(row) = previous {
             ensure!(
-                originals().next().is_none(),
-                "A managed runtime lost its exact live identity"
+                originals.next().is_none()
+                    && !matched.contains(&row)
+                    && runtime.origin == RuntimeOrigin::Managed
+                    && row.session == runtime.session_id
+                    && row.runtime == runtime.runtime_id
+                    && Some(row.operation) == runtime.operation_id
+                    && Some(row.workspace) == runtime.workspace_id
+                    && row.pane == runtime.pane_id
+                    && (runtime.pane_pid == Some(row.pid)
+                        || (runtime.exited && runtime.pane_pid.is_none())),
+                "A managed runtime changed or has conflicting inventory"
             );
+            matched.push(row);
+        }
+        if runtime.origin != RuntimeOrigin::Managed || runtime.exited {
             continue;
         }
         let pid = runtime
@@ -1256,7 +1268,7 @@ async fn managed_runtimes(
             birth: machine.process(pid)?.birth,
         };
         ensure!(
-            originals().all(|row| *row == observed)
+            previous.is_none_or(|row| *row == observed)
                 && !live
                     .iter()
                     .any(|row: &LiveRuntime| row.shares_identity_with(&runtime)),
@@ -1306,7 +1318,7 @@ fn history_before(session: Uuid) -> Option<String> {
         .map(|value| Uuid::from_u128(value).simple().to_string())
 }
 
-async fn verify_stopped_runtime(
+async fn verify_exited_runtime(
     machine: &impl Machine,
     scope: &Scope,
     agent: InstalledAgentIdentity,
@@ -1333,7 +1345,7 @@ async fn verify_stopped_runtime(
     let (row, later) = rows
         .split_first()
         .context("Exact managed History row missing")?;
-    // @security: Verify the Stop witness against the immutable launch attempt in the pre-Restart inventory.
+    // @security: History must corroborate the immutable launch attempt from before Restart.
     ensure!(
         row.origin == HistoryOrigin::Managed
             && row.session_id == runtime.session
@@ -1341,9 +1353,8 @@ async fn verify_stopped_runtime(
             && row.workspace_id == Some(runtime.workspace)
             && row.operation_id == Some(runtime.operation)
             && row.observation == HistoryObservation::ConfirmedExited
-            && row.stop_operation.is_some_and(|stop| {
-                stop.status == HistoryStopStatus::Stopped
-                    && stop.operation.session_id == runtime.session
+            && row.stop_operation.is_none_or(|stop| {
+                stop.operation.session_id == runtime.session
                     && stop.operation.runtime_id == runtime.runtime
                     && !stop.operation.mutation_id.is_nil()
             })
@@ -1352,7 +1363,7 @@ async fn verify_stopped_runtime(
                     || other.runtime_id == Some(runtime.runtime)
                     || other.operation_id == Some(runtime.operation)
             }),
-        "A missing managed runtime has no exact durable Stop settlement"
+        "A missing managed runtime has no exact confirmed exit in History"
     );
     Ok(())
 }
@@ -2281,7 +2292,7 @@ impl InstalledServices {
             verify_dependencies().await?;
             let observed = managed_runtimes(machine, scope, replacement, &live).await?;
             for runtime in live.iter().filter(|runtime| !observed.contains(runtime)) {
-                verify_stopped_runtime(machine, scope, replacement, runtime).await?;
+                verify_exited_runtime(machine, scope, replacement, runtime).await?;
             }
             ensure!(
                 prove_agent(machine, scope, intent).await?.identity == replacement,
@@ -2442,8 +2453,8 @@ mod tests {
     use remote_sessions_host::{
         installed::{provision_fixture, serve_fixture},
         model::{
-            HistoryStop, PaneLiveness, ProviderProfile, SessionHistoryRow, StopIdentity,
-            StopStatus, tmux_name,
+            HistoryStop, HistoryStopStatus, PaneLiveness, ProviderProfile, SessionHistoryRow,
+            StopIdentity, StopStatus, tmux_name,
         },
         product_launch::managed_launch_argument,
     };
@@ -2476,10 +2487,39 @@ mod tests {
         }
     }
 
+    async fn exit_fixture_provider(tmux: &Path, run: &Path, pane: &str, pid: u32) {
+        let signal = Command::new("/bin/kill")
+            .args(["-TERM", &pid.to_string()])
+            .output()
+            .await
+            .unwrap();
+        output_text(&signal).unwrap();
+        wait_for(|| async {
+            let output = Command::new(tmux)
+                .arg("-N")
+                .arg("-S")
+                .arg(run.join("tmux.sock"))
+                .args(["display-message", "-p", "-t", pane, "#{pane_dead}"])
+                .output()
+                .await?;
+            ensure!(output_text(&output)?.trim() == "1", "Fixture pane still live");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
     struct StopDrainProbe {
         target_pid: u32,
         inventoried_target: bool,
         acknowledged: oneshot::Sender<bool>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum StopDuringRepair {
+        Stopped,
+        IndependentExit,
+        LostReply,
     }
 
     #[derive(Clone, Copy)]
@@ -2508,6 +2548,7 @@ mod tests {
         helper: Option<PathBuf>,
         restarts: usize,
         stop_drain_probe: Option<StopDrainProbe>,
+        exit_on_restart: Option<(String, u32)>,
         changed_birth: Option<(usize, u32)>,
     }
 
@@ -2586,6 +2627,7 @@ mod tests {
             let run = scope.run();
             let tmux = intent.tmux.clone();
             let catalog = scope.catalog();
+            let actual_tmux = self.actual_tmux.clone();
             let path = scope.path();
             let lose_restart_reply = self.lose_bootstrap_reply;
             shared.agent_task = Some(tokio::spawn(async move {
@@ -2605,6 +2647,10 @@ mod tests {
                     let Some(observations) = observations.upgrade() else {
                         break;
                     };
+                    let exit_on_restart = observations.lock().unwrap().exit_on_restart.take();
+                    if let Some((pane, pid)) = exit_on_restart {
+                        exit_fixture_provider(&actual_tmux, &run, &pane, pid).await;
+                    }
                     let mut observed = observations.lock().unwrap();
                     observed.restarts += 1;
                     identity.birth += 1;
@@ -2881,7 +2927,7 @@ mod tests {
                 &format!(
                     r#"#!/bin/bash
 stop_gate={}
-drop_stop_reply=
+stop_mode=
 args=()
 for arg; do
   case "$arg" in
@@ -2892,14 +2938,15 @@ for arg; do
       if [ -d "$stop_gate" ]; then
         printf 'stop\n' >> "$stop_gate/dispatched"
         while [ ! -f "$stop_gate/release" ]; do /bin/sleep 0.01; done
-        if [ -s "$stop_gate/release" ]; then drop_stop_reply=1; fi
+        stop_mode=$(/bin/cat "$stop_gate/release")
       fi
       ;;
   esac
   args+=("$arg")
 done
 tmux={}
-if [ -n "$drop_stop_reply" ]; then
+if [ "$stop_mode" = skip ]; then exit 1; fi
+if [ "$stop_mode" = drop ]; then
   "$tmux" "${{args[@]}}" >/dev/null
   exit 1
 fi
@@ -3043,8 +3090,14 @@ exec "$tmux" "${{args[@]}}"
             &self,
             intent: &Intent,
             target: &LiveRuntime,
-            expected: StopStatus,
+            disposition: StopDuringRepair,
         ) -> (ServiceStatus, InstalledAgentIdentity, StopIdentity) {
+            let expected = match disposition {
+                StopDuringRepair::Stopped => StopStatus::Stopped,
+                StopDuringRepair::IndependentExit | StopDuringRepair::LostReply => {
+                    StopStatus::Unconfirmed
+                }
+            };
             let before = prove_agent(&self.machine, &self.scope, intent)
                 .await
                 .unwrap()
@@ -3092,10 +3145,19 @@ exec "$tmux" "${{args[@]}}"
                         "Repair did not inventory the admitted Stop's target before Restart"
                     );
                     assert_eq!(self.machine.observations.lock().unwrap().restarts, restarts);
-                    let reply = if expected == StopStatus::Unconfirmed {
-                        "drop"
-                    } else {
-                        ""
+                    let reply = match disposition {
+                        StopDuringRepair::Stopped => "",
+                        StopDuringRepair::LostReply => "drop",
+                        StopDuringRepair::IndependentExit => {
+                            exit_fixture_provider(
+                                &self.machine.actual_tmux,
+                                &self.scope.run(),
+                                &target.pane,
+                                target.pid,
+                            )
+                            .await;
+                            "skip"
+                        }
                     };
                     fs::write(gate.join("release-pending"), reply).unwrap();
                     fs::rename(gate.join("release-pending"), gate.join("release")).unwrap();
@@ -3957,7 +4019,6 @@ exec "$tmux" "${{args[@]}}"
         let [earlier, peer, target] = live.as_slice() else {
             panic!("{live:?}");
         };
-        // Keep an earlier Session in History with no live Runtime for the cursor check.
         let removed = StdCommand::new(&machine.actual_tmux)
             .args([
                 OsStr::new("-N"),
@@ -3979,7 +4040,7 @@ exec "$tmux" "${{args[@]}}"
         let before_tmux = tmux_server(machine, scope, intent).await.unwrap();
         let before_catalog = CatalogIdentity::read(&scope.catalog()).unwrap();
         let (status, replacement, stopped) = fixture
-            .stop_during_repair(intent, target, StopStatus::Stopped)
+            .stop_during_repair(intent, target, StopDuringRepair::Stopped)
             .await;
         assert!(status.ready(), "{status:?}");
         assert_eq!(
@@ -4031,9 +4092,52 @@ exec "$tmux" "${{args[@]}}"
             })
         );
 
+        let natural = fixture.create_managed().await;
+        machine.observations.lock().unwrap().exit_on_restart =
+            Some((natural.pane.clone(), natural.pid));
+        let status = fixture.bridge.repair_agent().await;
+        assert!(status.ready(), "{status:?}");
+        let replacement = prove_agent(machine, scope, intent).await.unwrap().identity;
+        let history = fixture
+            .history(replacement, history_before(natural.session))
+            .await;
+        assert_eq!(history[0].session_id, natural.session);
+        assert_eq!(history[0].runtime_id, Some(natural.runtime));
+        assert_eq!(history[0].observation, HistoryObservation::ConfirmedExited);
+        assert_eq!(history[0].stop_operation, None);
+        assert_eq!(
+            fixture.live_runtimes().await.unwrap().as_slice(),
+            std::slice::from_ref(peer)
+        );
+        Fixture::open(&fixture.bridge, peer).await;
+
+        let independent = fixture.create_managed().await;
+        let (status, replacement, operation) = fixture
+            .stop_during_repair(intent, &independent, StopDuringRepair::IndependentExit)
+            .await;
+        assert!(status.ready(), "{status:?}");
+        let history = fixture
+            .history(replacement, history_before(independent.session))
+            .await;
+        assert_eq!(history[0].session_id, independent.session);
+        assert_eq!(history[0].runtime_id, Some(independent.runtime));
+        assert_eq!(history[0].observation, HistoryObservation::ConfirmedExited);
+        assert_eq!(
+            history[0].stop_operation,
+            Some(HistoryStop {
+                operation,
+                status: HistoryStopStatus::Unconfirmed,
+            })
+        );
+        assert_eq!(
+            fixture.live_runtimes().await.unwrap().as_slice(),
+            std::slice::from_ref(peer)
+        );
+        Fixture::open(&fixture.bridge, peer).await;
+
         let uncertain = fixture.create_managed().await;
         let (status, replacement, operation) = fixture
-            .stop_during_repair(intent, &uncertain, StopStatus::Unconfirmed)
+            .stop_during_repair(intent, &uncertain, StopDuringRepair::LostReply)
             .await;
         assert_eq!(status.issue, Some(ServiceIssue::RepairUnverified));
         assert!(!status.can_repair && !status.can_setup);
@@ -4054,11 +4158,13 @@ exec "$tmux" "${{args[@]}}"
             })
         );
 
-        machine.observations.lock().unwrap().changed_birth = Some((3, peer.pid));
+        Fixture::open(&fixture.bridge, peer).await;
+
+        machine.observations.lock().unwrap().changed_birth = Some((5, peer.pid));
         let status = fixture.bridge.repair_agent().await;
         assert_eq!(status.issue, Some(ServiceIssue::RepairUnverified));
         assert!(!status.can_repair && !status.can_setup);
-        assert_eq!(machine.observations.lock().unwrap().restarts, 3);
+        assert_eq!(machine.observations.lock().unwrap().restarts, 5);
         assert_eq!(machine.bootstrap_entries(), bootstraps);
         assert_eq!(
             tmux_server(machine, scope, intent).await.unwrap(),
