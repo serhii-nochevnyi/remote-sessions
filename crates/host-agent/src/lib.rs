@@ -33,6 +33,130 @@ mod w1_create_tests {
         rows
     }
 
+    #[tokio::test]
+    async fn w3_installed_terminal_ownership() {
+        use crate::model::{INPUT_LEASE_TTL, ResizeEpoch, TerminalView};
+        use std::time::Instant;
+
+        let fixture = Fixture::new();
+        let (_master, _slave, tty) = observation_pty();
+        fixture.birth_device(&tty);
+        let engine = fixture.engine().with_fixture_sender();
+        let clock = engine.fixture_clock();
+        let fixed = Instant::now();
+        *clock.lock().unwrap() = Some(fixed);
+        let job = fixture.serve_engine(engine, fixture.lane().await).await;
+        let workspace = fixture.register().await;
+        let CreateState::Confirmed { outcome, .. } =
+            fixture.call(&create(Uuid::new_v4(), workspace, None)).await
+        else {
+            panic!("expected a live managed launch");
+        };
+        let runtime_id = outcome.runtime.runtime_id;
+        let local = async |message| request(&fixture.root, &message).await.unwrap();
+        let Response::TerminalOpened { status } = local(Request::OpenTerminal {
+            runtime_id,
+            view_id: Uuid::new_v4(),
+        })
+        .await
+        else {
+            panic!("expected terminal scope");
+        };
+        let terminal = status.terminal;
+        let acquire = async || {
+            let Response::TerminalControl { token, epoch } = local(Request::AcquireTerminal {
+                terminal: terminal.clone(),
+            })
+            .await
+            else {
+                panic!("expected a terminal grant");
+            };
+            (token, epoch)
+        };
+        let observe = async |terminal: TerminalView, epoch| {
+            local(Request::TerminalOwnership { terminal, epoch }).await
+        };
+        let check = async |terminal: TerminalView, epoch, held| {
+            let response = observe(terminal.clone(), epoch).await;
+            let wire = serde_json::to_value(response).unwrap();
+            let expected = serde_json::json!({
+                    "result": "terminal_ownership", "terminal": terminal, "epoch": epoch, "held": held
+            });
+            assert!(
+                wire == expected,
+                "Unexpected terminal ownership fields or values"
+            );
+        };
+        let (token, epoch) = acquire().await;
+        check(terminal.clone(), epoch, true).await;
+        check(
+            TerminalView {
+                view_id: Uuid::new_v4(),
+                ..terminal.clone()
+            },
+            epoch,
+            false,
+        )
+        .await;
+        check(
+            terminal.clone(),
+            ResizeEpoch {
+                owner: Uuid::new_v4(),
+                ..epoch
+            },
+            false,
+        )
+        .await;
+        assert!(matches!(
+            observe(
+                terminal.clone(),
+                ResizeEpoch {
+                    agent: Uuid::new_v4(),
+                    ..epoch
+                }
+            )
+            .await,
+            Response::TerminalChanged {}
+        ));
+        let mut changed = terminal.clone();
+        changed.target.process_start += 1;
+        assert!(matches!(
+            observe(changed, epoch).await,
+            Response::TerminalChanged {}
+        ));
+        let mut changed = terminal.clone();
+        changed.agent_epoch = Uuid::new_v4();
+        assert!(matches!(
+            observe(changed, epoch).await,
+            Response::TerminalChanged {}
+        ));
+
+        assert!(matches!(
+            local(Request::Release { runtime_id, token }).await,
+            Response::Accepted {}
+        ));
+        check(terminal.clone(), epoch, false).await;
+        assert!(matches!(
+            local(Request::TerminalStatus { terminal: terminal.clone() }).await,
+            Response::TerminalStatus { status } if status.epoch == Some(epoch)
+        ));
+
+        let (_, epoch) = acquire().await;
+        check(terminal.clone(), epoch, true).await;
+        *clock.lock().unwrap() = Some(fixed + INPUT_LEASE_TTL);
+        check(terminal.clone(), epoch, false).await;
+        assert!(matches!(
+            local(Request::TerminalStatus { terminal: terminal.clone() }).await,
+            Response::TerminalStatus { status } if status.epoch == Some(epoch)
+        ));
+        fixture.set(&format!("{}.dead", outcome.runtime.tmux_name), "1\n");
+        assert!(matches!(
+            observe(terminal, epoch).await,
+            Response::Error { .. }
+        ));
+        stop(job).await;
+    }
+
     fn legacy_fixture(fixture: &Fixture, slot: u32) -> (Uuid, Uuid, String) {
         let (session, runtime) = (Uuid::new_v4(), Uuid::new_v4());
         let name = tmux_name(session, runtime);
@@ -280,6 +404,161 @@ mod w1_create_tests {
                 expected_runtime_id,
                 mutation_id,
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn w3_exact_history_exit_uses_only_the_issued_attempt() {
+        let fixture = stop_fixture();
+        let catalog = fixture.lane().await;
+        let engine = fixture.engine();
+        let ProductResponse::WorkspaceRegistered { workspace } = catalog
+            .call(ProductRequest::RegisterWorkspace {
+                locator: fixture.workspace.to_str().unwrap().into(),
+            })
+            .await
+        else {
+            panic!("expected managed workspace");
+        };
+        let workspace_id = workspace.workspace_id;
+        let CreateState::Confirmed { outcome, .. } = engine
+            .create(
+                &catalog,
+                Uuid::new_v4(),
+                workspace_id,
+                model::ProviderProfile::Codex,
+                None,
+            )
+            .await
+        else {
+            panic!("expected managed launch");
+        };
+        let runtime = outcome.runtime;
+        let local = async |message| engine.handle(message, Some(&catalog)).await;
+        let Response::TerminalOpened { status } = local(Request::OpenTerminal {
+            runtime_id: runtime.runtime_id,
+            view_id: Uuid::new_v4(),
+        })
+        .await
+        .unwrap() else {
+            panic!("expected the original terminal scope");
+        };
+        let operation_id = runtime.operation_id.unwrap();
+        let session_id = runtime.session_id;
+        let terminal = status.terminal;
+        let observe = |terminal| Request::ExactHistoryExit {
+            terminal,
+            session_id,
+            operation_id,
+            workspace_id,
+            budget_ms: 1000,
+        };
+        assert!(local(observe(terminal.clone())).await.is_err());
+        let operation = StopIdentity {
+            session_id,
+            runtime_id: runtime.runtime_id,
+            mutation_id: Uuid::new_v4(),
+        };
+        assert_eq!(
+            engine
+                .desktop_session(&catalog, stop_request(operation, true))
+                .await,
+            DesktopSessionResponse::Stop {
+                operation,
+                status: StopStatus::Stopped
+            }
+        );
+        let (unrelated, _, name) = legacy_fixture(&fixture, 11);
+        assert!(matches!(
+            engine.desktop_session(&catalog, DesktopSessionRequest::History { cursor: None }).await,
+            DesktopSessionResponse::History { rows, .. }
+                if rows.iter().any(|row| row.session_id == unrelated && row.can_stop)
+        ));
+        let tmux_path = fixture.root.join("tmux");
+        let tmux = fs::read_to_string(&tmux_path).unwrap();
+        let probe = "        if test \"$#\" = 24; then\n";
+        assert_eq!(tmux.matches(probe).count(), 1);
+        let gate = r#"        if test "$#" = 24 && test -f "$name.history-stall"; then
+          touch history-stalled
+          exec /bin/sleep 20
+        fi
+"#;
+        tests::fixture_program(
+            &tmux_path,
+            &tmux.replacen(probe, &format!("{gate}{probe}"), 1),
+        );
+        fixture.set(&format!("{name}.history-stall"), "");
+        fixture.set("slow-discovery", "");
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), local(observe(terminal.clone())))
+                .await.expect("exact proof waited for unrelated History"),
+            Ok(Response::ExactHistoryExit {
+                terminal: proved, session_id: session, operation_id: issued,
+                workspace_id: workspace, stop_operation: Some(stop),
+            }) if proved == terminal && session == session_id && issued == operation_id
+                && workspace == workspace_id && stop.operation == operation
+                && stop.status == model::HistoryStopStatus::Stopped
+        ));
+        assert!(!fixture.root.join("history-stalled").exists());
+        let mut changed = terminal.clone();
+        changed.target.generation = Uuid::new_v4();
+        assert!(matches!(
+            local(observe(changed)).await,
+            Ok(Response::TerminalChanged {})
+        ));
+        let mut changed = terminal.clone();
+        changed.agent_epoch = Uuid::new_v4();
+        assert!(matches!(
+            local(observe(changed)).await,
+            Ok(Response::TerminalChanged {})
+        ));
+
+        for (alias_session, alias_runtime) in [
+            (session_id, Uuid::new_v4()),
+            (Uuid::new_v4(), runtime.runtime_id),
+        ] {
+            let db = rusqlite::Connection::open(fixture.catalog.join("catalog.sqlite3")).unwrap();
+            db.execute(
+                "INSERT INTO legacy_history (session_id, runtime_id, origin, proof)
+                 VALUES (?1, ?2, 'legacy_managed', '{}')",
+                rusqlite::params![alias_session.to_string(), alias_runtime.to_string()],
+            )
+            .unwrap();
+            assert!(matches!(
+                local(observe(terminal.clone())).await,
+                Err(error) if error.to_string() == "Terminal History missing or ambiguous"
+            ));
+            db.execute(
+                "DELETE FROM legacy_history WHERE session_id = ?1",
+                [alias_session.to_string()],
+            )
+            .unwrap();
+        }
+        for (alias_session, alias_runtime) in [
+            (session_id, Uuid::new_v4()),
+            (Uuid::new_v4(), runtime.runtime_id),
+        ] {
+            let db = rusqlite::Connection::open(fixture.catalog.join("catalog.sqlite3")).unwrap();
+            db.execute(
+                "INSERT INTO diagnostic_creates (session_id, runtime_id, target, nonce, generation)
+                 VALUES (?1, ?2, ?3, ?4, '{}')",
+                rusqlite::params![
+                    alias_session.to_string(),
+                    alias_runtime.to_string(),
+                    tmux_name(alias_session, alias_runtime),
+                    Uuid::new_v4().to_string(),
+                ],
+            )
+            .unwrap();
+            assert!(matches!(
+                local(observe(terminal.clone())).await,
+                Err(error) if error.to_string() == "Terminal History missing or ambiguous"
+            ));
+            db.execute(
+                "DELETE FROM diagnostic_creates WHERE runtime_id = ?1",
+                [alias_runtime.to_string()],
+            )
+            .unwrap();
         }
     }
 
@@ -1349,6 +1628,22 @@ mod w1_create_tests {
             panic!("fixture did not settle its launch");
         };
         let runtime = outcome.runtime;
+        let exact_terminal = if matches!(projection, ExitProjection::ExactRow) {
+            let Response::TerminalOpened { status } = request(
+                &fixture.root,
+                &Request::OpenTerminal {
+                    runtime_id: runtime.runtime_id,
+                    view_id: Uuid::new_v4(),
+                },
+            )
+            .await
+            .unwrap() else {
+                panic!("expected the original terminal scope");
+            };
+            Some(status.terminal)
+        } else {
+            None
+        };
         let operation = StopIdentity {
             session_id: runtime.session_id,
             runtime_id: runtime.runtime_id,
@@ -1529,6 +1824,22 @@ mod w1_create_tests {
                 assert_eq!(session_history(&fixture).await, vec![exited.clone()]);
             }
             ExitProjection::ExactRow => {
+                let terminal = exact_terminal.unwrap();
+                let proof = request(
+                    &fixture.root,
+                    &Request::ExactHistoryExit {
+                        terminal: terminal.clone(),
+                        session_id: operation.session_id,
+                        operation_id: runtime.operation_id.unwrap(),
+                        workspace_id: workspace,
+                        budget_ms: 1000,
+                    },
+                )
+                .await
+                .unwrap();
+                assert!(matches!(proof, Response::ExactHistoryExit {
+                    terminal: proved, stop_operation, ..
+                } if proved == terminal && stop_operation == expected_stop));
                 let (mut exact, _) = saved(&lane).await;
                 fixture
                     .engine()
@@ -3321,8 +3632,40 @@ pub mod w1_history {
         proof: LegacyHistoryProof,
     }
 
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn seed_enrolled_route_fixture(directory: &Path, route: &Route) -> Result<()> {
+        let LegacyHistoryProof::W1 { attempt, .. } = &route.proof else {
+            anyhow::bail!("Expected a W1 enrollment fixture");
+        };
+        catalog::installed_catalog_identity(directory)?;
+        let db = rusqlite::Connection::open_with_flags(
+            directory.join("catalog.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        db.execute(
+            "INSERT INTO legacy_history (session_id, runtime_id, workspace_id, origin, proof)
+             VALUES (?1, ?2, ?3, 'enrolled_w1', ?4)",
+            rusqlite::params![
+                attempt.session_id.to_string(),
+                attempt.runtime_id.to_string(),
+                attempt.workspace_id.to_string(),
+                serde_json::to_string(&route.proof)?,
+            ],
+        )?;
+        Ok(())
+    }
+
     impl Route {
         pub async fn open(&self, view_id: Uuid) -> Result<(PathBuf, PathBuf, TerminalStatus)> {
+            self.open_checked(view_id, async || Ok(())).await
+        }
+
+        pub async fn open_checked(
+            &self,
+            view_id: Uuid,
+            before_open: impl AsyncFnOnce() -> Result<()>,
+        ) -> Result<(PathBuf, PathBuf, TerminalStatus)> {
             let LegacyHistoryProof::W1 {
                 source,
                 attempt,
@@ -3339,6 +3682,7 @@ pub mod w1_history {
                     "Original W1 terminal is unavailable"
                 );
                 let peer = SourceObservation::connection(&sample.scope, source).await?;
+                before_open().await?;
                 let status = open_verified(peer, attempt.runtime_id, view_id, terminal).await?;
                 sample.check_tmux_peer(attempt.generation.pid).await?;
                 Ok((sample.scope.state, sample.tmux_client, status))
@@ -3442,8 +3786,16 @@ pub mod w1_history {
         session_id: Uuid,
         runtime_id: Uuid,
     ) -> Result<Box<Route>> {
-        let reply: Message<Reply> = exchange(
-            directory,
+        resolve_on(&mut connect_agent(directory).await?, session_id, runtime_id).await
+    }
+
+    pub async fn resolve_on(
+        stream: &mut UnixStream,
+        session_id: Uuid,
+        runtime_id: Uuid,
+    ) -> Result<Box<Route>> {
+        let reply: Message<Reply> = exchange_on_ref(
+            stream,
             &Message {
                 w1_history: Action::Resolve {
                     session_id,

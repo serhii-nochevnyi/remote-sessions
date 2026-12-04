@@ -1845,6 +1845,31 @@ impl Catalog {
             .map_err(database_error)
     }
 
+    pub(crate) fn managed_history_exact(
+        &self,
+        session_id: Uuid,
+        runtime_id: Uuid,
+    ) -> CatalogResult<Option<HistoryRecord>> {
+        // @invariant: Check both identities in one snapshot to reject collisions.
+        let snapshot = self
+            .connection
+            .unchecked_transaction()
+            .map_err(database_error)?;
+        let conflicts: bool = snapshot
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_attempts WHERE id = ?2 AND session_id <> ?1)
+                     OR EXISTS(SELECT 1 FROM legacy_history WHERE session_id = ?1 OR runtime_id = ?2)
+                     OR EXISTS(SELECT 1 FROM diagnostic_creates WHERE session_id = ?1 OR runtime_id = ?2)",
+                params![session_id.to_string(), runtime_id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(database_error)?;
+        if conflicts {
+            return Ok(None);
+        }
+        self.history_exact(session_id)
+    }
+
     pub(crate) fn history(&self, cursor: Option<&str>) -> CatalogResult<HistoryPage> {
         let after = match cursor {
             None => String::new(),
