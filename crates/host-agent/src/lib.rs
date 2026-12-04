@@ -1549,48 +1549,116 @@ mod w1_create_tests {
         stop(job).await;
 
         let legacy = Fixture::new();
-        let session = Uuid::new_v4();
-        let runtime_id = Uuid::new_v4();
-        let name = tmux_name(session, runtime_id);
-        legacy.set("names", format!("{name}\n"));
-        legacy.set(
-            &format!("{name}.pane"),
-            format!("$9|@9|%9|{}\n", std::process::id()),
+        let (session, runtime_id, name) = legacy_fixture(&legacy, 9);
+        let legacy_lane = legacy.lane().await;
+        let legacy_job = legacy.serve(legacy_lane.clone()).await;
+        let rows = session_history(&legacy).await;
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(
+            (row.session_id, row.runtime_id),
+            (session, Some(runtime_id))
         );
-        legacy.set(&format!("{name}.dead"), "0\n");
-        let legacy_job = legacy.serve(legacy.lane().await).await;
-        for expected in [HistoryObservation::Running, HistoryObservation::Unavailable] {
-            let ProductResponse::DesktopSession {
-                response:
-                    DesktopSessionResponse::History {
-                        rows,
-                        next_cursor: None,
-                    },
-            } = product_request(
+        assert_eq!(row.origin, model::HistoryOrigin::LegacyManaged);
+        assert_eq!(row.observation, HistoryObservation::Running);
+        assert!(row.workspace_id.is_none() && row.provider.is_none() && row.operation_id.is_none());
+
+        legacy.set("names", "");
+        fs::remove_file(legacy.root.join(format!("{name}.pane"))).unwrap();
+        fs::remove_file(legacy.root.join(format!("{name}.dead"))).unwrap();
+        let retained = vec![SessionHistoryRow {
+            observation: HistoryObservation::Unavailable,
+            can_stop: false,
+            ..row.clone()
+        }];
+        assert_eq!(session_history(&legacy).await, retained);
+
+        let new_runtime = Uuid::new_v4();
+        let diagnostic_dispatches = legacy.root.join("diagnostic-dispatched");
+        let generation_attempts = legacy.root.join("generation-attempts");
+        for (session, runtime_id) in [(session, new_runtime), (Uuid::new_v4(), runtime_id)] {
+            let response = request(
                 &legacy.root,
-                &ProductRequest::DesktopSession {
-                    request: DesktopSessionRequest::History { cursor: None },
-                },
+                &diagnostic_create(&legacy, session, runtime_id),
             )
             .await
-            .unwrap()
-            else {
-                panic!("legacy history unavailable");
-            };
-            assert_eq!(rows.len(), 1);
-            let row = &rows[0];
-            assert_eq!(
-                (row.session_id, row.runtime_id),
-                (session, Some(runtime_id))
-            );
-            assert_eq!(row.origin, model::HistoryOrigin::LegacyManaged);
-            assert_eq!(row.observation, expected);
+            .unwrap();
             assert!(
-                row.workspace_id.is_none() && row.provider.is_none() && row.operation_id.is_none()
+                matches!(&response, Response::Error { message }
+                    if message == "session/runtime already exists; reconcile instead of retrying creation"),
+                "unexpected diagnostic response for {session}/{runtime_id}: {response:?}"
             );
-            legacy.set("names", "");
+            assert!(
+                !diagnostic_dispatches.exists(),
+                "diagnostic creation dispatched for {session}/{runtime_id}"
+            );
+            assert!(!generation_attempts.exists());
+            let reservation = legacy_lane
+                .run(move |db, _| db.diagnostic(runtime_id, session))
+                .await
+                .unwrap();
+            assert!(reservation.is_none());
+            assert_eq!(session_history(&legacy).await, retained);
         }
+
+        let generation = ServerGeneration {
+            pid: 42,
+            start: 100,
+            token: Uuid::new_v4(),
+        };
+        let target = tmux_name(session, new_runtime);
+        let nonce = Uuid::new_v4();
+        rusqlite::Connection::open(legacy.catalog.join("catalog.sqlite3"))
+            .unwrap()
+            .execute(
+                "INSERT INTO diagnostic_creates (session_id, runtime_id, target, nonce, generation)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    session.to_string(),
+                    new_runtime.to_string(),
+                    target,
+                    nonce.to_string(),
+                    serde_json::to_string(&generation).unwrap(),
+                ],
+            )
+            .unwrap();
+        let pid = std::process::id();
+        legacy.set("generation", generation.token.to_string());
+        legacy.set("names", format!("{target}\n"));
+        legacy.set(&format!("{target}.pane"), format!("$10|@10|%10|{pid}\n"));
+        legacy.set(&format!("{target}.dead"), "0\n");
+        legacy.set(
+            &format!("{target}.diagnostic"),
+            format!("{nonce}:$10:@10:%10:{pid}\n"),
+        );
+        let response = request(
+            &legacy.root,
+            &diagnostic_create(&legacy, session, new_runtime),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(&response, Response::Created { runtime }
+                if (runtime.session_id, runtime.runtime_id) == (session, new_runtime)
+                    && runtime.tmux_name == target && runtime.pane_id == "%10"),
+            "existing diagnostic reservation failed to recover: {response:?}"
+        );
+        let mark = diagnostic_mark(&legacy_lane, session, new_runtime).await;
+        assert_eq!(mark.nonce, nonce);
+        assert_eq!(mark.generation, generation);
+        assert_eq!(
+            mark.pane.unwrap(),
+            catalog::PaneIdentity {
+                session: "$10".into(),
+                window: "@10".into(),
+                pane: "%10".into(),
+                pid,
+            }
+        );
+        assert!(!diagnostic_dispatches.exists());
+        assert!(!generation_attempts.exists());
         assert_eq!(legacy.dispatches(), 0);
+        assert_eq!(session_history(&legacy).await, retained);
         stop(legacy_job).await;
 
         use catalog::StopDisposition;

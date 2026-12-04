@@ -1429,7 +1429,7 @@ impl Catalog {
              SELECT ?1, ?2, ?3, ?4, ?5
              WHERE NOT EXISTS (SELECT 1 FROM runtime_attempts WHERE id = ?1 OR session_id = ?2)
                AND NOT EXISTS (SELECT 1 FROM diagnostic_creates WHERE runtime_id = ?1 OR session_id = ?2)
-               AND NOT EXISTS (SELECT 1 FROM legacy_history WHERE origin = 'enrolled_w1' AND (runtime_id = ?1 OR session_id = ?2))",
+               AND NOT EXISTS (SELECT 1 FROM legacy_history WHERE runtime_id = ?1 OR session_id = ?2)",
             params![mark.runtime_id.to_string(), mark.session_id.to_string(), mark.target,
                 mark.nonce.to_string(), json(&mark.generation)?],
         ).map_err(database_error)?;
@@ -3174,6 +3174,41 @@ mod tests {
             );
         }
         let mut db = open_fixture(&dir).unwrap();
+        let retained = db.history_exact(legacy_session).unwrap().unwrap();
+        for (session_id, runtime_id) in [
+            (legacy_session, Uuid::new_v4()),
+            (Uuid::new_v4(), legacy_runtime),
+        ] {
+            let collision = Operation {
+                key: Uuid::new_v4(),
+                id: Uuid::new_v4(),
+                session_id,
+                runtime_id,
+                target: tmux_name(session_id, runtime_id),
+                nonce: Uuid::new_v4(),
+                ..operation.clone()
+            };
+            assert!(!db.reserve(&collision).unwrap());
+            assert!(db.operation(collision.key).unwrap().is_none());
+            assert!(
+                db.operation_for_target(runtime_id, session_id)
+                    .unwrap()
+                    .is_none()
+            );
+            let diagnostic = DiagnosticCreate {
+                session_id,
+                runtime_id,
+                target: collision.target,
+                nonce: collision.nonce,
+                generation: collision.generation,
+                pane: None,
+            };
+            assert!(!db.mark_diagnostic(&diagnostic).unwrap());
+            assert!(db.diagnostic(runtime_id, session_id).unwrap().is_none());
+        }
+        let after = db.history_exact(legacy_session).unwrap().unwrap();
+        assert_eq!(after.row, retained.row);
+        assert_eq!(after.legacy, retained.legacy);
         let mut expected = vec![session_id, legacy_session];
         for _ in 0..HISTORY_PAGE_LIMIT {
             let session_id = Uuid::new_v4();
