@@ -539,8 +539,19 @@ pub enum TerminalClosure {
 enum Retirement {
     Typed(TerminalClosure),
     Eof,
+    FinalOutput(TerminalClosure),
     ReceiverClosed,
     Failed,
+}
+
+impl Retirement {
+    fn drain_closure(self) -> Option<TerminalClosure> {
+        match self {
+            Self::Eof => Some(TerminalClosure::Eof),
+            Self::FinalOutput(closure) => Some(closure),
+            _ => None,
+        }
+    }
 }
 
 const VIEW_LIMIT: usize = 8;
@@ -1142,6 +1153,7 @@ enum GridBarrier {
     Issued(GeometryEvent),
     Successor(TerminalStatus),
     PublishAuthority(TerminalStatus),
+    HistoricalDrain,
 }
 
 struct Output {
@@ -1164,7 +1176,7 @@ impl Output {
         self.writable = false;
     }
 
-    fn drain_eof(&mut self) -> Result<Chunk> {
+    fn drain_final_output(&mut self, closure: TerminalClosure) -> Result<Chunk> {
         ensure!(
             !matches!(
                 &self.pending,
@@ -1178,7 +1190,7 @@ impl Output {
                 ..Chunk::empty()
             }),
             Ok(PtyEvent::Boundary) => bail!(DRAIN_TIMEOUT_ERROR),
-            Err(_) => Ok(Chunk::closed(TerminalClosure::Eof)),
+            Err(_) => Ok(Chunk::closed(closure)),
         }
     }
 }
@@ -1272,6 +1284,10 @@ impl View {
         matches!(*self.retirement.borrow(), Some(Retirement::Eof))
     }
 
+    fn drain_closure(&self) -> Option<TerminalClosure> {
+        self.retirement.borrow().and_then(Retirement::drain_closure)
+    }
+
     fn historical_drain_expired(&self, views: &Views) -> bool {
         self.reader_state.load(Ordering::Acquire) == EXIT_DRAIN
             && matches!(
@@ -1361,8 +1377,20 @@ impl View {
         } else {
             reason
         };
-        if matches!(reason, Retirement::Eof) {
-            let allocation = self.allocation.upgrade()?;
+        // @invariant: After a historical ACK, stop the producer but retain admitted bytes.
+        let allocation = self.allocation.upgrade();
+        let reason = match reason {
+            Retirement::Typed(
+                closure @ (TerminalClosure::GeometryTimeout | TerminalClosure::Overflow { .. }),
+            ) if self.reader_state.load(Ordering::Acquire) == EXIT_DRAIN
+                && allocation.is_some() =>
+            {
+                Retirement::FinalOutput(closure)
+            }
+            _ => reason,
+        };
+        if reason.drain_closure().is_some() {
+            let allocation = allocation?;
             let view = views.live.remove(&id)?;
             self.drain_revision.store(0, Ordering::Relaxed);
             let expires = Instant::now() + EOF_TTL;
@@ -1424,7 +1452,7 @@ impl View {
     async fn discarded(&self) {
         let mut retirement = self.retirement.subscribe();
         let _ = retirement
-            .wait_for(|reason| matches!(reason, Some(reason) if !matches!(reason, Retirement::Eof)))
+            .wait_for(|reason| reason.is_some_and(|reason| reason.drain_closure().is_none()))
             .await;
     }
 
@@ -1474,9 +1502,9 @@ impl PendingRead<'_> {
         let retirement = *self.view.retirement.borrow();
         match retirement {
             Some(Retirement::Typed(closure)) => Ok(Chunk::closed(closure)),
-            Some(Retirement::Eof) => {
+            Some(reason) if reason.drain_closure().is_some() => {
                 let chunk = result?;
-                if chunk.closure == Some(TerminalClosure::Eof) {
+                if chunk.closure == reason.drain_closure() {
                     self.view
                         .retire_locked(&mut views, Retirement::ReceiverClosed);
                     return Ok(chunk);
@@ -1537,7 +1565,7 @@ fn supervise(
     });
     let deadline = Instant::now() + CLEANUP_BUDGET;
     view.master.lock().unwrap().take();
-    let output_cleanup = (!view.eof_draining()).then(|| {
+    let output_cleanup = view.drain_closure().is_none().then(|| {
         let cleanup = view.clone();
         view.handle.spawn(async move {
             cleanup.output.lock().await.discard();
@@ -2697,7 +2725,8 @@ async fn poll_output(
     let mut chunk = Chunk::empty();
     let reading_at = now();
     let remaining = drain_budget(output.drain_started, reading_at)?;
-    let refresh = if !view.output_only() && reading_at >= output.refresh_at {
+    let historical = matches!(&output.pending, Some(GridBarrier::HistoricalDrain));
+    let refresh = if !historical && !view.output_only() && reading_at >= output.refresh_at {
         Some(match remaining {
             Some(time) => tokio::time::timeout(time, status_reply(view))
                 .await
@@ -2714,7 +2743,7 @@ async fn poll_output(
             drain_budget(output.drain_started, now())?;
             let views = views.as_deref_mut().context("View detached")?;
             if arbitrate_status(views, view, &status)? {
-                return output.drain_eof();
+                return output.drain_final_output(TerminalClosure::Eof);
             }
             let status = status.map_err(StatusFailure::into_error)?;
             ensure!(
@@ -2752,11 +2781,15 @@ async fn poll_output(
     let event = tokio::select! {
         biased;
         _ = view.retired() => {
-            ensure!(view.eof_draining(), "View detached");
-            return output.drain_eof();
+            return output.drain_final_output(view.drain_closure().context("View detached")?);
         }
         event = tokio::time::timeout(wait, output.receiver.recv()) => event,
     };
+    if historical && let Ok(Some(PtyEvent::Bytes(data))) = event {
+        // @invariant: The publisher checked the deadline before admitting these bytes.
+        chunk.data = std::mem::take(&mut *data.lock().unwrap());
+        return Ok(chunk);
+    }
     let remaining = drain_budget(output.drain_started, now())?;
     match event {
         Ok(Some(PtyEvent::Bytes(data))) => chunk.data = std::mem::take(&mut *data.lock().unwrap()),
@@ -2775,19 +2808,20 @@ async fn poll_output(
             chunk.geometry = Some(issue_grid(view, output, status, remaining, now).await?);
             chunk.status = None;
         }
-        Ok(None) if view.eof_draining() => return output.drain_eof(),
+        Ok(None) | Err(_) if let Some(closure) = view.drain_closure() => {
+            return output.drain_final_output(closure);
+        }
         Ok(None) => {
             view.retire(Retirement::ReceiverClosed);
         }
-        Err(_) if view.eof_draining() => return output.drain_eof(),
         Err(_) => {}
     }
     Ok(chunk)
 }
 
 async fn read_chunk(view: &View, output: &mut Output, now: impl Fn() -> Instant) -> Result<Chunk> {
-    if view.eof_draining() {
-        return output.drain_eof();
+    if let Some(closure) = view.drain_closure() {
+        return output.drain_final_output(closure);
     }
     let previous_epoch = output.status.epoch;
     let restored_writer = view.views.upgrade().is_some_and(|registry| {
@@ -2823,7 +2857,7 @@ async fn read_chunk(view: &View, output: &mut Output, now: impl Fn() -> Instant)
                 ..Chunk::empty()
             }
         }
-        None => poll_output(view, output, &now).await?,
+        Some(GridBarrier::HistoricalDrain) | None => poll_output(view, output, &now).await?,
     };
     let control_sample = view.views.upgrade().and_then(|views| {
         let views = views.lock().unwrap();
@@ -4008,20 +4042,29 @@ impl DesktopBridge {
                     "Terminal boundary already in progress"
                 )));
             };
-            tokio::select! {
+            let mut result = tokio::select! {
                 biased;
                 _ = view.discarded() => Err(detached(id, TerminalCommand::TerminalRead)),
                 result = read_chunk(&view, &mut output, now) => result,
-            }
-        };
-        if let Err(error) = &result {
-            let reason = if error.to_string() == DRAIN_TIMEOUT_ERROR {
-                Retirement::Typed(TerminalClosure::GeometryTimeout)
-            } else {
-                Retirement::Failed
             };
-            view.retire(reason);
-        }
+            if let Err(error) = &result {
+                let mut views = self.views.lock().unwrap();
+                if view.drain_closure().is_none() {
+                    let reason = if error.to_string() == DRAIN_TIMEOUT_ERROR {
+                        Retirement::Typed(TerminalClosure::GeometryTimeout)
+                    } else {
+                        Retirement::Failed
+                    };
+                    view.retire_locked(&mut views, reason);
+                }
+                let closure = view.drain_closure();
+                drop(views);
+                if let Some(closure) = closure {
+                    result = output.drain_final_output(closure);
+                }
+            }
+            result
+        };
         pending.finish(result)
     }
 
@@ -4302,7 +4345,11 @@ impl DesktopBridge {
             output.drain_started = None;
             view.drain_revision.store(0, Ordering::Relaxed);
         }
-        output.pending = pending;
+        output.pending = if historical.is_some() {
+            Some(GridBarrier::HistoricalDrain)
+        } else {
+            pending
+        };
         output.applied_revision = acknowledgement.revision;
         output.renderer_id = Some(acknowledgement.renderer_id);
         let terminal = &view.terminal;
@@ -4728,6 +4775,14 @@ mod tests {
             &self,
             allocation: Weak<Allocation>,
         ) -> (Arc<View>, mpsc::Sender<PtyEvent>) {
+            self.attach_with_slots(allocation, 1)
+        }
+
+        fn attach_with_slots(
+            &self,
+            allocation: Weak<Allocation>,
+            slots: usize,
+        ) -> (Arc<View>, mpsc::Sender<PtyEvent>) {
             use remote_sessions_host::model::CommittedGeometry;
             let terminal = TerminalView {
                 target: self.target.clone(),
@@ -4748,7 +4803,7 @@ mod tests {
                     intent: None,
                 },
             };
-            let (sender, receiver) = mpsc::channel(1);
+            let (sender, receiver) = mpsc::channel(slots);
             let view = Arc::new(View {
                 terminal,
                 directory: "/fixture".into(),
@@ -7305,12 +7360,17 @@ mod tests {
     #[tokio::test]
     async fn historical_idle_reader_retires_without_watchdog_poll() {
         let ipc = PasteIpc::new();
-        let (view, sender) = ipc.attach();
+        let allocation = ipc.bridge.reserve(0, None).unwrap();
+        let (view, sender) = ipc.attach_with_slots(Arc::downgrade(&allocation), 2);
         let size = view.output.lock().await.status.committed.size;
         let pair = native_pty_system().openpty(pty_size(size)).unwrap();
         let fd = pair.master.as_raw_fd().unwrap();
         set_local_pty_nonblocking(unsafe { BorrowedFd::borrow_raw(fd) }).unwrap();
         let reader = pair.master.try_clone_reader().unwrap();
+        let mut publisher = PtyPublisher::new(sender);
+        let first = vec![b'x'; OUTPUT_CHUNK_SIZE];
+        assert!(view.publish(&mut publisher, PtyRead::Bytes(&first)));
+        assert!(view.publish(&mut publisher, PtyRead::Bytes(b"final")));
         let deadline = Instant::now() + Duration::from_millis(30);
         ipc.bridge
             .views
@@ -7323,7 +7383,6 @@ mod tests {
         let active = view.clone();
         let (done, retired) = tokio::sync::oneshot::channel();
         let worker = std::thread::spawn(move || {
-            let mut publisher = PtyPublisher::new(sender);
             read_pty(
                 reader,
                 &active.reader_state,
@@ -7342,14 +7401,104 @@ mod tests {
         result
             .expect("idle historical reader outlived its deadline")
             .unwrap();
+        assert!(view.closed());
+        let key = view.terminal.view_id.to_string();
+        assert!(ipc.bridge.view(&key).is_err());
+        for expected in [first.as_slice(), b"final"] {
+            let chunk = ipc.bridge.read(&key).await.unwrap();
+            assert_eq!(chunk.data, expected);
+            assert!(!chunk.closed && !chunk.writable);
+        }
         assert_eq!(
-            ipc.bridge
-                .read(&view.terminal.view_id.to_string())
-                .await
-                .unwrap()
-                .closure,
+            ipc.bridge.read(&key).await.unwrap().closure,
             Some(TerminalClosure::GeometryTimeout)
         );
+        assert!(ipc.bridge.read(&key).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn historical_reader_keeps_admitted_output_on_overflow() {
+        let ipc = PasteIpc::new();
+        let allocation = ipc.bridge.reserve(0, None).unwrap();
+        let (view, sender) = ipc.attach_with_allocation(Arc::downgrade(&allocation));
+        view.reader_state.store(EXIT_DRAIN, Ordering::Release);
+        let mut publisher = PtyPublisher::new(sender);
+        let admitted = vec![b'x'; OUTPUT_CHUNK_SIZE];
+        assert!(view.publish(&mut publisher, PtyRead::Bytes(&admitted)));
+        assert!(!view.publish(&mut publisher, PtyRead::Bytes(b"overflow")));
+        assert!(view.closed());
+        let key = view.terminal.view_id.to_string();
+        assert!(ipc.bridge.view(&key).is_err());
+        let chunk = ipc.bridge.read(&key).await.unwrap();
+        assert_eq!(chunk.data, admitted);
+        assert!(!chunk.closed && !chunk.writable);
+        assert_eq!(
+            ipc.bridge.read(&key).await.unwrap().closure,
+            Some(TerminalClosure::Overflow { high_water: 1 })
+        );
+    }
+
+    #[tokio::test]
+    async fn historical_read_preserves_admitted_output_at_the_deadline() {
+        let ipc = PasteIpc::new();
+        let allocation = ipc.bridge.reserve(0, None).unwrap();
+        let (view, sender) = ipc.attach_with_allocation(Arc::downgrade(&allocation));
+        let started = Instant::now();
+        {
+            let mut output = view.output.lock().await;
+            output.drain_started = Some(started);
+            output.pending = Some(GridBarrier::HistoricalDrain);
+        }
+        view.reader_state.store(EXIT_DRAIN, Ordering::Release);
+        let mut publisher = PtyPublisher::new(sender);
+        assert!(view.publish(&mut publisher, PtyRead::Bytes(b"final")));
+
+        let key = view.terminal.view_id.to_string();
+        let chunk = ipc
+            .bridge
+            .read_with_clock(&key, || started + DRAIN_TIMEOUT)
+            .await
+            .unwrap();
+        assert!(view.closed());
+        assert_eq!(chunk.data, b"final");
+        assert!(!chunk.closed && !chunk.writable);
+        assert_eq!(
+            ipc.bridge.read(&key).await.unwrap().closure,
+            Some(TerminalClosure::GeometryTimeout)
+        );
+    }
+
+    #[tokio::test]
+    async fn historical_read_preserves_eof_recorded_before_deadline() {
+        let ipc = PasteIpc::new();
+        let allocation = ipc.bridge.reserve(0, None).unwrap();
+        let (view, sender) = ipc.attach_with_allocation(Arc::downgrade(&allocation));
+        let started = Instant::now();
+        {
+            let mut output = view.output.lock().await;
+            output.drain_started = Some(started);
+            output.pending = Some(GridBarrier::HistoricalDrain);
+        }
+        view.reader_state.store(EXIT_DRAIN, Ordering::Release);
+        let mut publisher = PtyPublisher::new(sender);
+        assert!(view.publish(&mut publisher, PtyRead::Bytes(b"final")));
+
+        let key = view.terminal.view_id.to_string();
+        let chunk = ipc
+            .bridge
+            .read_with_clock(&key, || {
+                view.retire(Retirement::Eof);
+                started + DRAIN_TIMEOUT
+            })
+            .await
+            .unwrap();
+        assert_eq!(chunk.data, b"final");
+        assert!(!chunk.closed && !chunk.writable);
+        assert_eq!(
+            ipc.bridge.read(&key).await.unwrap().closure,
+            Some(TerminalClosure::Eof)
+        );
+        assert!(ipc.bridge.read(&key).await.is_err());
     }
 
     async fn issued_grid_exit(proof: GridExitProof) {
@@ -7357,7 +7506,7 @@ mod tests {
 
         let ipc = PasteIpc::new();
         let allocation = ipc.bridge.reserve(0, None).unwrap();
-        let (view, sender) = ipc.attach_with_allocation(Arc::downgrade(&allocation));
+        let (view, sender) = ipc.attach_with_slots(Arc::downgrade(&allocation), 2);
         let (_, epoch, incarnation) = ipc.grant(&view).await;
         let key = view.terminal.view_id.to_string();
         let identity = TerminalInventoryBinding {
@@ -7616,6 +7765,7 @@ mod tests {
                 tail.extend(chunk.data);
                 if proof == GridExitProof::Deadline {
                     assert_eq!(tail, b"final ");
+                    assert!(view.publish(&mut publisher, PtyRead::Bytes(b"bytes")));
                     let pair = native_pty_system()
                         .openpty(pty_size(acknowledgement.size))
                         .unwrap();
@@ -7643,6 +7793,9 @@ mod tests {
                     reader.join().unwrap();
                     assert!(view.closed());
                     assert!(ipc.bridge.view(&key).is_err());
+                    let chunk = ipc.bridge.read(&key).await.unwrap();
+                    assert_eq!(chunk.data, b"bytes");
+                    assert!(!chunk.writable && !chunk.closed);
                     assert_eq!(
                         ipc.bridge.read(&key).await.unwrap().closure,
                         Some(TerminalClosure::GeometryTimeout)
