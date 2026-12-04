@@ -1148,12 +1148,13 @@ export function parseProviderReadiness(value: unknown): ProviderReadiness | null
   return { claude_code: availability(reply.claude_code), codex: availability(reply.codex) };
 }
 
-const observerHandoffs = new Map<string, { observer: string; releaseRequested: boolean }>();
+type ObserverHandoff = { observer: string; releaseRequested: boolean };
+const observerHandoffs = new Map<string, ObserverHandoff>();
 
-async function finishObserverHandoff(candidate: string) {
-  const handoff = observerHandoffs.get(candidate);
+async function finishObserverHandoff(candidate: string, handoff: ObserverHandoff | undefined) {
+  if (!handoff || observerHandoffs.get(candidate) !== handoff) return;
   observerHandoffs.delete(candidate);
-  if (handoff?.releaseRequested) {
+  if (handoff.releaseRequested) {
     await localClient.detach(handoff.observer).catch(() => undefined);
   }
 }
@@ -1202,13 +1203,15 @@ export const localClient = {
   attach: async (runtimeId: string, options?: TerminalAttachOptions) =>
     parseLiveAttachment(await invoke<unknown>("terminal_attach", { runtimeId, ...options })),
   retainObserverForConfirmation(observer: string, candidate: string) {
+    if (observer === candidate || observerHandoffs.has(candidate)) return;
     observerHandoffs.set(candidate, { observer, releaseRequested: false });
   },
   confirmWriter: async (terminal: TerminalScope, expected: TerminalInventoryBinding) => {
+    const handoff = observerHandoffs.get(terminal.view_id);
     try {
       await invoke<void>("terminal_confirm_writer", { terminal, expected });
     } finally {
-      await finishObserverHandoff(terminal.view_id);
+      await finishObserverHandoff(terminal.view_id, handoff);
     }
   },
   read: async (viewId: string) => parseChunk(await invoke<unknown>("terminal_read", { viewId })),
@@ -1242,10 +1245,11 @@ export const localClient = {
       handoff.releaseRequested = true;
       return;
     }
+    const handoffFinished = finishObserverHandoff(viewId, observerHandoffs.get(viewId));
     try {
       await invoke("terminal_detach", { viewId, failure });
     } finally {
-      await finishObserverHandoff(viewId);
+      await handoffFinished;
     }
   },
 };
