@@ -1711,6 +1711,28 @@ impl InstalledServices {
         self.fresh_action_on(&System, &scope).await
     }
 
+    pub(super) async fn check_local_writer_admission(
+        &self,
+        view: &super::View,
+        agent_pid: u32,
+    ) -> Result<()> {
+        let action = self.fresh_action().await.map_err(|issue| {
+            anyhow::anyhow!("Installed terminal admission unavailable ({issue:?})")
+        })?;
+        ensure!(
+            action.instance.agent.pid == agent_pid,
+            "Installed terminal agent changed"
+        );
+        let paths = self.paths()?;
+        ensure!(
+            paths.run == view.directory
+                && paths.tmux()? == &view.tmux
+                && action.instance.tmux.generation == Some(view.terminal.target.generation),
+            "Installed terminal tmux scope changed"
+        );
+        Ok(())
+    }
+
     pub(crate) async fn fresh_desktop_session(
         &self,
         request: DesktopSessionRequest,
@@ -2412,7 +2434,11 @@ async fn wait_for<T, F: Future<Output = Result<T>>>(mut probe: impl FnMut() -> F
 #[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
-    use crate::{CreateDisposition, CreateSubmission, DesktopBridge, WorkspaceSelection};
+    use crate::{
+        CreateDisposition, CreateSubmission, DesktopBridge, GridAcknowledgement,
+        TerminalInventoryBinding, TerminalObserverOwner, TerminalObserverUpgrade,
+        TerminalRestoration, WorkspaceSelection,
+    };
     use remote_sessions_host::{
         installed::{provision_fixture, serve_fixture},
         model::{
@@ -3130,6 +3156,130 @@ exec "$tmux" "${{args[@]}}"
             );
             bridge.detach(&attached.view_id);
         }
+
+        async fn reject_writer_after_admission_change(
+            &self,
+            runtime: &LiveRuntime,
+            tmux_generation: Option<Uuid>,
+        ) {
+            let bridge = &self.bridge;
+            let runtime = runtime.runtime.to_string();
+            let observer = bridge.attach_observer(&runtime).await.unwrap();
+            let original = bridge.view(&observer.view_id).unwrap();
+            let expected = TerminalInventoryBinding::current(
+                &observer.status.terminal,
+                &bridge.inventory().await.unwrap(),
+            )
+            .unwrap();
+            let candidate = bridge
+                .upgrade_observer(
+                    &runtime,
+                    TerminalObserverUpgrade {
+                        restoration: TerminalRestoration {
+                            previous: observer.status.terminal.clone(),
+                            agent_pid: expected.agent_pid,
+                            session_id: expected.session_id,
+                            operation_id: expected.operation_id,
+                        },
+                        owner: TerminalObserverOwner::Local,
+                    },
+                )
+                .await
+                .unwrap();
+            let status = &candidate.status;
+            bridge
+                .acknowledge_grid(
+                    &candidate.view_id,
+                    GridAcknowledgement {
+                        renderer_id: Uuid::new_v4(),
+                        epoch: status.epoch,
+                        revision: status.committed.revision,
+                        size: status.committed.size,
+                        focused: false,
+                    },
+                )
+                .await
+                .unwrap();
+
+            let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+            bridge.views.lock().unwrap().paste_fixture = Some(requests);
+            {
+                let mut observed = self.machine.observations.lock().unwrap();
+                observed.fault_catalog_probe = tmux_generation.is_none();
+                observed.changed_tmux_generation = tmux_generation;
+            }
+            let error = bridge
+                .confirm_writer(status.terminal.clone(), expected)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                if tmux_generation.is_some() {
+                    "Installed terminal tmux scope changed"
+                } else {
+                    "Installed terminal admission unavailable (CatalogUnavailable)"
+                }
+            );
+            assert!(bridge.view(&candidate.view_id).is_err());
+            assert!(
+                bridge
+                    .input(
+                        &candidate.view_id,
+                        b"x".to_vec(),
+                        &Uuid::new_v4().to_string(),
+                        false
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(
+                bridge
+                    .resize(
+                        &candidate.view_id,
+                        status.committed.size,
+                        remote_sessions_host::model::ResizeEpoch {
+                            agent: status.terminal.agent_epoch,
+                            owner: Uuid::new_v4(),
+                        },
+                        Uuid::new_v4(),
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(matches!(
+                received.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ));
+            bridge.views.lock().unwrap().paste_fixture = None;
+
+            assert!(Arc::ptr_eq(
+                &original,
+                &bridge.view(&observer.view_id).unwrap()
+            ));
+            let marker = b"output after writer confirmation failed";
+            let mut tty = fs::OpenOptions::new()
+                .write(true)
+                .open(&original.tty)
+                .unwrap();
+            std::io::Write::write_all(&mut tty, marker).unwrap();
+            drop(tty);
+            timeout(PROBE_TIMEOUT, async {
+                let mut bytes = Vec::new();
+                while !bytes.windows(marker.len()).any(|window| window == marker) {
+                    let chunk = bridge.read(&observer.view_id).await.unwrap();
+                    assert!(!chunk.closed && !chunk.writable);
+                    bytes.extend(chunk.data);
+                }
+            })
+            .await
+            .expect("Original observer lost PTY output after writer rejection");
+            {
+                let mut observed = self.machine.observations.lock().unwrap();
+                observed.fault_catalog_probe = false;
+                observed.changed_tmux_generation = None;
+            }
+            bridge.detach(&observer.view_id);
+        }
     }
 
     #[test]
@@ -3837,6 +3987,12 @@ exec "$tmux" "${{args[@]}}"
             std::slice::from_ref(peer)
         );
         Fixture::open(&fixture.bridge, peer).await;
+        fixture
+            .reject_writer_after_admission_change(peer, None)
+            .await;
+        fixture
+            .reject_writer_after_admission_change(peer, Some(Uuid::new_v4()))
+            .await;
         assert_eq!(
             tmux_server(machine, scope, intent).await.unwrap(),
             before_tmux
