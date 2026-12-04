@@ -1840,6 +1840,16 @@ mod w1_create_tests {
                 assert!(matches!(proof, Response::ExactHistoryExit {
                     terminal: proved, stop_operation, ..
                 } if proved == terminal && stop_operation == expected_stop));
+                let (mut exact, _) = saved(&lane).await;
+                fixture
+                    .engine()
+                    .enrich_history_row(
+                        &lane,
+                        &mut exact,
+                        tokio::time::Instant::now() + engine::HISTORY_PAGE_BUDGET,
+                    )
+                    .await;
+                assert_eq!(exact.row, exited, "exact History row");
             }
         }
         fs::remove_file(fixture.root.join(&pane_file)).unwrap();
