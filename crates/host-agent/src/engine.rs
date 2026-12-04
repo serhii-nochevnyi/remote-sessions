@@ -3066,6 +3066,7 @@ impl Engine {
         )
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) async fn history_retained_exit(
         &self,
         operation: &Operation,
