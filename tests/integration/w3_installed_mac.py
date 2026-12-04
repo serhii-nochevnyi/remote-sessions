@@ -390,6 +390,25 @@ def tmux_sample(tmux, run, *, resolve_launch=False):
             "executable_sha256": digest}
 
 
+def lifecycle_panes(tmux, run, server):
+    """Enumerate panes directly, including those omitted by agent inventory."""
+    panes = []
+    if tmux_command(tmux, run, "list-sessions", "-F", "#{session_id}"):
+        listing = tmux_command(tmux, run, "list-panes", "-a", "-F",
+                               "#{session_id}|#{window_id}|#{pane_id}|#{pane_pid}|#{pane_dead}")
+        if not listing:
+            raise Hold("Dedicated tmux pane enumeration unavailable")
+        for line in listing.splitlines():
+            match = re.fullmatch(r"(\$\d+)\|(@\d+)\|(%\d+)\|([1-9]\d*)\|([01])", line)
+            if not match:
+                raise Hold("Incomplete dedicated tmux pane metadata")
+            session, window, pane, pid, dead = match.groups()
+            panes.append({"session": session, "window": window, "pane": pane,
+                          "pid": int(pid), "dead": dead == "1"})
+    require(tmux_sample(tmux, run) == server, "Dedicated tmux changed during pane enumeration")
+    return sorted(panes, key=lambda pane: (pane["pane"], pane["session"]))
+
+
 def catalog_identity(db):
     metadata = db.lstat()
     require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.getuid()
@@ -519,14 +538,20 @@ def history(run, agent):
             raise Hold("Typed History page unavailable")
         require(result["result"] == "history", "Unexpected typed history result")
         for row in result["rows"]:
-            rows[row["session_id"]] = {
+            session = field(row, "session_id")
+            require(identifier(session), "Invalid typed History Session ID")
+            evidence = {
                 name: row[name] for name in (
                     "runtime_id", "origin", "operation_id", "observation", "title_revision",
-                    "source_id", "original_owner",
+                    "source_id", "original_owner", "workspace_id", "provider",
                 )
             }
-            rows[row["session_id"]]["title_digest"] = token(row["display_name"])
-            rows[row["session_id"]]["stop_operation"] = history_stop(row)
+            evidence["title_digest"] = token(row["display_name"])
+            evidence["stop_operation"] = history_stop(row)
+            if session in rows:
+                require(rows[session] == evidence, "Conflicting duplicate typed History Session")
+            else:
+                rows[session] = evidence
         cursor = result["next_cursor"]
         if cursor is None:
             return rows
@@ -576,6 +601,8 @@ def installed_sample(event, record):
     sample = {**observed, "agent": agent, "history": history(run, agent),
               "readiness": desktop(run, agent, {"op": "provider_readiness"}),
               **operations(run.parent / "catalog", run, tmux, environment, agent=agent)}
+    if event in ("rename_relaunch", "stop", "natural_exit"):
+        sample["lifecycle_panes"] = lifecycle_panes(tmux, run, server)
     installed_ipc(run, agent, AGENT_IDENTIFY)
     return sample
 
@@ -1198,6 +1225,36 @@ def stopped_operation(history, row):
     return operation
 
 
+def check_original_pane(sample, original, *, running):
+    generation = field(original, "generation")
+    require(generation == field(field(sample, "tmux"), "generation"),
+            "Lifecycle evidence came from a different tmux generation")
+    original_pane = field(original, "pane")
+    identity = {key: field(original_pane, key) for key in ("session", "window", "pane", "pid")}
+    matches = [pane for pane in field(sample, "lifecycle_panes")
+               if field(pane, "pane") == identity["pane"]]
+    for pane in matches:
+        require(all(field(pane, key) == value for key, value in identity.items()),
+                "Original tmux pane identity changed")
+        require(type(field(pane, "dead")) is bool, "Invalid tmux pane liveness")
+    if not running:
+        require(all(pane["dead"] for pane in matches), "Exited Runtime still has a live managed pane")
+    current = field(field(sample, "operations"), original["runtime"])
+    for key in ("key", "operation", "workspace", "session", "runtime", "provider",
+                "generation", "target_generation"):
+        require(field(current, key) == field(original, key), "Managed lifecycle identity changed")
+    if running:
+        require(bool(matches) and all(not pane["dead"] for pane in matches),
+                "Original managed pane was no longer running")
+        current_pane = field(current, "pane")
+        for key in ("pid", "birth", "ppid", "path_digest", "session", "window", "pane"):
+            field(original_pane, key)
+            field(current_pane, key)
+        same_runtime(original, current)
+    else:
+        require(current.get("pane") is None, "Exited Runtime still has a live managed pane")
+
+
 def true_fields(data, *names):
     for name in names:
         require(field(data, name) is True, f"Observed {name} did not meet acceptance")
@@ -1470,6 +1527,12 @@ def validate_events(record, digest, captures, observations):
     for event in ("rename", "rename_relaunch"):
         require(field(history_row(samples[event], row), "title_digest") == title
                 == gui["rename_relaunch"]["title_digest"], "Renamed title did not persist")
+    pre_stop = samples["rename_relaunch"]
+    before_stop = history_row(pre_stop, row)
+    require(history_stop(before_stop) is None, "Renamed Runtime already had a Stop operation")
+    require(history_liveness(before_stop) == "running" and field(before_stop, "origin") == "managed",
+            "Renamed Runtime was no longer running before Stop")
+    check_original_pane(pre_stop, row, running=True)
     for event in ("stop", "natural_exit"):
         require(field(history_row(samples[event], row), "title_digest") == title,
                 f"Renamed title did not persist at {event}")
@@ -1478,9 +1541,8 @@ def validate_events(record, digest, captures, observations):
     require(history_liveness(stopped) == "confirmed_exited",
             "Typed history did not confirm the exact stopped Runtime")
     operation = stopped_operation(stopped, row)
-    require("pane" not in field(field(samples["stop"], "operations"), row["runtime"]),
-            "Stopped Runtime still has a live managed pane")
-    same_runtime(peer, live_provider(samples["stop"], peer["provider"]))
+    check_original_pane(samples["stop"], row, running=False)
+    check_original_pane(samples["stop"], peer, running=True)
     require(history_liveness(history_row(samples["stop"], peer)) == "running",
             "Stop did not preserve the running peer in History")
     true_fields(gui["natural_exit"], "confirmed", "history_retained")
@@ -1491,8 +1553,8 @@ def validate_events(record, digest, captures, observations):
     require(exited_state == retained_state == "confirmed_exited" and history_stop(exited) is None,
             "Natural exit or retained Stop history was not confirmed")
     require(stopped_operation(retained, row) == operation, "Retained Stop mutation changed")
-    require(all("pane" not in field(field(samples["natural_exit"], "operations"), item["runtime"])
-                for item in launched.values()), "A Runtime still has a live pane after Stop and natural exit")
+    for item in launched.values():
+        check_original_pane(samples["natural_exit"], item, running=False)
 
     return {"w1_pair": pair(original), "w1_additional_provider_starts": 0,
             "w3_pairs": {name: pair(row) for name, row in launched.items()},
@@ -1520,24 +1582,28 @@ def fixture():
     def identity(pid, parent=1):
         return {"pid": pid, "ppid": parent, "birth": 1, "path_digest": token("fixture binary")}
 
-    def runtime(provider):
+    generation = token("installed tmux generation")
+    target_generation = uid()
+
+    def runtime(provider, index):
         return {**{field: uid() for field in ("key", "operation", "workspace", "session", "runtime")},
-                "provider": provider, "target_generation": uid(),
-                "pane": {**identity(42), "session": "$1", "window": "@1", "pane": "%1"}, "clients": []}
+                "provider": provider, "generation": generation, "target_generation": target_generation,
+                "pane": {**identity(50 + index), "session": f"${index}", "window": f"@{index}",
+                         "pane": f"%{index}"}, "clients": []}
 
     def row(runtime, **overrides):
         return {"runtime_id": runtime["runtime"], "operation_id": runtime["operation"],
                 "origin": "managed", "observation": "running", "title_digest": token(None),
                 "title_revision": 0, "stop_operation": None, **overrides}
 
-    w1, claude, codex = runtime("codex"), runtime("claude_code"), runtime("codex")
+    w1, claude, codex = runtime("codex", 0), runtime("claude_code", 1), runtime("codex", 2)
     runtimes = {item["runtime"]: item for item in (claude, codex)}
     agent = {**identity(42), "registration": uid(), "instance": uid(), "helper_sha256": "a" * 64}
     layout = {
         "app": {"location": str(APP_PATH), "bundle": record["bundle"], "process": identity(10)},
         "labels": LABELS, "run_mode": "0700", "run_length": 70, "run_digest": token("run"),
         "support_digest": token("support"), "tmux": {
-            "generation": "fixture", "process": {"pid": 42, "birth": 1},
+            "generation": generation, "process": {"pid": 42, "birth": 1},
             "socket_digest": token("socket"), "executable_sha256": token("tmux"),
             "executable_version": "tmux 3.8", "server_version": "3.8",
         },
@@ -1628,6 +1694,11 @@ def fixture():
     sample("natural_exit")["operations"][codex["runtime"]].pop("pane")
     sample("natural_exit")["history"][codex["session"]].update(
         observation="confirmed_exited", stop_operation=None)
+    for event, live in (("rename_relaunch", (claude, codex)), ("stop", (codex,)), ("natural_exit", ())):
+        sample(event)["lifecycle_panes"] = [
+            {**{key: item["pane"][key] for key in ("session", "window", "pane", "pid")}, "dead": False}
+            for item in live
+        ]
     for event in REPAIR_EVENTS:
         captures[event]["unrelated_tmux"] = w1_layout["tmux"]
     view_targets = {
@@ -1687,6 +1758,7 @@ def history_fixture_pages():
     rows = [
         {"session_id": session, "runtime_id": str(uuid.uuid4()), "origin": "managed",
          "operation_id": str(uuid.uuid4()), "observation": "running", "title_revision": 0,
+         "workspace_id": str(uuid.uuid4()), "provider": "codex",
          "source_id": None, "original_owner": None, "display_name": session, "stop_operation": None}
         for session in (str(uuid.uuid4()), str(uuid.uuid4()))
     ]
@@ -1726,6 +1798,27 @@ def test_history_pagination(record, digest):
         assert stopped["stop_operation"] == stop and "display_name" not in stopped
         requests = [args[1]["product"]["request"] for args, _ in transport.call_args_list[::2]]
         assert requests == [{"op": "history", "cursor": None}, {"op": "history", "cursor": "next"}]
+
+    for conflict in (
+        {"runtime_id": str(uuid.uuid4())},
+        {"workspace_id": str(uuid.uuid4())},
+        {"provider": "claude_code"},
+        {"display_name": "contradictory title"},
+        {"title_revision": 9},
+        {"stop_operation": None},
+    ):
+        contradictory = {**rows[1], **conflict}
+        for pages in (
+            [{**first, "rows": [rows[0], contradictory]}, last],
+            [first, {**last, "rows": [contradictory, rows[1]]}],
+        ):
+            with patch(__name__ + ".ipc", side_effect=responses(pages)):
+                try:
+                    read_history()
+                except Fail as error:
+                    assert str(error) == "Conflicting duplicate typed History Session"
+                else:
+                    raise AssertionError("A matching History row masked a contradictory duplicate")
 
     for pages in ([blocked], [first, blocked]):
         with patch(__name__ + ".ipc", side_effect=responses(pages)):
@@ -1966,6 +2059,27 @@ def test_history_grading(record, digest, captures, observations):
 
     renamed = live_provider(captures["repair"]["installed"], "claude_code")["session"]
     peer = live_provider(captures["repair"]["installed"], "codex")["session"]
+    original_panes = captures["rename_relaunch"]["installed"]["lifecycle_panes"]
+    changed, sample = history_at("rename_relaunch")
+    sample["history"][renamed]["stop_operation"] = captures["stop"]["installed"]["history"][renamed]["stop_operation"]
+    rejects(changed, Fail, "Renamed Runtime already had a Stop operation")
+    sample["history"][renamed].update(stop_operation=None, observation="confirmed_exited")
+    rejects(changed, Fail, "Renamed Runtime was no longer running before Stop")
+    sample["history"][renamed]["observation"] = "running"
+    live_provider(sample, "claude_code")["pane"].pop("birth")
+    rejects(changed, Hold, "Missing observation field birth")
+
+    for event, still_live in (("stop", original_panes[0]), ("natural_exit", original_panes[1])):
+        changed, sample = history_at(event)
+        sample["lifecycle_panes"].append(still_live)
+        rejects(changed, Fail, "Exited Runtime still has a live managed pane")
+        sample["lifecycle_panes"][-1] = {**still_live, "dead": True}
+        validate_events(record, digest, changed, observations)
+        sample.pop("lifecycle_panes")
+        rejects(changed, Hold, "Missing observation field lifecycle_panes")
+        sample["tmux"].pop("generation")
+        rejects(changed, Hold, "Missing observation field generation")
+
     for event in ("codex_open", "repair"):
         changed, sample = history_at(event)
         sample.pop("history")
@@ -2153,6 +2267,15 @@ def test_collector_provenance(directory, producer_path, record, digest, captures
     operation.pop("mutation_id")
     report, _, _, _ = run("missing-live-stop", 2, live=changed)
     assert report["hold"] == ["Missing observation field mutation_id"]
+
+    changed = copy.deepcopy(final)
+    original_panes = captures["rename_relaunch"]["installed"]["lifecycle_panes"]
+    changed["lifecycle_panes"] = [original_panes[1]]
+    report, _, _, _ = run("live-pane-omitted-by-inventory", 1, live=changed)
+    assert report["fail"] == ["Exited Runtime still has a live managed pane"]
+    changed.pop("lifecycle_panes")
+    report, _, _, _ = run("missing-live-pane-corroboration", 2, live=changed)
+    assert report["hold"] == ["Missing observation field lifecycle_panes"]
 
     observations_path.unlink()
     report, capture_live, read, _ = run("missing-expectations", 2)
@@ -2491,6 +2614,7 @@ def self_test():
         (Fail, lambda c, o: c["w1_open"]["installed"].update(operation_set=token("extra W3 start"))),
         (Fail, lambda c, o: o["events"]["w1_refusal"].update(attached_views=["unexpected"])),
         (Fail, lambda c, o: o["events"]["claude_code_open"].update(view=o["events"]["relaunch"]["view"])),
+        (Fail, lambda c, o: o["events"]["fresh_control"].update(view=str(uuid.uuid4()))),
         (Fail, lambda c, o: c["codex_open"]["installed"].update(operation_set=token("extra start"))),
         (Hold, lambda c, o: c["codex_open"]["installed"].pop("operation_set")),
         (Fail, lambda c, o: next(iter(c["fresh_control"]["views"].values()))["control"].update(writable=False)),
@@ -2784,7 +2908,9 @@ def main():
         live = capture("natural_exit", record, digest, None, record_path=args.build_record)["installed"]
         saved = captures["natural_exit"]["installed"]
         agent_process(field(live, "agent"))
-        for row in field(saved, "operations").values():
+        for provider in PROVIDERS:
+            row = live_provider(field(captures["before_quit"], "installed"), provider)
+            check_original_pane(live, row, running=False)
             observed = history_row(live, row)
             history_liveness(observed)
             retained = history_row(saved, row)

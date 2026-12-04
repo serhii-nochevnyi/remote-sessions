@@ -2985,6 +2985,18 @@ impl Engine {
                     .is_some_and(|witness| record.has_stop_witness(saved.operation, witness))
             {
                 let probe_deadline = deadline.min(AsyncInstant::now() + STOP_RECONCILIATION_BUDGET);
+                if saved.disposition.status() == StopStatus::Unconfirmed
+                    && self
+                        .retain_pending_legacy_exit(
+                            catalog,
+                            &mut record.row,
+                            record.legacy.as_ref(),
+                            probe_deadline,
+                        )
+                        .await
+                {
+                    return;
+                }
                 match self
                     .reconcile_stop_effect(catalog, saved, None, probe_deadline)
                     .await
@@ -3043,6 +3055,31 @@ impl Engine {
                 Err(_) => {}
             }
         }
+    }
+
+    async fn retain_pending_legacy_exit(
+        &self,
+        catalog: &CatalogLane,
+        row: &mut SessionHistoryRow,
+        proof: Option<&LegacyHistoryProof>,
+        deadline: AsyncInstant,
+    ) -> bool {
+        let Some(proof @ LegacyHistoryProof::Local { .. }) = proof else {
+            return false;
+        };
+        if !matches!(
+            timeout_at(
+                deadline,
+                self.observe_legacy_history(catalog, row.session_id, proof, Some(deadline)),
+            )
+            .await,
+            Ok(Ok(true))
+        ) {
+            return false;
+        }
+        // @invariant: Exact Runtime exit evidence is independent of the original Stop effect.
+        Self::retain_history_exit(catalog, row, proof.clone()).await;
+        true
     }
 
     #[cfg(target_os = "macos")]
@@ -6830,7 +6867,7 @@ impl Engine {
             .as_ref()
             .ok_or(ProductIssue::CatalogUnavailable)?;
         let operation = saved.operation;
-        let Ok(Some(current)) = catalog
+        let Ok(Some(mut current)) = catalog
             .run(move |db, _| db.history_exact(operation.session_id))
             .await
         else {
@@ -6863,6 +6900,17 @@ impl Engine {
                 }
                 Ok(_) => {}
             }
+        }
+        if self
+            .retain_pending_legacy_exit(
+                catalog,
+                &mut current.row,
+                current.legacy.as_ref(),
+                probe_deadline,
+            )
+            .await
+        {
+            return Ok(StopStatus::Unconfirmed);
         }
         self.reconcile_stop_effect(catalog, saved, admitted, probe_deadline)
             .await
