@@ -1172,38 +1172,61 @@ def fresh_view(gui, seen):
 
 def checked_view(record, capture, row, expected):
     views = field(capture, "views")
-    observed = field(views, row["runtime"])
+    event = capture["event"]
+    sample = field(capture, "w1" if event in ("w1_launch", "w1_open") else "installed")
+    runtime = row["runtime"]
+    actual = row
+    if event == "before_quit" and len(views) == 1:
+        runtime = next(iter(views))
+        actual = field(field(sample, "operations"), runtime)
+    observed = field(views, runtime)
     terminal = field(observed, "terminal")
     app = field(observed, "app")
     client = field(observed, "client")
-    require(len(views) == 1 and field(terminal, "view_id") == expected
-            and identifier(field(terminal, "agent_epoch")) and field(terminal, "target") == native_target(row)
-            and client == one_view(row) and field(client, "ppid") == field(app, "pid"),
+    target = field(terminal, "target")
+    expected_target = native_target(actual)
+    for key in expected_target:
+        field(target, key)
+    view_id = field(terminal, "view_id")
+    require(len(views) == 1 and identifier(view_id)
+            and identifier(field(terminal, "agent_epoch")) and target == expected_target
+            and client == one_view(actual) and field(client, "ppid") == field(app, "pid"),
             "GUI View ID did not match the native target, app and client")
     binary_digest = field(observed, "binary_sha256")
     require(hex_id(binary_digest), "Invalid native View build identity")
-    event = capture["event"]
-    sample = field(capture, "w1" if event in ("w1_launch", "w1_open") else "installed")
     build = build_observer(record, "w1" if event == "w1_launch" else "app")
     validate_registry(observed, build, sample, expected_writable=EXPECTED_WRITABLE.get(event))
-    if capture["event"] != "w1_launch":
-        installed = capture["installed"]["app"]
+    if event != "w1_launch":
+        installed = field(capture["installed"], "app")
         require(app == field(installed, "process") and binary_digest == field(installed["bundle"], "binary_sha256"),
                 "Native View owner or build differs from the installed app")
         for other in field(capture["installed"], "operations").values():
-            if other["runtime"] != row["runtime"]:
+            if other["runtime"] != runtime:
                 require(not field(other, "clients"), "Unselected Runtime has a live attachment")
+    if event == "before_quit" and runtime != row["runtime"]:
+        saved_tabs(field(observed, "saved_tabs"), sample["operations"], runtime)
+        raise Fail("Pre-quit native View witnessed a different Runtime")
+    require(view_id == expected, "GUI View ID did not match the native target, app and client")
     return observed
 
 
-def history_row(sample, row):
+def history_row(sample, row, *, managed_launch=False):
     history_rows = field(sample, "history")
     require(row["session"] in history_rows, "Durable Session history row is absent")
     observed = history_rows[row["session"]]
     require([row["runtime"], row["operation"]] ==
             [field(observed, "runtime_id"), field(observed, "operation_id")],
             "History points to a different Runtime or operation")
+    if managed_launch:
+        provider = field(observed, "provider")
+        workspace = field(observed, "workspace_id")
+        require(provider == field(row, "provider"), "History provider differs from the original launch")
+        require(workspace == field(row, "workspace"), "History workspace differs from the original launch")
     return observed
+
+
+def history_title(row):
+    return field(row, "title_digest"), field(row, "title_revision")
 
 
 def history_liveness(row):
@@ -1274,6 +1297,8 @@ def validate_events(record, digest, captures, observations):
                 f"Out-of-order {event} capture")
         if "view" in GUI_FIELDS.get(event, ()) or event == "before_quit":
             views = field(captured, "views")
+            if event == "before_quit" and not views:
+                raise Hold("Missing native View binding")
             require(len(views) == 1, "Expected one selected native View")
             registry = field(next(iter(views.values())), "registry")
             sampled, checked = (field(registry, key) for key in ("sampled_ns", "host_checked_ns"))
@@ -1354,6 +1379,8 @@ def validate_events(record, digest, captures, observations):
                     "W1 operation set changed")
         else:
             require(field(current, "client_count") == 0, "Unavailable W1 Open attached a tmux client")
+            require(field(samples[event], "client_count") == 0,
+                    "Unavailable W1 Open attached a W3 tmux client")
         require(managed_launch_set(samples[event]) == managed_launch_set(setup)
                 and not field(samples[event], "operations"),
                 "W3 managed launch occurred during W1 continuity")
@@ -1488,7 +1515,8 @@ def validate_events(record, digest, captures, observations):
             prior_clients.extend(live_provider(samples[previous_event], name)["clients"])
         require(client not in prior_clients,
                 "Durable history Open reused a previous attachment")
-        require(history_liveness(history_row(samples[event], row)) == "running",
+        opened = history_row(samples[event], launched[name], managed_launch=True)
+        require(history_liveness(opened) == "running",
                 "Durable history Open did not confirm a running Runtime")
 
     true_fields(gui["repair_unavailable"], "unavailable", "unrelated_tmux")
@@ -1504,8 +1532,8 @@ def validate_events(record, digest, captures, observations):
             "Repair changed the dedicated tmux generation")
     for name in PROVIDERS:
         same_runtime(live_provider(prior, name), live_provider(repaired, name))
-        before_history = history_row(prior, launched[name])
-        after_history = history_row(repaired, launched[name])
+        before_history = history_row(prior, launched[name], managed_launch=True)
+        after_history = history_row(repaired, launched[name], managed_launch=True)
         before_state = history_liveness(before_history)
         after_state = history_liveness(after_history)
         preserved_fields = ("origin", "title_digest", "title_revision")
@@ -1527,6 +1555,10 @@ def validate_events(record, digest, captures, observations):
     for event in ("rename", "rename_relaunch"):
         require(field(history_row(samples[event], row), "title_digest") == title
                 == gui["rename_relaunch"]["title_digest"], "Renamed title did not persist")
+    peer_title = history_title(history_row(repaired, peer))
+    for event in ("rename", "rename_relaunch", "stop", "natural_exit"):
+        require(history_title(history_row(samples[event], peer)) == peer_title,
+                f"Peer title or revision changed from Repair at {event}")
     pre_stop = samples["rename_relaunch"]
     before_stop = history_row(pre_stop, row)
     require(history_stop(before_stop) is None, "Renamed Runtime already had a Stop operation")
@@ -1593,6 +1625,7 @@ def fixture():
 
     def row(runtime, **overrides):
         return {"runtime_id": runtime["runtime"], "operation_id": runtime["operation"],
+                "provider": runtime["provider"], "workspace_id": runtime["workspace"],
                 "origin": "managed", "observation": "running", "title_digest": token(None),
                 "title_revision": 0, "stop_operation": None, **overrides}
 
@@ -2094,6 +2127,31 @@ def test_history_grading(record, digest, captures, observations):
     changed, sample = history_at("repair")
     sample["history"][str(uuid.uuid4())] = sample["history"].pop(peer)
     rejects(changed, Fail, "Durable Session history row is absent")
+    for event, session in (("claude_code_open", renamed), ("codex_open", peer),
+                           ("codex_open", renamed), ("repair", renamed), ("repair", peer)):
+        for key, replacement, reason in (
+            ("provider", "codex" if session == renamed else "claude_code",
+             "History provider differs from the original launch"),
+            ("workspace_id", str(uuid.uuid4()), "History workspace differs from the original launch"),
+        ):
+            changed, sample = history_at(event)
+            observed = sample["history"][session]
+            observed[key] = replacement
+            rejects(changed, Fail, reason)
+            observed[key] = None
+            rejects(changed, Hold, f"Missing observation field {key}")
+            observed.pop(key)
+            rejects(changed, Hold, f"Missing observation field {key}")
+
+    for event in ("rename", "rename_relaunch", "stop", "natural_exit"):
+        for key, replacement in (("title_digest", token("collateral title")), ("title_revision", 1)):
+            changed, sample = history_at(event)
+            observed = sample["history"][peer]
+            observed[key] = replacement
+            rejects(changed, Fail, f"Peer title or revision changed from Repair at {event}")
+            observed.pop(key)
+            rejects(changed, Hold, f"Missing observation field {key}")
+
     for key, replacement in (("runtime_id", str(uuid.uuid4())), ("operation_id", str(uuid.uuid4())),
                              ("origin", "enrolled_w1"), ("title_digest", token("replacement")),
                              ("title_revision", 1), ("observation", "confirmed_exited")):
@@ -2246,6 +2304,57 @@ def test_collector_provenance(directory, producer_path, record, digest, captures
     assert report["fail"] == ["Installed layout or artifact mismatch at setup"]
     assert capture_live.call_count == len(EVENTS)
     read.assert_called_once_with(observations_path)
+
+    changed = copy.deepcopy(captures)
+    refusal = changed["w1_refusal"]["installed"]
+    refusal["client_count"] = 1
+    report, _, _, _ = run("w3-client-on-w1-refusal", 1, samples=changed)
+    assert report["fail"] == ["Unavailable W1 Open attached a W3 tmux client"]
+    refusal.pop("client_count")
+    report, _, _, _ = run("missing-w3-client-count", 2, samples=changed)
+    assert report["hold"] == ["Missing observation field client_count"]
+
+    changed = copy.deepcopy(captures)
+    pre_quit = changed["before_quit"]
+    installed = pre_quit["installed"]
+    selected = live_provider(installed, "codex")
+    other = live_provider(installed, "claude_code")
+    other["clients"] = selected["clients"]
+    selected["clients"] = []
+    witness = pre_quit["views"].pop(selected["runtime"])
+    witness["terminal"].update(view_id=observations["events"]["before_quit"]["views"]["claude_code"],
+                               target=native_target(other))
+    witness["registry"]["terminal"] = copy.deepcopy(witness["terminal"])
+    witness["saved_tabs"]["active"] = other["session"]
+    pre_quit["views"][other["runtime"]] = witness
+    report, _, _, _ = run("wrong-pre-quit-runtime", 1, samples=changed)
+    assert report["fail"] == ["Pre-quit native View witnessed a different Runtime"]
+    witness.pop("registry")
+    report, _, _, _ = run("missing-pre-quit-registry", 2, samples=changed)
+    assert report["hold"] == ["Missing observation field registry"]
+    pre_quit["views"].clear()
+    report, _, _, _ = run("missing-pre-quit-view", 2, samples=changed)
+    assert report["hold"] == ["Missing native View binding"]
+
+    peer = live_provider(captures["repair"]["installed"], "codex")["session"]
+    changed = copy.deepcopy(captures)
+    for event in ("rename", "rename_relaunch", "stop", "natural_exit"):
+        changed[event]["installed"]["history"][peer].update(
+            title_digest=token("collateral title"), title_revision=1)
+    changed_final = changed["natural_exit"]["installed"]
+    report, capture_live, _, _ = run("collateral-peer-rename", 1, samples=changed, live=changed_final)
+    assert report["fail"] == ["Peer title or revision changed from Repair at rename"]
+    assert capture_live.call_count == len(EVENTS)
+
+    changed_live = copy.deepcopy(changed_final)
+    report, capture_live, _, _ = run("changed-live-peer-title", 1, live=changed_live)
+    assert report["fail"] == ["Live peer title or revision changed from Repair"]
+    assert capture_live.call_count == len(EVENTS) + 1
+    for key in ("title_digest", "title_revision"):
+        changed_live = copy.deepcopy(final)
+        changed_live["history"][peer].pop(key)
+        report, _, _, _ = run(f"missing-live-peer-{key}", 2, live=changed_live)
+        assert report["hold"] == [f"Missing observation field {key}"]
 
     for row in final["operations"].values():
         for state, exit_code, outcome, reason in (
@@ -2918,6 +3027,9 @@ def main():
                 require(stopped_operation(observed, row) == stopped_operation(retained, row),
                         "Live Stop mutation changed")
             else:
+                repaired = field(captures["repair"], "installed")
+                require(history_title(observed) == history_title(history_row(repaired, row)),
+                        "Live peer title or revision changed from Repair")
                 require(history_stop(observed) is None, "Live natural exit acquired a Stop operation")
         require(live == saved, "Current installed app, service or final history differs from the final capture")
         events = [{**captures[event], "collector_run_id": collector_run_id, "gui": {
