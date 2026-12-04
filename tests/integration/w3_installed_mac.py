@@ -302,6 +302,14 @@ def registration_reply(run, agent):
     return reply
 
 
+def agent_process(agent):
+    pid, birth, instance = (field(agent, key) for key in ("pid", "birth", "instance"))
+    require(type(pid) is int and pid > 0 and type(birth) is int and birth > 0
+            and identifier(instance) and uuid.UUID(instance).int != 0,
+            "Invalid installed agent process identity")
+    return {"pid": pid, "birth": birth, "instance": instance}
+
+
 def agent_sample(run, record):
     pid = health(run)
     path, identity, plist = definition(LABELS[0], pid)
@@ -316,6 +324,7 @@ def agent_sample(run, record):
     proof = installed["identity"]
     agent = {**identity, "registration": proof["registration"], "instance": proof["instance"],
              "helper_sha256": expected, "tmux_file": proof["tmux"]}
+    agent_process(agent)
     checked = registration_reply(run, agent)
     if checked != reply or executable_witness(path, identity) != executable:
         raise Hold("Live registration changed")
@@ -489,6 +498,18 @@ def desktop(run, agent, request):
     return reply["product"]["response"]
 
 
+def history_stop(row):
+    if "stop_operation" not in row:
+        raise Hold("Missing observation field stop_operation")
+    stop = row["stop_operation"]
+    if stop is None:
+        return None
+    operation = field(stop, "operation")
+    return {"status": field(stop, "status"), "operation": {
+        key: field(operation, key) for key in ("session_id", "runtime_id", "mutation_id")
+    }}
+
+
 def history(run, agent):
     rows = {}
     cursor = None
@@ -505,8 +526,7 @@ def history(run, agent):
                 )
             }
             rows[row["session_id"]]["title_digest"] = token(row["display_name"])
-            stop = row["stop_operation"]
-            rows[row["session_id"]]["stop_status"] = stop["status"] if stop else None
+            rows[row["session_id"]]["stop_operation"] = history_stop(row)
         cursor = result["next_cursor"]
         if cursor is None:
             return rows
@@ -783,6 +803,8 @@ def native_control(read, status, current):
     require(all(observation[name] == current[name] for observation in supplied
                 for name in ("epoch", "committed")), "Native control claim is stale")
     writable = field(read, "writable")
+    if writable is True and "paste_incarnation" not in read:
+        raise Hold("Missing native renderer incarnation")
     incarnation = read.get("paste_incarnation")
     epoch = current["epoch"]
     require((writable is True and identifier(incarnation) and isinstance(epoch, dict)
@@ -864,9 +886,45 @@ def validate_registry(verified, expected, sample, *, expected_writable):
             "Native writer lease epoch or incarnation is stale")
     remaining = field(lease, "remaining_us")
     require(type(remaining) is int and 0 < remaining <= LEASE_TTL_US, "Invalid native lease lifetime")
+    require(expected_writable, "Lifecycle event requires read-only control")
+    ownership = field(registry, "ownership")
+    require(agent_process(field(ownership, "host")) == agent_process(field(sample, "agent"))
+            and ownership_terminal(ownership) == registry["terminal"]
+            and ownership_epoch(ownership) == epoch
+            and field(ownership, "incarnation") == incarnation,
+            "Original-host ownership binding contradicts the native writer")
+    held = field(ownership, "held")
+    require(type(held) is bool and held, "Original host no longer holds the native writer lease")
     if host_checked >= sampled + remaining * 1000:
         raise Hold("Native writer lease expired before original-host corroboration")
-    require(expected_writable, "Lifecycle event requires read-only control")
+
+
+def ownership_terminal(observation):
+    terminal = field(observation, "terminal")
+    target = field(terminal, "target")
+    return {"view_id": field(terminal, "view_id"), "agent_epoch": field(terminal, "agent_epoch"),
+            "target": {key: field(target, key) for key in (
+                "runtime_id", "generation", "session", "window", "pane", "pid", "process_start",
+            )}}
+
+
+def ownership_epoch(observation):
+    epoch = field(observation, "epoch")
+    return {key: field(epoch, key) for key in ("agent", "owner")}
+
+
+def observe_ownership(run, agent, terminal, control):
+    epoch = field(control, "epoch")
+    reply = installed_ipc(run, agent, {"op": "terminal_ownership", "terminal": terminal, "epoch": epoch})
+    result = field(reply, "result")
+    if result == "terminal_changed":
+        raise Fail("Original host reported a changed ownership target")
+    if result != "terminal_ownership":
+        raise Hold("Original-host ownership observation unavailable")
+    return {
+        "terminal": ownership_terminal(reply), "epoch": ownership_epoch(reply), "held": field(reply, "held"),
+        "host": agent_process(agent), "incarnation": field(control, "incarnation"),
+    }
 
 
 def terminal_samples(run, sample, status_path, *, app, record, record_path, expected_writable, pre_quit=False):
@@ -949,6 +1007,10 @@ def terminal_samples(run, sample, status_path, *, app, record, record_path, expe
         verified["control"] = native_control(field(entry, "read"), status, current)
         verified["authority"] = {name: current[name] for name in ("epoch", "committed")}
         registry["control"] = field(snapshot, "control")
+        if expected_writable and verified["control"]["writable"]:
+            registry["ownership"] = observe_ownership(
+                run, field(sample, "agent"), observed_terminal, verified["control"])
+            registry["host_checked_ns"] = time.time_ns()
     validate_registry(verified, expected, sample, expected_writable=expected_writable)
     require(process(pid) == (app_path, owner) and executable_witness(app_path, owner) == executable
             and process(client["pid"]) == (client_path, client),
@@ -1124,6 +1186,18 @@ def history_liveness(row):
     return observation
 
 
+def stopped_operation(history, row):
+    stop = history_stop(history)
+    require(stop is not None, "Typed History has no Stop operation")
+    operation = stop["operation"]
+    mutation = operation["mutation_id"]
+    require(stop["status"] == "stopped" and operation["session_id"] == row["session"]
+            and operation["runtime_id"] == row["runtime"]
+            and identifier(mutation) and uuid.UUID(mutation).int != 0,
+            "Typed Stop does not identify the exact Session, Runtime and mutation")
+    return operation
+
+
 def true_fields(data, *names):
     for name in names:
         require(field(data, name) is True, f"Observed {name} did not meet acceptance")
@@ -1164,9 +1238,9 @@ def validate_events(record, digest, captures, observations):
                 require(field(sample, name) == record["versions"][name], "macOS version changed")
             if event != "repair_unavailable":
                 agent = field(sample, "agent")
+                agent_process(agent)
                 require(field(agent, "helper_sha256") == record["bundle"]["helper_sha256"]
-                        and identifier(field(agent, "registration"))
-                        and identifier(field(agent, "instance")), "Unverified agent identity")
+                        and identifier(field(agent, "registration")), "Unverified agent registration")
     samples = {event: captures[event]["installed"] for event in EVENTS[1:]}
     setup = samples["setup"]
     for name, sample in samples.items():
@@ -1178,6 +1252,16 @@ def validate_events(record, digest, captures, observations):
         if name != "repair_unavailable":
             require(field(sample["agent"], "registration") == setup["agent"]["registration"],
                     "Installed registration changed")
+
+    for anchor, events in (
+        ("setup", ("w1_before_open", "w1_open", "w1_refusal", "w1_resumed")),
+        ("before_quit", ("relaunch", "fresh_control", "claude_code_open", "codex_open")),
+        ("rename", ("rename_relaunch",)),
+    ):
+        original_agent = agent_process(samples[anchor]["agent"])
+        for event in events:
+            require(agent_process(samples[event]["agent"]) == original_agent,
+                    f"Installed agent changed across ordinary relaunch at {event}")
 
     true_fields(gui["setup"], "ordinary", "setup_completed", "enrolled")
     require(gui["w1_open"]["diagnostics"] == DIAGNOSTICS, "Five diagnostic categories were not confirmed")
@@ -1391,10 +1475,9 @@ def validate_events(record, digest, captures, observations):
                 f"Renamed title did not persist at {event}")
     true_fields(gui["stop"], "confirmed", "history_retained")
     stopped = history_row(samples["stop"], row)
-    if "stop_status" not in stopped:
-        raise Hold("Missing observation field stop_status")
-    require(history_liveness(stopped) == "confirmed_exited" and stopped["stop_status"] == "stopped",
+    require(history_liveness(stopped) == "confirmed_exited",
             "Typed history did not confirm the exact stopped Runtime")
+    operation = stopped_operation(stopped, row)
     require("pane" not in field(field(samples["stop"], "operations"), row["runtime"]),
             "Stopped Runtime still has a live managed pane")
     same_runtime(peer, live_provider(samples["stop"], peer["provider"]))
@@ -1403,13 +1486,11 @@ def validate_events(record, digest, captures, observations):
     true_fields(gui["natural_exit"], "confirmed", "history_retained")
     exited = history_row(samples["natural_exit"], peer)
     retained = history_row(samples["natural_exit"], row)
-    if "stop_status" not in exited or "stop_status" not in retained:
-        raise Hold("Missing observation field stop_status")
     exited_state = history_liveness(exited)
     retained_state = history_liveness(retained)
-    require(exited_state == retained_state == "confirmed_exited" and exited["stop_status"] is None
-            and retained["stop_status"] == "stopped",
+    require(exited_state == retained_state == "confirmed_exited" and history_stop(exited) is None,
             "Natural exit or retained Stop history was not confirmed")
+    require(stopped_operation(retained, row) == operation, "Retained Stop mutation changed")
     require(all("pane" not in field(field(samples["natural_exit"], "operations"), item["runtime"])
                 for item in launched.values()), "A Runtime still has a live pane after Stop and natural exit")
 
@@ -1447,7 +1528,7 @@ def fixture():
     def row(runtime, **overrides):
         return {"runtime_id": runtime["runtime"], "operation_id": runtime["operation"],
                 "origin": "managed", "observation": "running", "title_digest": token(None),
-                "title_revision": 0, "stop_status": None, **overrides}
+                "title_revision": 0, "stop_operation": None, **overrides}
 
     w1, claude, codex = runtime("codex"), runtime("claude_code"), runtime("codex")
     runtimes = {item["runtime"]: item for item in (claude, codex)}
@@ -1537,13 +1618,16 @@ def fixture():
     for event in ("rename", "rename_relaunch", "stop", "natural_exit"):
         sample(event)["history"][claude["session"]].update(title_digest=title, title_revision=1)
     sample("rename_relaunch")["app"]["process"] = identity(13)
+    stop = {"status": "stopped", "operation": {
+        "session_id": claude["session"], "runtime_id": claude["runtime"], "mutation_id": uid(),
+    }}
     for event in ("stop", "natural_exit"):
         sample(event)["operations"][claude["runtime"]].pop("pane")
         sample(event)["history"][claude["session"]].update(
-            observation="confirmed_exited", stop_status="stopped")
+            observation="confirmed_exited", stop_operation=copy.deepcopy(stop))
     sample("natural_exit")["operations"][codex["runtime"]].pop("pane")
     sample("natural_exit")["history"][codex["session"]].update(
-        observation="confirmed_exited", stop_status=None)
+        observation="confirmed_exited", stop_operation=None)
     for event in REPAIR_EVENTS:
         captures[event]["unrelated_tmux"] = w1_layout["tmux"]
     view_targets = {
@@ -1590,6 +1674,11 @@ def fixture():
                 "lease": {"epoch": copy.deepcopy(authority["epoch"]), "remaining_us": LEASE_TTL_US,
                           "incarnation": witness["control"]["incarnation"]} if writable else None,
             }
+        if writable:
+            registry["ownership"] = {
+                "terminal": copy.deepcopy(terminal), "epoch": copy.deepcopy(authority["epoch"]), "held": True,
+                "host": agent_process(sample(event)["agent"]), "incarnation": witness["control"]["incarnation"],
+            }
         captures[event]["views"] = {item["runtime"]: witness}
     return record, digest, captures, {"run_id": record["run_id"], "producer_sha256": digest, "events": gui}
 
@@ -1608,6 +1697,11 @@ def history_fixture_pages():
 def test_history_pagination(record, digest):
     first, last = history_fixture_pages()
     rows = first["rows"] + last["rows"]
+    stop = {"status": "stopped", "operation": {
+        "session_id": rows[1]["session_id"], "runtime_id": rows[1]["runtime_id"],
+        "mutation_id": str(uuid.uuid4()),
+    }}
+    rows[1]["stop_operation"] = stop
     blocked = {"result": "blocked", "issue": "catalog_unavailable"}
     run = Path("/fixture")
     process_identity = {"pid": 123, "birth": 1, "ppid": 1, "path_digest": token("fixture")}
@@ -1626,7 +1720,10 @@ def test_history_pagination(record, digest):
     with patch(__name__ + ".ipc", side_effect=responses([first, last])) as transport:
         collected = read_history()
         assert list(collected) == [row["session_id"] for row in rows]
-        assert collected[rows[1]["session_id"]]["title_digest"] == token(rows[1]["display_name"])
+        assert collected[rows[0]["session_id"]]["stop_operation"] is None
+        stopped = collected[rows[1]["session_id"]]
+        assert stopped["title_digest"] == token(rows[1]["display_name"])
+        assert stopped["stop_operation"] == stop and "display_name" not in stopped
         requests = [args[1]["product"]["request"] for args, _ in transport.call_args_list[::2]]
         assert requests == [{"op": "history", "cursor": None}, {"op": "history", "cursor": "next"}]
 
@@ -1917,6 +2014,21 @@ def test_history_grading(record, digest, captures, observations):
         sample["history"][session]["observation"] = wrong_state
         rejects(changed, Fail, reason)
 
+    for event in ("stop", "natural_exit"):
+        for key in ("session_id", "runtime_id", "mutation_id"):
+            changed, sample = history_at(event)
+            operation = sample["history"][renamed]["stop_operation"]["operation"]
+            operation[key] = (str(uuid.UUID(int=0)) if key == "mutation_id" and event == "stop"
+                              else str(uuid.uuid4()))
+            reason = ("Retained Stop mutation changed" if key == "mutation_id" and event == "natural_exit"
+                      else "Typed Stop does not identify the exact Session, Runtime and mutation")
+            rejects(changed, Fail, reason)
+            operation.pop(key)
+            rejects(changed, Hold, f"Missing observation field {key}")
+        changed, sample = history_at(event)
+        sample["history"][renamed].pop("stop_operation")
+        rejects(changed, Hold, "Missing observation field stop_operation")
+
     changed, sample = history_at("w1_refusal")
     sample["history"][original]["observation"] = "running"
     rejects(changed, Fail, "W1 history did not corroborate the original peer and refusal")
@@ -2031,6 +2143,16 @@ def test_collector_provenance(directory, producer_path, record, digest, captures
             report, capture_live, _, _ = run(f"{row['session']}-{state}", exit_code, live=changed)
             assert report[outcome] == [reason]
             assert capture_live.call_count == len(EVENTS) + 1
+
+    renamed = live_provider(captures["repair"]["installed"], "claude_code")["session"]
+    changed = copy.deepcopy(final)
+    operation = changed["history"][renamed]["stop_operation"]["operation"]
+    operation["mutation_id"] = str(uuid.uuid4())
+    report, _, _, _ = run("changed-live-stop", 1, live=changed)
+    assert report["fail"] == ["Live Stop mutation changed"]
+    operation.pop("mutation_id")
+    report, _, _, _ = run("missing-live-stop", 2, live=changed)
+    assert report["hold"] == ["Missing observation field mutation_id"]
 
     observations_path.unlink()
     report, capture_live, read, _ = run("missing-expectations", 2)
@@ -2204,7 +2326,13 @@ def self_test():
             key: agent[key] for key in ("pid", "birth", "registration", "instance")
         }}}
 
+        ownership_request = {"op": "terminal_ownership", "terminal": terminal, "epoch": status["epoch"]}
+        ownership_reply = {"result": "terminal_ownership", "terminal": terminal,
+                           "epoch": status["epoch"], "held": True}
+
         def reply(endpoint, request):
+            if request == ownership_request:
+                return agent["pid"], ownership_reply
             if request == AGENT_IDENTIFY:
                 return (agent["pid"] if endpoint == run / "agent.sock" else 1), identified
             return registry["host"]["pid"], {"result": "terminal_status",
@@ -2228,8 +2356,12 @@ def self_test():
             assert matched["registry"]["control"] == registry["control"]
             assert matched["registry"]["host"] == registry["host"]
             assert matched["authority"] == expected["authority"]
+            expected_requests = [{"op": "terminal_status", "terminal": terminal}]
+            if event == "fresh_control":
+                expected_requests.append(ownership_request)
+                assert matched["registry"]["ownership"] == registry["ownership"]
             assert [call.args for call in host_status.call_args_list if call.args[1] != AGENT_IDENTIFY] == [
-                (run / "agent.sock", {"op": "terminal_status", "terminal": terminal}),
+                (run / "agent.sock", request) for request in expected_requests
             ]
             assert observer.call_args.args[5] == status["terminal"]
             assert observer.call_args.args[6] == client["pid"]
@@ -2264,6 +2396,28 @@ def self_test():
                                           "remaining_us": LEASE_TTL_US}):
                     rejects(Fail, "Lifecycle event requires read-only control")
                 continue
+
+            for sampled_ns in (native["sampled_ns"], native["sampled_ns"] - 16_000_000_000):
+                with patch.dict(native, sampled_ns=sampled_ns), patch.dict(ownership_reply, held=False):
+                    rejects(Fail, "Original host no longer holds the native writer lease")
+            for changes, kind, reason in (
+                ({"result": "error"}, Hold, "ownership observation unavailable"),
+                ({"result": "terminal_changed"}, Fail, "changed ownership target"),
+                ({"terminal": conflict}, Fail, "ownership binding contradicts"),
+                ({"terminal": wrong_runtime}, Fail, "ownership binding contradicts"),
+                ({"epoch": {**status["epoch"], "owner": str(uuid.uuid4())}}, Fail, "ownership binding contradicts"),
+                ({"held": None}, Hold, "Missing observation field held"),
+            ):
+                with patch.dict(ownership_reply, changes):
+                    rejects(kind, reason)
+
+            def substitute_ownership_peer(endpoint, request):
+                peer, response = reply(endpoint, request)
+                return (peer + 1 if request == ownership_request else peer), response
+
+            host_status.side_effect = substitute_ownership_peer
+            rejects(Hold, "Installed agent peer changed during capture")
+            host_status.side_effect = reply
 
             with patch.dict(read, writable=False, paste_incarnation=None), \
                     patch.dict(snapshot["control"], writable=False, lease=None):
@@ -2321,6 +2475,7 @@ def self_test():
                     rejects(kind, reason)
 
     changes = (
+        (Fail, lambda c, o: c["repair"]["installed"].update(agent=c["codex_open"]["installed"]["agent"])),
         (Fail, lambda c, o: o.update(run_id=str(uuid.uuid4()))),
         (Hold, lambda c, o: c.pop("w1_launch")),
         (Hold, lambda c, o: o["events"].pop("codex_open")),
@@ -2350,6 +2505,11 @@ def self_test():
             observer=record["observers"]["app"])),
         (Fail, lambda c, o: next(iter(c["codex_open"]["views"].values()))["registry"]["terminal"].update(
             view_id=str(uuid.uuid4()))),
+        (Hold, lambda c, o: next(iter(c["fresh_control"]["views"].values()))["registry"].pop("ownership")),
+        (Fail, lambda c, o: next(iter(c["fresh_control"]["views"].values()))["registry"]["ownership"].update(
+            incarnation=str(uuid.uuid4()))),
+        (Fail, lambda c, o: next(iter(c["fresh_control"]["views"].values()))["registry"]["ownership"]["host"].update(
+            instance=str(uuid.uuid4()))),
         (Fail, lambda c, o: next(iter(c["fresh_control"]["views"].values()))["registry"]["control"]["lease"].update(
             incarnation=str(uuid.uuid4()))),
         (Fail, lambda c, o: next(iter(c["fresh_control"]["views"].values()))["registry"]["control"].update(
@@ -2389,6 +2549,25 @@ def self_test():
             assert str(error) == f"Managed launch records changed at {event}"
         else:
             raise AssertionError(f"Accepted a managed launch-set change at {event}")
+
+    for event in ("w1_before_open", "relaunch", "rename_relaunch"):
+        for key in ("pid", "birth", "instance"):
+            changed = copy.deepcopy(captures)
+            agent = changed[event]["installed"]["agent"]
+            agent[key] = str(uuid.uuid4()) if key == "instance" else agent[key] + 1
+            try:
+                validate_events(record, digest, changed, observations)
+            except Fail as error:
+                assert str(error) == f"Installed agent changed across ordinary relaunch at {event}"
+            else:
+                raise AssertionError(f"Accepted a changed agent {key} at {event}")
+            agent.pop(key)
+            try:
+                validate_events(record, digest, changed, observations)
+            except Hold as error:
+                assert str(error) == f"Missing observation field {key}"
+            else:
+                raise AssertionError(f"Accepted missing agent {key} at {event}")
 
     for expected, mutate in changes:
         mutated_captures, mutated_observations = copy.deepcopy((captures, observations))
@@ -2604,8 +2783,16 @@ def main():
         lifecycle = validate_events(record, digest, captures, observations)
         live = capture("natural_exit", record, digest, None, record_path=args.build_record)["installed"]
         saved = captures["natural_exit"]["installed"]
+        agent_process(field(live, "agent"))
         for row in field(saved, "operations").values():
-            history_liveness(history_row(live, row))
+            observed = history_row(live, row)
+            history_liveness(observed)
+            retained = history_row(saved, row)
+            if history_stop(retained) is not None:
+                require(stopped_operation(observed, row) == stopped_operation(retained, row),
+                        "Live Stop mutation changed")
+            else:
+                require(history_stop(observed) is None, "Live natural exit acquired a Stop operation")
         require(live == saved, "Current installed app, service or final history differs from the final capture")
         events = [{**captures[event], "collector_run_id": collector_run_id, "gui": {
             name: observations["events"][event][name] for name in GUI_FIELDS.get(event, ())
