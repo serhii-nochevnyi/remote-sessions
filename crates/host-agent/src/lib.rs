@@ -1574,6 +1574,7 @@ mod w1_create_tests {
 
         let new_runtime = Uuid::new_v4();
         let diagnostic_dispatches = legacy.root.join("diagnostic-dispatched");
+        let generation_attempts = legacy.root.join("generation-attempts");
         for (session, runtime_id) in [(session, new_runtime), (Uuid::new_v4(), runtime_id)] {
             let response = request(&legacy.root, &diagnostic_create(&legacy, session, runtime_id))
                 .await
@@ -1587,11 +1588,15 @@ mod w1_create_tests {
                 !diagnostic_dispatches.exists(),
                 "diagnostic creation dispatched for {session}/{runtime_id}"
             );
+            assert!(!generation_attempts.exists());
+            let reservation = legacy_lane
+                .run(move |db, _| db.diagnostic(runtime_id, session))
+                .await
+                .unwrap();
+            assert!(reservation.is_none());
+            assert_eq!(session_history(&legacy).await, retained);
         }
-        assert!(!legacy.root.join("generation-attempts").exists());
-        assert_eq!(session_history(&legacy).await, retained);
 
-        // Simulate a pending reservation admitted by the old catalog guard.
         let generation = ServerGeneration {
             pid: 42,
             start: 100,
@@ -1633,8 +1638,18 @@ mod w1_create_tests {
         );
         let mark = diagnostic_mark(&legacy_lane, session, new_runtime).await;
         assert_eq!(mark.nonce, nonce);
-        assert_eq!(mark.pane.unwrap().pane, "%10");
+        assert_eq!(mark.generation, generation);
+        assert_eq!(
+            mark.pane.unwrap(),
+            catalog::PaneIdentity {
+                session: "$10".into(),
+                window: "@10".into(),
+                pane: "%10".into(),
+                pid,
+            }
+        );
         assert!(!diagnostic_dispatches.exists());
+        assert!(!generation_attempts.exists());
         assert_eq!(legacy.dispatches(), 0);
         assert_eq!(session_history(&legacy).await, retained);
         stop(legacy_job).await;

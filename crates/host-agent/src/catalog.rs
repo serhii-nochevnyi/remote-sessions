@@ -3174,6 +3174,7 @@ mod tests {
             );
         }
         let mut db = open_fixture(&dir).unwrap();
+        let retained = db.history_exact(legacy_session).unwrap().unwrap();
         for (session_id, runtime_id) in [
             (legacy_session, Uuid::new_v4()),
             (Uuid::new_v4(), legacy_runtime),
@@ -3189,6 +3190,11 @@ mod tests {
             };
             assert!(!db.reserve(&collision).unwrap());
             assert!(db.operation(collision.key).unwrap().is_none());
+            assert!(
+                db.operation_for_target(runtime_id, session_id)
+                    .unwrap()
+                    .is_none()
+            );
             let diagnostic = DiagnosticCreate {
                 session_id,
                 runtime_id,
@@ -3200,6 +3206,9 @@ mod tests {
             assert!(!db.mark_diagnostic(&diagnostic).unwrap());
             assert!(db.diagnostic(runtime_id, session_id).unwrap().is_none());
         }
+        let after = db.history_exact(legacy_session).unwrap().unwrap();
+        assert_eq!(after.row, retained.row);
+        assert_eq!(after.legacy, retained.legacy);
         let mut expected = vec![session_id, legacy_session];
         for _ in 0..HISTORY_PAGE_LIMIT {
             let session_id = Uuid::new_v4();
