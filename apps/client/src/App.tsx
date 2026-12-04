@@ -337,9 +337,10 @@ export default function App() {
     }
     if (store.current !== before) setPreferences(store.current);
   }, [actionsReady, store, verifyRestored]);
-  const refreshHistory = useCallback(async (background = false) => {
+  const refreshHistory = useCallback(async (mode: "background" | "explicit" | "foreground" = "foreground") => {
     const inLab = () => currentServices.current?.setup === "lab";
-    if (inLab() || (background && historyRequest.current)) return null;
+    if (inLab() || (mode === "background" && historyRequest.current)) return null;
+    const deferred = recheckRestoration.current;
     const request = {};
     historyRequest.current = request;
     try {
@@ -357,7 +358,7 @@ export default function App() {
       const rows = loaded.map(row => row.origin === "enrolled_w1" ? { ...row, ...selectW1History(row).row } : row);
       const current = new Map(rows.map(row => [row.session_id, row]));
       historyCurrent.current = current;
-      recheckRestoration.current = null;
+      if (mode === "explicit" && recheckRestoration.current === deferred) recheckRestoration.current = null;
       for (const row of rows) {
         if (row.stop_operation?.status === "stopped") stopBindings.current.delete(row.stop_operation.operation.mutation_id);
       }
@@ -384,7 +385,7 @@ export default function App() {
   useEffect(() => {
     if (!localDesktop) return;
     void refreshHistory();
-    const timer = setInterval(() => void refreshHistory(true), 5000);
+    const timer = setInterval(() => void refreshHistory("background"), 5000);
     return () => {
       clearInterval(timer);
       historyRequest.current = null;
@@ -880,7 +881,7 @@ export default function App() {
     if (!actionsReady()) return;
     cancelTerminalFocusRestore();
     const selection = advanceSelection();
-    const current = await refreshHistory();
+    const current = await refreshHistory("explicit");
     if (!actionsReady() || selection !== selectionRevision.current) return;
     const row = current?.get(sessionId);
     if (!row?.runtime_id || row.observation !== "running") return;
@@ -989,7 +990,7 @@ export default function App() {
     try {
       const reply = await localClient.renameSession(action.row.session_id, crypto.randomUUID(), revision, title);
       if (!current()) {
-        void refreshHistory(true);
+        void refreshHistory("background");
         return;
       }
       if (reply.result === "rename_rejected") {
@@ -1014,7 +1015,7 @@ export default function App() {
       }
       dismissSessionAction(action);
     } catch {
-      void refreshHistory(!current());
+      void refreshHistory(current() ? "foreground" : "background");
       if (current()) return { message: "Збереження назви не підтверджено. Історію оновлюємо. Відкрийте перейменування знову.",
         refreshRequired: true };
     }
@@ -1185,7 +1186,7 @@ export default function App() {
           {diagnostics.historyFault !== null && <div>
             <p role="status">{diagnostics.historyFault}</p>
             {diagnostics.actions.historyRecheck &&
-              <button type="button" onClick={() => void refreshHistory()}>Повторити завантаження історії</button>}
+              <button type="button" onClick={() => void refreshHistory("explicit")}>Повторити завантаження історії</button>}
           </div>}
           {groups.map(group => <section key={group.workspaceId ?? "unavailable"}>
             {(history.rows?.length ?? 0) > 1 && <h2>{group.label ?? unknownWorkspace}</h2>}

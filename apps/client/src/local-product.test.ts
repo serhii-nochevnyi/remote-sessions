@@ -593,7 +593,6 @@ test("Recheck defers a selected restored W1 attachment until History is opened",
     assert.equal(isAttached(), false);
 
     host.readiness = service;
-    host.pendingExit = true;
     let resolveInventory!: (inventory: Inventory) => void;
     const recovered = new Promise<Inventory>(resolve => { resolveInventory = resolve; });
     host.inventory = () => recovered;
@@ -606,11 +605,16 @@ test("Recheck defers a selected restored W1 attachment until History is opened",
     ];
     await fixture.click(recheck);
     assert.deepEqual(operations(calls.slice(beforeRecheck)), observations);
+    const [historyPoll] = fixture.timerIds(5000, true);
+    await fixture.tick(historyPoll);
+    assert.deepEqual(operations(calls.slice(beforeRecheck)), [...observations, historyCall]);
+    assert.equal(isAttached(), false);
     await act(async () => { resolveInventory({ agent_pid: 41, runtimes: [] }); });
-    assert.deepEqual(operations(calls.slice(beforeRecheck)), observations);
+    assert.deepEqual(operations(calls.slice(beforeRecheck)), [...observations, historyCall]);
     assert.deepEqual(fixture.snapshot(), before);
     assert.equal(isAttached(), false);
 
+    host.pendingExit = true;
     const beforeOpen = calls.length;
     await fixture.click("Відкрити Restored W1 session");
     assert.deepEqual(operations(calls.slice(beforeOpen, beforeOpen + 1)), [historyCall]);
