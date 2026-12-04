@@ -782,6 +782,7 @@ mod w1_create_tests {
             format!("{target}\n{other_target}\n")
         );
         stop(job).await;
+        legacy_history_with_unconfirmed_stop_exit(ExitProjection::StopStatus).await;
         #[cfg(target_os = "macos")]
         {
             stop_before_dispatch_deadline().await;
@@ -1601,6 +1602,7 @@ mod w1_create_tests {
         ] {
             history_with_unconfirmed_stop_exit(disposition, projection).await;
         }
+        legacy_history_with_unconfirmed_stop_exit(ExitProjection::History).await;
         history_with_live_legacy_page().await;
         #[cfg(target_os = "macos")]
         history_with_admitted_stop().await;
@@ -1610,6 +1612,136 @@ mod w1_create_tests {
         StopStatus,
         History,
         ExactRow,
+    }
+
+    async fn legacy_history_with_unconfirmed_stop_exit(projection: ExitProjection) {
+        use catalog::StopDisposition;
+
+        let fixture = stop_fixture();
+        let generation = Uuid::new_v4().to_string();
+        fixture.set("generation", &generation);
+        let (session_id, runtime_id, target) = legacy_fixture(&fixture, 9);
+        let lane = fixture.lane().await;
+        let job = fixture.serve(lane.clone()).await;
+        let rows = session_history(&fixture).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].origin, model::HistoryOrigin::LegacyManaged);
+        assert_eq!(rows[0].observation, HistoryObservation::Running);
+        assert!(rows[0].can_stop);
+
+        let operation = StopIdentity {
+            session_id,
+            runtime_id,
+            mutation_id: Uuid::new_v4(),
+        };
+        let unconfirmed = DesktopSessionResponse::Stop {
+            operation,
+            status: StopStatus::Unconfirmed,
+        };
+        fixture.set("stop-witness-before-effect", "");
+        fixture.set("stop-followup-unavailable", "");
+        assert_eq!(
+            desktop(&fixture, stop_request(operation, true)).await,
+            unconfirmed
+        );
+        for fault in ["stop-witness-before-effect", "stop-followup-unavailable"] {
+            fs::remove_file(fixture.root.join(fault)).unwrap();
+        }
+
+        let saved = async |lane: &CatalogLane| {
+            lane.run(move |db, _| {
+                Ok((
+                    db.history_exact(session_id)?.unwrap(),
+                    db.stop_record(operation.mutation_id)?.unwrap(),
+                ))
+            })
+            .await
+            .unwrap()
+        };
+        let (original, journal) = saved(&lane).await;
+        assert_eq!(journal.operation, operation);
+        assert_eq!(journal.disposition, StopDisposition::Witnessed);
+        assert_eq!(
+            original.row.stop_operation,
+            Some(model::HistoryStop {
+                operation,
+                status: model::HistoryStopStatus::Unconfirmed,
+            })
+        );
+        assert_eq!(original.row.observation, HistoryObservation::Unavailable);
+        assert!(!original.row.can_stop);
+
+        let assert_unverified = async || {
+            assert_eq!(
+                desktop(&fixture, stop_request(operation, false)).await,
+                unconfirmed
+            );
+            assert_eq!(session_history(&fixture).await, vec![original.row.clone()]);
+            assert_eq!(saved(&lane).await.0.row, original.row);
+        };
+        let pane_file = format!("{target}.pane");
+        fixture.set(&format!("{target}.dead"), "1\n");
+        fixture.set(&pane_file, "$9|@99|%9|\n");
+        assert_unverified().await;
+
+        fixture.set(&pane_file, "$9|@9|%9|\n");
+        fixture.set("generation", Uuid::new_v4().to_string());
+        assert_unverified().await;
+
+        fixture.set("generation", generation);
+        let inventory_fault = format!("{target}.inventory-fault");
+        fixture.set(&inventory_fault, "");
+        assert_unverified().await;
+        fs::remove_file(fixture.root.join(inventory_fault)).unwrap();
+
+        let followup_log = fixture.root.join("stop-followup-samples");
+        let followup_samples = || fs::read(&followup_log).unwrap_or_default();
+        let prior_samples = followup_samples();
+        let exited = SessionHistoryRow {
+            observation: HistoryObservation::ConfirmedExited,
+            ..original.row
+        };
+        match projection {
+            ExitProjection::StopStatus => {
+                assert_eq!(
+                    desktop(&fixture, stop_request(operation, false)).await,
+                    unconfirmed
+                );
+            }
+            ExitProjection::History => {
+                assert_eq!(session_history(&fixture).await, vec![exited.clone()]);
+            }
+            ExitProjection::ExactRow => unreachable!("legacy History has no managed attempt"),
+        }
+        assert_eq!(saved(&lane).await.0.row, exited);
+
+        fixture.set("names", "");
+        fs::remove_file(fixture.root.join(&pane_file)).unwrap();
+        drop(lane);
+        stop(job).await;
+        fixture.wait_restart_released().await;
+        let lane = fixture.lane().await;
+        let job = fixture.serve(lane.clone()).await;
+        assert_eq!(
+            desktop(&fixture, stop_request(operation, false)).await,
+            unconfirmed
+        );
+        assert_eq!(session_history(&fixture).await, vec![exited.clone()]);
+        let (retained, current) = saved(&lane).await;
+        assert_eq!(retained.row, exited);
+        assert_eq!(retained.legacy, original.legacy);
+        assert_eq!(current.operation, journal.operation);
+        assert_eq!(current.disposition, journal.disposition);
+        assert_eq!(current.witness, journal.witness);
+        assert_eq!(followup_samples(), prior_samples);
+        for log in ["stop-invoked", "stop-dispatched"] {
+            assert_eq!(
+                fs::read_to_string(fixture.root.join(log)).unwrap(),
+                format!("{target}\n")
+            );
+        }
+        assert!(!fixture.root.join("stopped").exists());
+        stop(job).await;
     }
 
     async fn history_with_unconfirmed_stop_exit(
