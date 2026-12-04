@@ -1850,7 +1850,7 @@ impl Catalog {
         session_id: Uuid,
         runtime_id: Uuid,
     ) -> CatalogResult<Option<HistoryRecord>> {
-        // Check both keys in the same read snapshot as history_exact.
+        // @invariant: Check both identities in one snapshot to reject collisions.
         let snapshot = self
             .connection
             .unchecked_transaction()

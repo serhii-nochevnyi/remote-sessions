@@ -7634,7 +7634,7 @@ mod tests {
                     return;
                 }
                 if proof == GridExitProof::Live {
-                    // With EOF already observed, a live reply cannot settle this ACK.
+                    // @invariant: EOF cannot be settled by a later live reply.
                     view.retire(Retirement::Eof);
                     PasteIpc::reply(
                         peer,
