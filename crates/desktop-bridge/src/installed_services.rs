@@ -2502,7 +2502,10 @@ mod tests {
                 .args(["display-message", "-p", "-t", pane, "#{pane_dead}"])
                 .output()
                 .await?;
-            ensure!(output_text(&output)?.trim() == "1", "Fixture pane still live");
+            ensure!(
+                output_text(&output)?.trim() == "1",
+                "Fixture pane still live"
+            );
             Ok(())
         })
         .await
