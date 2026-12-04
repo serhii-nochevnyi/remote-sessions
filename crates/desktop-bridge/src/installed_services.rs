@@ -1371,10 +1371,16 @@ pub(crate) struct FreshAction {
 }
 
 impl FreshAction {
-    async fn check_tmux(&self, machine: &impl Machine, scope: &Scope) -> Result<()> {
+    async fn check_instance(&self, machine: &impl Machine, scope: &Scope) -> Result<()> {
+        let (tmux, jobs) = tokio::try_join!(
+            tmux_server(machine, scope, &self.record.intent),
+            jobs(machine, scope),
+        )?;
         ensure!(
-            tmux_server(machine, scope, &self.record.intent).await? == self.instance.tmux,
-            "Installed tmux instance changed"
+            tmux == self.instance.tmux
+                && jobs.tmux == Job::Loaded(Some(tmux.pid))
+                && jobs.agent == Job::Loaded(Some(self.instance.agent.pid)),
+            "Installed service instance changed"
         );
         Ok(())
     }
@@ -1681,7 +1687,7 @@ impl InstalledServices {
                 .map_err(|_| ProductIssue::CatalogUnsafe)?,
         };
         action
-            .check_tmux(machine, scope)
+            .check_instance(machine, scope)
             .await
             .map_err(|_| ProductIssue::CatalogUnavailable)?;
         action
@@ -1718,7 +1724,7 @@ impl InstalledServices {
                     action.instance.agent,
                     request,
                     async || {
-                        action.check_tmux(machine, scope).await?;
+                        action.check_instance(machine, scope).await?;
                         action.check_record(scope)
                     },
                 ),
@@ -1755,13 +1761,13 @@ impl InstalledServices {
             check_generation: impl Fn() -> Result<()>,
         ) -> Result<Box<remote_sessions_host::w1_history::Route>> {
             let mut stream = connect_to_instance(machine, scope, action.instance.agent).await?;
-            action.check_tmux(machine, scope).await?;
+            action.check_instance(machine, scope).await?;
             action.check_record(scope)?;
             check_generation()?;
             let route =
                 remote_sessions_host::w1_history::resolve_on(&mut stream, session_id, runtime_id)
                     .await?;
-            action.check_tmux(machine, scope).await?;
+            action.check_instance(machine, scope).await?;
             action.check_record(scope)?;
             check_generation()?;
             Ok(route)
@@ -2445,9 +2451,10 @@ mod tests {
     }
 
     #[derive(Clone, Copy)]
-    enum ProbeTmuxChange {
-        Birth,
-        Generation,
+    enum ProbeServiceChange {
+        TmuxBirth,
+        TmuxGeneration,
+        AgentJob,
     }
 
     #[derive(Default)]
@@ -2457,8 +2464,9 @@ mod tests {
         binary_version: Option<&'static str>,
         withhold_registration_proof: bool,
         fault_catalog_probe: bool,
-        change_tmux_on_probe: Option<ProbeTmuxChange>,
+        change_service_on_probe: Option<ProbeServiceChange>,
         changed_tmux_generation: Option<Uuid>,
+        hide_agent_job: bool,
         clear_catalog_journal_on_probe: Option<PathBuf>,
         agent_without_health: bool,
         tmux: Option<Tmux>,
@@ -2597,7 +2605,7 @@ mod tests {
                         }
                         if state.agent_without_health {
                             list.push_str(&format!("{}\t0\t{AGENT}\n", std::process::id()));
-                        } else if let Some(agent) = state.agent {
+                        } else if let Some(agent) = state.agent.filter(|_| !state.hide_agent_job) {
                             list.push_str(&format!("{}\t0\t{AGENT}\n", agent.pid));
                         }
                         Ok(out(list, true))
@@ -2731,14 +2739,15 @@ mod tests {
                         issue: ProductIssue::CatalogUnavailable,
                     });
                 }
-                match observed.change_tmux_on_probe.take() {
-                    Some(ProbeTmuxChange::Birth) => {
+                match observed.change_service_on_probe.take() {
+                    Some(ProbeServiceChange::TmuxBirth) => {
                         observed.changed_birth =
                             Some((observed.restarts, observed.tmux.as_ref().unwrap().0.id()));
                     }
-                    Some(ProbeTmuxChange::Generation) => {
+                    Some(ProbeServiceChange::TmuxGeneration) => {
                         observed.changed_tmux_generation = Some(Uuid::new_v4());
                     }
+                    Some(ProbeServiceChange::AgentJob) => observed.hide_agent_job = true,
                     None => {}
                 }
                 observed.clear_catalog_journal_on_probe.take()
@@ -3214,15 +3223,20 @@ exec "$tmux" "${{args[@]}}"
         };
         assert_eq!(open_w1().await, "Invalid W1 source identity");
 
-        let change_tmux = |change| {
+        let change_service = |change| {
             let mut observed = fixture.machine.observations.lock().unwrap();
             observed.changed_birth = None;
             observed.changed_tmux_generation = None;
-            observed.change_tmux_on_probe = change;
+            observed.hide_agent_job = false;
+            observed.change_service_on_probe = change;
         };
-        for change in [ProbeTmuxChange::Birth, ProbeTmuxChange::Generation] {
+        for change in [
+            ProbeServiceChange::TmuxBirth,
+            ProbeServiceChange::TmuxGeneration,
+            ProbeServiceChange::AgentJob,
+        ] {
             for request in [rename(), stop(active_stop)] {
-                change_tmux(Some(change));
+                change_service(Some(change));
                 assert_eq!(
                     bridge.local_session_product(request).await,
                     DesktopSessionResponse::Blocked {
@@ -3230,13 +3244,13 @@ exec "$tmux" "${{args[@]}}"
                     }
                 );
             }
-            change_tmux(Some(change));
+            change_service(Some(change));
             assert_eq!(
                 open_w1().await,
                 "Installed W1 History unavailable (CatalogUnavailable)"
             );
         }
-        change_tmux(None);
+        change_service(None);
 
         for issue in [
             ProductIssue::CatalogUnavailable,
