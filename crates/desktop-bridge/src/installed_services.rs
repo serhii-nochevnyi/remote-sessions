@@ -38,6 +38,7 @@ use uuid::Uuid;
 const AGENT: &str = "dev.remotesessions.app.host-agent";
 const TMUX: &str = "dev.remotesessions.app.tmux";
 const TMUX_VERSION: &str = "3.8";
+const TMUX_SERVER_FORMAT: &str = "#{version}|#{pid}|#{start_time}|#{@rs_create_generation}";
 const LAUNCHCTL: &str = "/bin/launchctl";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(4);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -988,7 +989,7 @@ async fn observe_tmux_server(
                 socket.as_os_str(),
                 OsStr::new("display-message"),
                 OsStr::new("-p"),
-                OsStr::new("#{version}|#{pid}|#{start_time}|#{@rs_create_generation}"),
+                OsStr::new(TMUX_SERVER_FORMAT),
             ],
             scope,
         )
@@ -1278,10 +1279,10 @@ async fn desktop_session_on_instance(
     scope: &Scope,
     agent: InstalledAgentIdentity,
     request: DesktopSessionRequest,
-    before_send: impl FnOnce() -> Result<()>,
+    before_send: impl AsyncFnOnce() -> Result<()>,
 ) -> Result<DesktopSessionResponse> {
     let mut stream = connect_to_instance(machine, scope, agent).await?;
-    before_send()?;
+    before_send().await?;
     let reply: ProductEnvelope<ProductResponse> = exchange_on_connection(
         &mut stream,
         &ProductEnvelope {
@@ -1318,7 +1319,7 @@ async fn verify_stopped_runtime(
         DesktopSessionRequest::History {
             cursor: history_before(runtime.session),
         },
-        || Ok(()),
+        async || Ok(()),
     )
     .await?;
     let rows = match response {
@@ -1370,17 +1371,9 @@ pub(crate) struct FreshAction {
 }
 
 impl FreshAction {
-    fn check_tmux(&self, machine: &impl Machine, scope: &Scope) -> Result<()> {
-        let intent = &self.record.intent;
-        let expected = &self.instance.tmux;
-        let socket = scope.run().join("tmux.sock");
-        check_owned_tmux(scope, intent)?;
-        private_socket(&socket, scope.uid, &[0o600, 0o700])?;
-        let process = machine.process(expected.pid)?;
+    async fn check_tmux(&self, machine: &impl Machine, scope: &Scope) -> Result<()> {
         ensure!(
-            file_identity(&fs::symlink_metadata(&socket)?) == expected.socket
-                && process.birth == expected.birth
-                && process.executable == intent.tmux,
+            tmux_server(machine, scope, &self.record.intent).await? == self.instance.tmux,
             "Installed tmux instance changed"
         );
         Ok(())
@@ -1688,11 +1681,12 @@ impl InstalledServices {
                 .map_err(|_| ProductIssue::CatalogUnsafe)?,
         };
         action
+            .check_tmux(machine, scope)
+            .await
+            .map_err(|_| ProductIssue::CatalogUnavailable)?;
+        action
             .check_record(scope)
             .map_err(|_| ProductIssue::CatalogUnsafe)?;
-        action
-            .check_tmux(machine, scope)
-            .map_err(|_| ProductIssue::CatalogUnavailable)?;
         Ok(action)
     }
 
@@ -1718,10 +1712,16 @@ impl InstalledServices {
             let action = services.fresh_action_on(machine, scope).await?;
             timeout(
                 Duration::from_secs(5),
-                desktop_session_on_instance(machine, scope, action.instance.agent, request, || {
-                    action.check_tmux(machine, scope)?;
-                    action.check_record(scope)
-                }),
+                desktop_session_on_instance(
+                    machine,
+                    scope,
+                    action.instance.agent,
+                    request,
+                    async || {
+                        action.check_tmux(machine, scope).await?;
+                        action.check_record(scope)
+                    },
+                ),
             )
             .await
             .map_err(|_| ProductIssue::CatalogUnavailable)?
@@ -1755,13 +1755,13 @@ impl InstalledServices {
             check_generation: impl Fn() -> Result<()>,
         ) -> Result<Box<remote_sessions_host::w1_history::Route>> {
             let mut stream = connect_to_instance(machine, scope, action.instance.agent).await?;
-            action.check_tmux(machine, scope)?;
+            action.check_tmux(machine, scope).await?;
             action.check_record(scope)?;
             check_generation()?;
             let route =
                 remote_sessions_host::w1_history::resolve_on(&mut stream, session_id, runtime_id)
                     .await?;
-            action.check_tmux(machine, scope)?;
+            action.check_tmux(machine, scope).await?;
             action.check_record(scope)?;
             check_generation()?;
             Ok(route)
@@ -2444,6 +2444,12 @@ mod tests {
         acknowledged: oneshot::Sender<bool>,
     }
 
+    #[derive(Clone, Copy)]
+    enum ProbeTmuxChange {
+        Birth,
+        Generation,
+    }
+
     #[derive(Default)]
     struct Recorded {
         commands: Vec<Vec<OsString>>,
@@ -2451,7 +2457,8 @@ mod tests {
         binary_version: Option<&'static str>,
         withhold_registration_proof: bool,
         fault_catalog_probe: bool,
-        change_tmux_birth_on_probe: bool,
+        change_tmux_on_probe: Option<ProbeTmuxChange>,
+        changed_tmux_generation: Option<Uuid>,
         clear_catalog_journal_on_probe: Option<PathBuf>,
         agent_without_health: bool,
         tmux: Option<Tmux>,
@@ -2656,6 +2663,16 @@ mod tests {
                     return Ok(out(format!("tmux {version}\n"), true));
                 }
             }
+            let generation = self.observations.lock().unwrap().changed_tmux_generation;
+            if let Some(generation) = generation
+                && let Some((format, args)) = argv.split_last()
+                && *format == OsStr::new(TMUX_SERVER_FORMAT)
+            {
+                let format = format!("#{{version}}|#{{pid}}|#{{start_time}}|{generation}");
+                let mut args = args.to_vec();
+                args.push(OsStr::new(&format));
+                return System.run(program, &args, scope).await;
+            }
             System.run(program, argv, scope).await
         }
 
@@ -2714,10 +2731,15 @@ mod tests {
                         issue: ProductIssue::CatalogUnavailable,
                     });
                 }
-                if observed.change_tmux_birth_on_probe {
-                    observed.changed_birth =
-                        Some((observed.restarts, observed.tmux.as_ref().unwrap().0.id()));
-                    observed.change_tmux_birth_on_probe = false;
+                match observed.change_tmux_on_probe.take() {
+                    Some(ProbeTmuxChange::Birth) => {
+                        observed.changed_birth =
+                            Some((observed.restarts, observed.tmux.as_ref().unwrap().0.id()));
+                    }
+                    Some(ProbeTmuxChange::Generation) => {
+                        observed.changed_tmux_generation = Some(Uuid::new_v4());
+                    }
+                    None => {}
                 }
                 observed.clear_catalog_journal_on_probe.take()
             };
@@ -2962,7 +2984,7 @@ exec "$tmux" "${{args[@]}}"
                 &self.scope,
                 agent,
                 DesktopSessionRequest::History { cursor },
-                || Ok(()),
+                async || Ok(()),
             )
             .await
             .unwrap();
@@ -3000,7 +3022,7 @@ exec "$tmux" "${{args[@]}}"
                     expected_runtime_id: operation.runtime_id,
                     mutation_id: operation.mutation_id,
                 },
-                || Ok(()),
+                async || Ok(()),
             );
             let repair = async {
                 timeout(INVENTORY_TIMEOUT, async {
@@ -3067,7 +3089,7 @@ exec "$tmux" "${{args[@]}}"
                     expected_runtime_id: operation.runtime_id,
                     mutation_id: operation.mutation_id,
                 },
-                || Ok(()),
+                async || Ok(()),
             )
             .await
             .unwrap();
@@ -3192,32 +3214,29 @@ exec "$tmux" "${{args[@]}}"
         };
         assert_eq!(open_w1().await, "Invalid W1 source identity");
 
-        for request in [rename(), stop(active_stop)] {
-            fixture
-                .machine
-                .observations
-                .lock()
-                .unwrap()
-                .change_tmux_birth_on_probe = true;
+        let change_tmux = |change| {
+            let mut observed = fixture.machine.observations.lock().unwrap();
+            observed.changed_birth = None;
+            observed.changed_tmux_generation = None;
+            observed.change_tmux_on_probe = change;
+        };
+        for change in [ProbeTmuxChange::Birth, ProbeTmuxChange::Generation] {
+            for request in [rename(), stop(active_stop)] {
+                change_tmux(Some(change));
+                assert_eq!(
+                    bridge.local_session_product(request).await,
+                    DesktopSessionResponse::Blocked {
+                        issue: ProductIssue::CatalogUnavailable
+                    }
+                );
+            }
+            change_tmux(Some(change));
             assert_eq!(
-                bridge.local_session_product(request).await,
-                DesktopSessionResponse::Blocked {
-                    issue: ProductIssue::CatalogUnavailable
-                }
+                open_w1().await,
+                "Installed W1 History unavailable (CatalogUnavailable)"
             );
-            fixture.machine.observations.lock().unwrap().changed_birth = None;
         }
-        fixture
-            .machine
-            .observations
-            .lock()
-            .unwrap()
-            .change_tmux_birth_on_probe = true;
-        assert_eq!(
-            open_w1().await,
-            "Installed W1 History unavailable (CatalogUnavailable)"
-        );
-        fixture.machine.observations.lock().unwrap().changed_birth = None;
+        change_tmux(None);
 
         for issue in [
             ProductIssue::CatalogUnavailable,

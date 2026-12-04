@@ -1736,7 +1736,12 @@ fn read_pty(
                         return;
                     }
                     let end = carry + count;
-                    let complete = scan_output(&mut vt, &bytes[..end]);
+                    // @invariant: A historical stream has no successor grid to synchronize.
+                    let complete = if current == EXIT_DRAIN {
+                        end
+                    } else {
+                        scan_output(&mut vt, &bytes[..end])
+                    };
                     if complete != 0 && !publish(PtyRead::Bytes(&bytes[..complete])) {
                         return;
                     }
@@ -7821,7 +7826,7 @@ mod tests {
                     return;
                 }
                 read_pty(
-                    Box::new(std::io::Cursor::new(b"bytes")),
+                    Box::new(std::io::Cursor::new(b"bytes\xe2\x82")),
                     &view.reader_state,
                     |event| view.publish(&mut publisher, event),
                     |reason| view.retire(reason),
@@ -7836,7 +7841,12 @@ mod tests {
                     break;
                 }
             }
-            assert_eq!(tail, b"final bytes");
+            let expected: &[u8] = if proof == GridExitProof::History {
+                b"final bytes"
+            } else {
+                b"final bytes\xe2\x82"
+            };
+            assert_eq!(tail, expected);
         } else if proof == GridExitProof::ExpiredDuringHistory {
             assert!(settled.is_err());
             assert_eq!(
