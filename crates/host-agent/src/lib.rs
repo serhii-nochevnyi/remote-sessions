@@ -1555,12 +1555,13 @@ mod w1_create_tests {
         let rows = session_history(&legacy).await;
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
-        assert_eq!((row.session_id, row.runtime_id), (session, Some(runtime_id)));
+        assert_eq!(
+            (row.session_id, row.runtime_id),
+            (session, Some(runtime_id))
+        );
         assert_eq!(row.origin, model::HistoryOrigin::LegacyManaged);
         assert_eq!(row.observation, HistoryObservation::Running);
-        assert!(
-            row.workspace_id.is_none() && row.provider.is_none() && row.operation_id.is_none()
-        );
+        assert!(row.workspace_id.is_none() && row.provider.is_none() && row.operation_id.is_none());
 
         legacy.set("names", "");
         fs::remove_file(legacy.root.join(format!("{name}.pane"))).unwrap();
@@ -1576,9 +1577,12 @@ mod w1_create_tests {
         let diagnostic_dispatches = legacy.root.join("diagnostic-dispatched");
         let generation_attempts = legacy.root.join("generation-attempts");
         for (session, runtime_id) in [(session, new_runtime), (Uuid::new_v4(), runtime_id)] {
-            let response = request(&legacy.root, &diagnostic_create(&legacy, session, runtime_id))
-                .await
-                .unwrap();
+            let response = request(
+                &legacy.root,
+                &diagnostic_create(&legacy, session, runtime_id),
+            )
+            .await
+            .unwrap();
             assert!(
                 matches!(&response, Response::Error { message }
                     if message == "session/runtime already exists; reconcile instead of retrying creation"),
@@ -1627,9 +1631,12 @@ mod w1_create_tests {
             &format!("{target}.diagnostic"),
             format!("{nonce}:$10:@10:%10:{pid}\n"),
         );
-        let response = request(&legacy.root, &diagnostic_create(&legacy, session, new_runtime))
-            .await
-            .unwrap();
+        let response = request(
+            &legacy.root,
+            &diagnostic_create(&legacy, session, new_runtime),
+        )
+        .await
+        .unwrap();
         assert!(
             matches!(&response, Response::Created { runtime }
                 if (runtime.session_id, runtime.runtime_id) == (session, new_runtime)
