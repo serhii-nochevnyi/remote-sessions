@@ -2661,7 +2661,7 @@ async fn prepare_unissued_drain(
                 workspace_id,
                 budget_ms,
             };
-            // @contract: The PTY owns EOF even when History is unavailable.
+            // @invariant: The PTY owns closure when status proof is absent.
             if let Ok(reply) = tokio::time::timeout(remaining, view.agent_request(&request)).await
                 && matches!(
                     classify_history_exit(
