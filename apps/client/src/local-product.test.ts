@@ -1115,6 +1115,15 @@ test("closing a background tab preserves the admitted writer renderer and output
     assert.deepEqual(writer.output, [66, 67]);
     assert.match(container.textContent, /Ви керуєте/);
     assert.deepEqual(calls.slice(beforeClose).filter(call => call.command === "terminal_read").map(call => call.viewId), [admittedView]);
+
+    const status = fixture.terminalStatus(admittedView);
+    await fixture.deliver(admittedView, {
+      data: [68], writable: false, observer_ready: true, closed: false,
+      geometry: null, status: { ...status, epoch: { agent: status.terminal.agent_epoch, owner: testId(45) } },
+    });
+    assert.deepEqual(writer.output, [66, 67, 68]);
+    assert.equal(writer.disposed, false);
+    assert.match(container.textContent, /Режим перегляду/);
     assert.deepEqual(calls.filter(call => call.command === "terminal_detach").map(call => call.viewId), [observerView]);
     assert(!calls.some(call => call.op === "stop"));
   });
