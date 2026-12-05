@@ -1222,7 +1222,7 @@ impl LiveRuntime {
 }
 
 fn process_absent(pid: u32) -> bool {
-    // Darwin's ESRCH is the only result that proves this positive PID is absent.
+    // @security: Treat ESRCH as proof that the positive PID is absent.
     const ESRCH: i32 = 3;
     unsafe extern "C" {
         fn kill(pid: i32, signal: i32) -> i32;
@@ -1230,10 +1230,12 @@ fn process_absent(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
         return false;
     };
-    // SAFETY: Signal zero checks existence without sending a signal.
-    pid > 0
-        && unsafe { kill(pid, 0) } == -1
-        && io::Error::last_os_error().raw_os_error() == Some(ESRCH)
+    if pid <= 0 {
+        return false;
+    }
+    // @security: SAFETY: Signal zero only observes process existence.
+    let result = unsafe { kill(pid, 0) };
+    result == -1 && io::Error::last_os_error().raw_os_error() == Some(ESRCH)
 }
 
 async fn managed_runtimes(
@@ -1283,16 +1285,15 @@ async fn managed_runtimes(
         if let Some(row) = previous {
             machine.before_repair_runtime_process(scope, row).await;
         }
+        // @contract: Process-identity mismatches remain distinct from absent birth data.
         let process = match machine.process(pid) {
             Ok(process) => process,
             Err(error)
                 if previous.is_some()
-                    // The host probe reports identity changes separately from missing birth data.
                     && error.to_string() == "Process birth unavailable"
                     && process_absent(pid) =>
             {
-                // Keep the exact match in `matched` so conflicting List rows still fail.
-                // Repair must corroborate this candidate with exact replacement History.
+                // @invariant: The replacement must independently confirm an exact exit.
                 continue;
             }
             Err(error) => return Err(error),
