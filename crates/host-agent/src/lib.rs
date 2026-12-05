@@ -792,6 +792,8 @@ mod w1_create_tests {
             stop_during_repair(RepairStopCase::TransactionCommit).await;
             stop_during_repair(RepairStopCase::TransactionRollback).await;
             stop_during_repair(RepairStopCase::LostReply).await;
+            stop_during_repair(RepairStopCase::DrainExpiry).await;
+            println!("w3_stop: macOS Repair drain expiry regression passed");
         }
     }
 
@@ -981,6 +983,7 @@ mod w1_create_tests {
         TransactionCommit,
         TransactionRollback,
         LostReply,
+        DrainExpiry,
     }
 
     #[cfg(target_os = "macos")]
@@ -995,13 +998,22 @@ mod w1_create_tests {
         let armed = Arc::new(Notify::new());
         let proceed = Arc::new(Notify::new());
         let reply_lost_before_effect = case == RepairStopCase::LostReply;
+        let drain_expires = case == RepairStopCase::DrainExpiry;
+        let settlement_expires = matches!(
+            case,
+            RepairStopCase::DeadlineExhausted | RepairStopCase::QueuedExpired
+        );
         let transaction_in_flight = matches!(
             case,
-            RepairStopCase::TransactionCommit | RepairStopCase::TransactionRollback
+            RepairStopCase::TransactionCommit
+                | RepairStopCase::TransactionRollback
+                | RepairStopCase::DrainExpiry
         );
         let witness_committed = matches!(
             case,
-            RepairStopCase::TemporaryContention | RepairStopCase::TransactionCommit
+            RepairStopCase::TemporaryContention
+                | RepairStopCase::TransactionCommit
+                | RepairStopCase::DrainExpiry
         );
         let after_reply =
             (!reply_lost_before_effect).then(|| Arc::new(engine::StopReplyPause::default()));
@@ -1073,18 +1085,39 @@ mod w1_create_tests {
         assert!(original.witness.is_some());
         assert!(!dispatch_log.exists());
 
-        let mut peer = connect_agent(&fixture.root).await.unwrap();
-        let identified: InstalledAgentMessage<InstalledAgentReply> = exchange_on_ref(
-            &mut peer,
-            &InstalledAgentMessage {
-                installed: InstalledAgentRequest::Identify {},
-            },
-        )
-        .await
-        .unwrap();
-        assert!(
-            matches!(identified.installed, InstalledAgentReply::Identity { identity: observed } if observed == identity)
-        );
+        let identify = || async {
+            let mut peer = connect_agent(&fixture.root).await.unwrap();
+            let identified: InstalledAgentMessage<InstalledAgentReply> = exchange_on_ref(
+                &mut peer,
+                &InstalledAgentMessage {
+                    installed: InstalledAgentRequest::Identify {},
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(identified.installed, InstalledAgentReply::Identity { identity: observed } if observed == identity)
+            );
+            peer
+        };
+        let restart = move |mut peer| async move {
+            let request = InstalledAgentMessage {
+                installed: InstalledAgentRequest::Restart { identity },
+            };
+            let client_budget = Duration::from_secs(2);
+            let started = tokio::time::Instant::now();
+            let response: InstalledAgentMessage<InstalledAgentReply> =
+                timeout(client_budget, exchange_on_ref(&mut peer, &request))
+                    .await
+                    .expect("Restart exceeded the native caller deadline")
+                    .unwrap();
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < client_budget,
+                "Restart exceeded the native caller deadline"
+            );
+            (response.installed, elapsed)
+        };
         let transaction = if transaction_in_flight {
             Some(lane.pause_stop_commit_fixture().await)
         } else {
@@ -1117,54 +1150,17 @@ mod w1_create_tests {
         } else {
             None
         };
-        let restarting: InstalledAgentMessage<InstalledAgentReply> = exchange_on_ref(
-            &mut peer,
-            &InstalledAgentMessage {
-                installed: InstalledAgentRequest::Restart { identity },
-            },
-        )
-        .await
-        .unwrap();
-        assert!(
-            matches!(restarting.installed, InstalledAgentReply::Restarting { identity: observed } if observed == identity)
-        );
-        let later = StopIdentity {
-            mutation_id: Uuid::new_v4(),
-            ..operation
-        };
-        assert_eq!(
-            desktop(&fixture, stop_request(later, true)).await,
-            DesktopSessionResponse::Blocked {
-                issue: ProductIssue::PendingUnavailable
-            },
-        );
-        assert!(!job.0.is_finished());
-        if let Some(pause) = &after_reply {
+        let wait_for_settlement = || async {
+            let pause = after_reply.as_ref().unwrap();
             pause.proceed.notify_one();
-            tokio::time::timeout(IO_TIMEOUT, pause.waiting.notified())
+            timeout(IO_TIMEOUT, pause.waiting.notified())
                 .await
                 .expect("Stop did not wait for catalog settlement");
-            assert!(!job.0.is_finished());
-            if case == RepairStopCase::TemporaryContention {
-                release_catalog.take().unwrap().send(()).unwrap();
-            } else if case == RepairStopCase::QueuedExpired {
-                assert_eq!(
-                    lane.call(ProductRequest::CatalogReadiness {}).await,
-                    ProductResponse::Blocked {
-                        issue: ProductIssue::CatalogBusy
-                    },
-                    "the queued Stop must occupy the last slot before its deadline"
-                );
-            }
-        } else {
-            assert_eq!(
-                journal(lane.clone()).await.disposition,
-                catalog::StopDisposition::Armed
-            );
-            assert!(!dispatch_log.exists());
-            proceed.notify_one();
+        };
+        if settlement_expires || transaction_in_flight {
+            wait_for_settlement().await;
         }
-        if let Some((entered, release)) = transaction {
+        let release_transaction = if let Some((entered, release)) = transaction {
             timeout(IO_TIMEOUT, entered)
                 .await
                 .expect("Stop did not enter its settlement transaction")
@@ -1178,13 +1174,106 @@ mod w1_create_tests {
                     },
                 }
             );
-            assert!(
-                timeout(Duration::from_millis(100), &mut job.0)
-                    .await
-                    .is_err(),
-                "Repair finished while the Stop transaction was still open"
+            Some(release)
+        } else {
+            None
+        };
+        if case == RepairStopCase::QueuedExpired {
+            assert_eq!(
+                lane.call(ProductRequest::CatalogReadiness {}).await,
+                ProductResponse::Blocked {
+                    issue: ProductIssue::CatalogBusy
+                },
+                "the queued Stop must occupy the last slot before its deadline"
             );
-            release.send(witness_committed).unwrap();
+        }
+        if settlement_expires {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+
+        let later = StopIdentity {
+            mutation_id: Uuid::new_v4(),
+            ..operation
+        };
+        let admission_probe = StopIdentity {
+            mutation_id: Uuid::nil(),
+            ..operation
+        };
+        let peer = identify().await;
+        let restarting = tokio::spawn(restart(peer));
+        timeout(Duration::from_secs(1), async {
+            loop {
+                match desktop(&fixture, stop_request(admission_probe, true)).await {
+                    DesktopSessionResponse::Blocked {
+                        issue: ProductIssue::PendingUnavailable,
+                    } => break,
+                    DesktopSessionResponse::Blocked {
+                        issue: ProductIssue::InvalidRequest,
+                    } => tokio::task::yield_now().await,
+                    other => panic!("unexpected Stop admission probe: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("Repair did not close Stop admission");
+        assert!(
+            !restarting.is_finished(),
+            "Repair replied before Stop settled"
+        );
+        assert!(!job.0.is_finished());
+
+        if case == RepairStopCase::TemporaryContention {
+            wait_for_settlement().await;
+            release_catalog.take().unwrap().send(()).unwrap();
+        } else if reply_lost_before_effect {
+            assert_eq!(
+                journal(lane.clone()).await.disposition,
+                catalog::StopDisposition::Armed
+            );
+            assert!(!dispatch_log.exists());
+            proceed.notify_one();
+        }
+        if drain_expires {
+            let (reply, elapsed) = restarting.await.unwrap();
+            assert!(matches!(reply, InstalledAgentReply::Refused {}));
+            assert!(elapsed >= Duration::from_millis(1500));
+            assert!(!job.0.is_finished());
+            drop(identify().await);
+            assert_eq!(
+                desktop(&fixture, stop_request(admission_probe, true)).await,
+                DesktopSessionResponse::Blocked {
+                    issue: ProductIssue::InvalidRequest,
+                },
+            );
+            assert_eq!(
+                fixture.status(Uuid::new_v4()).await,
+                CreateState::Unknown {
+                    issue: Some(ProductIssue::WorkspaceCheckTimedOut),
+                },
+                "creation admission must reach the still-parked catalog"
+            );
+            assert!(!job.0.is_finished());
+            release_transaction.unwrap().send(true).unwrap();
+            let persisted = journal(lane.clone()).await;
+            assert_eq!(persisted.operation, original.operation);
+            assert_eq!(persisted.witness, original.witness);
+            assert_eq!(persisted.disposition, catalog::StopDisposition::Witnessed);
+            for path in [&dispatch_log, &killed] {
+                assert_eq!(
+                    fs::read_to_string(path).unwrap(),
+                    format!("{}\n", runtime.tmux_name)
+                );
+            }
+            assert!(
+                matches!(restart(identify().await).await.0, InstalledAgentReply::Restarting { identity: observed } if observed == identity)
+            );
+        } else {
+            if let Some(release) = release_transaction {
+                release.send(witness_committed).unwrap();
+            }
+            assert!(
+                matches!(restarting.await.unwrap().0, InstalledAgentReply::Restarting { identity: observed } if observed == identity)
+            );
         }
         tokio::time::timeout(IO_TIMEOUT, &mut job.0)
             .await
@@ -4619,17 +4708,33 @@ pub mod installed {
             else {
                 return Ok(Vec::new());
             };
-            let creation_guard = if expected == identity {
-                tokio::time::timeout(IO_TIMEOUT, creations.lock())
+            // @invariant: Keep time for the typed reply inside the native client's two-second deadline.
+            let started = tokio::time::Instant::now();
+            let deadline = started + Duration::from_millis(1500);
+            let mut creation_guard = if expected == identity {
+                tokio::time::timeout_at(deadline, creations.lock())
                     .await
                     .ok()
             } else {
                 None
             };
-            let restart = creation_guard.is_some() && stops.close();
+            let closed_stops = creation_guard.is_some() && stops.close();
+            let settled = if closed_stops {
+                tokio::time::timeout_at(deadline, stops.active.write())
+                    .await
+                    .ok()
+                    .filter(|_| tokio::time::Instant::now() < deadline)
+            } else {
+                None
+            };
+            let restart = settled.is_some();
             let reply = if restart {
                 Reply::Restarting { identity }
             } else {
+                if closed_stops {
+                    stops.closed.store(false, Ordering::Release);
+                }
+                drop(creation_guard.take());
                 Reply::Refused {}
             };
             #[cfg(debug_assertions)]
@@ -4638,12 +4743,12 @@ pub mod installed {
             let suppress_reply = false;
             if !suppress_reply {
                 let frame = write(reply)?;
-                let _ = tokio::time::timeout(IO_TIMEOUT, stream.write_all(&frame)).await;
+                let reply_deadline = started + Duration::from_secs(2);
+                let _ = tokio::time::timeout_at(reply_deadline, stream.write_all(&frame)).await;
             }
             if restart {
-                let _settled = stops.active.write().await;
                 shutdown.notify_one();
-                // @invariant: Hold the creation lock until agent shutdown cancels this connection.
+                // @invariant: Hold both guards until agent shutdown cancels this connection.
                 std::future::pending::<()>().await;
             }
             Ok(Vec::new())
