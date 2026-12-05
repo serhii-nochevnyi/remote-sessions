@@ -4028,11 +4028,19 @@ exec "$tmux" "${{args[@]}}"
         assert!(!ambiguous.can_setup && !ambiguous.can_repair);
 
         for job in [Job::Absent, Job::Loaded(Some(live_pid))] {
-            fixture.machine.observations.lock().unwrap().tmux_job_override = Some(job);
+            fixture
+                .machine
+                .observations
+                .lock()
+                .unwrap()
+                .tmux_job_override = Some(job);
             let unqualified = observe_unchanged(&fixture, &record).await;
             assert_eq!(unqualified.issue, Some(ServiceIssue::LabelOccupied));
             assert!(unqualified.tmux_binary_ready && !unqualified.tmux_server_ready);
-            assert_eq!(unqualified.tmux_server_version.as_deref(), Some(TMUX_VERSION));
+            assert_eq!(
+                unqualified.tmux_server_version.as_deref(),
+                Some(TMUX_VERSION)
+            );
             assert!(!unqualified.can_setup && !unqualified.can_repair);
         }
         {
