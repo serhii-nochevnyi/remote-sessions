@@ -39,6 +39,7 @@ EVENTS = (
     "rename", "rename_relaunch", "stop", "natural_exit",
 )
 REPAIR_EVENTS = ("repair_unavailable", "repair")
+CATALOG_CUSTODY_EVENTS = ("codex_open", *REPAIR_EVENTS)
 EXPECTED_WRITABLE = {"w1_open": False, "relaunch": False, "fresh_control": True}
 REGISTRY_METHOD = "lldb-native-read-v1"
 AGENT_IDENTIFY = {"installed": {"op": "identify"}}
@@ -471,9 +472,53 @@ def operation_rows(catalog):
         ).fetchall()
 
 
-def operations(catalog, run, tmux, environment=None, *, agent=None):
+def w3_catalog_file(metadata):
+    if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
+            or stat.S_IMODE(metadata.st_mode) != 0o600 or metadata.st_nlink != 1):
+        raise Hold("Private W3 catalog identity unavailable")
+    return (metadata.st_dev, metadata.st_ino, metadata.st_size,
+            metadata.st_mtime_ns, metadata.st_ctime_ns)
+
+
+def w3_catalog_snapshot(catalog):
+    directory = catalog.lstat()
+    if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.geteuid()
+            or stat.S_IMODE(directory.st_mode) != 0o700 or catalog.resolve(strict=True) != catalog):
+        raise Hold("Private W3 catalog identity unavailable")
+    database = w3_catalog_file((catalog / "catalog.sqlite3").lstat())
+    provision = catalog / "catalog.provision"
+    record = w3_catalog_file(provision.lstat())
+    with os.fdopen(os.open(provision, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        if w3_catalog_file(os.fstat(stream.fileno())) != record:
+            raise Hold("Private W3 catalog changed during sampling")
+        raw = stream.read(37)
+        if w3_catalog_file(os.fstat(stream.fileno())) != record:
+            raise Hold("Private W3 catalog changed during sampling")
+    if not re.fullmatch(rb"(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})", raw):
+        raise Hold("Private W3 catalog identity unavailable")
+    return (directory.st_dev, directory.st_ino), database, record, uuid.UUID(raw.decode("ascii")).hex
+
+
+def w3_operation_sample(catalog):
+    """Bind the read-only rows to a stable, private catalog witness."""
+    try:
+        before = w3_catalog_snapshot(catalog)
+        rows = operation_rows(catalog)
+        if w3_catalog_snapshot(catalog) != before:
+            raise Hold("Private W3 catalog changed during sampling")
+    except (OSError, sqlite3.Error, Fail):
+        raise Hold("Private W3 catalog identity or operation sample unavailable") from None
+    directory, database, record, provision = before
+    return rows, token([directory, database[:2], record[:2], provision])
+
+
+def operations(catalog, run, tmux, environment=None, *, agent=None, catalog_custody=False):
     """Read the complete managed operation set and corroborate live managed panes."""
-    rows = operation_rows(catalog)
+    evidence = {}
+    if catalog_custody:
+        rows, evidence["catalog_custody_digest"] = w3_operation_sample(catalog)
+    else:
+        rows = operation_rows(catalog)
     request = {"op": "list"}
     if agent is None:
         peer, inventory = ipc(run / "agent.sock", request)
@@ -533,7 +578,7 @@ def operations(catalog, run, tmux, environment=None, *, agent=None):
                 if not version:
                     raise Hold("Provider version unavailable in the recorded service environment")
                 versions[profile] = version[1]
-    return {"operation_set": token(rows), "operations": observed, "provider_versions": versions,
+    return {**evidence, "operation_set": token(rows), "operations": observed, "provider_versions": versions,
             "client_count": sum(map(len, clients.values()))}
 
 
@@ -621,14 +666,16 @@ def installed_sample(event, record):
         "macos_build": command("/usr/bin/sw_vers", "-buildVersion"),
     }
     if event == "repair_unavailable":
-        return {**observed, "operation_set": token(operation_rows(run.parent / "catalog"))}
+        rows, custody = w3_operation_sample(run.parent / "catalog")
+        return {**observed, "operation_set": token(rows), "catalog_custody_digest": custody}
     agent, environment = agent_sample(run, record)
     tmux_meta = tmux.stat()
     require(agent["tmux_file"] == {"device": tmux_meta.st_dev, "inode": tmux_meta.st_ino},
             "Dedicated tmux differs from the registered executable")
     sample = {**observed, "agent": agent, "history": history(run, agent),
               "readiness": desktop(run, agent, {"op": "provider_readiness"}),
-              **operations(run.parent / "catalog", run, tmux, environment, agent=agent)}
+              **operations(run.parent / "catalog", run, tmux, environment, agent=agent,
+                           catalog_custody=event in CATALOG_CUSTODY_EVENTS)}
     if event in ("rename_relaunch", "stop", "natural_exit"):
         sample["lifecycle_panes"] = lifecycle_panes(tmux, run, server)
     installed_ipc(run, agent, AGENT_IDENTIFY)
@@ -1560,6 +1607,10 @@ def validate_events(record, digest, captures, observations):
                 for event in REPAIR_EVENTS), "Unrelated W1 tmux control did not survive repair")
     prior = samples["codex_open"]
     repaired = samples["repair"]
+    custody = [field(samples[event], "catalog_custody_digest") for event in CATALOG_CUSTODY_EVENTS]
+    if not all(map(hex_id, custody)):
+        raise Hold("Private W3 catalog identity unavailable")
+    require(len(set(custody)) == 1, "Repair changed the original W3 catalog")
     require(prior["agent"]["birth"] != repaired["agent"]["birth"]
             and prior["agent"]["instance"] != repaired["agent"]["instance"],
             "Repair did not produce a new agent process birth and instance")
@@ -1701,6 +1752,8 @@ def fixture():
             sample["operation_set"] = token(list(active))
             sample["provider_versions"] = dict.fromkeys(PROVIDERS, "1.2.3")
             sample["history"] = {item["session"]: row(item) for item in active.values()}
+            if event in CATALOG_CUSTODY_EVENTS:
+                sample["catalog_custody_digest"] = token("original W3 catalog")
         if event in GUI_FIELDS:
             gui[event] = dict.fromkeys(GUI_FIELDS[event], True)
             if "view" in gui[event]:
@@ -1822,6 +1875,68 @@ def fixture():
     return record, digest, captures, {"run_id": record["run_id"], "producer_sha256": digest, "events": gui}
 
 
+def create_w3_catalog_fixture(catalog):
+    catalog.mkdir(mode=0o700)
+    provision = catalog / "catalog.provision"
+    provision.write_text(str(uuid.uuid4()), encoding="ascii")
+    provision.chmod(0o600)
+    db = catalog / "catalog.sqlite3"
+    with closing(sqlite3.connect(db)) as connection:
+        connection.executescript("""
+            CREATE TABLE create_operations (key, id, stage, profile, runtime_id, outcome);
+            CREATE TABLE runtime_attempts (id, session_id, policy, generation, nonce);
+            CREATE TABLE sessions (id, workspace_id);
+        """)
+    db.chmod(0o600)
+    return db, provision
+
+
+def test_w3_catalog_sampling(directory):
+    catalog = directory / "w3-catalog"
+    db, provision = create_w3_catalog_fixture(catalog)
+    original_rows, original_custody = w3_operation_sample(catalog)
+    assert original_rows == []
+    with closing(sqlite3.connect(db)) as connection:
+        with connection:
+            connection.executescript("""
+                INSERT INTO sessions VALUES ('session', 'workspace');
+                INSERT INTO runtime_attempts VALUES ('runtime', 'session', 'policy', 'generation', 'nonce');
+                INSERT INTO create_operations VALUES ('key', 'op', 'stage', 'profile', 'runtime', 'outcome');
+            """)
+    rows, custody = w3_operation_sample(catalog)
+    assert len(rows) == 1 and custody == original_custody and hex_id(custody)
+
+    def expect_hold(reason):
+        try:
+            w3_operation_sample(catalog)
+        except Hold as error:
+            assert str(error) == reason
+        else:
+            raise AssertionError("Accepted an unavailable or unstable W3 catalog")
+
+    saved = catalog / "saved-provision"
+    read_rows = operation_rows
+
+    def replace_during_query(path):
+        current_rows = read_rows(path)
+        provision.rename(saved)
+        provision.write_bytes(saved.read_bytes())
+        provision.chmod(0o600)
+        return current_rows
+
+    with patch(__name__ + ".operation_rows", side_effect=replace_during_query):
+        expect_hold("Private W3 catalog changed during sampling")
+    assert w3_operation_sample(catalog)[1] != custody
+    provision.unlink()
+    expect_hold("Private W3 catalog identity or operation sample unavailable")
+    provision.symlink_to(saved)
+    expect_hold("Private W3 catalog identity unavailable")
+    provision.unlink()
+    provision.write_bytes(saved.read_bytes() + b"x")
+    provision.chmod(0o600)
+    expect_hold("Private W3 catalog identity unavailable")
+
+
 def history_fixture_pages():
     rows = [
         {"session_id": session, "runtime_id": str(uuid.uuid4()), "origin": "managed",
@@ -1929,6 +2044,7 @@ def test_installed_agent_identity(directory, producer_path, record, digest, firs
         support = Path(root).resolve()
         run = support / "run"
         run.mkdir(mode=0o700)
+        create_w3_catalog_fixture(support / "catalog")
         tmux = support / "tmux"
         tmux.touch()
         helper_digest = record["bundle"]["helper_sha256"]
@@ -2026,7 +2142,6 @@ def test_installed_agent_identity(directory, producer_path, record, digest, firs
                 patch(__name__ + ".tmux_sample", return_value={"pid": 10}), \
                 patch(__name__ + ".app_sample", return_value={"fixture": True}), \
                 patch(__name__ + ".command", side_effect=run_command), \
-                patch(__name__ + ".operation_rows", return_value=[]), \
                 patch(__name__ + ".tmux_command", return_value=""), \
                 patch(__name__ + ".w1_sample", return_value={"tmux": {"pid": 11}}):
             account.return_value.pw_dir = str(support)
@@ -2148,15 +2263,49 @@ def test_installed_agent_identity(directory, producer_path, record, digest, firs
             with patch.dict(pages, {"next": {"result": "stop"}}):
                 grade("complete-contradiction", 1, "Unexpected typed history result")
 
+            before = installed_sample("codex_open", record)
+            custody = before["catalog_custody_digest"]
+            assert hex_id(custody)
             active = None
             unavailable = capture("repair_unavailable", record, digest, manifest)
             assert unavailable["unrelated_tmux"] == {"pid": 11}
             assert unavailable["installed"]["operation_set"] == stable["operation_set"]
+            assert unavailable["installed"]["catalog_custody_digest"] == custody
             assert not {"agent", "history", "readiness", "operations"} & unavailable["installed"].keys()
             active = repaired
             after = capture("repair", record, digest, manifest)["installed"]
             assert all(after["agent"][key] == repaired[key] for key in ("pid", "birth", "instance", "registration"))
             assert all(after[key] == stable[key] for key in ("history", "readiness", "operations", "operation_set"))
+            assert after["catalog_custody_digest"] == custody
+
+
+def test_catalog_custody_grading(record, digest, captures, observations):
+    original = captures["codex_open"]["installed"]["catalog_custody_digest"]
+    assert redact({"catalog_custody_digest": original}, digest) == {
+        "catalog_custody_digest": token([digest, original]),
+    }
+
+    def rejects(changed, expected, reason):
+        try:
+            validate_events(record, digest, changed, observations)
+        except expected as error:
+            assert str(error) == reason
+        else:
+            raise AssertionError(f"Expected {expected.__name__}: {reason}")
+
+    for event in CATALOG_CUSTODY_EVENTS:
+        changed = copy.deepcopy(captures)
+        sample = changed[event]["installed"]
+        sample.pop("catalog_custody_digest")
+        rejects(changed, Hold, "Missing observation field catalog_custody_digest")
+        sample["catalog_custody_digest"] = "invalid"
+        rejects(changed, Hold, "Private W3 catalog identity unavailable")
+
+    for events in (("repair_unavailable",), ("repair",), REPAIR_EVENTS):
+        changed = copy.deepcopy(captures)
+        for event in events:
+            changed[event]["installed"]["catalog_custody_digest"] = token("replacement W3 catalog")
+        rejects(changed, Fail, "Repair changed the original W3 catalog")
 
 
 def test_history_grading(record, digest, captures, observations):
@@ -2574,11 +2723,13 @@ def self_test():
                         raise AssertionError("Accepted a changed W1 executable or server generation")
         test_collector_provenance(directory, path, record, digest, captures, observations)
         test_installed_agent_identity(directory, path, record, digest, captures["w1_launch"])
+        test_w3_catalog_sampling(directory)
     assert validate_events(record, digest, captures, observations)["w3_additional_provider_starts"] == {
         "claude_code": 0, "codex": 0,
     }
     test_history_pagination(record, digest)
     test_history_grading(record, digest, captures, observations)
+    test_catalog_custody_grading(record, digest, captures, observations)
 
     for event in ("before_quit", "relaunch", "fresh_control"):
         captured = copy.deepcopy(captures[event])
@@ -3088,7 +3239,7 @@ def redact(value, salt, name=None):
                 for key, item in value.items()}
     if isinstance(value, list):
         return [redact(item, salt, name) for item in value]
-    if name == "catalog_sha256":
+    if name in {"catalog_sha256", "catalog_custody_digest"}:
         return token([salt, value])
     if identifier(value) or name in {"pid", "ppid", "agent_pid", "pane_pid", "birth", "process_start", "inode", "device"}:
         return token([salt, value])
