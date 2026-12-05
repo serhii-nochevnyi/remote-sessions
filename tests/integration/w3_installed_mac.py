@@ -229,7 +229,7 @@ def app_sample(record):
     return {"location": str(APP_PATH), "process": matches[0], "bundle": actual}
 
 
-def ipc(endpoint, request):
+def ipc(endpoint, request, *, observe_process=False):
     metadata = endpoint.lstat()
     require(stat.S_ISSOCK(metadata.st_mode) and metadata.st_uid == os.getuid(),
             "Unexpected local socket identity")
@@ -237,19 +237,29 @@ def ipc(endpoint, request):
         stream.settimeout(4)
         stream.connect(str(endpoint))
         pid = stream.getsockopt(0, 2)
+        if observe_process:
+            if pid <= 0:
+                raise Hold("OS did not provide the installed agent peer PID")
+            peer = (pid, process(pid))
+        else:
+            peer = pid
         stream.sendall(json.dumps(request).encode() + b"\n")
         with stream.makefile("rb") as response:
             line = response.readline(1_048_577)
         if not line.endswith(b"\n") or len(line) > 1_048_576:
             raise Hold("Typed agent response unavailable")
-    return pid, json.loads(line)
+    return peer, json.loads(line)
 
 
 def health(run):
     pid, reply = ipc(run / "agent.sock", {"op": "health"})
+    check_health(pid, reply)
+    return pid
+
+
+def check_health(pid, reply):
     require(reply == {"result": "health", "agent_pid": pid, "remote_execution_enabled": False}
             and pid > 0, "Typed health disagrees with the OS peer")
-    return pid
 
 
 def launch_job(label, pid):
@@ -311,17 +321,33 @@ def agent_process(agent):
 
 
 def agent_sample(run, record):
-    pid = health(run)
-    path, identity, plist = definition(LABELS[0], pid)
+    endpoint = run / "agent.sock"
+    try:
+        (pid, health_process), health_reply = ipc(endpoint, {"op": "health"}, observe_process=True)
+        path, identity, plist = definition(LABELS[0], pid)
+        if (path, identity) != health_process:
+            raise Hold("Installed agent process changed after typed health")
+        peer, reply = ipc(endpoint, AGENT_IDENTIFY, observe_process=True)
+        if peer != (pid, health_process):
+            raise Hold("Installed agent peer changed during initial capture")
+        checked_path, checked_identity, _ = definition(LABELS[0], pid)
+        if (checked_path, checked_identity) != (path, identity):
+            raise Hold("Installed agent job changed during initial capture")
+    except (OSError, Fail, subprocess.SubprocessError, plistlib.InvalidFileException) as error:
+        raise Hold("Pinned installed agent binding became unavailable") from error
+
+    for key in ("result", "agent_pid", "remote_execution_enabled"):
+        field(health_reply, key)
+    check_health(pid, health_reply)
     expected = record["bundle"]["helper_sha256"]
     executable = executable_witness(path, identity)
     require(path == run.parent / "helpers" / f"host-agent-{expected}"
             and sha256(path) == expected, "Loaded helper differs from the packaged helper")
-    peer, reply = ipc(run / "agent.sock", AGENT_IDENTIFY)
     installed = reply["installed"]
-    require(installed["result"] == "identity" and installed["identity"]["pid"] == pid
-            and peer == pid, "Installed identity disagrees with typed health")
+    require(installed["result"] == "identity", "Installed identity disagrees with typed health")
     proof = installed["identity"]
+    require(proof["pid"] == pid and proof["birth"] == identity["birth"],
+            "Installed identity disagrees with the authenticated process")
     agent = {**identity, "registration": proof["registration"], "instance": proof["instance"],
              "helper_sha256": expected, "tmux_file": proof["tmux"]}
     agent_process(agent)
@@ -1923,6 +1949,7 @@ def test_installed_agent_identity(directory, producer_path, record, digest, firs
             files[name] = {"device": metadata.st_dev, "inode": metadata.st_ino}
         active = original
         switch_at = None
+        replace_before_job = False
         replacement = repaired
         requests = []
 
@@ -1942,13 +1969,17 @@ def test_installed_agent_identity(directory, producer_path, record, digest, firs
             plistlib.dumps({"Label": LABELS[1], "ProgramArguments": tmux_args}))
 
         def run_command(program, *args):
+            nonlocal active, replace_before_job
             if program == "/bin/launchctl":
                 label = args[-1].rsplit("/", 1)[-1]
+                if label == LABELS[0] and replace_before_job:
+                    active = replacement
+                    replace_before_job = False
                 pid = 10 if label == LABELS[1] else active.get("job_pid", active["pid"])
                 return f"pid = {pid}"
             return "fixture"
 
-        def respond(path, request):
+        def respond(path, request, *, observe_process=False):
             nonlocal active
             if request == AGENT_IDENTIFY:
                 op = "registration" if path == endpoint else "identify"
@@ -1967,13 +1998,14 @@ def test_installed_agent_identity(directory, producer_path, record, digest, firs
             if active is None:
                 raise ConnectionRefusedError
             pid = active["pid"]
+            peer = (pid, process_agent(pid)) if observe_process else pid
             if op in ("identify", "registration"):
                 identity = {key: active[key] for key in ("pid", "birth", "registration", "instance")}
                 identity["birth"] = active.get("reported_birth", identity["birth"])
-                return (active.get("registration_peer", 1) if path == endpoint else pid,
+                return (active.get("registration_peer", 1) if path == endpoint else peer,
                         {"installed": {"result": "identity", "identity": {**identity, **files}}})
             if op == "health":
-                return pid, {"result": "health", "agent_pid": pid, "remote_execution_enabled": False}
+                return peer, {"result": "health", "agent_pid": pid, "remote_execution_enabled": False}
             if op == "list":
                 return pid, {"result": "runtimes", "runtimes": []}
             response = pages[cursor] if op == "history" else readiness
@@ -1997,7 +2029,7 @@ def test_installed_agent_identity(directory, producer_path, record, digest, firs
             manifest = Path("/fixture/w1-source.json")
             capture_live = capture
 
-            def grade(name, exit_code, reason):
+            def grade(name, exit_code, reason, *, setup_accepted=False):
                 report_path = directory / f"{name}-agent.json"
                 argv = ["collector", "--collect-run", "--report", str(report_path),
                         "--observations", str(directory / "unused-expectations.json"),
@@ -2009,13 +2041,15 @@ def test_installed_agent_identity(directory, producer_path, record, digest, firs
                     return first_capture if event == "w1_launch" else capture_live(event, *args, **kwargs)
 
                 with patch.object(sys, "argv", argv), patch.object(sys, "stdin", io.StringIO("\n".join(lines) + "\n")), \
-                        patch.object(sys, "stderr", io.StringIO()), redirect_stdout(io.StringIO()) as output, \
+                        patch.object(sys, "stderr", io.StringIO()) as progress, \
+                        redirect_stdout(io.StringIO()) as output, \
                         patch(__name__ + ".capture", side_effect=collect):
                     assert main() == exit_code, (name, output.getvalue())
                 report = load(report_path)
                 outcome = "HOLD" if exit_code == 2 else "FAIL"
                 assert report["outcome"] == outcome and report[outcome.lower()] == [reason], (name, report)
                 assert report["events"] is None and report["lifecycle"] is None
+                assert ("Next event: " + EVENTS[2] in progress.getvalue()) == setup_accepted
 
             peer_changed = "Installed agent peer changed during capture"
             proof_changed = "Installed agent process or registration changed during capture"
@@ -2023,6 +2057,37 @@ def test_installed_agent_identity(directory, producer_path, record, digest, firs
             wrong_peer = {**original, "registration_peer": original["pid"]}
             wrong_job = {**original, "job_pid": repaired["pid"]}
             wrong_path = {**original, "socket_path": str(run / "other")}
+            for name, before_job, replacement, reason in (
+                ("after-health", True, repaired, binding_unavailable),
+                ("after-health-pid-reuse", True, {**repaired, "pid": original["pid"]},
+                 "Installed agent process changed after typed health"),
+                ("after-job", False, repaired, "Installed agent peer changed during initial capture"),
+                ("after-job-pid-reuse", False, {**repaired, "pid": original["pid"]},
+                 "Installed agent peer changed during initial capture"),
+                ("identify-unavailable", False, None, binding_unavailable),
+            ):
+                active = original
+                replace_before_job = before_job
+                switch_at = None if before_job else ("identify", None, 1)
+                requests.clear()
+                grade(name, 2, reason)
+                assert requests == ([("health", None)] if before_job
+                                    else [("health", None), ("identify", None)]), name
+                assert active is replacement, name
+
+            active = {**original, "reported_birth": birth + 1}
+            switch_at = None
+            requests.clear()
+            grade("stable-identity-contradiction", 1,
+                  "Installed identity disagrees with the authenticated process")
+            assert requests == [("health", None), ("identify", None)]
+
+            active = original
+            requests.clear()
+            grade("stable-initial-binding", 2, f"Collection interrupted before {EVENTS[2]}",
+                  setup_accepted=True)
+            assert [cursor for op, cursor in requests if op == "history"] == [None, "next"]
+
             for name, op, cursor, count, replacement, reason in (
                 ("before-first-page", "history", None, 1, repaired, peer_changed),
                 ("between-pages", "history", "next", 1, repaired, peer_changed),
