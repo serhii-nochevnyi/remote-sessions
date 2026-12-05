@@ -1244,7 +1244,7 @@ impl View {
         &self,
         control: &mut Control,
         revoke: bool,
-        renew_only: bool,
+        retain_observer: bool,
         release: Option<&Arc<()>>,
     ) -> Option<Uuid> {
         let registry = self.views.upgrade();
@@ -1267,7 +1267,7 @@ impl View {
                 views.control_releases.insert(id, Arc::downgrade(release));
             }
             views.publish_control(id, control);
-            if renew_only && let Some(writer) = views.restored_writers.get(&id) {
+            if retain_observer && let Some(writer) = views.restored_writers.get(&id) {
                 let source = writer.source.clone();
                 views.observers.insert(id, source);
             }
@@ -6849,16 +6849,22 @@ mod tests {
             {
                 let views = ipc.bridge.views.lock().unwrap();
                 assert!(Arc::ptr_eq(&views.live[&id], &candidate));
-                assert!(views.observers.contains_key(&id));
+                assert!(Arc::ptr_eq(
+                    &views.observers[&id],
+                    &views.restored_writers[&id].source
+                ));
                 assert!(candidate.release_pending(&views));
             }
             assert!(!refresh_control_attempt(&candidate, true, Instant::now).await);
             assert!(!refresh_control_attempt(&candidate, false, Instant::now).await);
-            assert!(
+            assert_eq!(
                 ipc.bridge
                     .upgrade_observer(&runtime_id, upgrade_from(&candidate))
                     .await
-                    .is_err()
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                "Terminal observer is no longer current"
             );
             assert!(ipc.input(&candidate, fresh, b'x').await.unwrap().is_err());
             assert!(
@@ -6927,6 +6933,9 @@ mod tests {
                 let gap = ipc.bridge.read(&wire_id).await.unwrap();
                 assert_eq!(gap.data, b"registering");
                 assert!(!gap.closed && !gap.writable && !gap.observer_ready);
+            }
+            if let Some(send) = &failed_input {
+                assert!(!send.is_finished());
             }
             PasteIpc::reply(release, Response::Accepted {});
             if let Some(send) = failed_input {
