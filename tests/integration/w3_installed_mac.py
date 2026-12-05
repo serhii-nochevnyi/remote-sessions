@@ -634,20 +634,24 @@ def w1_sample(manifest, event):
     return {**result, **operations(lab.catalog, lab.state, tmux)}
 
 
-def selects_native_snapshot(snapshot, selected, client_pid, check_control):
+def selects_native_snapshot(snapshot, selected, app_pid, client_pid, check_control):
     if not isinstance(snapshot, dict):
         return False
     if not all(type(snapshot.get(key)) is int and snapshot[key] > 0
                for key in ("schema", "app_pid", "client_pid")):
         return False
     terminal = snapshot.get("terminal")
-    if snapshot["client_pid"] != client_pid or not isinstance(terminal, dict):
+    if (snapshot["app_pid"] != app_pid or snapshot["client_pid"] != client_pid
+            or not isinstance(terminal, dict)):
+        return False
+    directory = snapshot.get("owner_directory")
+    if not isinstance(directory, str) or not Path(directory).is_absolute():
         return False
     target = terminal.get("target")
-    if not isinstance(target, dict) or target.get("runtime_id") != selected["target"]["runtime_id"]:
+    if not isinstance(target, dict):
         return False
     if (not all(identifier(terminal.get(key)) for key in ("view_id", "agent_epoch"))
-            or not identifier(target.get("generation"))
+            or not all(identifier(target.get(key)) for key in ("runtime_id", "generation"))
             or not all(isinstance(target.get(key), str) and target[key] for key in ("session", "window", "pane"))
             or not all(type(target.get(key)) is int and target[key] > 0 for key in ("pid", "process_start"))):
         return False
@@ -741,7 +745,7 @@ def lldb_snapshot(debugger, request):
                 if not error.Success() or not payload or len(payload) >= MAX_SNAPSHOT_BYTES - 1:
                     raise Hold("Native read witness payload is unavailable")
                 sampled_ns, snapshot = json.loads(payload)
-                if not selects_native_snapshot(snapshot, selected, request["client_pid"],
+                if not selects_native_snapshot(snapshot, selected, owner["pid"], request["client_pid"],
                                                request["check_control"]):
                     break
                 return {"macho_uuid": loaded.GetUUIDString().lower(), "sampled_ns": sampled_ns,
@@ -2501,15 +2505,16 @@ def self_test():
     test_history_pagination(record, digest)
     test_history_grading(record, digest, captures, observations)
 
-    for event in ("relaunch", "fresh_control"):
+    for event in ("before_quit", "relaunch", "fresh_control"):
         captured = copy.deepcopy(captures[event])
         installed = captured["installed"]
         runtime = live_provider(installed, "codex")
         expected = captured["views"][runtime["runtime"]]
         registry = expected["registry"]
-        status = {"terminal": expected["terminal"], **expected["authority"]}
-        read = {"closed": False, "writable": expected["control"]["writable"],
-                "paste_incarnation": expected["control"]["incarnation"]}
+        status = {"terminal": expected["terminal"], **expected.get("authority", {})}
+        control = expected.get("control", {})
+        read = {"closed": False, "writable": control.get("writable"),
+                "paste_incarnation": control.get("incarnation")}
         owner = expected["app"]
         client = expected["client"]
         tmux_path = Path("/fixture/tmux")
@@ -2518,37 +2523,47 @@ def self_test():
         installed["tmux"]["process"]["path_digest"] = token(str(tmux_path))
         entry = {"status": status, "app": owner, "client": client, "read": read,
                  "binary_sha256": expected["binary_sha256"]}
+        if event == "before_quit":
+            entry["saved_tabs"] = expected["saved_tabs"]
         native = {
             "observer": registry["observer"], "macho_uuid": registry["macho_uuid"],
             "sampled_ns": time.time_ns(),
             "snapshot": {"schema": 1, "app_pid": owner["pid"], "client_pid": client["pid"],
                          "terminal": copy.deepcopy(status["terminal"]), "owner_directory": str(run),
-                         "control": copy.deepcopy(registry["control"])},
+                         "control": copy.deepcopy(registry.get("control"))},
         }
         snapshot = native["snapshot"]
         terminal = snapshot["terminal"]
         wrong_runtime = {**terminal, "target": {**terminal["target"], "runtime_id": str(uuid.uuid4())}}
         conflict = {**terminal, "view_id": str(uuid.uuid4())}
-        skipped_hits = [
-            None,
+        unrelated_hits = [
             {**snapshot, "client_pid": client["pid"] + 1},
-            {**snapshot, "terminal": wrong_runtime},
+            {**snapshot, "app_pid": owner["pid"] + 1},
+        ]
+        incomplete_hits = [
+            None,
+            {**snapshot, "owner_directory": None},
             {**snapshot, "terminal": conflict, "app_pid": None, "control": None},
             {**snapshot, "terminal": conflict, "schema": True, "control": None},
             {**snapshot, "terminal": {**conflict, "view_id": "invalid"}},
+            {**snapshot, "terminal": {**terminal, "target": {**terminal["target"], "runtime_id": "invalid"}}},
             {**snapshot, "terminal": None},
-            {**snapshot, "control": None},
-            {**snapshot, "control": {"writable": "unknown"}},
         ]
+        if event in EXPECTED_WRITABLE:
+            incomplete_hits.extend([
+                {**snapshot, "control": None},
+                {**snapshot, "control": {"writable": "unknown"}},
+            ])
         for missing in native_target(runtime):
             incomplete_target = {key: value for key, value in terminal["target"].items()
                                  if key != missing}
-            skipped_hits.append({**snapshot, "terminal": {**conflict, "target": incomplete_target}})
+            incomplete_hits.append({**snapshot, "terminal": {**conflict, "target": incomplete_target}})
+        skipped_hits = unrelated_hits + incomplete_hits
         hits = [*skipped_hits, snapshot]
 
-        def observe(_record_path, _expected, _leg, _binary, _owner, selected, client_pid, check_control):
+        def observe(_record_path, _expected, _leg, _binary, app_owner, selected, client_pid, check_control):
             for hit in hits:
-                if selects_native_snapshot(hit, selected, client_pid, check_control):
+                if selects_native_snapshot(hit, selected, app_owner["pid"], client_pid, check_control):
                     return {**native, "snapshot": hit}
             raise Hold("Timed out waiting for a settled selected native View")
 
@@ -2559,9 +2574,9 @@ def self_test():
             key: agent[key] for key in ("pid", "birth", "registration", "instance")
         }}}
 
-        ownership_request = {"op": "terminal_ownership", "terminal": terminal, "epoch": status["epoch"]}
+        ownership_request = {"op": "terminal_ownership", "terminal": terminal, "epoch": status.get("epoch")}
         ownership_reply = {"result": "terminal_ownership", "terminal": terminal,
-                           "epoch": status["epoch"], "held": True}
+                           "epoch": status.get("epoch"), "held": True}
 
         def reply(endpoint, request):
             if request == ownership_request:
@@ -2586,6 +2601,48 @@ def self_test():
 
             matched = collect()
             assert matched["registry"]["terminal"] == expected["terminal"]
+            if event == "before_quit":
+                assert matched["saved_tabs"] == expected["saved_tabs"]
+                other_target = native_target(live_provider(installed, "claude_code"))
+                wrong_hit = {**snapshot, "terminal": {**terminal, "target": other_target}}
+                runtime_only_hit = {
+                    **snapshot, "terminal": {**terminal, "target": {
+                        **terminal["target"], "runtime_id": other_target["runtime_id"],
+                    }},
+                }
+                incomplete_other_target = {key: value for key, value in other_target.items()
+                                           if key != "generation"}
+                incomplete_wrong_hit = {
+                    **wrong_hit, "terminal": {**terminal, "target": incomplete_other_target},
+                }
+                request = json.dumps({"event": event, "terminal_status": "/expected-view.json"}) + "\n"
+                for candidates, outcome, code, reason in (
+                    ([*skipped_hits, wrong_hit], "FAIL", 1,
+                     "Selected View is contradicted by the live native registration"),
+                    ([runtime_only_hit], "FAIL", 1,
+                     "Selected View is contradicted by the live native registration"),
+                    (unrelated_hits, "HOLD", 2, "Timed out waiting for a settled selected native View"),
+                    (incomplete_hits, "HOLD", 2, "Timed out waiting for a settled selected native View"),
+                    ([incomplete_wrong_hit], "HOLD", 2,
+                     "Timed out waiting for a settled selected native View"),
+                ):
+                    hits[:] = candidates
+                    host_status.reset_mock()
+                    with patch(__name__ + ".EVENTS", (event,)), \
+                            patch.object(sys, "stdin", io.StringIO(request)), \
+                            patch.object(sys, "argv", ["collector", "--collect-run",
+                                                       "--report", "/report.json", "--build-record",
+                                                       "/producer.json", "--build-record-sha256", digest,
+                                                       "--observations", "/observations.json"]), \
+                            patch(__name__ + ".private_path"), patch(__name__ + ".producer", return_value=record), \
+                            patch(__name__ + ".write_private") as write, patch("builtins.print"):
+                        assert main() == code
+                    write.assert_called_once()
+                    report = write.call_args.args[1]
+                    assert report["outcome"] == outcome and report[outcome.lower()] == [reason]
+                    assert report["events"] is None and report["lifecycle"] is None
+                    host_status.assert_not_called()
+                continue
             assert matched["registry"]["control"] == registry["control"]
             assert matched["registry"]["host"] == registry["host"]
             assert matched["authority"] == expected["authority"]
@@ -2678,7 +2735,7 @@ def self_test():
             rejects(Hold, "Native debugger unavailable")
             observer.side_effect = observe
             with patch.dict(snapshot, app_pid=owner["pid"] + 1):
-                rejects(Fail, "contradicted by the live native registration")
+                rejects(Hold, "Timed out waiting for a settled selected native View")
             with patch.dict(snapshot, owner_directory=str(run.parent)):
                 rejects(Fail, "registered to another host directory")
             with patch.dict(runtime, clients=[{**client, "pid": 99}]):
