@@ -587,8 +587,10 @@ export default function App() {
   useEffect(() => {
     if (!canObserveInventory) {
       publishInventory(++inventorySequence.current, null);
-      return;
     }
+  }, [canObserveInventory, publishInventory]);
+  useEffect(() => {
+    if (!canObserveInventory) return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     async function refresh() {
@@ -601,7 +603,10 @@ export default function App() {
       const sample = ++inventorySequence.current;
       try {
         const inventory = await localClient.inventory();
-        if (current() && publishInventory(sample, inventory, diagnostic ? "recheck" : "lifecycle")) {
+        const published = current() && (diagnostic
+          ? publishInventory(sample, inventory, "recheck")
+          : publishInventory(sample, inventory));
+        if (published) {
           if (restoration && isCurrentRestoration(restoration)) restoration.inventoryPublished = true;
           if (diagnostic) diagnosticInventory.current = null;
           setMessage("Mac підключено");
