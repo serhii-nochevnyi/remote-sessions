@@ -341,7 +341,7 @@ export default function App() {
     const inLab = () => currentServices.current?.setup === "lab";
     if (inLab() || (mode === "background" && historyRequest.current)) return null;
     const deferred = recheckRestoration.current;
-    // @invariant: History must start after Recheck publishes inventory to release the deferral.
+    // @invariant: Defer this request until Recheck publishes an inventory.
     const afterRecheck = deferred?.inventoryPublished;
     const request = {};
     historyRequest.current = request;
