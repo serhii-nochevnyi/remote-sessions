@@ -1201,8 +1201,6 @@ mod w1_create_tests {
         };
         let peer = identify().await;
         let restarting = tokio::spawn(restart(peer));
-        // The queue-expiry cases have already released their admission guard.
-        // Only a still-admitted Stop can hold Restart open for this probe.
         if !settlement_expires {
             timeout(Duration::from_secs(1), async {
                 loop {
@@ -1249,8 +1247,6 @@ mod w1_create_tests {
                     issue: ProductIssue::InvalidRequest,
                 },
             );
-            // A nil create key reaches validation after acquiring the creation
-            // lock and returns without waiting for the still-parked catalog.
             let invalid_create = create(Uuid::nil(), workspace, None);
             assert_eq!(
                 timeout(Duration::from_secs(1), fixture.call(&invalid_create))
