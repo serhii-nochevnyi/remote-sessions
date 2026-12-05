@@ -728,6 +728,15 @@ trait Machine: Sync {
 
     #[cfg(all(test, debug_assertions))]
     fn restart_acknowledged(&self) {}
+
+    #[cfg(all(test, debug_assertions))]
+    fn before_repair_runtime_process(
+        &self,
+        _scope: &Scope,
+        _runtime: &LiveRuntime,
+    ) -> impl Future<Output = ()> + Send {
+        async {}
+    }
 }
 
 struct System;
@@ -1208,7 +1217,23 @@ impl LiveRuntime {
             || self.runtime == runtime.runtime_id
             || Some(self.operation) == runtime.operation_id
             || self.pane == runtime.pane_id
+            || (!runtime.exited && runtime.pane_pid == Some(self.pid))
     }
+}
+
+fn process_absent(pid: u32) -> bool {
+    // Darwin's ESRCH is the only result that proves this positive PID is absent.
+    const ESRCH: i32 = 3;
+    unsafe extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: Signal zero checks existence without sending a signal.
+    pid > 0
+        && unsafe { kill(pid, 0) } == -1
+        && io::Error::last_os_error().raw_os_error() == Some(ESRCH)
 }
 
 async fn managed_runtimes(
@@ -1254,6 +1279,24 @@ async fn managed_runtimes(
         let pid = runtime
             .pane_pid
             .context("Managed runtime PID unavailable")?;
+        #[cfg(all(test, debug_assertions))]
+        if let Some(row) = previous {
+            machine.before_repair_runtime_process(scope, row).await;
+        }
+        let process = match machine.process(pid) {
+            Ok(process) => process,
+            Err(error)
+                if previous.is_some()
+                    // The host probe reports identity changes separately from missing birth data.
+                    && error.to_string() == "Process birth unavailable"
+                    && process_absent(pid) =>
+            {
+                // Keep the exact match in `matched` so conflicting List rows still fail.
+                // Repair must corroborate this candidate with exact replacement History.
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let observed = LiveRuntime {
             session: runtime.session_id,
             runtime: runtime.runtime_id,
@@ -1265,7 +1308,7 @@ async fn managed_runtimes(
                 .context("Managed workspace unavailable")?,
             pane: runtime.pane_id.clone(),
             pid,
-            birth: machine.process(pid)?.birth,
+            birth: process.birth,
         };
         ensure!(
             previous.is_none_or(|row| *row == observed)
@@ -2523,6 +2566,8 @@ mod tests {
         Stopped,
         IndependentExit,
         LostReply,
+        ExitAfterList,
+        RemovePaneAfterList,
     }
 
     #[derive(Clone, Copy)]
@@ -2552,6 +2597,7 @@ mod tests {
         restarts: usize,
         stop_drain_probe: Option<StopDrainProbe>,
         exit_on_restart: Option<(String, u32)>,
+        repair_process_gap: Option<(usize, u32, StopDuringRepair)>,
         changed_birth: Option<(usize, u32)>,
     }
 
@@ -2799,6 +2845,48 @@ mod tests {
             Ok(process)
         }
 
+        async fn before_repair_runtime_process(&self, scope: &Scope, runtime: &LiveRuntime) {
+            let gap = {
+                let mut observed = self.observations.lock().unwrap();
+                if observed
+                    .repair_process_gap
+                    .is_some_and(|(restart, pid, _)| {
+                        restart == observed.restarts && pid == runtime.pid
+                    })
+                {
+                    observed.repair_process_gap.take()
+                } else {
+                    None
+                }
+            };
+            let Some((_, pid, disposition)) = gap else {
+                return;
+            };
+            exit_fixture_provider(&self.actual_tmux, &scope.run(), &runtime.pane, pid).await;
+            if matches!(disposition, StopDuringRepair::RemovePaneAfterList) {
+                let output = Command::new(&self.actual_tmux)
+                    .arg("-N")
+                    .arg("-S")
+                    .arg(scope.run().join("tmux.sock"))
+                    .args([
+                        "kill-session",
+                        "-t",
+                        &format!("={}", tmux_name(runtime.session, runtime.runtime)),
+                    ])
+                    .output()
+                    .await
+                    .unwrap();
+                output_text(&output).unwrap();
+            }
+            timeout(PROBE_TIMEOUT, async {
+                while !process_absent(pid) {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("Fixture process did not disappear after replacement List");
+        }
+
         fn catalog_path(&self, scope: &Scope) -> Result<PathBuf> {
             Ok(scope.catalog())
         }
@@ -2935,6 +3023,7 @@ args=()
 for arg; do
   case "$arg" in
     'new-session -d -E '*)
+      if [ -d "$stop_gate" ]; then printf 'launch\n' >> "$stop_gate/dispatched"; fi
       arg=$(printf '%s' "$arg" | /usr/bin/sed -E 's@"[^"]+" __managed-launch @"{}" @')
       ;;
     *' rs-stopped-'*' ; kill-session -t ='*)
@@ -3097,15 +3186,21 @@ exec "$tmux" "${{args[@]}}"
         ) -> (ServiceStatus, InstalledAgentIdentity, StopIdentity) {
             let expected = match disposition {
                 StopDuringRepair::Stopped => StopStatus::Stopped,
-                StopDuringRepair::IndependentExit | StopDuringRepair::LostReply => {
-                    StopStatus::Unconfirmed
-                }
+                _ => StopStatus::Unconfirmed,
             };
             let before = prove_agent(&self.machine, &self.scope, intent)
                 .await
                 .unwrap()
                 .identity;
             let restarts = self.machine.observations.lock().unwrap().restarts;
+            let commands_before = self.machine.entries().len();
+            if matches!(
+                disposition,
+                StopDuringRepair::ExitAfterList | StopDuringRepair::RemovePaneAfterList
+            ) {
+                self.machine.observations.lock().unwrap().repair_process_gap =
+                    Some((restarts + 1, target.pid, disposition));
+            }
             let operation = StopIdentity {
                 session_id: target.session,
                 runtime_id: target.runtime,
@@ -3151,6 +3246,9 @@ exec "$tmux" "${{args[@]}}"
                     let reply = match disposition {
                         StopDuringRepair::Stopped => "",
                         StopDuringRepair::LostReply => "drop",
+                        StopDuringRepair::ExitAfterList | StopDuringRepair::RemovePaneAfterList => {
+                            "skip"
+                        }
                         StopDuringRepair::IndependentExit => {
                             exit_fixture_provider(
                                 &self.machine.actual_tmux,
@@ -3178,6 +3276,23 @@ exec "$tmux" "${{args[@]}}"
             }
             assert_eq!(fs::read_to_string(dispatched).unwrap(), "stop\n");
             fs::remove_dir_all(gate).unwrap();
+            assert!(
+                self.machine
+                    .observations
+                    .lock()
+                    .unwrap()
+                    .repair_process_gap
+                    .is_none()
+            );
+            assert!(
+                self.machine.entries()[commands_before..]
+                    .iter()
+                    .filter(|argv| argv[0] == LAUNCHCTL)
+                    .all(|argv| matches!(
+                        argv[1].to_str(),
+                        Some("managername" | "manageruid" | "list" | "print")
+                    ))
+            );
 
             let after = prove_agent(&self.machine, &self.scope, intent)
                 .await
@@ -4163,11 +4278,64 @@ exec "$tmux" "${{args[@]}}"
 
         Fixture::open(&fixture.bridge, peer).await;
 
-        machine.observations.lock().unwrap().changed_birth = Some((5, peer.pid));
+        for (disposition, observation) in [
+            (
+                StopDuringRepair::ExitAfterList,
+                HistoryObservation::ConfirmedExited,
+            ),
+            (
+                StopDuringRepair::RemovePaneAfterList,
+                HistoryObservation::Unavailable,
+            ),
+        ] {
+            let target = fixture.create_managed().await;
+            let (status, replacement, operation) = fixture
+                .stop_during_repair(intent, &target, disposition)
+                .await;
+            if observation == HistoryObservation::ConfirmedExited {
+                assert!(status.ready(), "{status:?}");
+            } else {
+                assert_eq!(status.issue, Some(ServiceIssue::RepairUnverified));
+                assert!(!status.can_repair && !status.can_setup);
+            }
+            let history = fixture
+                .history(replacement, history_before(target.session))
+                .await;
+            let row = &history[0];
+            assert_eq!(row.origin, HistoryOrigin::Managed);
+            assert_eq!(row.session_id, target.session);
+            assert_eq!(row.runtime_id, Some(target.runtime));
+            assert_eq!(row.workspace_id, Some(target.workspace));
+            assert_eq!(row.operation_id, Some(target.operation));
+            assert_eq!(row.observation, observation);
+            assert_eq!(
+                row.stop_operation,
+                Some(HistoryStop {
+                    operation,
+                    status: HistoryStopStatus::Unconfirmed,
+                })
+            );
+            assert_eq!(
+                fixture.live_runtimes().await.unwrap().as_slice(),
+                std::slice::from_ref(peer)
+            );
+            Fixture::open(&fixture.bridge, peer).await;
+        }
+
+        machine.observations.lock().unwrap().changed_birth = Some((7, peer.pid));
         let status = fixture.bridge.repair_agent().await;
         assert_eq!(status.issue, Some(ServiceIssue::RepairUnverified));
         assert!(!status.can_repair && !status.can_setup);
-        assert_eq!(machine.observations.lock().unwrap().restarts, 5);
+        {
+            let mut observed = machine.observations.lock().unwrap();
+            assert_eq!(observed.restarts, 7);
+            observed.changed_birth = None;
+        }
+        assert_eq!(
+            fixture.live_runtimes().await.unwrap().as_slice(),
+            std::slice::from_ref(peer)
+        );
+        assert_eq!(read_record(scope).unwrap().as_ref(), Some(&record));
         assert_eq!(machine.bootstrap_entries(), bootstraps);
         assert_eq!(
             tmux_server(machine, scope, intent).await.unwrap(),
