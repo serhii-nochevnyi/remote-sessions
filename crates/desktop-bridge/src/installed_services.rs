@@ -3258,13 +3258,34 @@ exec "$tmux" "${{args[@]}}"
                     acknowledged,
                 });
                 let release = async {
-                    assert!(
-                        timeout(INVENTORY_TIMEOUT, draining)
+                    timeout(Duration::from_secs(1), async {
+                        loop {
+                            match desktop_session_on_instance(
+                                &self.machine,
+                                &self.scope,
+                                before,
+                                DesktopSessionRequest::Stop {
+                                    session_id: operation.session_id,
+                                    expected_runtime_id: operation.runtime_id,
+                                    mutation_id: Uuid::nil(),
+                                },
+                                async || Ok(()),
+                            )
                             .await
-                            .expect("Restart did not acknowledge Stop drain")
-                            .unwrap(),
-                        "Repair did not inventory the admitted Stop's target before Restart"
-                    );
+                            .unwrap()
+                            {
+                                DesktopSessionResponse::Blocked {
+                                    issue: ProductIssue::PendingUnavailable,
+                                } => break,
+                                DesktopSessionResponse::Blocked {
+                                    issue: ProductIssue::InvalidRequest,
+                                } => sleep(Duration::from_millis(5)).await,
+                                other => panic!("unexpected Stop admission probe: {other:?}"),
+                            }
+                        }
+                    })
+                    .await
+                    .expect("Repair did not close Stop admission");
                     assert_eq!(self.machine.observations.lock().unwrap().restarts, restarts);
                     let reply = match disposition {
                         StopDuringRepair::Stopped => "",
@@ -3285,6 +3306,13 @@ exec "$tmux" "${{args[@]}}"
                     };
                     fs::write(gate.join("release-pending"), reply).unwrap();
                     fs::rename(gate.join("release-pending"), gate.join("release")).unwrap();
+                    assert!(
+                        timeout(INVENTORY_TIMEOUT, draining)
+                            .await
+                            .expect("Restart did not acknowledge Stop drain")
+                            .unwrap(),
+                        "Repair did not inventory the admitted Stop's target before Restart"
+                    );
                 };
                 tokio::join!(self.bridge.repair_agent(), release).0
             };
