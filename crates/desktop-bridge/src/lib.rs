@@ -4680,7 +4680,6 @@ impl DesktopBridge {
             return Err(error);
         }
         if matches!(&pending, Some(GridBarrier::Successor(_))) {
-            // The first issuance removed the registry entry. The successor shares its budget.
             let deadline = output.drain_started.context(DRAIN_TIMEOUT_ERROR)? + DRAIN_TIMEOUT;
             views
                 .pending_grid_deadlines
