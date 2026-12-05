@@ -1515,8 +1515,11 @@ def validate_events(record, digest, captures, observations):
             prior_clients.extend(live_provider(samples[previous_event], name)["clients"])
         require(client not in prior_clients,
                 "Durable history Open reused a previous attachment")
-        opened = history_row(samples[event], launched[name], managed_launch=True)
-        require(history_liveness(opened) == "running",
+        original_history = {
+            provider: history_row(samples[event], launch, managed_launch=True)
+            for provider, launch in launched.items()
+        }
+        require(history_liveness(original_history[name]) == "running",
                 "Durable history Open did not confirm a running Runtime")
 
     true_fields(gui["repair_unavailable"], "unavailable", "unrelated_tmux")
@@ -2113,21 +2116,19 @@ def test_history_grading(record, digest, captures, observations):
         sample["tmux"].pop("generation")
         rejects(changed, Hold, "Missing observation field generation")
 
-    for event in ("codex_open", "repair"):
+    for event in ("claude_code_open", "codex_open", "repair"):
         changed, sample = history_at(event)
         sample.pop("history")
         rejects(changed, Hold, "Missing observation field history")
 
-    changed, sample = history_at("codex_open")
-    sample["history"].pop(renamed)
-    rejects(changed, Fail, "Durable Session history row is absent")
-    changed, sample = history_at("repair")
-    sample["history"].pop(peer)
-    rejects(changed, Fail, "Durable Session history row is absent")
+    for event, session in (("claude_code_open", peer), ("codex_open", renamed), ("repair", peer)):
+        changed, sample = history_at(event)
+        sample["history"].pop(session)
+        rejects(changed, Fail, "Durable Session history row is absent")
     changed, sample = history_at("repair")
     sample["history"][str(uuid.uuid4())] = sample["history"].pop(peer)
     rejects(changed, Fail, "Durable Session history row is absent")
-    for event, session in (("claude_code_open", renamed), ("codex_open", peer),
+    for event, session in (("claude_code_open", renamed), ("claude_code_open", peer), ("codex_open", peer),
                            ("codex_open", renamed), ("repair", renamed), ("repair", peer)):
         for key, replacement, reason in (
             ("provider", "codex" if session == renamed else "claude_code",
