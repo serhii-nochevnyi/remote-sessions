@@ -299,7 +299,7 @@ export default function App() {
   const [history, setHistory] = useState<{ rows: readonly DesktopSessionHistoryRow[] | null; fault: string | null }>({ rows: null, fault: null });
   const historyCurrent = useRef<ReadonlyMap<string, DesktopSessionHistoryRow> | null>(null);
   const historyRequest = useRef<object | null>(null);
-  const recheckRestoration = useRef<{ runtimeId: string; selection: number } | null>(null);
+  const recheckRestoration = useRef<{ runtimeId: string; selection: number; inventoryPublished: boolean } | null>(null);
   const [w1Intents, setW1Intents] = useState<ReadonlyMap<string, W1HistoryIntent>>(() => new Map());
   const w1IntentsRef = useRef(w1Intents);
   const [external, setExternal] = useState<ReadonlyMap<string, { operationId: string | null; sessionId: string }>>(() => new Map());
@@ -341,24 +341,44 @@ export default function App() {
     const inLab = () => currentServices.current?.setup === "lab";
     if (inLab() || (mode === "background" && historyRequest.current)) return null;
     const deferred = recheckRestoration.current;
+    // @invariant: History must start after Recheck publishes inventory to release the deferral.
+    const afterRecheck = deferred?.inventoryPublished;
     const request = {};
     historyRequest.current = request;
     try {
       const loaded = await localClient.history();
       if (request !== historyRequest.current || inLab()) return null;
-      const originalRows = new Map(loaded.map(row => [row.session_id, row]));
       for (const [id, record] of attachmentsRef.current) {
         const binding = record.binding;
         if (!binding) continue;
-        const row = terminalHistoryRow(binding, originalRows);
+        const row = terminalHistoryRow(binding, loaded);
         const owner = binding.identity.historySourceId ? row?.original_owner ?? null : inventoryRef.current;
         const next = refreshTerminalRecord(record, owner, row);
         if (next !== record) updateAttachment(id, next);
       }
-      const rows = loaded.map(row => row.origin === "enrolled_w1" ? { ...row, ...selectW1History(row).row } : row);
-      const current = new Map(rows.map(row => [row.session_id, row]));
+      const display = new Map<string, DesktopSessionHistoryRow>();
+      const conflicts = new Set<string>();
+      const localRuntimes = new Set(loaded.filter(row => row.origin !== "enrolled_w1").map(row => row.runtime_id));
+      const enrolledRuntimes = new Set(loaded.filter(row => row.origin === "enrolled_w1").map(row => row.runtime_id));
+      for (const row of loaded) {
+        const opposite = row.origin === "enrolled_w1" ? localRuntimes : enrolledRuntimes;
+        if (display.has(row.session_id) || (row.runtime_id && opposite.has(row.runtime_id))) conflicts.add(row.session_id);
+        display.set(row.session_id, row);
+      }
+      const rows = [...display.values()].map(row => conflicts.has(row.session_id)
+        ? { ...row, observation: "unavailable" as const, original_owner: null, can_stop: false }
+        : row.origin === "enrolled_w1" ? { ...row, ...selectW1History(row).row } : row);
+      const current = new Map(rows.filter(row => !conflicts.has(row.session_id)).map(row => [row.session_id, row]));
       historyCurrent.current = current;
-      if (mode === "explicit" && recheckRestoration.current === deferred) recheckRestoration.current = null;
+      if (afterRecheck && deferred && recheckRestoration.current === deferred &&
+          deferred.selection === selectionRevision.current && store.current.views.active === deferred.runtimeId &&
+          store.isRestored(deferred.runtimeId) && actionsReady()) {
+        const tab = savedTab(store.current, deferred.runtimeId);
+        const verified = verifiedSavedTab(tab, current, inventoryRef.current, store.exposure(deferred.runtimeId));
+        const row = verified && current.get(verified.runtime.session_id);
+        const w1 = row && selectW1History(row).intent;
+        if (w1 && w1HistoryInventory(row, w1)) recheckRestoration.current = null;
+      }
       for (const row of rows) {
         if (row.stop_operation?.status === "stopped") stopBindings.current.delete(row.stop_operation.operation.mutation_id);
       }
@@ -381,7 +401,7 @@ export default function App() {
     } finally {
       if (request === historyRequest.current) historyRequest.current = null;
     }
-  }, [migrateSavedTabs, updateAttachment]);
+  }, [actionsReady, migrateSavedTabs, store, updateAttachment]);
   useEffect(() => {
     if (!localDesktop) return;
     void refreshHistory();
@@ -545,6 +565,8 @@ export default function App() {
       }
       setRuntimes(inventory.runtimes);
       setAgentPid(inventory.agent_pid);
+      const deferred = recheckRestoration.current;
+      if (origin === "recheck" && deferred?.selection === selectionRevision.current) deferred.inventoryPublished = true;
       if (origin === "lifecycle") migrateSavedTabs();
     }
     return true;
@@ -840,7 +862,7 @@ export default function App() {
     const exposure = store.exposure(id);
     const record = attachmentsRef.current.get(id);
     if (store.current.views.active === id && (exposure || externalRef.current.has(id)) &&
-        !requiresTerminalReopen(record?.state) && currentAttachment(id, record?.binding ?? null, record?.attempt ?? 0).mode !== "missing") {
+        (!fromHistory || record?.binding) && !requiresTerminalReopen(record?.state) && currentAttachment(id, record?.binding ?? null, record?.attempt ?? 0).mode !== "missing") {
       focusTerminal();
       return;
     }
@@ -852,7 +874,8 @@ export default function App() {
     if (!latest || current?.agent_pid !== sampled?.agent_pid || !sameRuntime(latest, runtime)) return;
     if (fromHistory) {
       const row = historyCurrent.current?.get(fromHistory.session_id);
-      if (!row || !historyRuntime(row, current)) return;
+      if (!row || row.origin !== fromHistory.origin || row.provider !== fromHistory.provider ||
+          historyRuntime(fromHistory, current) !== latest || historyRuntime(row, current) !== latest) return;
     }
     if (!store.refresh()) {
       setNotice("Не вдалося прочитати збережені вкладки. Повторіть відкриття.");
@@ -860,18 +883,29 @@ export default function App() {
     }
     const latestRecord = attachmentsRef.current.get(id);
     const { decision, retry } = explicitTerminalOpen(status, latest, store.exposure(id), latestRecord?.binding ?? null,
-      latestRecord?.state === "closed" ? undefined : latestRecord?.state, fromHistory);
+      latestRecord?.state === "closed" ? undefined : latestRecord?.state, fromHistory, current?.agent_pid);
     if (decision === "blocked") {
       setNotice("Не вдалося підтвердити цей термінал. Оновіть запис створення.");
       return;
     }
-    if (decision !== "inventory") {
+    if (decision !== "inventory" && decision !== "settled-history") {
       if (!showCreated(decision, "user")) return;
     } else {
+      if (decision === "settled-history") {
+        if (!exposure || exposure !== store.exposure(id)) return;
+        const result = store.reopenSettled(exposure, latest);
+        if (result.result !== "opened") {
+          setNotice(result.result === "storage" ? "Не вдалося зберегти вкладку. Повторіть відкриття з попередніх спроб."
+            : "Не вдалося підтвердити цей термінал. Оновіть запис створення.");
+          return;
+        }
+        setCloseFault(current => current?.runtimeId === id ? null : current);
+      } else {
+        store.open(latest);
+      }
       approveExternal(latest);
       if (latestRecord?.state === "closed") updateAttachment(id, null);
       focusRuntime.current = id;
-      store.open(latest);
       setPreferences(store.current);
     }
     if (retry && latestRecord?.state === "view-closed") reconnectClosedTerminal(id, latestRecord.binding, latestRecord.attempt);
@@ -894,7 +928,8 @@ export default function App() {
     const observed = intent && w1HistoryInventory(row, intent)?.runtimes[0];
     if (!intent || !observed || !store.refresh()) return;
     const record = attachmentsRef.current.get(id);
-    if (record?.binding && record.binding.identity.historySourceId !== intent.historySourceId) return;
+    if (record?.state === "changed" || (record?.binding && record.binding.identity.historySourceId !== intent.historySourceId)) return;
+    recheckRestoration.current = null;
     const next = new Map(w1IntentsRef.current).set(id, intent);
     w1IntentsRef.current = next;
     setW1Intents(next);
@@ -1131,7 +1166,7 @@ export default function App() {
   function recheckServices() {
     const id = store.current.views.active;
     if (id && store.isRestored(id) && !attachmentsRef.current.get(id)?.binding) {
-      recheckRestoration.current = { runtimeId: id, selection: selectionRevision.current };
+      recheckRestoration.current = { runtimeId: id, selection: selectionRevision.current, inventoryPublished: false };
     }
     void inspectServices("check");
   }
@@ -1203,7 +1238,7 @@ export default function App() {
                   <small>{historyProvider(row)} · {row.workspace_label ?? unknownWorkspace}</small>
                   <small>{historyStatus[status]}</small>
                   {canCreate && available && <button aria-label={`Відкрити ${historyTitle(row)}`} onClick={() => void selectHistory(row.session_id)}>Відкрити</button>}
-                  {canCreate && !history.fault && <details open={menuOpen} onKeyDown={event => {
+                  {canCreate && !history.fault && historyCurrent.current?.has(row.session_id) && <details open={menuOpen} onKeyDown={event => {
                     if (event.key === "Escape" && menuOpen) {
                       event.preventDefault();
                       setMenuSession(null);

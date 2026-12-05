@@ -269,6 +269,33 @@ export class PresentationStore {
     return this.commit(remembered) ? { result: "opened", runtime } : { result: "storage" };
   }
 
+  reopenSettled(expected: CreateExposure, runtime: RuntimeInfo): ExposureResult {
+    const saved = readPresentation(this.storage);
+    if (!saved) return { result: "storage" };
+    const { exposures = [] } = saved;
+    const id = runtime.runtime_id;
+    const marker = exposures.find(record => record.runtimeId === id);
+    const tabConflicts = (value: PresentationPreferences) => {
+      const tab = savedTab(value, id);
+      return (tab.sessionId !== null && tab.sessionId !== runtime.session_id) ||
+        value.views.open.some(other => other !== id && (savedTab(value, other).sessionId ?? other) === runtime.session_id);
+    };
+    if (!marker || marker.state === "unresolved" || marker.state !== expected.state || expected.runtimeId !== id ||
+        marker.reference !== expected.reference || marker.sessionId !== expected.sessionId ||
+        marker.operationId !== expected.operationId || marker.sessionId !== runtime.session_id ||
+        marker.operationId !== runtime.operation_id || tabConflicts(saved) || tabConflicts(this.value)) {
+      return { result: "conflict" };
+    }
+    const presented = exposures.map(record => record === marker ? { ...marker, state: "presented" as const } : record);
+    const reopen = (value: PresentationPreferences) => rememberTab({
+      ...value, views: openView(value.views, id, [id]), exposures: presented,
+    }, id, runtime.session_id);
+    if (!savePresentation(reopen(saved), this.storage)) return { result: "storage" };
+    this.value = reopen(this.value);
+    this.restored.delete(id);
+    return { result: "opened", runtime };
+  }
+
   unsettled() {
     return this.value.exposures?.filter(record => record.state === "unresolved" &&
       this.value.views.open.includes(record.runtimeId) && correlatesTabExposure(this.value, record)) ?? [];

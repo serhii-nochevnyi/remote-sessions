@@ -539,13 +539,16 @@ function localHistoryClaimsW1(row: SessionHistoryRow, binding: BoundTerminal): b
     (row.session_id === binding.identity.sessionId || row.runtime_id === binding.terminal.target.runtime_id);
 }
 
-export function terminalHistoryRow(binding: BoundTerminal, rows: ReadonlyMap<string, SessionHistoryRow>): SessionHistoryRow | undefined {
-  if (binding.identity.historySourceId) {
-    for (const row of rows.values()) {
-      if (localHistoryClaimsW1(row, binding)) return row;
-    }
+export function terminalHistoryRow(
+  binding: BoundTerminal,
+  rows: ReadonlyMap<string, SessionHistoryRow> | readonly SessionHistoryRow[],
+): SessionHistoryRow | undefined {
+  let matching: SessionHistoryRow | undefined;
+  for (const row of rows.values()) {
+    if (localHistoryClaimsW1(row, binding)) return row;
+    if (row.session_id === binding.identity.sessionId) matching = row;
   }
-  return rows.get(binding.identity.sessionId);
+  return matching;
 }
 
 export function refreshTerminalRecord(record: TerminalRecord, inventory: Inventory | null, history?: SessionHistoryRow): TerminalRecord {
@@ -665,12 +668,22 @@ export function explicitTerminalOpen(
   bound: BoundTerminal | null,
   state: TerminalBindingState | undefined,
   verifiedHistory?: SessionHistoryRow,
-) {
-  const decision = state === "changed" || (bound && (inventoryConflicts(runtime, bound.identity, bound) ||
-    (!runtime.exited && !matchesPane(runtime, bound.terminal))))
-    ? "blocked" : verifiedHistory && !exposure
-      ? matchesHistoryRuntime(verifiedHistory, runtime) ? "inventory" : "blocked"
-      : inventoryOpen(status, runtime, exposure, "user");
+  agentPid?: number,
+): { decision: "blocked" | "settled-history" | "inventory" | LocalCreate; retry: boolean } {
+  let decision: "blocked" | "settled-history" | "inventory" | LocalCreate = "blocked";
+  if (state !== "changed" && (!bound || (!inventoryConflicts(runtime, bound.identity, bound) &&
+      (runtime.exited || matchesPane(runtime, bound.terminal))))) {
+    if (!verifiedHistory || matchesHistoryRuntime(verifiedHistory, runtime)) {
+      decision = verifiedHistory && !exposure ? "inventory" : inventoryOpen(status, runtime, exposure, "user");
+      if (decision === "blocked" && verifiedHistory?.origin === "managed" && verifiedHistory.provider &&
+          (!status || (status.issue && !status.operations.length)) &&
+          exposure && exposure.state !== "unresolved" && exposure.runtimeId === runtime.runtime_id &&
+          exposure.sessionId === runtime.session_id && exposure.operationId === runtime.operation_id &&
+          (!bound || (requiresTerminalReopen(state) && !bound.identity.historySourceId && bound.identity.agentPid === agentPid))) {
+        decision = "settled-history";
+      }
+    }
+  }
   return { decision, retry: decision !== "blocked" && requiresTerminalReopen(state) && !runtime.exited };
 }
 
