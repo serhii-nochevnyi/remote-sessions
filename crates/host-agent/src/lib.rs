@@ -1200,9 +1200,9 @@ mod w1_create_tests {
             ..operation
         };
         let peer = identify().await;
-        let restarting = tokio::spawn(restart(peer));
+        let mut restarting = tokio::spawn(restart(peer));
         if !settlement_expires {
-            timeout(Duration::from_secs(1), async {
+            let wait_for_closed_admission = timeout(Duration::from_secs(1), async {
                 loop {
                     match desktop(&fixture, stop_request(admission_probe, true)).await {
                         DesktopSessionResponse::Blocked {
@@ -1214,9 +1214,13 @@ mod w1_create_tests {
                         other => panic!("unexpected Stop admission probe: {other:?}"),
                     }
                 }
-            })
-            .await
-            .expect("Repair did not close Stop admission");
+            });
+            tokio::select! {
+                reply = &mut restarting => panic!("Repair replied before Stop settled: {reply:?}"),
+                result = wait_for_closed_admission => {
+                    result.expect("Repair did not close Stop admission");
+                }
+            }
             assert!(
                 !restarting.is_finished(),
                 "Repair replied before Stop settled"
