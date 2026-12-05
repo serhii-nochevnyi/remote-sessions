@@ -7748,6 +7748,7 @@ mod tests {
             GridExitProof::ExpiredDuringHistory,
             GridExitProof::RedrawClientGone,
             GridExitProof::RedrawRefreshGone,
+            GridExitProof::RedrawExpiredDuringHistory,
             GridExitProof::RedrawWrongOperation,
             GridExitProof::RedrawMissing,
             GridExitProof::RedrawInvalidGrid,
@@ -7784,6 +7785,7 @@ mod tests {
         ExpiredDuringHistory,
         RedrawClientGone,
         RedrawRefreshGone,
+        RedrawExpiredDuringHistory,
         RedrawWrongOperation,
         RedrawMissing,
         RedrawInvalidGrid,
@@ -8296,6 +8298,7 @@ mod tests {
             proof,
             GridExitProof::RedrawClientGone
                 | GridExitProof::RedrawRefreshGone
+                | GridExitProof::RedrawExpiredDuringHistory
                 | GridExitProof::RedrawWrongOperation
                 | GridExitProof::RedrawMissing
                 | GridExitProof::RedrawInvalidGrid
@@ -8311,7 +8314,9 @@ mod tests {
             let grid = match proof {
                 GridExitProof::RedrawInvalidGrid => Some(("%0", 0)),
                 GridExitProof::RedrawChangedClient => Some(("%1", 100)),
-                GridExitProof::RedrawRefreshGone | GridExitProof::RedrawLive => Some(("%0", 100)),
+                GridExitProof::RedrawRefreshGone
+                | GridExitProof::RedrawExpiredDuringHistory
+                | GridExitProof::RedrawLive => Some(("%0", 100)),
                 _ => None,
             };
             let list = match grid {
@@ -8574,7 +8579,10 @@ mod tests {
                         stop_operation,
                     },
                 };
-                if proof == GridExitProof::ExpiredDuringHistory {
+                if matches!(
+                    proof,
+                    GridExitProof::ExpiredDuringHistory | GridExitProof::RedrawExpiredDuringHistory
+                ) {
                     history_expired.store(true, Ordering::Relaxed);
                 }
                 PasteIpc::reply(peer, reply);
@@ -8717,8 +8725,11 @@ mod tests {
             };
             assert_eq!(settled.unwrap_err().to_string(), expected);
             assert!(ipc.bridge.read(&key).await.is_err());
-        } else if proof == GridExitProof::ExpiredDuringHistory {
-            assert!(settled.is_err());
+        } else if matches!(
+            proof,
+            GridExitProof::ExpiredDuringHistory | GridExitProof::RedrawExpiredDuringHistory
+        ) {
+            assert_eq!(settled.unwrap_err().to_string(), DRAIN_TIMEOUT_ERROR);
             assert_eq!(
                 ipc.bridge.read(&key).await.unwrap().closure,
                 Some(TerminalClosure::GeometryTimeout)
