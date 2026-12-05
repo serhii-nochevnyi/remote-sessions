@@ -655,6 +655,8 @@ def selects_native_snapshot(snapshot, selected, app_pid, client_pid, check_contr
             or not all(isinstance(target.get(key), str) and target[key] for key in ("session", "window", "pane"))
             or not all(type(target.get(key)) is int and target[key] > 0 for key in ("pid", "process_start"))):
         return False
+    # A complete registration for this attachment can contradict the selected target.
+    # Only a matching registration needs settled control before further validation.
     if check_control and terminal == selected:
         control = snapshot.get("control")
         return isinstance(control, dict) and type(control.get("writable")) is bool
@@ -2605,12 +2607,19 @@ def self_test():
                 assert matched["saved_tabs"] == expected["saved_tabs"]
                 other_target = native_target(live_provider(installed, "claude_code"))
                 wrong_hit = {**snapshot, "terminal": {**terminal, "target": other_target}}
+                incomplete_other_target = {key: value for key, value in other_target.items()
+                                           if key != "generation"}
+                incomplete_wrong_hit = {
+                    **wrong_hit, "terminal": {**terminal, "target": incomplete_other_target},
+                }
                 request = json.dumps({"event": event, "terminal_status": "/expected-view.json"}) + "\n"
                 for candidates, outcome, code, reason in (
                     ([*skipped_hits, wrong_hit], "FAIL", 1,
                      "Selected View is contradicted by the live native registration"),
                     (unrelated_hits, "HOLD", 2, "Timed out waiting for a settled selected native View"),
                     (incomplete_hits, "HOLD", 2, "Timed out waiting for a settled selected native View"),
+                    ([incomplete_wrong_hit], "HOLD", 2,
+                     "Timed out waiting for a settled selected native View"),
                 ):
                     hits[:] = candidates
                     host_status.reset_mock()
