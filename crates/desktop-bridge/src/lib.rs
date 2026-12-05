@@ -7825,7 +7825,9 @@ mod tests {
         Unavailable,
         Silent,
         Changed,
+        WrongView,
         Deadline,
+        LiveAtDeadline,
         Live,
     }
 
@@ -7854,7 +7856,9 @@ mod tests {
             SuccessorProof::Unavailable,
             SuccessorProof::Silent,
             SuccessorProof::Changed,
+            SuccessorProof::WrongView,
             SuccessorProof::Deadline,
+            SuccessorProof::LiveAtDeadline,
             SuccessorProof::Live,
         ] {
             issued_grid_exit(GridExitProof::Successor(proof)).await;
@@ -8522,19 +8526,43 @@ mod tests {
                     .await
                     .is_err()
             );
-            let (read, ()) = tokio::join!(ipc.bridge.read(&key), async {
+            let expired = std::cell::Cell::new(false);
+            let read = async {
+                if proof == SuccessorProof::LiveAtDeadline {
+                    ipc.bridge
+                        .read_with_clock(&key, || {
+                            if expired.get() {
+                                expires
+                            } else {
+                                Instant::now()
+                            }
+                        })
+                        .await
+                } else {
+                    ipc.bridge.read(&key).await
+                }
+            };
+            let (read, ()) = tokio::join!(read, async {
                 let (peer, request) = ipc.receive().await;
                 assert!(
                     matches!(request, Request::TerminalStatus { terminal } if terminal == view.terminal)
                 );
                 match proof {
                     SuccessorProof::Changed => PasteIpc::reply(peer, Response::TerminalChanged {}),
-                    SuccessorProof::Live => PasteIpc::reply(
-                        peer,
-                        Response::TerminalStatus {
-                            status: successor.clone(),
-                        },
-                    ),
+                    SuccessorProof::WrongView => {
+                        let mut status = successor.clone();
+                        status.terminal.view_id = Uuid::new_v4();
+                        PasteIpc::reply(peer, Response::TerminalStatus { status });
+                    }
+                    SuccessorProof::Live | SuccessorProof::LiveAtDeadline => {
+                        expired.set(proof == SuccessorProof::LiveAtDeadline);
+                        PasteIpc::reply(
+                            peer,
+                            Response::TerminalStatus {
+                                status: successor.clone(),
+                            },
+                        );
+                    }
                     SuccessorProof::Unavailable
                     | SuccessorProof::Silent
                     | SuccessorProof::Deadline => {
@@ -8567,8 +8595,15 @@ mod tests {
                 }
             });
             match proof {
-                SuccessorProof::Changed => {
+                SuccessorProof::Changed | SuccessorProof::WrongView => {
                     assert!(read.err().unwrap().to_string().contains("identity changed"));
+                    assert!(ipc.bridge.read(&key).await.is_err());
+                }
+                SuccessorProof::LiveAtDeadline => {
+                    let chunk = read.unwrap();
+                    assert!(chunk.closed && chunk.data.is_empty());
+                    assert!(chunk.geometry.is_none() && !chunk.writable);
+                    assert_eq!(chunk.closure, Some(TerminalClosure::GeometryTimeout));
                     assert!(ipc.bridge.read(&key).await.is_err());
                 }
                 SuccessorProof::Live => {
