@@ -744,33 +744,60 @@ test("A superseded Recheck inventory cannot release the current W1 restoration",
   }, { tab: w1Tab, readiness: service });
 });
 
-test("Changing selection invalidates the pending W1 restoration even after returning to the tab", async () => {
+test("History started after an older Recheck cannot release a newer W1 restoration", async () => {
   await withProductFixture([unavailableW1Owner], null, async fixture => {
-    const { host, calls, container } = fixture;
+    const { host, calls } = fixture;
     const [historyPoll] = fixture.timerIds(5000, true);
-    let resolveInventory!: (sample: Inventory) => void;
-    const pending = new Promise<Inventory>(resolve => { resolveInventory = resolve; });
-    host.inventory = () => pending;
     await fixture.click(recheck);
 
-    await fixture.click("← Усі сесії");
-    assert.equal(fixture.preferences().views.active, null);
-    await fixture.click(recheck);
-    const tab = container.find(node => node.attributes.get("id") === `tab-${w1Tab.runtimeId}`);
-    assert(tab);
-    await act(async () => { tab.click(); });
-    assert.equal(fixture.preferences().views.active, w1Tab.runtimeId);
-
-    await act(async () => { resolveInventory({ agent_pid: 41, runtimes: [] }); });
+    let completeHistory!: () => void;
+    host.historyWait = new Promise<void>(resolve => { completeHistory = resolve; });
     fixture.setCatalog([w1Row]);
+    const beforeHistory = calls.length;
     await fixture.tick(historyPoll);
-    assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), []);
+    assert.deepEqual(operations(calls.slice(beforeHistory)), [historyCall]);
+
+    const beforeRecheck = calls.length;
     await fixture.click(recheck);
+    assert.deepEqual(operations(calls.slice(beforeRecheck)), recheckObservations);
+    await act(async () => { completeHistory(); });
     assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), []);
+
+    host.historyWait = undefined;
     await fixture.tick(historyPoll);
     assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), [w1ObserverAttach]);
   }, { tab: w1Tab, readiness: service });
 });
+
+for (const recheckWithoutSelection of [false, true]) {
+  test(`Changing selection invalidates pending W1 restoration (Recheck away: ${recheckWithoutSelection})`, async () => {
+    await withProductFixture([unavailableW1Owner], null, async fixture => {
+      const { host, calls, container } = fixture;
+      const [historyPoll] = fixture.timerIds(5000, true);
+      let resolveInventory!: (sample: Inventory) => void;
+      const pending = new Promise<Inventory>(resolve => { resolveInventory = resolve; });
+      host.inventory = () => pending;
+      await fixture.click(recheck);
+
+      await fixture.click("← Усі сесії");
+      assert.equal(fixture.preferences().views.active, null);
+      if (recheckWithoutSelection) await fixture.click(recheck);
+      const tab = container.find(node => node.attributes.get("id") === `tab-${w1Tab.runtimeId}`);
+      assert(tab);
+      await act(async () => { tab.click(); });
+      assert.equal(fixture.preferences().views.active, w1Tab.runtimeId);
+
+      await act(async () => { resolveInventory({ agent_pid: 41, runtimes: [] }); });
+      fixture.setCatalog([w1Row]);
+      await fixture.tick(historyPoll);
+      assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), []);
+      await fixture.click(recheck);
+      assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), []);
+      await fixture.tick(historyPoll);
+      assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), [w1ObserverAttach]);
+    }, { tab: w1Tab, readiness: service });
+  });
+}
 
 test("History publication retires the restored W1 reader on a Runtime-only local claim", async () => {
   await withProductFixture([w1Row], null, async fixture => {

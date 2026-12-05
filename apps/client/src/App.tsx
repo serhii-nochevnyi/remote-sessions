@@ -324,6 +324,10 @@ export default function App() {
     attachmentsRef.current = next;
     setAttachments(next);
   }, []);
+  const isCurrentRestoration = useCallback((attempt: RecheckRestoration) =>
+    recheckRestoration.current === attempt && attempt.selection === selectionRevision.current &&
+    store.current.views.active === attempt.runtimeId && store.isRestored(attempt.runtimeId) &&
+    savedTab(store.current, attempt.runtimeId).sessionId === attempt.sessionId, [store]);
   const verifyRestored = useCallback((id: string, observed: Inventory | null) => {
     const tab = savedTab(store.current, id);
     const exposure = store.exposure(id);
@@ -380,13 +384,9 @@ export default function App() {
         : row.origin === "enrolled_w1" ? { ...row, ...selectW1History(row).row } : row);
       const current = new Map(rows.filter(row => !conflicts.has(row.session_id)).map(row => [row.session_id, row]));
       historyCurrent.current = current;
-      if (afterRecheck && deferred && recheckRestoration.current === deferred &&
-          deferred.selection === selectionRevision.current && store.current.views.active === deferred.runtimeId &&
-          store.isRestored(deferred.runtimeId) && actionsReady()) {
+      if (afterRecheck && deferred && isCurrentRestoration(deferred) && actionsReady()) {
         const tab = savedTab(store.current, deferred.runtimeId);
-        const verified = tab.sessionId === deferred.sessionId
-          ? verifiedSavedTab(tab, current, inventoryRef.current, store.exposure(deferred.runtimeId))
-          : undefined;
+        const verified = verifiedSavedTab(tab, current, inventoryRef.current, store.exposure(deferred.runtimeId));
         const row = verified && current.get(verified.runtime.session_id);
         const w1 = row && selectW1History(row).intent;
         if (w1 && w1HistoryInventory(row, w1)) {
@@ -416,7 +416,7 @@ export default function App() {
     } finally {
       if (request === historyRequest.current) historyRequest.current = null;
     }
-  }, [actionsReady, migrateSavedTabs, store, updateAttachment]);
+  }, [actionsReady, isCurrentRestoration, migrateSavedTabs, store, updateAttachment]);
   useEffect(() => {
     if (!localDesktop) return;
     void refreshHistory();
@@ -602,8 +602,7 @@ export default function App() {
       try {
         const inventory = await localClient.inventory();
         if (current() && publishInventory(sample, inventory, diagnostic ? "recheck" : "lifecycle")) {
-          if (restoration && restoration.selection === selectionRevision.current &&
-              store.current.views.active === restoration.runtimeId) restoration.inventoryPublished = true;
+          if (restoration && isCurrentRestoration(restoration)) restoration.inventoryPublished = true;
           if (diagnostic) diagnosticInventory.current = null;
           setMessage("Mac підключено");
         }
@@ -616,7 +615,7 @@ export default function App() {
     }
     void refresh();
     return () => { disposed = true; clearTimeout(timer); };
-  }, [canObserveInventory, inventoryRecheck, publishInventory, store]);
+  }, [canObserveInventory, inventoryRecheck, isCurrentRestoration, publishInventory]);
   const focusTerminal = useCallback(() => {
     cancelTerminalFocusRestore();
     (panel.current?.querySelector<HTMLTextAreaElement>(".xterm-helper-textarea") ?? panel.current)?.focus();
