@@ -572,6 +572,8 @@ struct Views {
     latest_inventory: Option<Inventory>,
     history_bindings: HashMap<Uuid, TerminalInventoryBinding>,
     output_drains: HashMap<Uuid, Instant>,
+    pending_grid_deadlines: HashMap<Uuid, Instant>,
+    control_releases: HashMap<Uuid, Weak<()>>,
     restored_writers: HashMap<Uuid, RestoredWriter>,
     drains: HashMap<Uuid, EofDrain>,
     notices: VecDeque<ClosureNotice>,
@@ -1177,16 +1179,23 @@ impl Output {
             !matches!(
                 &self.pending,
                 Some(GridBarrier::Issued(_) | GridBarrier::Successor(_))
-            ) && self.status.committed.revision == self.applied_revision,
+            ) && (matches!(&self.pending, Some(GridBarrier::HistoricalDrain))
+                || self.status.committed.revision == self.applied_revision),
             DRAIN_TIMEOUT_ERROR
         );
-        match self.receiver.try_recv() {
-            Ok(PtyEvent::Bytes(data)) => Ok(Chunk {
-                data: std::mem::take(&mut *data.lock().unwrap()),
-                ..Chunk::empty()
-            }),
-            Ok(PtyEvent::Boundary) => bail!(DRAIN_TIMEOUT_ERROR),
-            Err(_) => Ok(Chunk::closed(closure)),
+        loop {
+            match self.receiver.try_recv() {
+                Ok(PtyEvent::Bytes(data)) => {
+                    return Ok(Chunk {
+                        data: std::mem::take(&mut *data.lock().unwrap()),
+                        ..Chunk::empty()
+                    });
+                }
+                Ok(PtyEvent::Boundary)
+                    if matches!(&self.pending, Some(GridBarrier::HistoricalDrain)) => {}
+                Ok(PtyEvent::Boundary) => bail!(DRAIN_TIMEOUT_ERROR),
+                Err(_) => return Ok(Chunk::closed(closure)),
+            }
         }
     }
 }
@@ -1219,11 +1228,63 @@ impl View {
         )
     }
 
+    fn release_pending(&self, views: &Views) -> bool {
+        views
+            .control_releases
+            .get(&self.terminal.view_id)
+            .and_then(Weak::upgrade)
+            .is_some()
+    }
+
+    fn observer_ready(&self, views: &Views) -> bool {
+        self.reader_state.load(Ordering::Acquire) == RESUME && !self.release_pending(views)
+    }
+
+    fn publish_control_loss(
+        &self,
+        control: &mut Control,
+        revoke: bool,
+        renew_only: bool,
+        release: Option<&Arc<()>>,
+    ) -> Option<Uuid> {
+        let registry = self.views.upgrade();
+        let mut views = registry.as_ref().map(|registry| registry.lock().unwrap());
+        let previous = if revoke {
+            control.lease.take().map(|lease| lease.token)
+        } else {
+            None
+        };
+        let id = self.terminal.view_id;
+        if let Some(views) = views.as_mut()
+            && !self.closed()
+            && !self.output_only()
+            && views
+                .live
+                .get(&id)
+                .is_some_and(|view| std::ptr::eq(view.as_ref(), self))
+        {
+            if let Some(release) = release {
+                views.control_releases.insert(id, Arc::downgrade(release));
+            }
+            views.publish_control(id, control);
+            if renew_only && let Some(writer) = views.restored_writers.get(&id) {
+                let source = writer.source.clone();
+                views.observers.insert(id, source);
+            }
+        }
+        previous
+    }
+
     fn mutation_grid_ready(&self) -> bool {
         self.views.upgrade().is_some_and(|registry| {
             let views = registry.lock().unwrap();
             !self.closed()
                 && !self.output_only()
+                && !self.release_pending(&views)
+                && views
+                    .live
+                    .get(&self.terminal.view_id)
+                    .is_some_and(|registered| std::ptr::eq(registered.as_ref(), self))
                 && views
                     .restored_writers
                     .get(&self.terminal.view_id)
@@ -1292,9 +1353,8 @@ impl View {
             .is_some_and(|deadline| Instant::now() >= *deadline)
     }
 
-    fn bound_observer_drain(&self, views: &mut Views) {
+    fn bound_observer_drain(&self, views: &mut Views, deadline: Instant) {
         let id = self.terminal.view_id;
-        let deadline = Instant::now() + DRAIN_TIMEOUT;
         views.output_drains.insert(id, deadline);
         views.control_samples.remove(&id);
         views.paste_holds.remove(&id);
@@ -1330,6 +1390,11 @@ impl View {
                 Retirement::Typed(TerminalClosure::GeometryTimeout),
             );
             return false;
+        }
+        if matches!(event, PtyRead::Boundary)
+            && self.reader_state.load(Ordering::Acquire) == EXIT_DRAIN
+        {
+            return true;
         }
         let Some(reason) = publisher.publish(event) else {
             return true;
@@ -1369,6 +1434,12 @@ impl View {
 
     fn retire_locked(&self, views: &mut Views, reason: Retirement) -> Option<u64> {
         let id = self.terminal.view_id;
+        if !views
+            .readable_view(&id)
+            .is_some_and(|registered| std::ptr::eq(registered.as_ref(), self))
+        {
+            return None;
+        }
         let reason = if matches!(reason, Retirement::Eof) {
             if !views.live.contains_key(&id) {
                 return None;
@@ -1437,6 +1508,8 @@ impl View {
         views.observers.remove(&id);
         views.history_bindings.remove(&id);
         views.output_drains.remove(&id);
+        views.pending_grid_deadlines.remove(&id);
+        views.control_releases.remove(&id);
         views.restored_writers.remove(&id);
         views.forget_writer_candidate(&self.terminal);
         self.reader_state.store(CLOSE, Ordering::Release);
@@ -1545,7 +1618,7 @@ impl PendingRead<'_> {
                 let id = self.view.terminal.view_id;
                 chunk.observer_ready = !chunk.closed
                     && !chunk.writable
-                    && reader == RESUME
+                    && self.view.observer_ready(&views)
                     && views.observers.contains_key(&id)
                     && views
                         .live
@@ -1810,7 +1883,13 @@ async fn refresh_control_with_clock(view: &View, now: impl Fn() -> Instant) {
 
 async fn refresh_control_attempt(view: &View, renew_only: bool, now: impl Fn() -> Instant) -> bool {
     let mut control = view.control.lock().await;
-    if view.closed() || view.output_only() {
+    if view.closed()
+        || view.output_only()
+        || view
+            .views
+            .upgrade()
+            .is_some_and(|registry| view.release_pending(&registry.lock().unwrap()))
+    {
         return false;
     }
     let requested_at = now();
@@ -1831,7 +1910,10 @@ async fn refresh_control_attempt(view: &View, renew_only: bool, now: impl Fn() -
             runtime_id: view.terminal.target.runtime_id,
             token: lease.token,
         },
-        None if renew_only => return false,
+        None if renew_only => {
+            view.publish_control_loss(&mut control, true, true, None);
+            return false;
+        }
         None => Request::AcquireTerminal {
             terminal: view.terminal.clone(),
         },
@@ -1886,32 +1968,24 @@ async fn refresh_control_attempt(view: &View, renew_only: bool, now: impl Fn() -
             }
         }
     }
-    match result {
-        Ok(Response::TerminalControl { token, .. }) => {
-            let previous = if renew_only {
-                let previous = control.lease.take().map(|lease| lease.token);
-                view.publish_control(&control);
-                previous
-            } else {
-                None
-            };
-            drop(control);
-            view.release(token).await;
-            if let Some(previous) = previous.filter(|previous| *previous != token) {
-                view.release(previous).await;
-            }
+    let returned_token = match result {
+        Ok(Response::TerminalControl { token, .. }) => Some(token),
+        Ok(Response::ControlRecovering { paste_admission }) => {
+            view.hold_paste(paste_admission);
+            None
         }
-        result => {
-            if let Ok(Response::ControlRecovering { paste_admission }) = result {
-                view.hold_paste(paste_admission);
-            }
-            let token = control.lease.take().map(|lease| lease.token);
-            view.publish_control(&control);
-            drop(control);
-            if let Some(token) = token {
-                view.release(token).await;
-            }
-        }
+        _ => None,
+    };
+    let revoke = renew_only || returned_token.is_none();
+    // @security: The weak registration fences admissions during Release.
+    let releasing = (returned_token.is_some() || control.lease.is_some()).then(|| Arc::new(()));
+    let previous = view.publish_control_loss(&mut control, revoke, renew_only, releasing.as_ref());
+    drop(control);
+    if let Some(token) = returned_token {
+        view.release(token).await;
+    }
+    if let Some(token) = previous.filter(|token| Some(*token) != returned_token) {
+        view.release(token).await;
     }
     false
 }
@@ -1935,20 +2009,6 @@ fn start_control_loop(view: &Arc<View>, renew_only: bool) -> tokio::task::JoinHa
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
             if renew_only && !refresh_control_attempt(&view, true, Instant::now).await {
-                if let Some(registry) = view.views.upgrade() {
-                    let mut views = registry.lock().unwrap();
-                    let id = view.terminal.view_id;
-                    if !view.closed()
-                        && views
-                            .live
-                            .get(&id)
-                            .is_some_and(|registered| Arc::ptr_eq(registered, &view))
-                        && let Some(writer) = views.restored_writers.get(&id)
-                    {
-                        let source = writer.source.clone();
-                        views.observers.insert(id, source);
-                    }
-                }
                 break;
             }
         }
@@ -1988,7 +2048,7 @@ impl UpgradeSource {
         let observer = self
             .observer
             .upgrade()
-            .filter(|view| view.reader_state.load(Ordering::Acquire) == RESUME)
+            .filter(|view| view.observer_ready(views))
             .context("Terminal observer is no longer current")?;
         let id = observer.terminal.view_id;
         ensure!(
@@ -2442,17 +2502,22 @@ fn arbitrate_status(
     if changed {
         view.retire_locked(views, Retirement::Failed);
     } else if closure.is_none() && reader != EXIT_DRAIN && reply.is_err() {
-        if views.observers.contains_key(&id)
-            && view
-                .reader_state
-                .compare_exchange(RESUME, EXIT_DRAIN, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            view.bound_observer_drain(views);
-        } else if !(matches!(
-            view.reader_state.load(Ordering::Acquire),
-            PAUSE | PAUSE_EOF | CHECK_EXIT
-        ) && views.history_bindings.contains_key(&id))
+        let deadline = match reader {
+            RESUME => Some(Instant::now() + DRAIN_TIMEOUT),
+            DRAIN | PAUSE | PAUSE_EOF => views.pending_grid_deadlines.get(&id).copied(),
+            _ => None,
+        }
+        .filter(|_| views.observers.contains_key(&id));
+        if let Some(deadline) = deadline {
+            // @invariant: A racing PTY boundary shares the drain deadline.
+            let boundary = view.reader_state.swap(EXIT_DRAIN, Ordering::AcqRel);
+            view.bound_observer_drain(views, deadline);
+            if boundary == PAUSE_EOF {
+                view.retire_locked(views, Retirement::Eof);
+                return Ok(view.drain_closure());
+            }
+        } else if !(matches!(reader, PAUSE | PAUSE_EOF | CHECK_EXIT)
+            && views.history_bindings.contains_key(&id))
         {
             view.retire_locked(views, Retirement::Failed);
         }
@@ -2509,27 +2574,39 @@ async fn confirm_issued_grid_exit(
     let remaining = drain_budget(started, now())?.context(DRAIN_TIMEOUT_ERROR)?;
     let budget_ms = remaining.as_millis() as u64;
     ensure!(budget_ms != 0, DRAIN_TIMEOUT_ERROR);
+    let session_id = binding.session_id;
     let operation_id = binding.operation_id.context("Missing History operation")?;
     let workspace_id = binding.workspace_id.context("Missing History workspace")?;
     let reply = view
         .agent_request(&Request::ExactHistoryExit {
             terminal: view.terminal.clone(),
-            session_id: binding.session_id,
+            session_id,
             operation_id,
             workspace_id,
             budget_ms,
         })
         .await;
     drain_budget(started, now())?;
-    match reply? {
+    classify_history_exit(view, session_id, operation_id, workspace_id, reply)
+        .map_err(StatusFailure::into_error)
+}
+
+fn classify_history_exit(
+    view: &View,
+    session_id: Uuid,
+    operation_id: Uuid,
+    workspace_id: Uuid,
+    reply: Result<Response>,
+) -> Result<(), StatusFailure> {
+    match reply.map_err(StatusFailure::Unavailable)? {
         Response::ExactHistoryExit {
             terminal,
-            session_id,
+            session_id: session,
             operation_id: operation,
             workspace_id: workspace,
             stop_operation,
         } if terminal == view.terminal
-            && session_id == binding.session_id
+            && session == session_id
             && operation == operation_id
             && workspace == workspace_id
             && stop_operation.is_none_or(|stop| {
@@ -2540,8 +2617,70 @@ async fn confirm_issued_grid_exit(
         {
             Ok(())
         }
-        _ => bail!("Exact terminal History exit unavailable or changed"),
+        Response::TerminalChanged {} | Response::ExactHistoryExit { .. } => {
+            Err(StatusFailure::Changed)
+        }
+        _ => Err(StatusFailure::Unavailable(anyhow::anyhow!(
+            "Exact terminal History exit unavailable"
+        ))),
     }
+}
+
+async fn prepare_unissued_drain(
+    view: &View,
+    output: &mut Output,
+    now: &impl Fn() -> Instant,
+) -> Result<()> {
+    if output.pending.is_some()
+        || output.drain_started.is_none()
+        || !(view.reader_state.load(Ordering::Acquire) == EXIT_DRAIN
+            || view.drain_closure().is_some())
+    {
+        return Ok(());
+    }
+
+    output.pending = Some(GridBarrier::HistoricalDrain);
+    let registry = view.views.upgrade().context("View detached")?;
+    let binding = registry
+        .lock()
+        .unwrap()
+        .history_bindings
+        .get(&view.terminal.view_id)
+        .copied();
+    if let Some(binding) = binding
+        && let (Some(operation_id), Some(workspace_id)) =
+            (binding.operation_id, binding.workspace_id)
+    {
+        let remaining = drain_budget(output.drain_started, now())?.context(DRAIN_TIMEOUT_ERROR)?;
+        let budget_ms = remaining.as_millis() as u64;
+        if budget_ms != 0 {
+            let request = Request::ExactHistoryExit {
+                terminal: view.terminal.clone(),
+                session_id: binding.session_id,
+                operation_id,
+                workspace_id,
+                budget_ms,
+            };
+            // @invariant: The PTY owns closure when status proof is absent.
+            if let Ok(reply) = tokio::time::timeout(remaining, view.agent_request(&request)).await
+                && matches!(
+                    classify_history_exit(
+                        view,
+                        binding.session_id,
+                        operation_id,
+                        workspace_id,
+                        reply
+                    ),
+                    Err(StatusFailure::Changed)
+                )
+            {
+                let mut views = registry.lock().unwrap();
+                arbitrate_status(&mut views, view, &Err(StatusFailure::Changed))?;
+                return Err(StatusFailure::Changed.into_error());
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn view_command(view: &View, args: &[&str]) -> Result<String> {
@@ -2644,6 +2783,17 @@ async fn prove_attachment(view: &View, opened: &TerminalStatus) -> Result<Termin
 async fn prepare_grid(view: &View, status: TerminalStatus) -> Result<GeometryEvent> {
     let size = status.committed.size;
     let bridge_pty = {
+        let registry = view.views.upgrade().context("View detached")?;
+        let views = registry.lock().unwrap();
+        ensure!(
+            !view.closed()
+                && !view.output_only()
+                && views
+                    .live
+                    .get(&view.terminal.view_id)
+                    .is_some_and(|registered| std::ptr::eq(registered.as_ref(), view)),
+            "View detached"
+        );
         let master = view
             .master
             .lock()
@@ -2777,14 +2927,27 @@ async fn issue_grid(
     status: TerminalStatus,
     remaining: Duration,
     now: &impl Fn() -> Instant,
-) -> Result<GeometryEvent> {
-    let event = tokio::time::timeout(remaining, prepare_grid(view, status))
-        .await
-        .context(DRAIN_TIMEOUT_ERROR)??;
+) -> Result<Option<GeometryEvent>> {
+    let output_drain = || {
+        view.reader_state.load(Ordering::Acquire) == EXIT_DRAIN || view.drain_closure().is_some()
+    };
+    if output_drain() {
+        return Ok(None);
+    }
+    ensure!(!view.closed() && !view.output_only(), "View detached");
+    let prepared = tokio::time::timeout(remaining, prepare_grid(view, status)).await;
     drain_budget(output.drain_started, now())?;
+    let registry = view.views.upgrade().context("View detached")?;
+    let mut views = registry.lock().unwrap();
+    if output_drain() {
+        return Ok(None);
+    }
+    ensure!(!view.closed() && !view.output_only(), "View detached");
+    let event = prepared.context(DRAIN_TIMEOUT_ERROR)??;
+    views.pending_grid_deadlines.remove(&view.terminal.view_id);
     output.status = event.status.clone();
     output.pending = Some(GridBarrier::Issued(event.clone()));
-    Ok(event)
+    Ok(Some(event))
 }
 
 async fn poll_output(
@@ -2807,15 +2970,16 @@ async fn poll_output(
         None
     };
     let draining_at = {
-        let registry = refresh.as_ref().and_then(|_| view.views.upgrade());
-        let mut views = registry.as_ref().map(|registry| registry.lock().unwrap());
+        let registry = view.views.upgrade().context("View detached")?;
+        let mut views = registry.lock().unwrap();
         if let Some(status) = refresh {
             drain_budget(output.drain_started, now())?;
-            let views = views.as_deref_mut().context("View detached")?;
-            if let Some(closure) = arbitrate_status(views, view, &status)? {
-                return output.drain_final_output(closure);
+            let closure = arbitrate_status(&mut views, view, &status)?;
+            if view.closed() && closure.is_none() {
+                status.map_err(StatusFailure::into_error)?;
+                bail!("View detached");
             }
-            if view.reader_state.load(Ordering::Acquire) != EXIT_DRAIN {
+            if closure.is_none() && !view.output_only() {
                 let status = status.map_err(StatusFailure::into_error)?;
                 ensure!(
                     status.committed.revision >= output.status.committed.revision,
@@ -2836,6 +3000,9 @@ async fn poll_output(
             ) {
                 Ok(_) => {
                     output.drain_started = Some(draining_at);
+                    views
+                        .pending_grid_deadlines
+                        .insert(view.terminal.view_id, draining_at + DRAIN_TIMEOUT);
                     let revision = output.status.committed.revision;
                     view.drain_revision.store(revision, Ordering::Relaxed);
                     arm_drain_timeout(view, draining_at + DRAIN_TIMEOUT, revision);
@@ -2846,6 +3013,10 @@ async fn poll_output(
         }
         draining_at
     };
+    prepare_unissued_drain(view, output, now).await?;
+    if let Some(closure) = view.drain_closure() {
+        return output.drain_final_output(closure);
+    }
     let poll = Duration::from_millis(150);
     let wait = drain_budget(output.drain_started, draining_at)?
         .unwrap_or(poll)
@@ -2853,11 +3024,15 @@ async fn poll_output(
     let event = tokio::select! {
         biased;
         _ = view.retired() => {
+            prepare_unissued_drain(view, output, now).await?;
             return output.drain_final_output(view.drain_closure().context("View detached")?);
         }
         event = tokio::time::timeout(wait, output.receiver.recv()) => event,
     };
-    if historical && let Ok(Some(PtyEvent::Bytes(data))) = event {
+    prepare_unissued_drain(view, output, now).await?;
+    if matches!(&output.pending, Some(GridBarrier::HistoricalDrain))
+        && let Ok(Some(PtyEvent::Bytes(data))) = event
+    {
         // @invariant: The publisher checked the deadline before admitting these bytes.
         chunk.data = std::mem::take(&mut *data.lock().unwrap());
         return Ok(chunk);
@@ -2866,15 +3041,34 @@ async fn poll_output(
     match event {
         Ok(Some(PtyEvent::Bytes(data))) => chunk.data = std::mem::take(&mut *data.lock().unwrap()),
         Ok(Some(PtyEvent::Boundary)) => {
-            ensure!(!view.closed() && !view.output_only(), DRAIN_TIMEOUT_ERROR);
-            let status = terminal_status_during_drain(view, remaining).await?;
+            if view.reader_state.load(Ordering::Acquire) == EXIT_DRAIN
+                || view.drain_closure().is_some()
+            {
+                return Ok(chunk);
+            }
+            let status =
+                tokio::time::timeout(remaining.context(DRAIN_TIMEOUT_ERROR)?, status_reply(view))
+                    .await
+                    .context(DRAIN_TIMEOUT_ERROR)?;
             let remaining =
                 drain_budget(output.drain_started, now())?.context(DRAIN_TIMEOUT_ERROR)?;
+            {
+                let registry = view.views.upgrade().context("View detached")?;
+                arbitrate_status(&mut registry.lock().unwrap(), view, &status)?;
+            }
+            prepare_unissued_drain(view, output, now).await?;
+            if matches!(&output.pending, Some(GridBarrier::HistoricalDrain)) {
+                return Ok(chunk);
+            }
+            let status = status.map_err(StatusFailure::into_error)?;
             ensure!(
                 status.committed.revision >= output.status.committed.revision,
                 "Terminal geometry revision went backwards"
             );
-            chunk.geometry = Some(issue_grid(view, output, status, remaining, now).await?);
+            chunk.geometry = issue_grid(view, output, status, remaining, now).await?;
+            if chunk.geometry.is_none() {
+                prepare_unissued_drain(view, output, now).await?;
+            }
             chunk.status = None;
         }
         Ok(None) | Err(_) if let Some(closure) = view.drain_closure() => {
@@ -2889,6 +3083,7 @@ async fn poll_output(
 }
 
 async fn read_chunk(view: &View, output: &mut Output, now: impl Fn() -> Instant) -> Result<Chunk> {
+    prepare_unissued_drain(view, output, &now).await?;
     if let Some(closure) = view.drain_closure() {
         return output.drain_final_output(closure);
     }
@@ -2913,7 +3108,7 @@ async fn read_chunk(view: &View, output: &mut Output, now: impl Fn() -> Instant)
                 current
             };
             Chunk {
-                geometry: Some(issue_grid(view, output, status, remaining, &now).await?),
+                geometry: issue_grid(view, output, status, remaining, &now).await?,
                 ..Chunk::empty()
             }
         }
@@ -3266,9 +3461,12 @@ impl DesktopBridge {
                         views
                             .live
                             .get(&restoration.previous.view_id)
-                            .is_some_and(
-                                |view| !view.closed() && view.terminal == restoration.previous
-                            ),
+                            .is_some_and(|view| {
+                                !view.closed()
+                                    && !view.output_only()
+                                    && !view.release_pending(&views)
+                                    && view.terminal == restoration.previous
+                            }),
                         "Terminal observer is no longer current"
                     );
                     #[cfg(target_os = "macos")]
@@ -3302,9 +3500,7 @@ impl DesktopBridge {
         let observer = views
             .live
             .get(&previous.view_id)
-            .filter(|view| {
-                view.reader_state.load(Ordering::Acquire) == RESUME && view.terminal == *previous
-            })
+            .filter(|view| view.observer_ready(&views) && view.terminal == *previous)
             .context("Terminal observer is no longer current")?;
         let registered = views
             .observers
@@ -4495,6 +4691,7 @@ impl DesktopBridge {
         let id = view.terminal.view_id;
         ensure!(
             output.pending.is_none()
+                && output.drain_started.is_none()
                 && output.renderer_id.is_none()
                 && self
                     .views
@@ -6242,6 +6439,8 @@ mod tests {
             ReplacedDuringGrant,
             ReplacedDuringGrantProof,
             Current,
+            ReleaseStatusGap,
+            ReleaseChanged,
         }
         for scenario in [
             Confirmation::UnacknowledgedGrid,
@@ -6251,13 +6450,16 @@ mod tests {
             Confirmation::ReplacedDuringGrant,
             Confirmation::ReplacedDuringGrantProof,
             Confirmation::Current,
+            Confirmation::ReleaseStatusGap,
+            Confirmation::ReleaseChanged,
         ] {
             let (restoration, source) = ipc
                 .bridge
                 .admit_observer_upgrade(&runtime_id, upgrade_from(&observer))
                 .unwrap();
             let mode = AttachmentMode::Restore(restoration);
-            let (candidate, output) = ipc.attach();
+            let allocation = ipc.bridge.reserve(0, None).unwrap();
+            let (candidate, output) = ipc.attach_with_slots(Arc::downgrade(&allocation), 2);
             let id = candidate.terminal.view_id;
             let wire_id = id.to_string();
             let proof = candidate.output.lock().await.status.clone();
@@ -6537,7 +6739,67 @@ mod tests {
             );
             let (release, request) = ipc.receive().await;
             assert!(matches!(request, Request::Release { token: current, .. } if current == token));
+            assert!(!refresh_control_attempt(&candidate, false, Instant::now).await);
+            assert!(
+                ipc.bridge
+                    .admit_observer_upgrade(&runtime_id, upgrade_from(&candidate))
+                    .is_err()
+            );
+            assert!(ipc.input(&candidate, fresh, b'x').await.unwrap().is_err());
+            assert!(
+                ipc.bridge
+                    .resize(&wire_id, size, epoch, fresh)
+                    .await
+                    .is_err()
+            );
             let mut publisher = PtyPublisher::new(output);
+            if matches!(
+                scenario,
+                Confirmation::ReleaseStatusGap | Confirmation::ReleaseChanged
+            ) {
+                let first = vec![b'x'; OUTPUT_CHUNK_SIZE];
+                assert!(candidate.publish(&mut publisher, PtyRead::Bytes(&first)));
+                assert!(candidate.publish(&mut publisher, PtyRead::Bytes(b"second")));
+                candidate.output.lock().await.refresh_at = Instant::now();
+                let (read, ()) = tokio::join!(ipc.bridge.read(&wire_id), async {
+                    let (peer, request) = ipc.receive().await;
+                    assert!(
+                        matches!(request, Request::TerminalStatus { terminal } if terminal == candidate.terminal)
+                    );
+                    let reply = if scenario == Confirmation::ReleaseChanged {
+                        Response::TerminalChanged {}
+                    } else {
+                        Response::Error {
+                            message: "Status unavailable".into(),
+                        }
+                    };
+                    PasteIpc::reply(peer, reply);
+                });
+                if scenario == Confirmation::ReleaseChanged {
+                    assert!(read.err().unwrap().to_string().contains("identity changed"));
+                } else {
+                    let read = read.unwrap();
+                    assert_eq!(read.data, first);
+                    assert!(!read.closed && !read.writable && !read.observer_ready);
+                    assert!(Arc::ptr_eq(
+                        &ipc.bridge.views.lock().unwrap().live[&id],
+                        &candidate
+                    ));
+                    candidate.retire(Retirement::Eof);
+                    let second = ipc.bridge.read(&wire_id).await.unwrap();
+                    assert_eq!(second.data, b"second");
+                    assert!(!second.closed && !second.writable);
+                    assert_eq!(
+                        ipc.bridge.read(&wire_id).await.unwrap().closure,
+                        Some(TerminalClosure::Eof)
+                    );
+                }
+                PasteIpc::reply(release, Response::Accepted {});
+                ipc.no_request().await;
+                assert!(ipc.bridge.read(&wire_id).await.is_err());
+                assert!(!ipc.bridge.views.lock().unwrap().observers.contains_key(&id));
+                continue;
+            }
             assert!(candidate.publish(&mut publisher, PtyRead::Bytes(b"registering")));
             let gap = ipc.bridge.read(&wire_id).await.unwrap();
             assert_eq!(gap.data, b"registering");
@@ -6545,8 +6807,11 @@ mod tests {
             PasteIpc::reply(release, Response::Accepted {});
             tokio::time::timeout(Duration::from_secs(1), async {
                 loop {
-                    if ipc.bridge.views.lock().unwrap().observers.contains_key(&id) {
-                        break;
+                    {
+                        let views = ipc.bridge.views.lock().unwrap();
+                        if views.observers.contains_key(&id) && candidate.observer_ready(&views) {
+                            break;
+                        }
                     }
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
@@ -7476,9 +7741,36 @@ mod tests {
 
     #[tokio::test]
     async fn w3_issued_grid_observer_drains_delayed_eof() {
+        observer_drains_delayed_eof(ObserverGap::NoBoundary).await;
+    }
+
+    #[tokio::test]
+    async fn w3_issued_grid_history_exit_eof_pre_issuance_status_gap() {
+        for gap in [
+            ObserverGap::BeforeBoundary,
+            ObserverGap::AtBoundary,
+            ObserverGap::Changed,
+            ObserverGap::HistoryChanged,
+            ObserverGap::Deadline,
+        ] {
+            observer_drains_delayed_eof(gap).await;
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ObserverGap {
+        NoBoundary,
+        BeforeBoundary,
+        AtBoundary,
+        Changed,
+        HistoryChanged,
+        Deadline,
+    }
+
+    async fn observer_drains_delayed_eof(gap: ObserverGap) {
         let ipc = PasteIpc::new();
         let allocation = ipc.bridge.reserve(0, None).unwrap();
-        let (observer, sender) = ipc.attach_with_slots(Arc::downgrade(&allocation), 2);
+        let (observer, sender) = ipc.attach_with_slots(Arc::downgrade(&allocation), 3);
         let (candidate, _candidate_output) = ipc.attach();
         let terminal = &observer.terminal;
         let id = terminal.view_id.to_string();
@@ -7517,27 +7809,139 @@ mod tests {
 
         let mut publisher = PtyPublisher::new(sender);
         let queued = vec![b'x'; OUTPUT_CHUNK_SIZE];
+        let pending_grid = gap != ObserverGap::NoBoundary;
+        let mut original_start = None;
+        let mut proposed = observer.output.lock().await.status.clone();
+        if pending_grid {
+            proposed.committed.revision += 1;
+            observer.output.lock().await.refresh_at = Instant::now();
+            let (read, ()) = tokio::join!(ipc.bridge.read(&id), async {
+                let (peer, request) = ipc.receive().await;
+                assert!(
+                    matches!(request, Request::TerminalStatus { terminal: actual } if actual == *terminal)
+                );
+                PasteIpc::reply(
+                    peer,
+                    Response::TerminalStatus {
+                        status: proposed.clone(),
+                    },
+                );
+            });
+            assert!(read.unwrap().geometry.is_none());
+            assert_eq!(observer.reader_state.load(Ordering::Acquire), DRAIN);
+            original_start = observer.output.lock().await.drain_started;
+            ipc.bridge
+                .views
+                .lock()
+                .unwrap()
+                .history_bindings
+                .insert(terminal.view_id, expected);
+        }
+        let boundary_first = matches!(
+            gap,
+            ObserverGap::AtBoundary | ObserverGap::Changed | ObserverGap::HistoryChanged
+        );
+        if boundary_first {
+            observer.output.lock().await.refresh_at = Instant::now() + DRAIN_TIMEOUT;
+            assert!(
+                observer
+                    .reader_state
+                    .compare_exchange(DRAIN, PAUSE, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            );
+            assert!(observer.publish(&mut publisher, PtyRead::Boundary));
+        } else {
+            observer.output.lock().await.refresh_at = Instant::now();
+        }
         assert!(observer.publish(&mut publisher, PtyRead::Bytes(&queued)));
         assert!(observer.publish(&mut publisher, PtyRead::Bytes(b"second")));
-        observer.output.lock().await.refresh_at = Instant::now();
         let lost_status = async {
             let (peer, request) = ipc.receive().await;
             assert!(
                 matches!(request, Request::TerminalStatus { terminal: actual } if actual == *terminal)
             );
+            if gap == ObserverGap::Changed {
+                PasteIpc::reply(peer, Response::TerminalChanged {});
+                return;
+            }
             PasteIpc::reply(
                 peer,
                 Response::Error {
                     message: "Status unavailable".into(),
                 },
             );
+            if pending_grid {
+                let (peer, request) = ipc.receive().await;
+                assert!(matches!(request, Request::ExactHistoryExit {
+                    terminal: actual, session_id, operation_id, workspace_id, budget_ms
+                } if actual == *terminal && session_id == expected.session_id
+                    && Some(operation_id) == expected.operation_id
+                    && Some(workspace_id) == expected.workspace_id
+                    && (1..=DRAIN_TIMEOUT.as_millis() as u64).contains(&budget_ms)));
+                let reply = if gap == ObserverGap::HistoryChanged {
+                    Response::TerminalChanged {}
+                } else if boundary_first {
+                    Response::ExactHistoryExit {
+                        terminal: terminal.clone(),
+                        session_id: expected.session_id,
+                        operation_id: expected.operation_id.unwrap(),
+                        workspace_id: expected.workspace_id.unwrap(),
+                        stop_operation: None,
+                    }
+                } else {
+                    Response::Error {
+                        message: "History unavailable".into(),
+                    }
+                };
+                PasteIpc::reply(peer, reply);
+            }
         };
         let (first, ()) = tokio::join!(ipc.bridge.read(&id), lost_status);
-        let first = first.unwrap();
+        if matches!(gap, ObserverGap::Changed | ObserverGap::HistoryChanged) {
+            assert!(
+                first
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("identity changed")
+            );
+            assert!(ipc.bridge.read(&id).await.is_err());
+            ipc.no_request().await;
+            return;
+        }
+        let mut first = first.unwrap();
+        if boundary_first {
+            assert!(first.data.is_empty() && first.geometry.is_none());
+            first = ipc.bridge.read(&id).await.unwrap();
+        }
         assert_eq!(first.data, queued);
         assert!(!first.closed && !first.writable && !first.observer_ready);
         assert!(first.status.is_none() && first.geometry.is_none());
-        let expires = ipc.bridge.views.lock().unwrap().output_drains[&terminal.view_id];
+        let expires = {
+            let views = ipc.bridge.views.lock().unwrap();
+            assert!(Arc::ptr_eq(&views.live[&terminal.view_id], &observer));
+            views.output_drains[&terminal.view_id]
+        };
+        if let Some(started) = original_start {
+            assert_eq!(expires, started + DRAIN_TIMEOUT);
+            assert_eq!(observer.output.lock().await.drain_started, Some(started));
+            assert!(
+                ipc.bridge
+                    .acknowledge_grid(
+                        &id,
+                        GridAcknowledgement {
+                            renderer_id: Uuid::new_v4(),
+                            epoch: proposed.epoch,
+                            revision: proposed.committed.revision,
+                            size: proposed.committed.size,
+                            focused: false,
+                        }
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(!refresh_control_attempt(&observer, false, Instant::now).await);
+        }
         assert!(expires > Instant::now() && expires <= Instant::now() + DRAIN_TIMEOUT);
 
         assert!(
@@ -7569,6 +7973,10 @@ mod tests {
                 .await
                 .is_err()
         );
+        if gap == ObserverGap::BeforeBoundary {
+            // @invariant: The late boundary cannot interrupt output-only reads.
+            assert!(observer.publish(&mut publisher, PtyRead::Boundary));
+        }
         let second = ipc.bridge.read(&id).await.unwrap();
         assert_eq!(second.data, b"second");
         assert!(!second.closed && !second.writable && !second.observer_ready);
@@ -7578,6 +7986,20 @@ mod tests {
             ipc.bridge.views.lock().unwrap().output_drains[&terminal.view_id],
             expires
         );
+
+        if gap == ObserverGap::Deadline {
+            assert_eq!(
+                ipc.bridge
+                    .read_with_clock(&id, || expires)
+                    .await
+                    .unwrap()
+                    .closure,
+                Some(TerminalClosure::GeometryTimeout)
+            );
+            assert!(ipc.bridge.read(&id).await.is_err());
+            ipc.no_request().await;
+            return;
+        }
 
         assert!(observer.publish(&mut publisher, PtyRead::Bytes(b"last")));
         observer.retire(Retirement::Eof);
