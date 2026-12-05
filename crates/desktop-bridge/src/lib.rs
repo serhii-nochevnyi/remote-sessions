@@ -4857,7 +4857,6 @@ impl DesktopBridge {
         }
         let releasing = Arc::new(());
         let previous = view.publish_control_loss(&mut control, true, true, Some(&releasing));
-        // The control lock has covered the lease from submission through revocation.
         debug_assert_eq!(previous, Some(token));
         drop(control);
         view.release(token).await;
