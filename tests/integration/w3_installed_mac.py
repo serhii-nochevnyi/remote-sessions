@@ -496,7 +496,8 @@ def w3_catalog_snapshot(catalog):
             raise Hold("Private W3 catalog changed during sampling")
     if not re.fullmatch(rb"(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})", raw):
         raise Hold("Private W3 catalog identity unavailable")
-    return (directory.st_dev, directory.st_ino), database, record, uuid.UUID(raw.decode("ascii")).hex
+    directory_sample = (directory.st_dev, directory.st_ino, directory.st_mtime_ns, directory.st_ctime_ns)
+    return directory_sample, database, record, uuid.UUID(raw.decode("ascii")).hex
 
 
 def w3_operation_sample(catalog):
@@ -509,7 +510,7 @@ def w3_operation_sample(catalog):
     except (OSError, sqlite3.Error, Fail):
         raise Hold("Private W3 catalog identity or operation sample unavailable") from None
     directory, database, record, provision = before
-    return rows, token([directory, database[:2], record[:2], provision])
+    return rows, token([directory[:2], database[:2], record[:2], provision])
 
 
 def operations(catalog, run, tmux, environment=None, *, agent=None, catalog_custody=False):
@@ -1926,7 +1927,10 @@ def test_w3_catalog_sampling(directory):
 
     with patch(__name__ + ".operation_rows", side_effect=replace_during_query):
         expect_hold("Private W3 catalog changed during sampling")
-    assert w3_operation_sample(catalog)[1] != custody
+    recreated_custody = w3_operation_sample(catalog)[1]
+    assert recreated_custody != custody
+    provision.write_text(str(uuid.uuid4()), encoding="ascii")
+    assert w3_operation_sample(catalog)[1] != recreated_custody
     provision.unlink()
     expect_hold("Private W3 catalog identity or operation sample unavailable")
     provision.symlink_to(saved)
@@ -2277,10 +2281,22 @@ def test_installed_agent_identity(directory, producer_path, record, digest, firs
             assert all(after["agent"][key] == repaired[key] for key in ("pid", "birth", "instance", "registration"))
             assert all(after[key] == stable[key] for key in ("history", "readiness", "operations", "operation_set"))
             assert after["catalog_custody_digest"] == custody
+            catalog = support / "catalog"
+            catalog.rename(support / "original-catalog")
+            create_w3_catalog_fixture(catalog)
+            replacement_sample = capture("repair", record, digest, manifest)["installed"]
+            replacement_custody = replacement_sample["catalog_custody_digest"]
+            assert replacement_custody != custody
+            assert all(replacement_sample[key] == after[key]
+                       for key in ("history", "operations", "operation_set", "agent", "tmux"))
+            return custody, replacement_custody
 
 
-def test_catalog_custody_grading(record, digest, captures, observations):
-    original = captures["codex_open"]["installed"]["catalog_custody_digest"]
+def test_catalog_custody_grading(record, digest, captures, observations, original, replacement):
+    captures = copy.deepcopy(captures)
+    for event in CATALOG_CUSTODY_EVENTS:
+        captures[event]["installed"]["catalog_custody_digest"] = original
+    validate_events(record, digest, captures, observations)
     assert redact({"catalog_custody_digest": original}, digest) == {
         "catalog_custody_digest": token([digest, original]),
     }
@@ -2304,7 +2320,7 @@ def test_catalog_custody_grading(record, digest, captures, observations):
     for events in (("repair_unavailable",), ("repair",), REPAIR_EVENTS):
         changed = copy.deepcopy(captures)
         for event in events:
-            changed[event]["installed"]["catalog_custody_digest"] = token("replacement W3 catalog")
+            changed[event]["installed"]["catalog_custody_digest"] = replacement
         rejects(changed, Fail, "Repair changed the original W3 catalog")
 
 
@@ -2722,14 +2738,16 @@ def self_test():
                     else:
                         raise AssertionError("Accepted a changed W1 executable or server generation")
         test_collector_provenance(directory, path, record, digest, captures, observations)
-        test_installed_agent_identity(directory, path, record, digest, captures["w1_launch"])
+        original_custody, replacement_custody = test_installed_agent_identity(
+            directory, path, record, digest, captures["w1_launch"],
+        )
         test_w3_catalog_sampling(directory)
     assert validate_events(record, digest, captures, observations)["w3_additional_provider_starts"] == {
         "claude_code": 0, "codex": 0,
     }
     test_history_pagination(record, digest)
     test_history_grading(record, digest, captures, observations)
-    test_catalog_custody_grading(record, digest, captures, observations)
+    test_catalog_custody_grading(record, digest, captures, observations, original_custody, replacement_custody)
 
     for event in ("before_quit", "relaunch", "fresh_control"):
         captured = copy.deepcopy(captures[event])
