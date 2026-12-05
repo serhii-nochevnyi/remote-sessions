@@ -3154,12 +3154,8 @@ async fn read_chunk(view: &View, output: &mut Output, now: impl Fn() -> Instant)
                 poll_output(view, output, &now).await?
             } else {
                 let current = reply.map_err(StatusFailure::into_error)?;
-                let status = if newer_geometry(&successor, &current)? {
-                    successor
-                } else {
-                    current
-                };
-                if let Some(geometry) = issue_grid(view, output, status, remaining, &now).await? {
+                newer_geometry(&successor, &current)?;
+                if let Some(geometry) = issue_grid(view, output, current, remaining, &now).await? {
                     Chunk {
                         geometry: Some(geometry),
                         ..Chunk::empty()
@@ -7835,6 +7831,7 @@ mod tests {
         Deadline,
         LiveAtDeadline,
         Live,
+        NewerLive,
     }
 
     #[tokio::test]
@@ -7867,6 +7864,7 @@ mod tests {
             SuccessorProof::Deadline,
             SuccessorProof::LiveAtDeadline,
             SuccessorProof::Live,
+            SuccessorProof::NewerLive,
         ] {
             issued_grid_exit(GridExitProof::Successor(proof)).await;
         }
@@ -8394,7 +8392,7 @@ mod tests {
             fs::set_permissions(tmux, fs::Permissions::from_mode(0o700)).unwrap();
             fixture
         });
-        let (view, sender) = if let Some(fixture) = &fixture {
+        let (view, sender, _pty_slave) = if let Some(fixture) = &fixture {
             let (view, sender) = ipc.attach_with_tmux(
                 Arc::downgrade(&allocation),
                 2,
@@ -8408,9 +8406,10 @@ mod tests {
                 }))
                 .unwrap();
             *view.master.lock().unwrap() = Some(pair.master);
-            (view, sender)
+            (view, sender, Some(pair.slave))
         } else {
-            ipc.attach_with_slots(Arc::downgrade(&allocation), 2)
+            let (view, sender) = ipc.attach_with_slots(Arc::downgrade(&allocation), 2);
+            (view, sender, None)
         };
         let (_, epoch, incarnation) = ipc.grant(&view).await;
         let key = view.terminal.view_id.to_string();
@@ -8533,6 +8532,10 @@ mod tests {
                     .await
                     .is_err()
             );
+            let mut live_status = successor.clone();
+            if proof == SuccessorProof::NewerLive {
+                live_status.committed.revision += 1;
+            }
             let expired = std::cell::Cell::new(false);
             let queued_at_eof = vec![b'x'; OUTPUT_CHUNK_SIZE];
             let read = async {
@@ -8562,12 +8565,14 @@ mod tests {
                         status.terminal.view_id = Uuid::new_v4();
                         PasteIpc::reply(peer, Response::TerminalStatus { status });
                     }
-                    SuccessorProof::Live | SuccessorProof::LiveAtDeadline => {
+                    SuccessorProof::Live
+                    | SuccessorProof::NewerLive
+                    | SuccessorProof::LiveAtDeadline => {
                         expired.set(proof == SuccessorProof::LiveAtDeadline);
                         PasteIpc::reply(
                             peer,
                             Response::TerminalStatus {
-                                status: successor.clone(),
+                                status: live_status.clone(),
                             },
                         );
                     }
@@ -8622,8 +8627,8 @@ mod tests {
                     assert_eq!(chunk.closure, Some(TerminalClosure::GeometryTimeout));
                     assert!(ipc.bridge.read(&key).await.is_err());
                 }
-                SuccessorProof::Live => {
-                    assert_eq!(read.unwrap().geometry.unwrap().status, successor);
+                SuccessorProof::Live | SuccessorProof::NewerLive => {
+                    assert_eq!(read.unwrap().geometry.unwrap().status, live_status);
                     assert!(
                         !ipc.bridge
                             .views
@@ -8636,7 +8641,7 @@ mod tests {
                         ipc.bridge.acknowledge_grid(
                             &key,
                             GridAcknowledgement {
-                                revision: successor.committed.revision,
+                                revision: live_status.committed.revision,
                                 ..acknowledgement
                             },
                         ),
@@ -8648,12 +8653,12 @@ mod tests {
                             PasteIpc::reply(
                                 peer,
                                 Response::TerminalStatus {
-                                    status: successor.clone(),
+                                    status: live_status.clone(),
                                 },
                             );
                         }
                     );
-                    assert_eq!(ack.unwrap().status, successor);
+                    assert_eq!(ack.unwrap().status, live_status);
                     let chunk = ipc.bridge.read(&key).await.unwrap();
                     assert_eq!(chunk.data, b"final ");
                     assert!(chunk.geometry.is_none());
@@ -8701,7 +8706,11 @@ mod tests {
                     );
                     assert!(!refresh_control_attempt(&view, false, Instant::now).await);
                     let closure = if proof == SuccessorProof::Deadline {
-                        ipc.bridge.read_with_clock(&key, || expires).await.unwrap()
+                        assert!(view.publish(&mut publisher, PtyRead::Bytes(b"before expiry")));
+                        let last = ipc.bridge.read_with_clock(&key, || expires).await.unwrap();
+                        assert_eq!(last.data, b"before expiry");
+                        assert!(!last.closed && !last.writable && last.geometry.is_none());
+                        ipc.bridge.read(&key).await.unwrap()
                     } else {
                         if proof != SuccessorProof::EofDuringStatus {
                             assert!(view.publish(&mut publisher, PtyRead::Bytes(b"bytes")));
