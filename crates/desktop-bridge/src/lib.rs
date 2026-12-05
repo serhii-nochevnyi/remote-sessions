@@ -1278,20 +1278,20 @@ impl View {
     fn mutation_grid_ready(&self) -> bool {
         self.views.upgrade().is_some_and(|registry| {
             let views = registry.lock().unwrap();
+            let id = self.terminal.view_id;
+            let reader = self.reader_state.load(Ordering::Acquire);
             !self.closed()
                 && !self.output_only()
                 && !self.release_pending(&views)
+                && !(reader == PAUSE && views.pending_grid_deadlines.contains_key(&id))
                 && views
                     .live
-                    .get(&self.terminal.view_id)
+                    .get(&id)
                     .is_some_and(|registered| std::ptr::eq(registered.as_ref(), self))
                 && views
                     .restored_writers
-                    .get(&self.terminal.view_id)
-                    .is_none_or(|writer| {
-                        writer.acknowledged_grid.is_some()
-                            && self.reader_state.load(Ordering::Acquire) == RESUME
-                    })
+                    .get(&id)
+                    .is_none_or(|writer| writer.acknowledged_grid.is_some() && reader == RESUME)
         })
     }
 
@@ -8480,6 +8480,32 @@ mod tests {
             );
             assert_eq!(ack.unwrap().status, event.status);
             assert_eq!(view.reader_state.load(Ordering::Acquire), PAUSE);
+            let expires = started + DRAIN_TIMEOUT;
+            {
+                let output = view.output.lock().await;
+                assert_eq!(output.drain_started, Some(started));
+                assert!(matches!(
+                    &output.pending,
+                    Some(GridBarrier::Successor(status)) if status == &successor
+                ));
+            }
+            assert_eq!(
+                ipc.bridge.views.lock().unwrap().pending_grid_deadlines[&view.terminal.view_id],
+                expires
+            );
+            assert!(!view.mutation_grid_ready());
+            assert!(
+                ipc.bridge
+                    .input(&key, b"x".to_vec(), &incarnation.to_string(), false)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                ipc.bridge
+                    .resize(&key, acknowledgement.size, epoch, incarnation)
+                    .await
+                    .is_err()
+            );
             let (read, ()) = tokio::join!(ipc.bridge.read(&key), async {
                 let (peer, request) = ipc.receive().await;
                 assert!(
@@ -8521,6 +8547,14 @@ mod tests {
                 }
                 SuccessorProof::Live => {
                     assert_eq!(read.unwrap().geometry.unwrap().status, successor);
+                    assert!(
+                        !ipc.bridge
+                            .views
+                            .lock()
+                            .unwrap()
+                            .pending_grid_deadlines
+                            .contains_key(&view.terminal.view_id)
+                    );
                     let (ack, ()) = tokio::join!(
                         ipc.bridge.acknowledge_grid(
                             &key,
@@ -8552,7 +8586,6 @@ mod tests {
                     assert_eq!(chunk.data, b"final ");
                     assert!(!chunk.closed && !chunk.writable && !chunk.observer_ready);
                     assert!(chunk.status.is_none() && chunk.geometry.is_none());
-                    let expires = started + DRAIN_TIMEOUT;
                     assert_eq!(
                         ipc.bridge.views.lock().unwrap().output_drains[&view.terminal.view_id],
                         expires
