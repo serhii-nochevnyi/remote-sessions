@@ -1246,6 +1246,7 @@ impl View {
         revoke: bool,
         retain_observer: bool,
         release: Option<&Arc<()>>,
+        paste_hold: Option<PasteAdmission>,
     ) -> Option<Uuid> {
         let registry = self.views.upgrade();
         let mut views = registry.as_ref().map(|registry| registry.lock().unwrap());
@@ -1265,6 +1266,9 @@ impl View {
         {
             if let Some(release) = release {
                 views.control_releases.insert(id, Arc::downgrade(release));
+            }
+            if let Some(hold) = paste_hold {
+                views.paste_holds.insert(id, hold);
             }
             views.publish_control(id, control);
             if retain_observer && let Some(writer) = views.restored_writers.get(&id) {
@@ -1911,7 +1915,7 @@ async fn refresh_control_attempt(view: &View, renew_only: bool, now: impl Fn() -
             token: lease.token,
         },
         None if renew_only => {
-            view.publish_control_loss(&mut control, true, true, None);
+            view.publish_control_loss(&mut control, true, true, None, None);
             return false;
         }
         None => Request::AcquireTerminal {
@@ -1968,18 +1972,21 @@ async fn refresh_control_attempt(view: &View, renew_only: bool, now: impl Fn() -
             }
         }
     }
-    let returned_token = match result {
-        Ok(Response::TerminalControl { token, .. }) => Some(token),
-        Ok(Response::ControlRecovering { paste_admission }) => {
-            view.hold_paste(paste_admission);
-            None
-        }
-        _ => None,
+    let (returned_token, paste_hold) = match result {
+        Ok(Response::TerminalControl { token, .. }) => (Some(token), None),
+        Ok(Response::ControlRecovering { paste_admission }) => (None, Some(paste_admission)),
+        _ => (None, None),
     };
     let revoke = renew_only || returned_token.is_none();
     // @security: The weak registration fences admissions during Release.
     let releasing = (returned_token.is_some() || control.lease.is_some()).then(|| Arc::new(()));
-    let previous = view.publish_control_loss(&mut control, revoke, renew_only, releasing.as_ref());
+    let previous = view.publish_control_loss(
+        &mut control,
+        revoke,
+        renew_only,
+        releasing.as_ref(),
+        paste_hold,
+    );
     drop(control);
     if let Some(token) = returned_token {
         view.release(token).await;
@@ -4852,11 +4859,13 @@ impl DesktopBridge {
         if matches!(result, Ok(Response::Accepted {})) {
             return Ok(());
         }
-        if let Ok(Response::ControlRecovering { paste_admission }) = &result {
-            view.hold_paste(*paste_admission);
-        }
+        let paste_hold = match &result {
+            Ok(Response::ControlRecovering { paste_admission }) => Some(*paste_admission),
+            _ => None,
+        };
         let releasing = Arc::new(());
-        let previous = view.publish_control_loss(&mut control, true, true, Some(&releasing));
+        let previous =
+            view.publish_control_loss(&mut control, true, true, Some(&releasing), paste_hold);
         debug_assert_eq!(previous, Some(token));
         drop(control);
         view.release(token).await;
@@ -6513,6 +6522,7 @@ mod tests {
             ReleaseStatusGap,
             ReleaseChanged,
             InputRefused,
+            InputRecovering,
             InputStatusGap,
             InputChanged,
         }
@@ -6527,6 +6537,7 @@ mod tests {
             Confirmation::ReleaseStatusGap,
             Confirmation::ReleaseChanged,
             Confirmation::InputRefused,
+            Confirmation::InputRecovering,
             Confirmation::InputStatusGap,
             Confirmation::InputChanged,
         ] {
@@ -6809,6 +6820,7 @@ mod tests {
             let failed_input = if matches!(
                 scenario,
                 Confirmation::InputRefused
+                    | Confirmation::InputRecovering
                     | Confirmation::InputStatusGap
                     | Confirmation::InputChanged
             ) {
@@ -6820,15 +6832,20 @@ mod tests {
                         if runtime_id == candidate.terminal.target.runtime_id
                             && current == token && data == b"f"
                 ));
-                if scenario == Confirmation::InputRefused {
-                    PasteIpc::reply(
+                match scenario {
+                    Confirmation::InputRefused => PasteIpc::reply(
                         peer,
                         Response::Error {
                             message: "Input refused".into(),
                         },
-                    );
-                } else {
-                    drop(peer);
+                    ),
+                    Confirmation::InputRecovering => PasteIpc::reply(
+                        peer,
+                        Response::ControlRecovering {
+                            paste_admission: PasteAdmission::PriorSendUnknown,
+                        },
+                    ),
+                    _ => drop(peer),
                 }
                 Some(send)
             } else {
@@ -6854,6 +6871,13 @@ mod tests {
                     &views.restored_writers[&id].source
                 ));
                 assert!(candidate.release_pending(&views));
+                let sample = &views.control_samples[&id];
+                assert!(sample.lease.is_none());
+                assert_eq!(
+                    sample.paste_admission,
+                    (scenario == Confirmation::InputRecovering)
+                        .then_some(PasteAdmission::PriorSendUnknown)
+                );
             }
             assert!(!refresh_control_attempt(&candidate, true, Instant::now).await);
             assert!(!refresh_control_attempt(&candidate, false, Instant::now).await);
@@ -6933,6 +6957,9 @@ mod tests {
                 let gap = ipc.bridge.read(&wire_id).await.unwrap();
                 assert_eq!(gap.data, b"registering");
                 assert!(!gap.closed && !gap.writable && !gap.observer_ready);
+                if scenario == Confirmation::InputRecovering {
+                    assert_eq!(gap.paste_admission, Some(PasteAdmission::PriorSendUnknown));
+                }
             }
             if let Some(send) = &failed_input {
                 assert!(!send.is_finished());
@@ -6940,10 +6967,12 @@ mod tests {
             PasteIpc::reply(release, Response::Accepted {});
             if let Some(send) = failed_input {
                 let error = send.await.unwrap().unwrap_err();
-                let expected = if scenario == Confirmation::InputRefused {
-                    "Input refused"
-                } else {
-                    "Input outcome unknown; input was not retried"
+                let expected = match scenario {
+                    Confirmation::InputRefused => "Input refused",
+                    Confirmation::InputRecovering => {
+                        "Unexpected input response; input was not retried"
+                    }
+                    _ => "Input outcome unknown; input was not retried",
                 };
                 assert_eq!(error.to_string(), expected);
             }
