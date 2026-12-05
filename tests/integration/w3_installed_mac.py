@@ -330,22 +330,24 @@ def agent_sample(run, record):
         peer, reply = ipc(endpoint, AGENT_IDENTIFY, observe_process=True)
         if peer != (pid, health_process):
             raise Hold("Installed agent peer changed during initial capture")
-        checked_path, checked_identity, _ = definition(LABELS[0], pid)
-        if (checked_path, checked_identity) != (path, identity):
+        if definition(LABELS[0], pid) != (path, identity, plist):
             raise Hold("Installed agent job changed during initial capture")
     except (OSError, Fail, subprocess.SubprocessError, plistlib.InvalidFileException) as error:
         raise Hold("Pinned installed agent binding became unavailable") from error
 
     for key in ("result", "agent_pid", "remote_execution_enabled"):
         field(health_reply, key)
+    installed = field(reply, "installed")
+    result = field(installed, "result")
+    proof = field(installed, "identity")
+    for key in ("pid", "birth", "registration", "instance", "support", "run", "helper", "tmux"):
+        field(proof, key)
     check_health(pid, health_reply)
     expected = record["bundle"]["helper_sha256"]
     executable = executable_witness(path, identity)
     require(path == run.parent / "helpers" / f"host-agent-{expected}"
             and sha256(path) == expected, "Loaded helper differs from the packaged helper")
-    installed = reply["installed"]
-    require(installed["result"] == "identity", "Installed identity disagrees with typed health")
-    proof = installed["identity"]
+    require(result == "identity", "Installed identity disagrees with typed health")
     require(proof["pid"] == pid and proof["birth"] == identity["birth"],
             "Installed identity disagrees with the authenticated process")
     agent = {**identity, "registration": proof["registration"], "instance": proof["instance"],
@@ -2002,8 +2004,11 @@ def test_installed_agent_identity(directory, producer_path, record, digest, firs
             if op in ("identify", "registration"):
                 identity = {key: active[key] for key in ("pid", "birth", "registration", "instance")}
                 identity["birth"] = active.get("reported_birth", identity["birth"])
+                proof = {**identity, **files}
+                if active.get("omit_identity_field"):
+                    del proof[active["omit_identity_field"]]
                 return (active.get("registration_peer", 1) if path == endpoint else peer,
-                        {"installed": {"result": "identity", "identity": {**identity, **files}}})
+                        {"installed": {"result": "identity", "identity": proof}})
             if op == "health":
                 return peer, {"result": "health", "agent_pid": pid, "remote_execution_enabled": False}
             if op == "list":
@@ -2082,6 +2087,11 @@ def test_installed_agent_identity(directory, producer_path, record, digest, firs
                   "Installed identity disagrees with the authenticated process")
             assert requests == [("health", None), ("identify", None)]
 
+            active = {**active, "omit_identity_field": "instance"}
+            requests.clear()
+            grade("incomplete-identity-contradiction", 2, "Missing observation field instance")
+            assert requests == [("health", None), ("identify", None)]
+
             active = original
             requests.clear()
             grade("stable-initial-binding", 2, f"Collection interrupted before {EVENTS[2]}",
@@ -2106,8 +2116,8 @@ def test_installed_agent_identity(directory, producer_path, record, digest, firs
                  "Registration socket peer is not launchd"),
                 ("job-before-registration", "identify", None, 1, wrong_job, binding_unavailable),
                 ("job-after-registration", "registration", None, 6, wrong_job, binding_unavailable),
-                ("mapping-before-registration", "identify", None, 1, wrong_path,
-                 "LaunchAgent registration socket mapping changed"),
+                ("mapping-before-registration", "identify", None, 1, {**wrong_path, "reported_birth": birth + 1},
+                 "Installed agent job changed during initial capture"),
                 ("mapping-after-registration", "registration", None, 6, wrong_path,
                  "LaunchAgent registration socket mapping changed"),
                 ("executable-after-registration", "registration", None, 6,
