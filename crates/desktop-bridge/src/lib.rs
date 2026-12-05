@@ -2683,12 +2683,24 @@ async fn prepare_unissued_drain(
     Ok(())
 }
 
+#[derive(Debug)]
+struct AttachmentDisappeared;
+
+impl std::fmt::Display for AttachmentDisappeared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Exact tmux attachment client unavailable")
+    }
+}
+
+impl std::error::Error for AttachmentDisappeared {}
+
 async fn view_command(view: &View, args: &[&str]) -> Result<String> {
+    let socket = view.directory.join("tmux.sock");
     let output = tokio::time::timeout(
         Duration::from_millis(400),
         tokio::process::Command::new(&view.tmux)
             .args(["-N", "-S"])
-            .arg(view.directory.join("tmux.sock"))
+            .arg(&socket)
             .args(args)
             .env_remove("TMUX")
             .stdin(Stdio::null())
@@ -2696,6 +2708,19 @@ async fn view_command(view: &View, args: &[&str]) -> Result<String> {
             .output(),
     )
     .await??;
+    if output.status.code() == Some(1) && output.stdout.is_empty() {
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        let missing_target = match args {
+            ["list-clients", "-t", session, ..] => format!("can't find session: {session}"),
+            ["refresh-client", "-t", tty] => format!("can't find client: {tty}"),
+            _ => bail!("Attachment client unavailable"),
+        };
+        if diagnostic.trim_end() == missing_target
+            || diagnostic.trim_end() == format!("no server running on {}", socket.display())
+        {
+            return Err(AttachmentDisappeared.into());
+        }
+    }
     ensure!(
         output.status.success() && output.stdout.len() <= 65_536,
         "Attachment client unavailable"
@@ -2711,7 +2736,8 @@ async fn client_grid(view: &View) -> Result<GridSample> {
     ]).await?;
     let pid = view.client_pid.to_string();
     let generation = target.generation.to_string();
-    let mut matches = rows.lines().filter_map(|line| {
+    let mut grid = None;
+    for line in rows.lines() {
         let fields: Vec<_> = line.split('|').collect();
         let [
             candidate,
@@ -2725,21 +2751,27 @@ async fn client_grid(view: &View) -> Result<GridSample> {
             rows,
         ] = fields.as_slice()
         else {
-            return None;
+            bail!("Invalid attachment client observation");
         };
-        (*candidate == pid.as_str()
-            && Path::new(*tty) == view.tty.as_path()
-            && *session == target.session.as_str()
-            && *window == target.window.as_str()
-            && *pane == target.pane.as_str()
-            && *server == generation.as_str()
-            && flags.split(',').any(|flag| flag == "ignore-size"))
-        .then_some((*cols, *rows))
-    });
-    let (cols, rows) = matches
-        .next()
-        .context("Exact tmux attachment client unavailable")?;
-    ensure!(matches.next().is_none(), "Ambiguous attachment client");
+        let same_pid = *candidate == pid.as_str();
+        let same_tty = Path::new(*tty) == view.tty.as_path();
+        if !same_pid && !same_tty {
+            continue;
+        }
+        ensure!(
+            same_pid
+                && same_tty
+                && *session == target.session.as_str()
+                && *window == target.window.as_str()
+                && *pane == target.pane.as_str()
+                && *server == generation.as_str()
+                && flags.split(',').any(|flag| flag == "ignore-size"),
+            "Terminal attachment identity changed"
+        );
+        ensure!(grid.is_none(), "Ambiguous attachment client");
+        grid = Some((*cols, *rows));
+    }
+    let (cols, rows) = grid.ok_or(AttachmentDisappeared)?;
     let size = TerminalSize {
         cols: cols.parse()?,
         rows: rows.parse()?,
@@ -2846,6 +2878,10 @@ async fn redraw_view(
     current: TerminalStatus,
 ) -> Result<(GeometryEvent, Option<GridBarrier>)> {
     let superseded = newer_geometry(&boundary.status, &current)?;
+    ensure!(
+        boundary.status.committed.size.supported() && current.committed.size.supported(),
+        "Attachment grid changed"
+    );
     let (status, pending) = if superseded {
         (
             boundary.status.clone(),
@@ -2871,10 +2907,11 @@ async fn redraw_view(
         let pinned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
         (sample_master(master.as_ref())?, pinned)
     };
-    let client = client_grid(view).await?;
     let size = status.committed.size;
+    ensure!(bridge_pty.size == size, "Attachment grid changed");
+    let client = client_grid(view).await?;
     ensure!(
-        !view.closed() && bridge_pty.size == size && client.size == size,
+        !view.closed() && client.size == size,
         "Attachment grid changed"
     );
     if !superseded {
@@ -4557,36 +4594,36 @@ impl DesktopBridge {
             let remaining =
                 drain_budget(output.drain_started, now())?.context(DRAIN_TIMEOUT_ERROR)?;
             tokio::time::timeout(remaining, async {
-                match status_reply(&view).await {
+                let unavailable = match status_reply(&view).await {
                     Ok(current) if !view.output_only() => {
-                        let (event, pending) = redraw_view(&view, event, current).await?;
-                        Ok((event, pending, None))
+                        match redraw_view(&view, event, current).await {
+                            Ok((event, pending)) => return Ok((event, pending, None)),
+                            Err(error) if error.is::<AttachmentDisappeared>() => error,
+                            Err(error) => return Err(error),
+                        }
                     }
                     Ok(_) => bail!("Terminal status conflicts with attachment EOF"),
-                    Err(StatusFailure::Changed) => Err(StatusFailure::Changed.into_error()),
-                    Err(StatusFailure::Unavailable(error)) => {
-                        let binding = {
-                            let views = self.views.lock().unwrap();
-                            let Some(binding) = views.history_bindings.get(&view.terminal.view_id)
-                            else {
-                                return Err(error);
-                            };
-                            match view.reader_state.load(Ordering::Acquire) {
-                                PAUSE => view.reader_state.store(CHECK_EXIT, Ordering::Release),
-                                PAUSE_EOF => {}
-                                _ => return Err(boundary_unavailable()),
-                            }
-                            *binding
-                        };
-                        confirm_issued_grid_exit(&view, binding, output.drain_started, &now)
-                            .await?;
-                        Ok((
-                            event.clone(),
-                            None,
-                            Some((binding, view.control.lock().await)),
-                        ))
+                    Err(StatusFailure::Changed) => return Err(StatusFailure::Changed.into_error()),
+                    Err(StatusFailure::Unavailable(error)) => error,
+                };
+                let binding = {
+                    let views = self.views.lock().unwrap();
+                    let Some(binding) = views.history_bindings.get(&view.terminal.view_id) else {
+                        return Err(unavailable);
+                    };
+                    match view.reader_state.load(Ordering::Acquire) {
+                        PAUSE => view.reader_state.store(CHECK_EXIT, Ordering::Release),
+                        PAUSE_EOF => {}
+                        _ => return Err(boundary_unavailable()),
                     }
-                }
+                    *binding
+                };
+                confirm_issued_grid_exit(&view, binding, output.drain_started, &now).await?;
+                Ok((
+                    event.clone(),
+                    None,
+                    Some((binding, view.control.lock().await)),
+                ))
             })
             .await
             .context(DRAIN_TIMEOUT_ERROR)?
@@ -5083,6 +5120,16 @@ mod tests {
             allocation: Weak<Allocation>,
             slots: usize,
         ) -> (Arc<View>, mpsc::Sender<PtyEvent>) {
+            self.attach_with_tmux(allocation, slots, Path::new("/unused/tmux"), Path::new(""))
+        }
+
+        fn attach_with_tmux(
+            &self,
+            allocation: Weak<Allocation>,
+            slots: usize,
+            tmux: &Path,
+            tty: &Path,
+        ) -> (Arc<View>, mpsc::Sender<PtyEvent>) {
             use remote_sessions_host::model::CommittedGeometry;
             let terminal = TerminalView {
                 target: self.target.clone(),
@@ -5107,9 +5154,9 @@ mod tests {
             let view = Arc::new(View {
                 terminal,
                 directory: "/fixture".into(),
-                tmux: "/unused/tmux".into(),
+                tmux: tmux.into(),
                 client_pid: 12,
-                tty: PathBuf::new(),
+                tty: tty.into(),
                 control: Arc::new(tokio::sync::Mutex::new(Control { lease: None })),
                 resize: tokio::sync::Mutex::new(()),
                 master: Mutex::new(None),
@@ -7699,6 +7746,14 @@ mod tests {
             GridExitProof::Changed,
             GridExitProof::Expired,
             GridExitProof::ExpiredDuringHistory,
+            GridExitProof::RedrawClientGone,
+            GridExitProof::RedrawRefreshGone,
+            GridExitProof::RedrawWrongOperation,
+            GridExitProof::RedrawMissing,
+            GridExitProof::RedrawInvalidGrid,
+            GridExitProof::RedrawChangedClient,
+            GridExitProof::RedrawLive,
+            GridExitProof::Deadline,
         ] {
             issued_grid_exit(proof).await;
         }
@@ -7727,6 +7782,13 @@ mod tests {
         Changed,
         Expired,
         ExpiredDuringHistory,
+        RedrawClientGone,
+        RedrawRefreshGone,
+        RedrawWrongOperation,
+        RedrawMissing,
+        RedrawInvalidGrid,
+        RedrawChangedClient,
+        RedrawLive,
         Stop,
         LateChangedStatus,
         WrongStop,
@@ -8226,10 +8288,72 @@ mod tests {
 
     async fn issued_grid_exit(proof: GridExitProof) {
         use remote_sessions_host::model::{HistoryStop, HistoryStopStatus, StopIdentity};
+        use std::os::unix::fs::PermissionsExt;
 
         let ipc = PasteIpc::new();
         let allocation = ipc.bridge.reserve(0, None).unwrap();
-        let (view, sender) = ipc.attach_with_slots(Arc::downgrade(&allocation), 2);
+        let redraw = matches!(
+            proof,
+            GridExitProof::RedrawClientGone
+                | GridExitProof::RedrawRefreshGone
+                | GridExitProof::RedrawWrongOperation
+                | GridExitProof::RedrawMissing
+                | GridExitProof::RedrawInvalidGrid
+                | GridExitProof::RedrawChangedClient
+                | GridExitProof::RedrawLive
+                | GridExitProof::Deadline
+        );
+        let fixture = redraw.then(|| {
+            let root = std::env::temp_dir().join(format!("rs-grid-{}", Uuid::new_v4().simple()));
+            DirBuilder::new().mode(0o700).create(&root).unwrap();
+            let fixture = Fixture(root);
+            let generation = ipc.target.generation;
+            let grid = match proof {
+                GridExitProof::RedrawInvalidGrid => Some(("%0", 0)),
+                GridExitProof::RedrawChangedClient => Some(("%1", 100)),
+                GridExitProof::RedrawRefreshGone | GridExitProof::RedrawLive => Some(("%0", 100)),
+                _ => None,
+            };
+            let list = match grid {
+                Some((pane, cols)) => format!(
+                    "printf '%s\\n' '12|/fixture/tty|$0|@0|{pane}|{generation}|ignore-size|{cols}|30'"
+                ),
+                None => ":".into(),
+            };
+            let refresh = if proof == GridExitProof::RedrawLive {
+                r#": > "$(dirname "$0")/refreshed""#
+            } else {
+                r#"echo "can't find client: /fixture/tty" >&2; exit 1"#
+            };
+            let tmux = fixture.0.join("tmux");
+            fs::write(
+                &tmux,
+                format!(
+                    "#!/bin/sh\ncase \"$4\" in\nlist-clients) {list} ;;\nrefresh-client) {refresh} ;;\n*) exit 2 ;;\nesac\n"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(tmux, fs::Permissions::from_mode(0o700)).unwrap();
+            fixture
+        });
+        let (view, sender) = if let Some(fixture) = &fixture {
+            let (view, sender) = ipc.attach_with_tmux(
+                Arc::downgrade(&allocation),
+                2,
+                &fixture.0.join("tmux"),
+                Path::new("/fixture/tty"),
+            );
+            let pair = native_pty_system()
+                .openpty(pty_size(TerminalSize {
+                    cols: 100,
+                    rows: 30,
+                }))
+                .unwrap();
+            *view.master.lock().unwrap() = Some(pair.master);
+            (view, sender)
+        } else {
+            ipc.attach_with_slots(Arc::downgrade(&allocation), 2)
+        };
         let (_, epoch, incarnation) = ipc.grant(&view).await;
         let key = view.terminal.view_id.to_string();
         let identity = TerminalInventoryBinding {
@@ -8350,12 +8474,28 @@ mod tests {
                     );
                     return;
                 }
-                PasteIpc::reply(
-                    peer,
-                    Response::Error {
-                        message: "Terminal pane has exited".into(),
-                    },
-                );
+                if redraw {
+                    let mut status = event.status.clone();
+                    if proof == GridExitProof::RedrawClientGone {
+                        status.committed.revision += 1;
+                    }
+                    PasteIpc::reply(peer, Response::TerminalStatus { status });
+                    if matches!(
+                        proof,
+                        GridExitProof::RedrawInvalidGrid
+                            | GridExitProof::RedrawChangedClient
+                            | GridExitProof::RedrawLive
+                    ) {
+                        return;
+                    }
+                } else {
+                    PasteIpc::reply(
+                        peer,
+                        Response::Error {
+                            message: "Terminal pane has exited".into(),
+                        },
+                    );
+                }
                 let (peer, request) = ipc.receive().await;
                 let Request::ExactHistoryExit {
                     mut terminal,
@@ -8388,7 +8528,10 @@ mod tests {
                     );
                     assert!(!refresh_control_attempt(&view, false, Instant::now).await);
                 }
-                if proof == GridExitProof::WrongOperation {
+                if matches!(
+                    proof,
+                    GridExitProof::WrongOperation | GridExitProof::RedrawWrongOperation
+                ) {
                     operation_id = Uuid::new_v4();
                 }
                 if proof == GridExitProof::WrongView {
@@ -8418,7 +8561,9 @@ mod tests {
                     },
                 });
                 let reply = match proof {
-                    GridExitProof::Blocked | GridExitProof::Missing => Response::Error {
+                    GridExitProof::Blocked
+                    | GridExitProof::Missing
+                    | GridExitProof::RedrawMissing => Response::Error {
                         message: "Exact History unavailable".into(),
                     },
                     _ => Response::ExactHistoryExit {
@@ -8436,7 +8581,14 @@ mod tests {
             }
         );
 
-        if proof == GridExitProof::LateChangedStatus {
+        if proof == GridExitProof::RedrawLive {
+            let settled = settled.unwrap();
+            assert_eq!(settled.status, event.status);
+            assert_eq!(settled.client.size, event.client.size);
+            assert!(fixture.as_ref().unwrap().0.join("refreshed").exists());
+            assert!(view.output.lock().await.pending.is_none());
+            assert_eq!(view.reader_state.load(Ordering::Acquire), RESUME);
+        } else if proof == GridExitProof::LateChangedStatus {
             assert!(settled.is_ok());
             let mut views = ipc.bridge.views.lock().unwrap();
             assert!(views.live.contains_key(&view.terminal.view_id));
@@ -8449,6 +8601,8 @@ mod tests {
         } else if matches!(
             proof,
             GridExitProof::History
+                | GridExitProof::RedrawClientGone
+                | GridExitProof::RedrawRefreshGone
                 | GridExitProof::Stop
                 | GridExitProof::IndependentExit
                 | GridExitProof::Deadline
@@ -8552,6 +8706,17 @@ mod tests {
                 b"final bytes\xe2\x82"
             };
             assert_eq!(tail, expected);
+        } else if matches!(
+            proof,
+            GridExitProof::RedrawInvalidGrid | GridExitProof::RedrawChangedClient
+        ) {
+            let expected = if proof == GridExitProof::RedrawInvalidGrid {
+                "Invalid tmux client grid"
+            } else {
+                "Terminal attachment identity changed"
+            };
+            assert_eq!(settled.unwrap_err().to_string(), expected);
+            assert!(ipc.bridge.read(&key).await.is_err());
         } else if proof == GridExitProof::ExpiredDuringHistory {
             assert!(settled.is_err());
             assert_eq!(
