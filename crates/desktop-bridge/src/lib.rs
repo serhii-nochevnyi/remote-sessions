@@ -1240,13 +1240,23 @@ impl View {
         self.reader_state.load(Ordering::Acquire) == RESUME && !self.release_pending(views)
     }
 
-    fn publish_control_loss(&self, control: &Control, renew_only: bool, release: Option<&Arc<()>>) {
-        let Some(registry) = self.views.upgrade() else {
-            return;
+    fn publish_control_loss(
+        &self,
+        control: &mut Control,
+        revoke: bool,
+        renew_only: bool,
+        release: Option<&Arc<()>>,
+    ) -> Option<Uuid> {
+        let registry = self.views.upgrade();
+        let mut views = registry.as_ref().map(|registry| registry.lock().unwrap());
+        let previous = if revoke {
+            control.lease.take().map(|lease| lease.token)
+        } else {
+            None
         };
-        let mut views = registry.lock().unwrap();
         let id = self.terminal.view_id;
-        if !self.closed()
+        if let Some(views) = views.as_mut()
+            && !self.closed()
             && !self.output_only()
             && views
                 .live
@@ -1262,6 +1272,7 @@ impl View {
                 views.observers.insert(id, source);
             }
         }
+        previous
     }
 
     fn mutation_grid_ready(&self) -> bool {
@@ -1269,6 +1280,11 @@ impl View {
             let views = registry.lock().unwrap();
             !self.closed()
                 && !self.output_only()
+                && !self.release_pending(&views)
+                && views
+                    .live
+                    .get(&self.terminal.view_id)
+                    .is_some_and(|registered| std::ptr::eq(registered.as_ref(), self))
                 && views
                     .restored_writers
                     .get(&self.terminal.view_id)
@@ -1418,6 +1434,12 @@ impl View {
 
     fn retire_locked(&self, views: &mut Views, reason: Retirement) -> Option<u64> {
         let id = self.terminal.view_id;
+        if !views
+            .readable_view(&id)
+            .is_some_and(|registered| std::ptr::eq(registered.as_ref(), self))
+        {
+            return None;
+        }
         let reason = if matches!(reason, Retirement::Eof) {
             if !views.live.contains_key(&id) {
                 return None;
@@ -1889,10 +1911,9 @@ async fn refresh_control_attempt(view: &View, renew_only: bool, now: impl Fn() -
             token: lease.token,
         },
         None if renew_only => {
-            view.publish_control_loss(&control, true, None);
+            view.publish_control_loss(&mut control, true, true, None);
             return false;
         }
-
         None => Request::AcquireTerminal {
             terminal: view.terminal.clone(),
         },
@@ -1956,16 +1977,9 @@ async fn refresh_control_attempt(view: &View, renew_only: bool, now: impl Fn() -
         _ => None,
     };
     let revoke = renew_only || returned_token.is_none();
-    let previous = if revoke {
-        control.lease.take().map(|lease| lease.token)
-    } else {
-        None
-    };
-    // A weak registration fences overlapping admissions while this attempt owns Release.
-    let releasing = (returned_token.is_some() || previous.is_some()).then(|| Arc::new(()));
-    if revoke || releasing.is_some() {
-        view.publish_control_loss(&control, renew_only, releasing.as_ref());
-    }
+    // @security: The weak registration fences admissions during Release.
+    let releasing = (returned_token.is_some() || control.lease.is_some()).then(|| Arc::new(()));
+    let previous = view.publish_control_loss(&mut control, revoke, renew_only, releasing.as_ref());
     drop(control);
     if let Some(token) = returned_token {
         view.release(token).await;
@@ -2495,8 +2509,7 @@ fn arbitrate_status(
         }
         .filter(|_| views.observers.contains_key(&id));
         if let Some(deadline) = deadline {
-            // The PTY may publish its boundary concurrently with a DRAIN status refresh.
-            // Both states share the same original deadline.
+            // @invariant: A racing PTY boundary shares the drain deadline.
             let boundary = view.reader_state.swap(EXIT_DRAIN, Ordering::AcqRel);
             view.bound_observer_drain(views, deadline);
             if boundary == PAUSE_EOF {
@@ -2648,7 +2661,7 @@ async fn prepare_unissued_drain(
                 workspace_id,
                 budget_ms,
             };
-            // Missing History evidence cannot acknowledge a grid. The PTY still owns EOF.
+            // @contract: The PTY owns EOF even when History is unavailable.
             if let Ok(reply) = tokio::time::timeout(remaining, view.agent_request(&request)).await
                 && matches!(
                     classify_history_exit(
@@ -7737,6 +7750,7 @@ mod tests {
             ObserverGap::BeforeBoundary,
             ObserverGap::AtBoundary,
             ObserverGap::Changed,
+            ObserverGap::HistoryChanged,
             ObserverGap::Deadline,
         ] {
             observer_drains_delayed_eof(gap).await;
@@ -7749,6 +7763,7 @@ mod tests {
         BeforeBoundary,
         AtBoundary,
         Changed,
+        HistoryChanged,
         Deadline,
     }
 
@@ -7822,7 +7837,10 @@ mod tests {
                 .history_bindings
                 .insert(terminal.view_id, expected);
         }
-        let boundary_first = matches!(gap, ObserverGap::AtBoundary | ObserverGap::Changed);
+        let boundary_first = matches!(
+            gap,
+            ObserverGap::AtBoundary | ObserverGap::Changed | ObserverGap::HistoryChanged
+        );
         if boundary_first {
             observer.output.lock().await.refresh_at = Instant::now() + DRAIN_TIMEOUT;
             assert!(
@@ -7860,7 +7878,9 @@ mod tests {
                     && Some(operation_id) == expected.operation_id
                     && Some(workspace_id) == expected.workspace_id
                     && (1..=DRAIN_TIMEOUT.as_millis() as u64).contains(&budget_ms)));
-                let reply = if boundary_first {
+                let reply = if gap == ObserverGap::HistoryChanged {
+                    Response::TerminalChanged {}
+                } else if boundary_first {
                     Response::ExactHistoryExit {
                         terminal: terminal.clone(),
                         session_id: expected.session_id,
@@ -7877,7 +7897,7 @@ mod tests {
             }
         };
         let (first, ()) = tokio::join!(ipc.bridge.read(&id), lost_status);
-        if gap == ObserverGap::Changed {
+        if matches!(gap, ObserverGap::Changed | ObserverGap::HistoryChanged) {
             assert!(
                 first
                     .err()
@@ -7954,7 +7974,7 @@ mod tests {
                 .is_err()
         );
         if gap == ObserverGap::BeforeBoundary {
-            // A boundary raced with the status refresh and reached the publisher late.
+            // @invariant: The late boundary cannot interrupt output-only reads.
             assert!(observer.publish(&mut publisher, PtyRead::Boundary));
         }
         let second = ipc.bridge.read(&id).await.unwrap();
