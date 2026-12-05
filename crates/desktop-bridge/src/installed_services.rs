@@ -2571,6 +2571,13 @@ mod tests {
     }
 
     #[derive(Clone, Copy)]
+    enum RepairProcessGap {
+        Exit,
+        RemovePane,
+        ChangedBirth,
+    }
+
+    #[derive(Clone, Copy)]
     enum ProbeServiceChange {
         TmuxBirth,
         TmuxGeneration,
@@ -2597,7 +2604,7 @@ mod tests {
         restarts: usize,
         stop_drain_probe: Option<StopDrainProbe>,
         exit_on_restart: Option<(String, u32)>,
-        repair_process_gap: Option<(usize, u32, StopDuringRepair)>,
+        repair_process_gap: Option<(usize, u32, RepairProcessGap)>,
         changed_birth: Option<(usize, u32)>,
     }
 
@@ -2859,11 +2866,15 @@ mod tests {
                     None
                 }
             };
-            let Some((_, pid, disposition)) = gap else {
+            let Some((restart, pid, gap)) = gap else {
                 return;
             };
+            if matches!(gap, RepairProcessGap::ChangedBirth) {
+                self.observations.lock().unwrap().changed_birth = Some((restart, pid));
+                return;
+            }
             exit_fixture_provider(&self.actual_tmux, &scope.run(), &runtime.pane, pid).await;
-            if matches!(disposition, StopDuringRepair::RemovePaneAfterList) {
+            if matches!(gap, RepairProcessGap::RemovePane) {
                 let output = Command::new(&self.actual_tmux)
                     .arg("-N")
                     .arg("-S")
@@ -3194,13 +3205,13 @@ exec "$tmux" "${{args[@]}}"
                 .identity;
             let restarts = self.machine.observations.lock().unwrap().restarts;
             let commands_before = self.machine.entries().len();
-            if matches!(
-                disposition,
-                StopDuringRepair::ExitAfterList | StopDuringRepair::RemovePaneAfterList
-            ) {
-                self.machine.observations.lock().unwrap().repair_process_gap =
-                    Some((restarts + 1, target.pid, disposition));
-            }
+            let gap = match disposition {
+                StopDuringRepair::ExitAfterList => Some(RepairProcessGap::Exit),
+                StopDuringRepair::RemovePaneAfterList => Some(RepairProcessGap::RemovePane),
+                _ => None,
+            };
+            self.machine.observations.lock().unwrap().repair_process_gap =
+                gap.map(|gap| (restarts + 1, target.pid, gap));
             let operation = StopIdentity {
                 session_id: target.session,
                 runtime_id: target.runtime,
@@ -4322,13 +4333,17 @@ exec "$tmux" "${{args[@]}}"
             Fixture::open(&fixture.bridge, peer).await;
         }
 
-        machine.observations.lock().unwrap().changed_birth = Some((7, peer.pid));
+        let restarts = machine.observations.lock().unwrap().restarts;
+        machine.observations.lock().unwrap().repair_process_gap =
+            Some((restarts + 1, peer.pid, RepairProcessGap::ChangedBirth));
         let status = fixture.bridge.repair_agent().await;
         assert_eq!(status.issue, Some(ServiceIssue::RepairUnverified));
         assert!(!status.can_repair && !status.can_setup);
         {
             let mut observed = machine.observations.lock().unwrap();
-            assert_eq!(observed.restarts, 7);
+            assert_eq!(observed.restarts, restarts + 1);
+            assert!(observed.repair_process_gap.is_none());
+            assert_eq!(observed.changed_birth, Some((restarts + 1, peer.pid)));
             observed.changed_birth = None;
         }
         assert_eq!(
