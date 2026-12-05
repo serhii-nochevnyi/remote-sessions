@@ -2605,6 +2605,11 @@ def self_test():
                 assert matched["saved_tabs"] == expected["saved_tabs"]
                 other_target = native_target(live_provider(installed, "claude_code"))
                 wrong_hit = {**snapshot, "terminal": {**terminal, "target": other_target}}
+                runtime_only_hit = {
+                    **snapshot, "terminal": {**terminal, "target": {
+                        **terminal["target"], "runtime_id": other_target["runtime_id"],
+                    }},
+                }
                 incomplete_other_target = {key: value for key, value in other_target.items()
                                            if key != "generation"}
                 incomplete_wrong_hit = {
@@ -2613,6 +2618,8 @@ def self_test():
                 request = json.dumps({"event": event, "terminal_status": "/expected-view.json"}) + "\n"
                 for candidates, outcome, code, reason in (
                     ([*skipped_hits, wrong_hit], "FAIL", 1,
+                     "Selected View is contradicted by the live native registration"),
+                    ([runtime_only_hit], "FAIL", 1,
                      "Selected View is contradicted by the live native registration"),
                     (unrelated_hits, "HOLD", 2, "Timed out waiting for a settled selected native View"),
                     (incomplete_hits, "HOLD", 2, "Timed out waiting for a settled selected native View"),
