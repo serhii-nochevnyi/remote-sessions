@@ -1001,19 +1001,21 @@ export function confirmMountedWriter(
   const { terminal, identity } = binding;
   const initialIntent = current().intent;
   const restored = initialIntent?.controlFrom;
+  let confirmed = false;
   const canConfirm = () => {
-    const intent = current().intent;
+    const mounted = current();
+    const { intent } = mounted;
     return !lost && mode === "ordinary" && !binding.readOnly && scope.owns(terminal.view_id) && stream.access() === "attached" &&
       mayRestore() && intent?.mode === "live" &&
-      intent.controlFrom === restored && (intent.restoredSelection === undefined || restored !== undefined) &&
-      intent.restoredSelection === initialIntent?.restoredSelection &&
+      (confirmed && binding.restoredControl ? mounted.observerControl?.binding === binding :
+        intent.controlFrom === restored && (intent.restoredSelection === undefined || restored !== undefined) &&
+        intent.restoredSelection === initialIntent?.restoredSelection) &&
       sameInventoryIdentity(intent.identity, identity) && sameRuntime(intent.runtime, runtime) &&
       matchesPane(intent.runtime, terminal);
   };
   let pending = false;
   let started = false;
   let settled = Promise.resolve();
-  let confirmed = false;
   let armed = false;
   let lost = false;
   let refused = false;

@@ -112,10 +112,12 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
     ) {
       const retainedAtEntry = upgrade ? null : retainedRenderer.current;
       const reopening = retainedAtEntry !== null || initial.reconnectFrom !== undefined;
-      const resolve = (binding: BoundTerminal | null) =>
-        withRestoredControl(currentAttachment(runtimeId, binding, attempt), upgrade);
       const effect: ActiveTerminalEffect = { mode: attachmentMode, agent: attachmentAgent };
       let ownsRenderer = !upgrade;
+      // The selection revision fences the candidate through admission. Once handed off,
+      // the stream follows its exact active binding.
+      const resolve = (binding: BoundTerminal | null) =>
+        withRestoredControl(currentAttachment(runtimeId, binding, attempt), ownsRenderer ? undefined : upgrade);
       if (ownsRenderer) activeEffect.current = effect;
       const rendererId = crypto.randomUUID();
       const terminal = new Terminal({ disableStdin: true, fontSize: font.current, lineHeight: 1.25,
