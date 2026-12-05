@@ -655,8 +655,6 @@ def selects_native_snapshot(snapshot, selected, app_pid, client_pid, check_contr
             or not all(isinstance(target.get(key), str) and target[key] for key in ("session", "window", "pane"))
             or not all(type(target.get(key)) is int and target[key] > 0 for key in ("pid", "process_start"))):
         return False
-    # A complete registration for this attachment can contradict the selected target.
-    # Only a matching registration needs settled control before further validation.
     if check_control and terminal == selected:
         control = snapshot.get("control")
         return isinstance(control, dict) and type(control.get("writable")) is bool
