@@ -3126,9 +3126,23 @@ async fn read_chunk(view: &View, output: &mut Output, now: impl Fn() -> Instant)
             let successor = successor.clone();
             let remaining =
                 drain_budget(output.drain_started, now())?.context(DRAIN_TIMEOUT_ERROR)?;
-            let reply = tokio::time::timeout(remaining, status_reply(view))
-                .await
-                .context(DRAIN_TIMEOUT_ERROR)?;
+            let observer = view.views.upgrade().is_some_and(|registry| {
+                registry
+                    .lock()
+                    .unwrap()
+                    .observers
+                    .contains_key(&view.terminal.view_id)
+            });
+            let status_wait = if observer {
+                remaining.min(STATUS_REFRESH_INTERVAL)
+            } else {
+                remaining
+            };
+            let reply = match tokio::time::timeout(status_wait, status_reply(view)).await {
+                Ok(reply) => reply,
+                Err(error) if observer => Err(StatusFailure::Unavailable(error.into())),
+                Err(_) => bail!(DRAIN_TIMEOUT_ERROR),
+            };
             let remaining =
                 drain_budget(output.drain_started, now())?.context(DRAIN_TIMEOUT_ERROR)?;
             {
@@ -7809,6 +7823,7 @@ mod tests {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum SuccessorProof {
         Unavailable,
+        Silent,
         Changed,
         Deadline,
         Live,
@@ -7837,6 +7852,7 @@ mod tests {
         }
         for proof in [
             SuccessorProof::Unavailable,
+            SuccessorProof::Silent,
             SuccessorProof::Changed,
             SuccessorProof::Deadline,
             SuccessorProof::Live,
@@ -8519,9 +8535,19 @@ mod tests {
                             status: successor.clone(),
                         },
                     ),
-                    SuccessorProof::Unavailable | SuccessorProof::Deadline => {
-                        drop(peer);
+                    SuccessorProof::Unavailable
+                    | SuccessorProof::Silent
+                    | SuccessorProof::Deadline => {
+                        let silent_peer = if proof == SuccessorProof::Silent {
+                            Some(peer)
+                        } else {
+                            drop(peer);
+                            None
+                        };
                         let (peer, request) = ipc.receive().await;
+                        if let Some(silent_peer) = silent_peer {
+                            assert!(silent_peer.is_closed());
+                        }
                         assert!(matches!(
                             request,
                             Request::ExactHistoryExit {
@@ -8581,7 +8607,7 @@ mod tests {
                     assert_eq!(chunk.data, b"final ");
                     assert!(chunk.geometry.is_none());
                 }
-                SuccessorProof::Unavailable | SuccessorProof::Deadline => {
+                SuccessorProof::Unavailable | SuccessorProof::Silent | SuccessorProof::Deadline => {
                     let chunk = read.unwrap();
                     assert_eq!(chunk.data, b"final ");
                     assert!(!chunk.closed && !chunk.writable && !chunk.observer_ready);
