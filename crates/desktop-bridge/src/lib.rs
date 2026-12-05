@@ -3159,9 +3159,14 @@ async fn read_chunk(view: &View, output: &mut Output, now: impl Fn() -> Instant)
                 } else {
                     current
                 };
-                Chunk {
-                    geometry: issue_grid(view, output, status, remaining, &now).await?,
-                    ..Chunk::empty()
+                if let Some(geometry) = issue_grid(view, output, status, remaining, &now).await? {
+                    Chunk {
+                        geometry: Some(geometry),
+                        ..Chunk::empty()
+                    }
+                } else {
+                    prepare_unissued_drain(view, output, &now).await?;
+                    poll_output(view, output, &now).await?
                 }
             }
         }
@@ -7823,6 +7828,7 @@ mod tests {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum SuccessorProof {
         Unavailable,
+        EofDuringStatus,
         Silent,
         Changed,
         WrongView,
@@ -7854,6 +7860,7 @@ mod tests {
         }
         for proof in [
             SuccessorProof::Unavailable,
+            SuccessorProof::EofDuringStatus,
             SuccessorProof::Silent,
             SuccessorProof::Changed,
             SuccessorProof::WrongView,
@@ -8527,6 +8534,7 @@ mod tests {
                     .is_err()
             );
             let expired = std::cell::Cell::new(false);
+            let queued_at_eof = vec![b'x'; OUTPUT_CHUNK_SIZE];
             let read = async {
                 if proof == SuccessorProof::LiveAtDeadline {
                     ipc.bridge
@@ -8564,8 +8572,16 @@ mod tests {
                         );
                     }
                     SuccessorProof::Unavailable
+                    | SuccessorProof::EofDuringStatus
                     | SuccessorProof::Silent
                     | SuccessorProof::Deadline => {
+                        if proof == SuccessorProof::EofDuringStatus {
+                            assert!(view.publish(&mut publisher, PtyRead::Bytes(&queued_at_eof)));
+                            view.retire(Retirement::Eof);
+                            assert_eq!(view.reader_state.load(Ordering::Acquire), PAUSE_EOF);
+                            drop(peer);
+                            return;
+                        }
                         let silent_peer = if proof == SuccessorProof::Silent {
                             Some(peer)
                         } else {
@@ -8642,16 +8658,23 @@ mod tests {
                     assert_eq!(chunk.data, b"final ");
                     assert!(chunk.geometry.is_none());
                 }
-                SuccessorProof::Unavailable | SuccessorProof::Silent | SuccessorProof::Deadline => {
+                SuccessorProof::Unavailable
+                | SuccessorProof::EofDuringStatus
+                | SuccessorProof::Silent
+                | SuccessorProof::Deadline => {
                     let chunk = read.unwrap();
                     assert_eq!(chunk.data, b"final ");
                     assert!(!chunk.closed && !chunk.writable && !chunk.observer_ready);
                     assert!(chunk.status.is_none() && chunk.geometry.is_none());
-                    assert_eq!(
-                        ipc.bridge.views.lock().unwrap().output_drains[&view.terminal.view_id],
-                        expires
-                    );
-                    assert!(view.output_only());
+                    if proof == SuccessorProof::EofDuringStatus {
+                        assert_eq!(view.drain_closure(), Some(TerminalClosure::Eof));
+                    } else {
+                        assert_eq!(
+                            ipc.bridge.views.lock().unwrap().output_drains[&view.terminal.view_id],
+                            expires
+                        );
+                        assert!(view.output_only());
+                    }
                     assert!(
                         ipc.bridge
                             .acknowledge_grid(
@@ -8680,10 +8703,16 @@ mod tests {
                     let closure = if proof == SuccessorProof::Deadline {
                         ipc.bridge.read_with_clock(&key, || expires).await.unwrap()
                     } else {
-                        assert!(view.publish(&mut publisher, PtyRead::Bytes(b"bytes")));
-                        view.retire(Retirement::Eof);
+                        if proof != SuccessorProof::EofDuringStatus {
+                            assert!(view.publish(&mut publisher, PtyRead::Bytes(b"bytes")));
+                            view.retire(Retirement::Eof);
+                        }
                         let last = ipc.bridge.read(&key).await.unwrap();
-                        assert_eq!(last.data, b"bytes");
+                        if proof == SuccessorProof::EofDuringStatus {
+                            assert_eq!(last.data, queued_at_eof);
+                        } else {
+                            assert_eq!(last.data, b"bytes");
+                        }
                         assert!(!last.writable && last.geometry.is_none());
                         ipc.bridge.read(&key).await.unwrap()
                     };
