@@ -11,7 +11,7 @@ import type { CreateExposure, SavedTab } from "./presentation-preferences.ts";
 import test from "node:test";
 import { historyStopPresentation, localDiagnostics, sessionDiagnostic } from "./local-product.ts";
 import type { LocalServiceStatus } from "./local-product.ts";
-import type { DesktopSessionHistoryRow, Inventory, LocalCreate, ProviderProfile, RuntimeInfo, StopIdentity } from "./local-client.ts";
+import type { Chunk, DesktopSessionHistoryRow, Inventory, LocalCreate, ProviderProfile, RuntimeInfo, StopIdentity } from "./local-client.ts";
 
 const service: LocalServiceStatus = {
   setup: "complete", agent_ready: true, tmux_binary_ready: true, tmux_binary_version: "3.8",
@@ -239,7 +239,7 @@ const w1Status = {
     runtime_id: w1Owner.runtime_id, generation: testId(17), session: "$1", window: "@1",
     pane: w1Owner.pane_id, pid: w1Owner.pane_pid, process_start: 123,
   } },
-  epoch: null, committed: { size: w1Size, revision: 0, intent: null }, provider: null, observation: "unavailable",
+  epoch: null, committed: { size: w1Size, revision: 0, intent: null }, provider: null, observation: "unavailable" as const,
 };
 const originalCreate: LocalCreate = {
   reference: testId(5), workspace_id: testId(6), profile: "codex", presented: false,
@@ -251,6 +251,8 @@ const originalCreate: LocalCreate = {
 
 interface FixtureCall {
   command: string;
+  runtimeId?: string;
+  observerUpgrade?: unknown;
   op?: string;
   reference?: string;
   presented?: boolean;
@@ -265,6 +267,7 @@ type FixtureHistoryRow = DesktopSessionHistoryRow | (Omit<DesktopSessionHistoryR
 });
 interface SavedTerminalFixture {
   readonly tab: SavedTab | null;
+  readonly backgroundTab?: SavedTab;
   readonly managed?: { readonly runtime: RuntimeInfo; readonly operation: LocalCreate };
   readonly exposures?: readonly CreateExposure[];
   readonly readiness: LocalServiceStatus;
@@ -292,7 +295,7 @@ function productFixture(initialRows: readonly FixtureHistoryRow[], initialFault:
   const storageKey = "remote-sessions.presentation";
   const initialTab = terminalFixture ? terminalFixture.tab : (initialRows.length ? { runtimeId: legacyRuntime.runtime_id, sessionId: null } : null);
   writeFileSync(path(storageKey), JSON.stringify({
-    version: 3, open: initialTab ? [initialTab] : [], active: initialTab?.sessionId ?? initialTab?.runtimeId ?? null,
+    version: 3, open: [initialTab, terminalFixture?.backgroundTab].filter(Boolean), active: initialTab?.sessionId ?? initialTab?.runtimeId ?? null,
     fontSize: 14, expanded: false, exposures: terminalFixture?.exposures ?? [],
   }));
   writeFileSync(path("service"), JSON.stringify(terminalFixture?.readiness ?? service));
@@ -321,18 +324,24 @@ function productFixture(initialRows: readonly FixtureHistoryRow[], initialFault:
     writeFault: false,
     historyPage: undefined as number | undefined,
     historyWait: undefined as Promise<void> | undefined,
+    confirmWriter: (): void | Promise<void> => undefined,
     inventory: (): Inventory | Promise<Inventory> => ({
       agent_pid: 41, runtimes: terminalFixture?.managed ? [terminalFixture.managed.runtime] : [],
     }),
   };
   const attachWrites: number[] = [];
   let attachCount = 0;
-  let terminalStatus = w1Status;
-  let terminalRead = false;
-  let closeRead!: () => void;
-  const pendingRead = new Promise(resolve => {
-    closeRead = () => resolve({ data: [], writable: false, closed: true, status: null, geometry: null, closure: { reason: "detached" } });
-  });
+  const statuses = new Map<string, typeof w1Status>();
+  const initialReads = new Set<string>();
+  const pendingReads = new Map<string, (chunk: Chunk) => void>();
+  const closedRead = {
+    data: [], writable: false, closed: true, status: null, geometry: null, closure: { reason: "detached" },
+  } as const;
+  function finishRead(view: string, chunk: Chunk) {
+    const resolve = pendingReads.get(view);
+    pendingReads.delete(view);
+    resolve?.(chunk);
+  }
   function invoke(command: string, args: Omit<FixtureCall, "command" | "op">) {
     const { reference, presented, request } = args;
     calls.push({ command, ...args, ...(request ? { op: request.op } : {}) });
@@ -342,23 +351,36 @@ function productFixture(initialRows: readonly FixtureHistoryRow[], initialFault:
     if (terminalFixture) {
       if (command === "terminal_attach") {
         const runtime = terminalFixture.managed?.runtime;
-        if (runtime) {
+        let terminalStatus = w1Status;
+        if (runtime && runtime.runtime_id === args.runtimeId) {
           assert(runtime.pane_id && runtime.pane_pid);
           terminalStatus = { ...w1Status, terminal: { ...w1Status.terminal, view_id: testId(40 + attachCount++),
             target: { ...w1Status.terminal.target, runtime_id: runtime.runtime_id, pane: runtime.pane_id, pid: runtime.pane_pid },
           } };
         }
-        terminalRead = false;
+        statuses.set(terminalStatus.terminal.view_id, terminalStatus);
+        if (!args.observerUpgrade) initialReads.add(terminalStatus.terminal.view_id);
         attachWrites.push(writes.length);
         return { ...w1Size, view_id: terminalStatus.terminal.view_id, status: terminalStatus };
       }
-      if (command === "terminal_status") return terminalStatus;
-      if (command === "terminal_confirm_writer" && terminalFixture.managed) return;
-      if (command === "terminal_detach") return;
+      if (command === "terminal_confirm_writer" && terminalFixture.managed) return host.confirmWriter();
+      if (command === "terminal_acknowledge_grid") {
+        const status = statuses.get(args.viewId!);
+        assert(status);
+        const grid = { size: status.committed.size, sampled_at_us: 1 };
+        return { status, bridge_pty: grid, client: grid };
+      }
+      if (command === "terminal_detach") {
+        if (args.viewId) finishRead(args.viewId, closedRead);
+        return;
+      }
+      if (command === "terminal_status") return statuses.get(args.viewId!);
       if (command === "terminal_read") {
-        if (terminalRead) return pendingRead;
-        terminalRead = true;
-        return { data: [65], closed: false, writable: false, status: terminalStatus, geometry: null, observer_ready: true };
+        const view = args.viewId!;
+        if (!initialReads.delete(view)) {
+          return new Promise<Chunk>(resolve => { pendingReads.set(view, resolve); });
+        }
+        return { data: [65], closed: false, writable: false, status: statuses.get(view), geometry: null, observer_ready: true };
       }
     }
     if (command === "local_create_status") {
@@ -431,17 +453,22 @@ function productFixture(initialRows: readonly FixtureHistoryRow[], initialFault:
   const terminal = new URL(`./TerminalView.tsx?fixture=${mountNumber}`, sourceDir).href;
   const renderer = `data:text/javascript,${encodeURIComponent(`
     const register = () => ({ dispose() {} });
+    export const renderers = [];
     export class Terminal {
-      constructor(options) { this.options = options; }
+      constructor(options) { this.options = options; renderers.push(this); }
+      opened = false;
+      disposed = false;
+      output = [];
       parser = { registerCsiHandler: register, registerDcsHandler: register, registerOscHandler: register };
       loadAddon() {}
-      open() {}
+      open() { this.opened = true; }
+      focus() {}
       resize(cols, rows) { Object.assign(this, { cols, rows }); }
-      write(_data, done) { done(); }
-      dispose() {}
+      write(data, done) { this.output.push(...data); done(); }
+      dispose() { this.disposed = true; }
     }
     export class FitAddon {}
-  `)}`;
+  `)}#${mountNumber}`;
   const emptyModule = "data:text/javascript,export {}";
   const hooks = registerHooks({
     resolve(specifier, context, next) {
@@ -475,15 +502,30 @@ function productFixture(initialRows: readonly FixtureHistoryRow[], initialFault:
     },
   });
   const root = createRoot(container as unknown as HTMLElement);
+  const renderedTerminals = async (): Promise<readonly {
+    opened: boolean; disposed: boolean; output: readonly number[];
+  }[]> => (await import(renderer)).renderers;
   return {
-    host, calls, writes, attachWrites, container,
+    host, calls, writes, attachWrites, container, renderedTerminals,
+    terminalStatus(view: string) {
+      const status = statuses.get(view);
+      assert(status);
+      return status;
+    },
+    async deliver(view: string, chunk: Chunk) {
+      assert(pendingReads.has(view), `missing parked read for ${view}`);
+      await act(async () => { finishRead(view, chunk); });
+    },
     async mount() {
       const { default: App } = await import(entry.href);
       await act(async () => { root.render(createElement(App)); });
     },
     async dispose() {
       try {
-        await act(async () => { root.unmount(); closeRead(); });
+        await act(async () => {
+          root.unmount();
+          for (const view of pendingReads.keys()) finishRead(view, closedRead);
+        });
       } finally {
         hooks.deregister();
         restore.reverse().forEach(reset => reset());
@@ -1023,3 +1065,128 @@ test("Deliberate W1 History Open works while Recheck inventory is pending", asyn
     }]);
   }, { tab: w1Tab, readiness: unavailable });
 });
+
+function withRestoredControlFixture(run: (fixture: ReturnType<typeof productFixture>) => Promise<void>) {
+  const { managed, tab, exposure, row } = managedFixture("codex");
+  return withProductFixture([row, w1Row], null, run, {
+    tab, backgroundTab: w1Tab, readiness: service, managed, exposures: [exposure],
+  });
+}
+
+const requestControl = "Запросити керування";
+const observerView = testId(40);
+const admittedView = testId(41);
+
+function writerOutput(fixture: ReturnType<typeof productFixture>, data: number[]): Chunk {
+  const status = fixture.terminalStatus(admittedView);
+  return {
+    data, writable: true, closed: false, geometry: null, paste_incarnation: testId(44),
+    status: { ...status, epoch: { agent: status.terminal.agent_epoch, owner: testId(45) } },
+  };
+}
+
+async function backgroundTabAction(fixture: ReturnType<typeof productFixture>, action: "close" | "select") {
+  const tab = fixture.container.find(node => node.attributes.get("id") === `tab-${w1Tab.runtimeId}`);
+  assert(tab);
+  if (action === "close") await fixture.click(`Закрити вкладку ${tab.textContent}`);
+  else await act(async () => { tab.click(); });
+}
+
+test("closing a background tab preserves the admitted writer renderer and output", async () => {
+  await withRestoredControlFixture(async fixture => {
+    const { calls, container } = fixture;
+    assert.equal(container.querySelectorAll('[role="tab"]').length, 2);
+    await fixture.click(requestControl);
+    assert.deepEqual(calls.filter(call => call.command === "terminal_confirm_writer").map(call => call.terminal?.view_id), [admittedView]);
+    await fixture.deliver(admittedView, writerOutput(fixture, [66]));
+    const [observer, writer] = await fixture.renderedTerminals();
+    assert(observer?.disposed && writer?.opened && !writer.disposed);
+    assert.deepEqual(writer.output, [66]);
+    assert.match(container.textContent, /Ви керуєте/);
+
+    const beforeClose = calls.length;
+    const active = fixture.preferences().views.active;
+    await backgroundTabAction(fixture, "close");
+    assert.deepEqual(fixture.preferences().views, { active, open: [active] });
+    await fixture.deliver(admittedView, writerOutput(fixture, [67]));
+
+    assert.equal((await fixture.renderedTerminals()).length, 2);
+    assert.equal(writer.disposed, false);
+    assert.deepEqual(writer.output, [66, 67]);
+    assert.match(container.textContent, /Ви керуєте/);
+    assert.deepEqual(calls.slice(beforeClose).filter(call => call.command === "terminal_read").map(call => call.viewId), [admittedView]);
+
+    const status = fixture.terminalStatus(admittedView);
+    await fixture.deliver(admittedView, {
+      data: [68], writable: false, observer_ready: true, closed: false,
+      geometry: null, status: { ...status, epoch: { agent: status.terminal.agent_epoch, owner: testId(45) } },
+    });
+    assert.deepEqual(writer.output, [66, 67, 68]);
+    assert.equal(writer.disposed, false);
+    assert.match(container.textContent, /Режим перегляду/);
+    assert.deepEqual(calls.filter(call => call.command === "terminal_detach").map(call => call.viewId), [observerView]);
+    assert(!calls.some(call => call.op === "stop"));
+  });
+});
+
+for (const action of ["close", "select"] as const) {
+  test(`a background tab ${action} invalidates a parked writer confirmation`, async () => {
+    await withRestoredControlFixture(async fixture => {
+      const { host, calls, container } = fixture;
+      let confirm!: () => void;
+      host.confirmWriter = () => new Promise<void>(resolve => { confirm = resolve; });
+      await fixture.click(requestControl);
+      assert(calls.some(call => call.command === "terminal_confirm_writer" && call.terminal?.view_id === admittedView));
+      const [observer, candidate] = await fixture.renderedTerminals();
+      assert(observer?.opened && candidate && !candidate.opened);
+
+      const active = fixture.preferences().views.active;
+      await backgroundTabAction(fixture, action);
+      assert.equal(fixture.preferences().views.active, action === "close" ? active : w1Tab.runtimeId);
+      assert.equal(candidate.disposed, true);
+      await act(async () => { confirm(); });
+
+      assert.equal(observer.disposed, action === "select");
+      assert.equal(candidate.opened, false);
+      assert.equal(candidate.disposed, true);
+      assert.doesNotMatch(container.textContent, /Ви керуєте/);
+      assert(!calls.some(call => call.command === "terminal_read" && call.viewId === admittedView));
+      assert.deepEqual(calls.filter(call => call.command === "terminal_detach" && call.viewId === admittedView)
+        .map(call => call.viewId), [admittedView]);
+      assert(!calls.some(call => call.op === "stop"));
+    });
+  });
+}
+
+for (const change of ["selection", "identity", "stream"] as const) {
+  test(`an admitted writer detaches on a real ${change} change`, async () => {
+    await withRestoredControlFixture(async fixture => {
+      const { calls, container, host } = fixture;
+      await fixture.click(requestControl);
+      const [, writer] = await fixture.renderedTerminals();
+      assert(writer?.opened && !writer.disposed);
+      await fixture.deliver(admittedView, writerOutput(fixture, [66]));
+      assert.match(container.textContent, /Ви керуєте/);
+
+      if (change === "selection") {
+        await backgroundTabAction(fixture, "select");
+        assert.equal(fixture.preferences().views.active, w1Tab.runtimeId);
+      } else if (change === "identity") {
+        const { managed } = managedFixture("codex");
+        host.inventory = () => ({ agent_pid: 41, runtimes: [{ ...managed.runtime, pane_pid: 64 }] });
+        const polls = fixture.timerIds(1000, false);
+        await fixture.tick(polls[polls.length - 1]);
+      } else {
+        const chunk = writerOutput(fixture, [67]);
+        const status = fixture.terminalStatus(admittedView);
+        await fixture.deliver(admittedView, { ...chunk, status: {
+          ...status, terminal: { ...status.terminal, view_id: testId(46) },
+        } });
+      }
+      assert.equal(writer.disposed, true);
+      assert.deepEqual(writer.output, [66]);
+      assert.equal(calls.filter(call => call.command === "terminal_detach" && call.viewId === admittedView).length, 1);
+      assert(!calls.some(call => call.op === "stop"));
+    });
+  });
+}
