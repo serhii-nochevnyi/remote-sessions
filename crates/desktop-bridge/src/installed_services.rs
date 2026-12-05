@@ -1621,6 +1621,10 @@ impl InstalledServices {
             jobs(machine, scope),
         );
         status.observe_tmux(binary.ok(), server.as_ref().ok());
+        let server = server.ok();
+        if let Ok(state) = &state {
+            status.qualify_tmux_server(server.as_ref(), state.tmux);
+        }
         let registration = async {
             let state = state?;
             let agent = registration_agent(machine, scope, intent, state.agent).await?;
@@ -1637,8 +1641,7 @@ impl InstalledServices {
             return Ok((status, None));
         };
         status.agent_ready = agent.is_some();
-        let server = server.ok();
-        let server_ready = status.qualify_tmux_server(server.as_ref(), state.tmux);
+        let server_ready = status.tmux_server_ready;
         let path = machine.catalog_path(scope);
         let catalog_matches_record = || {
             path.as_ref()
@@ -2599,6 +2602,7 @@ mod tests {
         clear_catalog_journal_on_probe: Option<PathBuf>,
         agent_without_health: bool,
         tmux: Option<Tmux>,
+        tmux_job_override: Option<Job>,
         agent_task: Option<JoinHandle<()>>,
         agent: Option<InstalledAgentIdentity>,
         helper: Option<PathBuf>,
@@ -2736,8 +2740,15 @@ mod tests {
                     "list" => {
                         let state = self.observations.lock().unwrap();
                         let mut list = "PID\tStatus\tLabel\n".to_owned();
-                        if let Some(tmux) = &state.tmux {
-                            list.push_str(&format!("{}\t0\t{TMUX}\n", tmux.0.id()));
+                        let tmux_job = state.tmux_job_override.unwrap_or_else(|| {
+                            state
+                                .tmux
+                                .as_ref()
+                                .map_or(Job::Absent, |tmux| Job::Loaded(Some(tmux.0.id())))
+                        });
+                        if let Job::Loaded(pid) = tmux_job {
+                            let pid = pid.map_or("-".to_owned(), |pid| pid.to_string());
+                            list.push_str(&format!("{pid}\t0\t{TMUX}\n"));
                         }
                         if state.agent_without_health {
                             list.push_str(&format!("{}\t0\t{AGENT}\n", std::process::id()));
@@ -4002,20 +4013,43 @@ exec "$tmux" "${{args[@]}}"
         let live = observe_agent(&fixture.machine, &fixture.scope, &record.intent, None)
             .await
             .unwrap();
+        let live_pid = live.identity.pid;
         assert_eq!(
             jobs(&fixture.machine, &fixture.scope).await.unwrap().agent,
-            Job::Loaded(Some(live.identity.pid))
+            Job::Loaded(Some(live_pid))
         );
         drop(live);
         let ambiguous = observe_unchanged(&fixture, &record).await;
         assert_eq!(ambiguous.issue, Some(ServiceIssue::LabelOccupied));
+        assert!(ambiguous.tmux_binary_ready && ambiguous.tmux_server_ready);
+        assert_eq!(ambiguous.tmux_binary_version.as_deref(), Some(TMUX_VERSION));
+        assert_eq!(ambiguous.tmux_server_version.as_deref(), Some(TMUX_VERSION));
+        assert!(!ambiguous.agent_ready && !ambiguous.catalog_ready);
         assert!(!ambiguous.can_setup && !ambiguous.can_repair);
-        fixture
-            .machine
-            .observations
-            .lock()
-            .unwrap()
-            .withhold_registration_proof = false;
+
+        for job in [Job::Absent, Job::Loaded(Some(live_pid))] {
+            fixture
+                .machine
+                .observations
+                .lock()
+                .unwrap()
+                .tmux_job_override = Some(job);
+            let unqualified = observe_unchanged(&fixture, &record).await;
+            assert_eq!(unqualified.issue, Some(ServiceIssue::LabelOccupied));
+            assert!(unqualified.tmux_binary_ready && !unqualified.tmux_server_ready);
+            assert_eq!(
+                unqualified.tmux_server_version.as_deref(),
+                Some(TMUX_VERSION)
+            );
+            assert!(!unqualified.can_setup && !unqualified.can_repair);
+        }
+        {
+            let mut observed = fixture.machine.observations.lock().unwrap();
+            observed.tmux_job_override = None;
+            observed.withhold_registration_proof = false;
+        }
+        let healthy = observe_unchanged(&fixture, &record).await;
+        assert!(healthy.ready() && healthy.can_repair && !healthy.can_setup);
 
         for complete in [true, false] {
             vacate_agent(&fixture, &record).await;
