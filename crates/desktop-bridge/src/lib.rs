@@ -2553,18 +2553,6 @@ fn drain_budget(started: Option<Instant>, now: Instant) -> Result<Option<Duratio
     Ok(remaining)
 }
 
-async fn terminal_status_during_drain(
-    view: &View,
-    remaining: Option<Duration>,
-) -> Result<TerminalStatus> {
-    match remaining {
-        Some(time) => tokio::time::timeout(time, terminal_status(view))
-            .await
-            .context(DRAIN_TIMEOUT_ERROR)?,
-        None => terminal_status(view).await,
-    }
-}
-
 async fn confirm_issued_grid_exit(
     view: &View,
     binding: TerminalInventoryBinding,
@@ -2631,7 +2619,7 @@ async fn prepare_unissued_drain(
     output: &mut Output,
     now: &impl Fn() -> Instant,
 ) -> Result<()> {
-    if output.pending.is_some()
+    if !matches!(&output.pending, None | Some(GridBarrier::Successor(_)))
         || output.drain_started.is_none()
         || !(view.reader_state.load(Ordering::Acquire) == EXIT_DRAIN
             || view.drain_closure().is_some())
@@ -3135,18 +3123,32 @@ async fn read_chunk(view: &View, output: &mut Output, now: impl Fn() -> Instant)
     let publishing_authority = matches!(&output.pending, Some(GridBarrier::PublishAuthority(_)));
     let mut chunk = match &output.pending {
         Some(GridBarrier::Successor(successor)) => {
-            let remaining = drain_budget(output.drain_started, now())?;
-            let current = terminal_status_during_drain(view, remaining).await?;
+            let successor = successor.clone();
             let remaining =
                 drain_budget(output.drain_started, now())?.context(DRAIN_TIMEOUT_ERROR)?;
-            let status = if newer_geometry(successor, &current)? {
-                successor.clone()
+            let reply = tokio::time::timeout(remaining, status_reply(view))
+                .await
+                .context(DRAIN_TIMEOUT_ERROR)?;
+            let remaining =
+                drain_budget(output.drain_started, now())?.context(DRAIN_TIMEOUT_ERROR)?;
+            {
+                let registry = view.views.upgrade().context("View detached")?;
+                arbitrate_status(&mut registry.lock().unwrap(), view, &reply)?;
+            }
+            prepare_unissued_drain(view, output, &now).await?;
+            if matches!(&output.pending, Some(GridBarrier::HistoricalDrain)) {
+                poll_output(view, output, &now).await?
             } else {
-                current
-            };
-            Chunk {
-                geometry: issue_grid(view, output, status, remaining, &now).await?,
-                ..Chunk::empty()
+                let current = reply.map_err(StatusFailure::into_error)?;
+                let status = if newer_geometry(&successor, &current)? {
+                    successor
+                } else {
+                    current
+                };
+                Chunk {
+                    geometry: issue_grid(view, output, status, remaining, &now).await?,
+                    ..Chunk::empty()
+                }
             }
         }
         Some(GridBarrier::Issued(_)) => bail!("Terminal grid acknowledgement required"),
@@ -4677,7 +4679,13 @@ impl DesktopBridge {
             );
             return Err(error);
         }
-        if historical.is_none() && !matches!(&pending, Some(GridBarrier::Successor(_))) {
+        if matches!(&pending, Some(GridBarrier::Successor(_))) {
+            // The first issuance removed the registry entry. The successor shares its budget.
+            let deadline = output.drain_started.context(DRAIN_TIMEOUT_ERROR)? + DRAIN_TIMEOUT;
+            views
+                .pending_grid_deadlines
+                .insert(view.terminal.view_id, deadline);
+        } else if historical.is_none() {
             view.reader_state.store(RESUME, Ordering::Release);
             output.drain_started = None;
             view.drain_revision.store(0, Ordering::Relaxed);
@@ -7796,6 +7804,15 @@ mod tests {
         WrongStop,
         IndependentExit,
         Deadline,
+        Successor(SuccessorProof),
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum SuccessorProof {
+        Unavailable,
+        Changed,
+        Deadline,
+        Live,
     }
 
     #[tokio::test]
@@ -7818,6 +7835,14 @@ mod tests {
             ObserverGap::Deadline,
         ] {
             observer_drains_delayed_eof(gap).await;
+        }
+        for proof in [
+            SuccessorProof::Unavailable,
+            SuccessorProof::Changed,
+            SuccessorProof::Deadline,
+            SuccessorProof::Live,
+        ] {
+            issued_grid_exit(GridExitProof::Successor(proof)).await;
         }
     }
 
@@ -8305,6 +8330,7 @@ mod tests {
                 | GridExitProof::RedrawChangedClient
                 | GridExitProof::RedrawLive
                 | GridExitProof::Deadline
+                | GridExitProof::Successor(_)
         );
         let fixture = redraw.then(|| {
             let root = std::env::temp_dir().join(format!("rs-grid-{}", Uuid::new_v4().simple()));
@@ -8316,7 +8342,8 @@ mod tests {
                 GridExitProof::RedrawChangedClient => Some(("%1", 100)),
                 GridExitProof::RedrawRefreshGone
                 | GridExitProof::RedrawExpiredDuringHistory
-                | GridExitProof::RedrawLive => Some(("%0", 100)),
+                | GridExitProof::RedrawLive
+                | GridExitProof::Successor(_) => Some(("%0", 100)),
                 _ => None,
             };
             let list = match grid {
@@ -8325,7 +8352,7 @@ mod tests {
                 ),
                 None => ":".into(),
             };
-            let refresh = if proof == GridExitProof::RedrawLive {
+            let refresh = if matches!(proof, GridExitProof::RedrawLive | GridExitProof::Successor(_)) {
                 r#": > "$(dirname "$0")/refreshed""#
             } else {
                 r#"echo "can't find client: /fixture/tty" >&2; exit 1"#
@@ -8395,7 +8422,7 @@ mod tests {
             view.reader_state.store(PAUSE, Ordering::Release);
             event
         };
-        if proof == GridExitProof::Deadline {
+        if matches!(proof, GridExitProof::Deadline | GridExitProof::Successor(_)) {
             arm_drain_timeout(&view, started + DRAIN_TIMEOUT, 1);
         }
         let acknowledgement = GridAcknowledgement {
@@ -8428,6 +8455,160 @@ mod tests {
 
         let mut publisher = PtyPublisher::new(sender);
         assert!(view.publish(&mut publisher, PtyRead::Bytes(b"final ")));
+        if let GridExitProof::Successor(proof) = proof {
+            ipc.bridge
+                .views
+                .lock()
+                .unwrap()
+                .observers
+                .insert(view.terminal.view_id, Arc::new(ObserverSource::Local));
+            let mut successor = event.status.clone();
+            successor.committed.revision += 1;
+            let (ack, ()) = tokio::join!(
+                ipc.bridge.acknowledge_grid(&key, acknowledgement),
+                async {
+                    let (peer, request) = ipc.receive().await;
+                    assert!(
+                        matches!(request, Request::TerminalStatus { terminal } if terminal == view.terminal)
+                    );
+                    PasteIpc::reply(
+                        peer,
+                        Response::TerminalStatus {
+                            status: successor.clone(),
+                        },
+                    );
+                }
+            );
+            assert_eq!(ack.unwrap().status, event.status);
+            assert_eq!(view.reader_state.load(Ordering::Acquire), PAUSE);
+            let (read, ()) = tokio::join!(ipc.bridge.read(&key), async {
+                let (peer, request) = ipc.receive().await;
+                assert!(
+                    matches!(request, Request::TerminalStatus { terminal } if terminal == view.terminal)
+                );
+                match proof {
+                    SuccessorProof::Changed => PasteIpc::reply(peer, Response::TerminalChanged {}),
+                    SuccessorProof::Live => PasteIpc::reply(
+                        peer,
+                        Response::TerminalStatus {
+                            status: successor.clone(),
+                        },
+                    ),
+                    SuccessorProof::Unavailable | SuccessorProof::Deadline => {
+                        drop(peer);
+                        let (peer, request) = ipc.receive().await;
+                        assert!(matches!(
+                            request,
+                            Request::ExactHistoryExit {
+                                terminal, session_id, operation_id, workspace_id, budget_ms
+                            } if terminal == view.terminal && session_id == identity.session_id
+                                && Some(operation_id) == identity.operation_id
+                                && Some(workspace_id) == identity.workspace_id
+                                && (1..=DRAIN_TIMEOUT.as_millis() as u64).contains(&budget_ms)
+                        ));
+                        PasteIpc::reply(
+                            peer,
+                            Response::Error {
+                                message: "History unavailable".into(),
+                            },
+                        );
+                    }
+                }
+            });
+            match proof {
+                SuccessorProof::Changed => {
+                    assert!(read.err().unwrap().to_string().contains("identity changed"));
+                    assert!(ipc.bridge.read(&key).await.is_err());
+                }
+                SuccessorProof::Live => {
+                    assert_eq!(read.unwrap().geometry.unwrap().status, successor);
+                    let (ack, ()) = tokio::join!(
+                        ipc.bridge.acknowledge_grid(
+                            &key,
+                            GridAcknowledgement {
+                                revision: successor.committed.revision,
+                                ..acknowledgement
+                            },
+                        ),
+                        async {
+                            let (peer, request) = ipc.receive().await;
+                            assert!(
+                                matches!(request, Request::TerminalStatus { terminal } if terminal == view.terminal)
+                            );
+                            PasteIpc::reply(
+                                peer,
+                                Response::TerminalStatus {
+                                    status: successor.clone(),
+                                },
+                            );
+                        }
+                    );
+                    assert_eq!(ack.unwrap().status, successor);
+                    let chunk = ipc.bridge.read(&key).await.unwrap();
+                    assert_eq!(chunk.data, b"final ");
+                    assert!(chunk.geometry.is_none());
+                }
+                SuccessorProof::Unavailable | SuccessorProof::Deadline => {
+                    let chunk = read.unwrap();
+                    assert_eq!(chunk.data, b"final ");
+                    assert!(!chunk.closed && !chunk.writable && !chunk.observer_ready);
+                    assert!(chunk.status.is_none() && chunk.geometry.is_none());
+                    let expires = started + DRAIN_TIMEOUT;
+                    assert_eq!(
+                        ipc.bridge.views.lock().unwrap().output_drains[&view.terminal.view_id],
+                        expires
+                    );
+                    assert!(view.output_only());
+                    assert!(
+                        ipc.bridge
+                            .acknowledge_grid(
+                                &key,
+                                GridAcknowledgement {
+                                    revision: successor.committed.revision,
+                                    ..acknowledgement
+                                }
+                            )
+                            .await
+                            .is_err()
+                    );
+                    assert!(
+                        ipc.bridge
+                            .input(&key, b"x".to_vec(), &incarnation.to_string(), false)
+                            .await
+                            .is_err()
+                    );
+                    assert!(
+                        ipc.bridge
+                            .resize(&key, acknowledgement.size, epoch, incarnation)
+                            .await
+                            .is_err()
+                    );
+                    assert!(!refresh_control_attempt(&view, false, Instant::now).await);
+                    let closure = if proof == SuccessorProof::Deadline {
+                        ipc.bridge.read_with_clock(&key, || expires).await.unwrap()
+                    } else {
+                        assert!(view.publish(&mut publisher, PtyRead::Bytes(b"bytes")));
+                        view.retire(Retirement::Eof);
+                        let last = ipc.bridge.read(&key).await.unwrap();
+                        assert_eq!(last.data, b"bytes");
+                        assert!(!last.writable && last.geometry.is_none());
+                        ipc.bridge.read(&key).await.unwrap()
+                    };
+                    assert!(closure.closed && closure.data.is_empty());
+                    assert_eq!(
+                        closure.closure,
+                        Some(if proof == SuccessorProof::Deadline {
+                            TerminalClosure::GeometryTimeout
+                        } else {
+                            TerminalClosure::Eof
+                        })
+                    );
+                    assert!(ipc.bridge.read(&key).await.is_err());
+                }
+            }
+            ipc.no_request().await;
+            return;
+        }
         if proof == GridExitProof::History {
             assert!(view.publish(&mut publisher, PtyRead::Bytes(b"bytes")));
             view.retire(Retirement::Eof);
