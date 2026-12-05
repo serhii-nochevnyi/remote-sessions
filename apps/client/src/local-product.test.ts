@@ -1,0 +1,1192 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import ts from "typescript";
+import { parsePresentation, savedTab } from "./presentation-preferences.ts";
+import type { CreateExposure, SavedTab } from "./presentation-preferences.ts";
+import test from "node:test";
+import { historyStopPresentation, localDiagnostics, sessionDiagnostic } from "./local-product.ts";
+import type { LocalServiceStatus } from "./local-product.ts";
+import type { Chunk, DesktopSessionHistoryRow, Inventory, LocalCreate, ProviderProfile, RuntimeInfo, StopIdentity } from "./local-client.ts";
+
+const service: LocalServiceStatus = {
+  setup: "complete", agent_ready: true, tmux_binary_ready: true, tmux_binary_version: "3.8",
+  tmux_server_ready: true, tmux_server_version: "3.8", catalog_ready: true,
+  can_setup: false, can_repair: true, issue: null,
+};
+
+test("W3 actionable diagnostics", () => {
+  const id = "11111111-1111-4111-8111-111111111111";
+  const row: DesktopSessionHistoryRow = {
+    session_id: id, runtime_id: id, provider: "codex", workspace_id: id, workspace_label: "Workspace",
+    display_name: "Saved session", origin: "managed", observation: "running", operation_id: id,
+    source_id: null, original_owner: null, title_revision: 0, can_stop: true, stop_operation: null,
+  };
+  const history = { rows: [row], fault: null };
+  const ready = { claude_code: "ready", codex: "ready" } as const;
+  const diagnostics = localDiagnostics(service, ready, history, true);
+  assert.deepEqual(diagnostics.providers, { claude_code: "Готовий", codex: "Готовий" });
+  assert.equal(diagnostics.tmux.ready, true);
+  assert.equal(diagnostics.actions.repair, true);
+  assert.equal(diagnostics.actions.historyRecheck, false);
+  assert.equal(sessionDiagnostic(row, null, true).available, true);
+  const partial = localDiagnostics(service, { ...ready, codex: "missing" }, history, true);
+  assert.equal(partial.providers.claude_code, "Готовий");
+  assert.match(partial.providers.codex, /Недоступний/);
+  const mismatch = localDiagnostics({ ...service, tmux_server_version: "3.7" }, ready, history, true);
+  assert.deepEqual(mismatch.tmux, { binary: "3.8", server: "3.7", mismatch: true, ready: false });
+  const fault = localDiagnostics(service, ready, { ...history, fault: "History unavailable" }, true);
+  assert.equal(fault.rows, history.rows);
+  assert.equal(fault.service, service);
+  assert.deepEqual(fault.providers, diagnostics.providers);
+  assert.equal(fault.tmux.ready, true);
+  assert.equal(fault.actions.historyRecheck, true);
+  assert.deepEqual(sessionDiagnostic(row, fault.historyFault, true), { available: false, status: "unavailable" });
+  const ambiguous = localDiagnostics({ ...service, setup: "blocked", can_repair: false, issue: "label_occupied" },
+    null, history, false);
+  assert.deepEqual(ambiguous.actions, { setup: false, repair: false, recheck: true, historyRecheck: false });
+});
+
+test("History shows Running and refreshes the original unconfirmed Stop", () => {
+  const operation: StopIdentity = {
+    session_id: "11111111-1111-4111-8111-111111111111",
+    runtime_id: "22222222-2222-4222-8222-222222222222",
+    mutation_id: "33333333-3333-4333-8333-333333333333",
+  };
+  const row: DesktopSessionHistoryRow = {
+    session_id: operation.session_id, runtime_id: operation.runtime_id, provider: "codex",
+    workspace_id: operation.session_id, workspace_label: "Workspace", display_name: "Saved session",
+    origin: "managed", observation: "running", operation_id: "44444444-4444-4444-8444-444444444444",
+    source_id: null, original_owner: null, title_revision: 0, can_stop: true, stop_operation: null,
+  };
+  const ready = { available: true, status: "running", canStop: true, refreshOperation: undefined };
+  const pending = { ...ready, canStop: false, refreshOperation: operation };
+  const otherRuntime = { ...operation, runtime_id: "55555555-5555-4555-8555-555555555555" };
+  assert.deepEqual(historyStopPresentation(row, null, true), ready);
+  assert.deepEqual(historyStopPresentation(row, null, true, operation), pending);
+  assert.deepEqual(historyStopPresentation(row, null, true, otherRuntime), ready);
+
+  const refreshed: DesktopSessionHistoryRow = {
+    ...row, can_stop: false, stop_operation: { operation, status: "unconfirmed" },
+  };
+  const otherMutation = { ...operation, mutation_id: "66666666-6666-4666-8666-666666666666" };
+  assert.deepEqual(historyStopPresentation(refreshed, null, true, otherMutation), pending);
+  assert.deepEqual(historyStopPresentation(refreshed, null, false), { ...pending, available: false });
+  assert.deepEqual(historyStopPresentation(refreshed, "History unavailable", true),
+    { ...pending, available: false, status: "unavailable" });
+  assert.deepEqual(historyStopPresentation({ ...refreshed, observation: "unavailable" }, null, true),
+    { ...pending, available: false, status: "unavailable" });
+  const settled: DesktopSessionHistoryRow = {
+    ...refreshed, observation: "confirmed_exited", stop_operation: { operation, status: "stopped" },
+  };
+  assert.deepEqual(historyStopPresentation(settled, null, false, operation),
+    { available: false, status: "stopped", canStop: false, refreshOperation: undefined });
+});
+
+test("the History row renders the presentation and refreshes Stop status only", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  const row = app.match(/\{group\.rows\.map\(saved => \{([\s\S]*?)\n\s*\}\)\}/)?.[1];
+  assert.ok(row);
+  assert.match(row, /const \{ available, status, canStop, refreshOperation \} = historyStopPresentation\(row, history\.fault,[\s\S]+pendingStops\.get\(row\.session_id\)\);/);
+  assert.match(row, /<small>\{historyProvider\(row\)\}[^\n]*<\/small>\s+<small>\{historyStatus\[status\]\}<\/small>/);
+  assert.match(row, /\{canStop &&\s+<button type="button"[^\n]*\n\s+onClick=\{event => openSessionAction\("stop", row, event\.currentTarget\)\}>[^<]+<\/button>\}/);
+  assert.match(row, /\{refreshOperation && <div>\s+<p role="status">\{stopUnconfirmed\}<\/p>\s+<button type="button" onClick=\{\(\) => void readStop\(refreshOperation, false\)\}>[^<]+<\/button>\s+<\/div>\}/);
+});
+
+type Listener = (event: Event) => void;
+
+class FixtureElement {
+  readonly namespaceURI = "http://www.w3.org/1999/xhtml";
+  readonly children: FixtureElement[] = [];
+  readonly style = {};
+  readonly attributes = new Map<string, string>();
+  private readonly listeners = new Map<string, Listener>();
+  private text = "";
+  parentNode: FixtureElement | null = null;
+
+  readonly localName: string;
+  readonly ownerDocument: FixtureDocument | null;
+  readonly nodeType: number;
+
+  constructor(localName: string, ownerDocument: FixtureDocument | null, nodeType = 1) {
+    this.localName = localName;
+    this.ownerDocument = ownerDocument;
+    this.nodeType = nodeType;
+  }
+
+  get tagName() { return this.localName.toUpperCase(); }
+  get nodeName() { return this.tagName; }
+  get textContent(): string { return this.text + this.children.map(node => node.textContent).join(""); }
+  set textContent(text: string) {
+    for (const child of this.children) child.parentNode = null;
+    this.children.length = 0;
+    this.text = text;
+  }
+  set nodeValue(text: string) { this.textContent = text; }
+
+  setAttribute(name: string, value: string) { this.attributes.set(name, String(value)); }
+  removeAttribute(name: string) { this.attributes.delete(name); }
+  appendChild(node: FixtureElement) { this.insertBefore(node, null); }
+  insertBefore(node: FixtureElement, before: FixtureElement | null) {
+    node.parentNode?.removeChild(node);
+    const index = before ? this.children.indexOf(before) : this.children.length;
+    assert(index >= 0);
+    this.children.splice(index, 0, node);
+    node.parentNode = this;
+  }
+  removeChild(node: FixtureElement) {
+    const index = this.children.indexOf(node);
+    assert(index >= 0);
+    this.children.splice(index, 1);
+    node.parentNode = null;
+  }
+
+  addEventListener(type: string, listener: Listener, capture = false) {
+    this.listeners.set(`${type}:${capture}`, listener);
+  }
+  removeEventListener(type: string, listener: Listener, capture = false) {
+    const key = `${type}:${capture}`;
+    if (this.listeners.get(key) === listener) this.listeners.delete(key);
+  }
+
+  click() {
+    assert(!this.attributes.has("disabled"), "control is enabled");
+    const event = new Event("click", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "target", { value: this });
+    const path: FixtureElement[] = [];
+    for (let node: FixtureElement | null = this; node; node = node.parentNode) path.push(node);
+    for (const node of [...path].reverse()) node.listeners.get("click:true")?.(event);
+    for (const node of path) node.listeners.get("click:false")?.(event);
+  }
+
+  querySelectorAll(selector: string): FixtureElement[] {
+    assert.equal(selector, '[role="tab"]');
+    return this.children.flatMap(child => [
+      ...(child.attributes.get("role") === "tab" ? [child] : []),
+      ...child.querySelectorAll(selector),
+    ]);
+  }
+
+  contains(node: FixtureElement): boolean {
+    return this === node || this.children.some(child => child.contains(node));
+  }
+
+  focus() {
+    if (this.ownerDocument) this.ownerDocument.activeElement = this;
+  }
+
+  find(predicate: (element: FixtureElement) => boolean): FixtureElement | undefined {
+    if (predicate(this)) return this;
+    for (const child of this.children) {
+      const match = child.find(predicate);
+      if (match) return match;
+    }
+  }
+}
+
+class FixtureDocument extends FixtureElement {
+  readonly body = this.createElement("body");
+  activeElement = this.body;
+  defaultView?: object;
+  constructor() {
+    super("#document", null, 9);
+    this.appendChild(this.body);
+  }
+  getElementById(id: string) {
+    return this.find(node => node.attributes.get("id") === id) ?? null;
+  }
+  createElement(name: string) { return new FixtureElement(name, this); }
+  createTextNode(text: string) {
+    const node = new FixtureElement("#text", this, 3);
+    node.textContent = text;
+    return node;
+  }
+}
+
+const testId = (suffix: number) => `12345678-1000-4000-8000-${String(suffix).padStart(12, "0")}`;
+const legacyRuntime = {
+  runtime_id: testId(1), session_id: testId(2), origin: "legacy", operation_id: null, workspace_id: null,
+  command: "codex", pane_id: "%1", pane_pid: 42, exited: false, width: 80, height: 24,
+} as const;
+const legacyRow: DesktopSessionHistoryRow = {
+  session_id: legacyRuntime.session_id, runtime_id: legacyRuntime.runtime_id, origin: "legacy_managed",
+  display_name: "Exact restored session", observation: "running", workspace_id: null, workspace_label: null,
+  provider: null, operation_id: null, source_id: null, original_owner: null, title_revision: 0,
+  can_stop: false, stop_operation: null,
+};
+const pendingExit: DesktopSessionHistoryRow = {
+  ...legacyRow, session_id: testId(3), runtime_id: testId(4), display_name: "Reconciled exact exit",
+  observation: "confirmed_exited",
+};
+const w1Owner = {
+  source_id: testId(10), session_id: testId(11), runtime_id: testId(12), operation_id: testId(13), workspace_id: testId(14),
+  agent_pid: 62, pane_id: "%2", pane_pid: 43, width: 80, height: 24,
+};
+const w1Row = {
+  ...legacyRow, session_id: w1Owner.session_id, runtime_id: w1Owner.runtime_id,
+  operation_id: w1Owner.operation_id, workspace_id: w1Owner.workspace_id, source_id: w1Owner.source_id,
+  origin: "enrolled_w1", display_name: "Restored W1 session", original_owner: w1Owner,
+} as const;
+const w1Tab = { runtimeId: w1Owner.runtime_id, sessionId: w1Owner.session_id };
+const w1View = testId(15);
+const w1Size = { cols: w1Owner.width, rows: w1Owner.height };
+const w1Status = {
+  terminal: { view_id: w1View, agent_epoch: testId(16), target: {
+    runtime_id: w1Owner.runtime_id, generation: testId(17), session: "$1", window: "@1",
+    pane: w1Owner.pane_id, pid: w1Owner.pane_pid, process_start: 123,
+  } },
+  epoch: null, committed: { size: w1Size, revision: 0, intent: null }, provider: null, observation: "unavailable" as const,
+};
+const originalCreate: LocalCreate = {
+  reference: testId(5), workspace_id: testId(6), profile: "codex", presented: false,
+  disposition: { result: "launched", current: "live", readiness: "unobserved", runtime: {
+    ...legacyRuntime, runtime_id: testId(7), session_id: testId(8), workspace_id: testId(6), operation_id: testId(9),
+    origin: "managed",
+  } },
+};
+
+interface FixtureCall {
+  command: string;
+  runtimeId?: string;
+  observerUpgrade?: unknown;
+  op?: string;
+  reference?: string;
+  presented?: boolean;
+  viewId?: string;
+  expected?: { agent_pid: number; session_id: string; operation_id: string; workspace_id: string };
+  terminal?: typeof w1Status.terminal;
+  request?: { op: string; cursor?: string | null };
+}
+
+type FixtureHistoryRow = DesktopSessionHistoryRow | (Omit<DesktopSessionHistoryRow, "original_owner"> & {
+  readonly original_owner: typeof w1Owner | null;
+});
+interface SavedTerminalFixture {
+  readonly tab: SavedTab | null;
+  readonly backgroundTab?: SavedTab;
+  readonly managed?: { readonly runtime: RuntimeInfo; readonly operation: LocalCreate };
+  readonly exposures?: readonly CreateExposure[];
+  readonly readiness: LocalServiceStatus;
+}
+
+let mountNumber = 0;
+async function withProductFixture(
+  initialRows: readonly FixtureHistoryRow[],
+  historyFault: string | null,
+  run: (fixture: ReturnType<typeof productFixture>) => Promise<void>,
+  terminalFixture?: SavedTerminalFixture,
+) {
+  const fixture = productFixture(initialRows, historyFault, terminalFixture);
+  try {
+    await fixture.mount();
+    await run(fixture);
+  } finally {
+    await fixture.dispose();
+  }
+}
+
+function productFixture(initialRows: readonly FixtureHistoryRow[], initialFault: string | null, terminalFixture?: SavedTerminalFixture) {
+  const directory = mkdtempSync(join(tmpdir(), "local-product-"));
+  const path = (record: string) => join(directory, record);
+  const storageKey = "remote-sessions.presentation";
+  const initialTab = terminalFixture ? terminalFixture.tab : (initialRows.length ? { runtimeId: legacyRuntime.runtime_id, sessionId: null } : null);
+  writeFileSync(path(storageKey), JSON.stringify({
+    version: 3, open: [initialTab, terminalFixture?.backgroundTab].filter(Boolean), active: initialTab?.sessionId ?? initialTab?.runtimeId ?? null,
+    fontSize: 14, expanded: false, exposures: terminalFixture?.exposures ?? [],
+  }));
+  writeFileSync(path("service"), JSON.stringify(terminalFixture?.readiness ?? service));
+  writeFileSync(path("catalog"), JSON.stringify(initialRows));
+  const operation = terminalFixture?.managed?.operation ?? originalCreate;
+  writeFileSync(path("create"), JSON.stringify(operation));
+
+  const writes: string[] = [];
+  const calls: FixtureCall[] = [];
+  const localStorage = {
+    getItem(key: string) { return key === storageKey ? readFileSync(path(key), "utf8") : null; },
+    setItem(key: string, value: string) {
+      assert.equal(key, storageKey);
+      if (host.writeFault) throw Error("Storage unavailable");
+      writes.push(value);
+      writeFileSync(path(key), value);
+    },
+  };
+  const host = {
+    readiness: terminalFixture?.readiness ?? service,
+    codex: "missing",
+    historyFault: initialFault,
+    pendingExit: false,
+    recoverCreate: Boolean(terminalFixture?.managed),
+    createStatus: (): void | Promise<never> => undefined,
+    writeFault: false,
+    historyPage: undefined as number | undefined,
+    historyWait: undefined as Promise<void> | undefined,
+    confirmWriter: (): void | Promise<void> => undefined,
+    inventory: (): Inventory | Promise<Inventory> => ({
+      agent_pid: 41, runtimes: terminalFixture?.managed ? [terminalFixture.managed.runtime] : [],
+    }),
+  };
+  const attachWrites: number[] = [];
+  let attachCount = 0;
+  const statuses = new Map<string, typeof w1Status>();
+  const initialReads = new Set<string>();
+  const pendingReads = new Map<string, (chunk: Chunk) => void>();
+  const closedRead = {
+    data: [], writable: false, closed: true, status: null, geometry: null, closure: { reason: "detached" },
+  } as const;
+  function finishRead(view: string, chunk: Chunk) {
+    const resolve = pendingReads.get(view);
+    pendingReads.delete(view);
+    resolve?.(chunk);
+  }
+  function invoke(command: string, args: Omit<FixtureCall, "command" | "op">) {
+    const { reference, presented, request } = args;
+    calls.push({ command, ...args, ...(request ? { op: request.op } : {}) });
+    if (command === "local_service_status") return host.readiness;
+    if (command === "local_window_fullscreen") return false;
+    if (command === "local_inventory") return host.inventory();
+    if (terminalFixture) {
+      if (command === "terminal_attach") {
+        const runtime = terminalFixture.managed?.runtime;
+        let terminalStatus = w1Status;
+        if (runtime && runtime.runtime_id === args.runtimeId) {
+          assert(runtime.pane_id && runtime.pane_pid);
+          terminalStatus = { ...w1Status, terminal: { ...w1Status.terminal, view_id: testId(40 + attachCount++),
+            target: { ...w1Status.terminal.target, runtime_id: runtime.runtime_id, pane: runtime.pane_id, pid: runtime.pane_pid },
+          } };
+        }
+        statuses.set(terminalStatus.terminal.view_id, terminalStatus);
+        if (!args.observerUpgrade) initialReads.add(terminalStatus.terminal.view_id);
+        attachWrites.push(writes.length);
+        return { ...w1Size, view_id: terminalStatus.terminal.view_id, status: terminalStatus };
+      }
+      if (command === "terminal_confirm_writer" && terminalFixture.managed) return host.confirmWriter();
+      if (command === "terminal_acknowledge_grid") {
+        const status = statuses.get(args.viewId!);
+        assert(status);
+        const grid = { size: status.committed.size, sampled_at_us: 1 };
+        return { status, bridge_pty: grid, client: grid };
+      }
+      if (command === "terminal_detach") {
+        if (args.viewId) finishRead(args.viewId, closedRead);
+        return;
+      }
+      if (command === "terminal_status") return statuses.get(args.viewId!);
+      if (command === "terminal_read") {
+        const view = args.viewId!;
+        if (!initialReads.delete(view)) {
+          return new Promise<Chunk>(resolve => { pendingReads.set(view, resolve); });
+        }
+        return { data: [65], closed: false, writable: false, status: statuses.get(view), geometry: null, observer_ready: true };
+      }
+    }
+    if (command === "local_create_status") {
+      const unavailable = host.createStatus();
+      if (unavailable) return unavailable;
+      if (presented && reference === operation.reference) {
+        const acknowledged = { ...operation, presented: true };
+        writeFileSync(path("create"), JSON.stringify(acknowledged));
+        return { issue: null, operations: [acknowledged] };
+      }
+      return { issue: null, operations: host.recoverCreate ? [JSON.parse(readFileSync(path("create"), "utf8"))] : [] };
+    }
+    if (request?.op === "provider_readiness") {
+      return { result: "provider_readiness", codex: host.codex, claude_code: "ready" };
+    }
+    if (request?.op === "history") {
+      if (host.historyFault) throw Error(host.historyFault);
+      const rows: FixtureHistoryRow[] = JSON.parse(readFileSync(path("catalog"), "utf8"));
+      if (host.pendingExit) {
+        host.pendingExit = false;
+        rows.push(pendingExit);
+        writeFileSync(path("catalog"), JSON.stringify(rows));
+      }
+      const cursor = "0".repeat(32);
+      const boundary = host.historyPage;
+      const page = boundary === undefined ? { result: "history", rows, next_cursor: null }
+        : request.cursor === cursor ? { result: "history", rows: rows.slice(boundary), next_cursor: null }
+          : { result: "history", rows: rows.slice(0, boundary), next_cursor: cursor };
+      return host.historyWait?.then(() => page) ?? page;
+    }
+    throw Error(`Unexpected fixture command ${command}`);
+  }
+
+  const document = new FixtureDocument();
+  const window = Object.assign(new EventTarget(), {
+    document, localStorage, HTMLElement: FixtureElement, HTMLIFrameElement: class extends FixtureElement {},
+    __TAURI_INTERNALS__: { invoke },
+  });
+  document.defaultView = window;
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+
+  const timers = new Map<number, { callback: () => void; delay: number; repeat: boolean }>();
+  let nextTimer = 0;
+  function schedule(repeat: boolean) {
+    return (callback: () => void, delay: number) => {
+      timers.set(++nextTimer, { callback, delay, repeat });
+      return nextTimer;
+    };
+  }
+  const globals = {
+    window, document, HTMLElement: FixtureElement, navigator: { userAgent: "Macintosh" }, isTauri: true, IS_REACT_ACT_ENVIRONMENT: true,
+    setTimeout: schedule(false), setInterval: schedule(true),
+    clearTimeout: (id: number) => timers.delete(id), clearInterval: (id: number) => timers.delete(id),
+    requestAnimationFrame: schedule(false), cancelAnimationFrame: (id: number) => timers.delete(id),
+    ResizeObserver: class { observe() {} disconnect() {} },
+  };
+  const restore = Object.entries(globals).map(([key, value]) => {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { value, writable: true, configurable: true });
+    return () => {
+      if (previous) Object.defineProperty(globalThis, key, previous);
+      else Reflect.deleteProperty(globalThis, key);
+    };
+  });
+
+  const sourceDir = new URL("./", import.meta.url);
+  const entry = new URL(`./App.tsx?fixture=${++mountNumber}`, sourceDir);
+  const css = new URL("./App.css", sourceDir).href;
+  const terminal = new URL(`./TerminalView.tsx?fixture=${mountNumber}`, sourceDir).href;
+  const renderer = `data:text/javascript,${encodeURIComponent(`
+    const register = () => ({ dispose() {} });
+    export const renderers = [];
+    export class Terminal {
+      constructor(options) { this.options = options; renderers.push(this); }
+      opened = false;
+      disposed = false;
+      output = [];
+      parser = { registerCsiHandler: register, registerDcsHandler: register, registerOscHandler: register };
+      loadAddon() {}
+      open() { this.opened = true; }
+      focus() {}
+      resize(cols, rows) { Object.assign(this, { cols, rows }); }
+      write(data, done) { this.output.push(...data); done(); }
+      dispose() { this.disposed = true; }
+    }
+    export class FitAddon {}
+  `)}#${mountNumber}`;
+  const emptyModule = "data:text/javascript,export {}";
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (context.parentURL === entry.href && specifier === "./TerminalView") return next(terminal, context);
+      if (context.parentURL === terminal) {
+        if (specifier === "@xterm/xterm" || specifier === "@xterm/addon-fit") return next(renderer, context);
+        if (specifier === "@xterm/xterm/css/xterm.css") return next(emptyModule, context);
+      }
+      if (context.parentURL?.startsWith(sourceDir.href) && specifier.startsWith("./") && !/\.[^.\/]+$/.test(specifier)) {
+        const js = new URL(`${specifier}.ts`, context.parentURL);
+        try {
+          return next(js.href, context);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ERR_MODULE_NOT_FOUND") throw error;
+          return next(new URL(`${specifier}.tsx`, context.parentURL).href, context);
+        }
+      }
+      return next(specifier, context);
+    },
+    load(url, context, next) {
+      if (url === css) return { format: "module", source: "export {};", shortCircuit: true };
+      if (url === terminal && !terminalFixture) return { format: "module", source: "export function TerminalView() { return null; }", shortCircuit: true };
+      if (url.startsWith(sourceDir.href) && new URL(url).pathname.endsWith(".tsx")) {
+        const { outputText } = ts.transpileModule(readFileSync(new URL(url), "utf8"), {
+          fileName: new URL(url).pathname,
+          compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, jsx: ts.JsxEmit.ReactJSX },
+        });
+        return { format: "module", source: outputText, shortCircuit: true };
+      }
+      return next(url, context);
+    },
+  });
+  const root = createRoot(container as unknown as HTMLElement);
+  const renderedTerminals = async (): Promise<readonly {
+    opened: boolean; disposed: boolean; output: readonly number[];
+  }[]> => (await import(renderer)).renderers;
+  return {
+    host, calls, writes, attachWrites, container, renderedTerminals,
+    terminalStatus(view: string) {
+      const status = statuses.get(view);
+      assert(status);
+      return status;
+    },
+    async deliver(view: string, chunk: Chunk) {
+      assert(pendingReads.has(view), `missing parked read for ${view}`);
+      await act(async () => { finishRead(view, chunk); });
+    },
+    async mount() {
+      const { default: App } = await import(entry.href);
+      await act(async () => { root.render(createElement(App)); });
+    },
+    async dispose() {
+      try {
+        await act(async () => {
+          root.unmount();
+          for (const view of pendingReads.keys()) finishRead(view, closedRead);
+        });
+      } finally {
+        hooks.deregister();
+        restore.reverse().forEach(reset => reset());
+        rmSync(directory, { recursive: true, force: true });
+      }
+    },
+    timerIds(delay: number, repeat: boolean) {
+      return [...timers].filter(([, timer]) => timer.delay === delay && timer.repeat === repeat).map(([id]) => id);
+    },
+    async tick(id: number | undefined) {
+      assert(id !== undefined);
+      const timer = timers.get(id);
+      assert(timer, "the selected lifecycle timer is still scheduled");
+      if (!timer.repeat) timers.delete(id);
+      await act(async () => { timer.callback(); });
+    },
+    async click(label: string) {
+      const button = container.find(node => node.localName === "button" &&
+        (node.textContent === label || node.attributes.get("aria-label") === label));
+      assert(button, `missing rendered button ${label}`);
+      await act(async () => { button.click(); });
+    },
+    snapshot() {
+      return ["catalog", "create", "service", storageKey].map(record => readFileSync(path(record)));
+    },
+    catalog: () => JSON.parse(readFileSync(path("catalog"), "utf8")),
+    setCatalog: (rows: readonly FixtureHistoryRow[]) => writeFileSync(path("catalog"), JSON.stringify(rows)),
+    preferences() {
+      const preferences = parsePresentation(JSON.parse(readFileSync(path(storageKey), "utf8")));
+      assert(preferences);
+      return preferences;
+    },
+    savedRecord: () => JSON.parse(readFileSync(path(storageKey), "utf8")),
+    replaceExposures(exposures: readonly CreateExposure[]) {
+      const current = JSON.parse(readFileSync(path(storageKey), "utf8"));
+      writeFileSync(path(storageKey), JSON.stringify({ ...current, exposures }));
+    },
+  };
+}
+
+const recheck = "Перевірити знову";
+const retryHistory = "Повторити завантаження історії";
+const historyCall: FixtureCall = { command: "local_session_product", op: "history" };
+
+function operations(calls: readonly FixtureCall[]) {
+  return calls.map(({ command, op, reference, presented }) => ({
+    command, ...(op ? { op } : {}), ...(reference ? { reference } : {}), ...(presented ? { presented } : {}),
+  }));
+}
+
+test("Recheck observes readiness without reconciling History", async () => {
+  await withProductFixture([legacyRow], null, async fixture => {
+    const { host, calls, writes, container } = fixture;
+    const [historyPoll, statusPoll] = fixture.timerIds(5000, true);
+    const [startupCreateTick, inventoryPoll] = fixture.timerIds(1000, false);
+    assert(historyPoll !== undefined);
+    assert(inventoryPoll !== undefined);
+    assert.match(container.textContent, /Exact restored session/);
+    assert.equal(container.find(node => node.attributes.get("aria-label") === "Відкрити Exact restored session"), undefined);
+
+    host.recoverCreate = true;
+    await fixture.tick(startupCreateTick);
+    const exposure = fixture.preferences().exposures?.[0];
+    assert.equal(exposure?.reference, originalCreate.reference);
+    assert.equal(exposure.state, "unresolved");
+    assert(container.find(node => node.attributes.get("id") === `tab-${exposure.runtimeId}`));
+
+    host.readiness = { ...service, agent_ready: false, issue: "agent_unavailable" };
+    await fixture.tick(statusPoll);
+    assert.match(container.textContent, /Агент · Недоступний/);
+    assert.match(container.textContent, /Exact restored session/);
+    assert.doesNotMatch(container.textContent, /Створити локальну сесію/);
+    assert(!fixture.timerIds(1000, false).includes(inventoryPoll), "outage stopped the inventory poll");
+    const { views } = fixture.preferences();
+    const legacyTab = { runtimeId: legacyRuntime.runtime_id, sessionId: null };
+    assert.deepEqual(views, { open: [legacyRuntime.runtime_id, exposure.runtimeId], active: legacyRuntime.runtime_id });
+    assert.deepEqual(fixture.savedRecord().open[0], legacyTab);
+    assert.equal(fixture.savedRecord().active, legacyRuntime.runtime_id);
+    assert.deepEqual(fixture.preferences().exposures, [exposure]);
+
+    host.pendingExit = true;
+    host.readiness = service;
+    host.codex = "ready";
+    let resolveInventory!: (inventory: Inventory) => void;
+    const recovered = new Promise<Inventory>(resolve => { resolveInventory = resolve; });
+    host.inventory = () => recovered;
+    const before = fixture.snapshot();
+    const beforeClick = calls.length;
+    const beforeWrites = writes.length;
+    const [createTick, unexpectedTimer] = fixture.timerIds(1000, false);
+    assert(createTick !== undefined && unexpectedTimer === undefined);
+
+    await fixture.click(recheck);
+    assert.deepEqual(operations(calls.slice(beforeClick)), [
+      { command: "local_service_status" },
+      { command: "local_session_product", op: "provider_readiness" },
+      { command: "local_inventory" },
+    ]);
+    await act(async () => { resolveInventory({ agent_pid: 42, runtimes: [legacyRuntime] }); });
+    assert.match(container.textContent, /Codex · Готовий/);
+    assert.match(container.textContent, /● Підключено/);
+    assert(container.find(node => node.textContent === "Створити локальну сесію" && node.localName === "button" &&
+      !node.attributes.has("disabled")));
+    assert(container.find(node => node.attributes.get("aria-label") === "Відкрити Exact restored session"),
+      "the History row uses the published matching inventory");
+    assert.equal(calls.length, beforeClick + 3);
+    assert.equal(writes.length, beforeWrites);
+    assert.deepEqual(fixture.snapshot(), before);
+    assert.deepEqual(fixture.preferences().views, views);
+    assert.deepEqual(fixture.savedRecord().open[0], legacyTab);
+    assert.deepEqual(fixture.preferences().exposures, [exposure]);
+    assert(fixture.timerIds(1000, false).includes(createTick));
+    assert(fixture.timerIds(5000, true).includes(historyPoll));
+
+    const beforeSteady = calls.length;
+    await fixture.click(recheck);
+    assert.deepEqual(operations(calls.slice(beforeSteady)), [
+      { command: "local_service_status" }, { command: "local_session_product", op: "provider_readiness" },
+    ]);
+    assert.deepEqual(fixture.snapshot(), before);
+    assert.equal(writes.length, beforeWrites);
+
+    const beforePoll = calls.length;
+    await fixture.tick(historyPoll);
+    assert.deepEqual(operations(calls.slice(beforePoll)), [historyCall]);
+    assert.deepEqual(fixture.catalog(), [legacyRow, pendingExit]);
+    assert.equal(writes.length, beforeWrites + 1);
+    assert.deepEqual(fixture.savedRecord().open, [
+      { ...legacyTab, sessionId: legacyRow.session_id },
+      { runtimeId: exposure.runtimeId, sessionId: exposure.sessionId },
+    ]);
+    assert.deepEqual(savedTab(fixture.preferences(), legacyRuntime.runtime_id), fixture.savedRecord().open[0]);
+    assert.deepEqual(fixture.preferences().views, views);
+    assert.deepEqual(fixture.preferences().exposures, [exposure]);
+
+    const beforeCreate = calls.length;
+    await fixture.tick(createTick);
+    assert.deepEqual(operations(calls.slice(beforeCreate)), [
+      { command: "local_create_status" },
+      { command: "local_create_status", reference: originalCreate.reference, presented: true },
+      historyCall,
+    ]);
+    assert.deepEqual(fixture.preferences().exposures, [{ ...exposure, state: "presented" }]);
+    assert.equal(writes.length, beforeWrites + 2);
+    assert(fixture.timerIds(5000, true).includes(historyPoll));
+  });
+});
+
+const unavailableW1Owner = { ...w1Row, observation: "unavailable", original_owner: null } as const;
+const unavailableAgent = { ...service, agent_ready: false, issue: "agent_unavailable" } as const;
+const recheckObservations = [
+  { command: "local_service_status" },
+  { command: "local_session_product", op: "provider_readiness" },
+  { command: "local_inventory" },
+];
+const w1ObserverAttach = {
+  command: "terminal_attach", runtimeId: w1Tab.runtimeId, observer: true, historyTarget: { session_id: w1Tab.sessionId },
+};
+
+for (const scenario of ["service recovery", "already Ready", "inventory retry"] as const) {
+  test(`Independent History after Recheck restores the selected W1 observer (${scenario})`, async () => {
+    const recheckFromReady = scenario !== "service recovery";
+    await withProductFixture([recheckFromReady ? unavailableW1Owner : w1Row], null, async fixture => {
+      const { host, calls, container } = fixture;
+      const isAttached = () => Boolean(container.find(node => node.attributes.has("data-terminal-attached")));
+      assert.equal(fixture.preferences().views.active, w1Tab.runtimeId);
+      assert.match(container.textContent, /Restored W1 session/);
+      assert(calls.some(call => call.op === "history"));
+      assert(!calls.some(call => call.command === "terminal_attach"));
+      assert.equal(isAttached(), false);
+
+      host.readiness = service;
+      const [historyPoll] = fixture.timerIds(5000, true);
+      let resolveInventory!: (inventory: Inventory) => void;
+      let rejectInventory!: (error: Error) => void;
+      const recovered = new Promise<Inventory>((resolve, reject) => {
+        resolveInventory = resolve;
+        rejectInventory = reject;
+      });
+      let completeHistory!: () => void;
+      host.historyWait = new Promise<void>(resolve => { completeHistory = resolve; });
+      fixture.setCatalog([w1Row]);
+      const before = fixture.snapshot();
+      await fixture.tick(historyPoll);
+      host.inventory = () => recovered;
+      const beforeRecheck = calls.length;
+      await fixture.click(recheck);
+      assert.deepEqual(operations(calls.slice(beforeRecheck)), recheckObservations);
+
+      const inventory = { agent_pid: 41, runtimes: [] };
+      if (scenario === "inventory retry") {
+        const beforeFailure = fixture.timerIds(1000, false);
+        await act(async () => { rejectInventory(Error("Inventory unavailable")); });
+        assert.match(container.textContent, /Inventory unavailable/);
+        assert.equal(isAttached(), false);
+        await act(async () => { completeHistory(); });
+        host.historyWait = undefined;
+        await fixture.tick(historyPoll);
+        assert.equal(isAttached(), false);
+        const [retry] = fixture.timerIds(1000, false).filter(id => !beforeFailure.includes(id));
+        host.inventory = () => inventory;
+        await fixture.tick(retry);
+        assert.deepEqual(operations(calls.slice(beforeRecheck)), [...recheckObservations, historyCall, { command: "local_inventory" }]);
+      } else {
+        await act(async () => { resolveInventory(inventory); });
+        assert.deepEqual(operations(calls.slice(beforeRecheck)), recheckObservations);
+        assert.equal(isAttached(), false);
+        await act(async () => { completeHistory(); });
+      }
+      assert.match(container.textContent, /● Підключено/);
+      assert.deepEqual(fixture.snapshot(), before);
+      assert.equal(isAttached(), false);
+
+      host.historyWait = undefined;
+      fixture.setCatalog([unavailableW1Owner]);
+      await fixture.tick(historyPoll);
+      assert.equal(isAttached(), false);
+
+      fixture.setCatalog([w1Row]);
+      await fixture.tick(historyPoll);
+      assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), [w1ObserverAttach]);
+      assert(isAttached());
+      await fixture.tick(historyPoll);
+      assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), [w1ObserverAttach]);
+      assert(!calls.some(call => call.command === "local_create_session" ||
+        /^terminal_(input|resize|confirm_writer|paste)/.test(call.command)));
+    }, { tab: w1Tab, readiness: recheckFromReady ? service : unavailableAgent });
+  });
+}
+
+test("A superseded Recheck inventory cannot release the current W1 restoration", async () => {
+  await withProductFixture([unavailableW1Owner], null, async fixture => {
+    const { host, calls } = fixture;
+    const inventory = { agent_pid: 41, runtimes: [] };
+    const [historyPoll] = fixture.timerIds(5000, true);
+    let resolveOlder!: (sample: Inventory) => void;
+    const older = new Promise<Inventory>(resolve => { resolveOlder = resolve; });
+    host.inventory = () => older;
+    const beforeOlder = calls.length;
+    await fixture.click(recheck);
+    assert.deepEqual(operations(calls.slice(beforeOlder)), recheckObservations);
+
+    let resolveCurrent!: (sample: Inventory) => void;
+    const current = new Promise<Inventory>(resolve => { resolveCurrent = resolve; });
+    host.inventory = () => current;
+    const beforeCurrent = calls.length;
+    await fixture.click(recheck);
+    assert.deepEqual(operations(calls.slice(beforeCurrent)), recheckObservations);
+
+    fixture.setCatalog([w1Row]);
+    await act(async () => { resolveOlder(inventory); });
+    await fixture.tick(historyPoll);
+    assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), []);
+    await act(async () => { resolveCurrent(inventory); });
+    assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), []);
+    await fixture.tick(historyPoll);
+    assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), [w1ObserverAttach]);
+  }, { tab: w1Tab, readiness: service });
+});
+
+test("History started after an older Recheck cannot release a newer W1 restoration", async () => {
+  await withProductFixture([unavailableW1Owner], null, async fixture => {
+    const { host, calls } = fixture;
+    const [historyPoll] = fixture.timerIds(5000, true);
+    await fixture.click(recheck);
+
+    let completeHistory!: () => void;
+    host.historyWait = new Promise<void>(resolve => { completeHistory = resolve; });
+    fixture.setCatalog([w1Row]);
+    const beforeHistory = calls.length;
+    await fixture.tick(historyPoll);
+    assert.deepEqual(operations(calls.slice(beforeHistory)), [historyCall]);
+
+    const beforeRecheck = calls.length;
+    await fixture.click(recheck);
+    assert.deepEqual(operations(calls.slice(beforeRecheck)), recheckObservations);
+    await act(async () => { completeHistory(); });
+    assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), []);
+
+    host.historyWait = undefined;
+    await fixture.tick(historyPoll);
+    assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), [w1ObserverAttach]);
+  }, { tab: w1Tab, readiness: service });
+});
+
+for (const recheckWithoutSelection of [false, true]) {
+  test(`Changing selection invalidates pending W1 restoration (Recheck away: ${recheckWithoutSelection})`, async () => {
+    await withProductFixture([unavailableW1Owner], null, async fixture => {
+      const { host, calls, container } = fixture;
+      const [historyPoll] = fixture.timerIds(5000, true);
+      let resolveInventory!: (sample: Inventory) => void;
+      const pending = new Promise<Inventory>(resolve => { resolveInventory = resolve; });
+      host.inventory = () => pending;
+      await fixture.click(recheck);
+
+      await fixture.click("← Усі сесії");
+      assert.equal(fixture.preferences().views.active, null);
+      if (recheckWithoutSelection) await fixture.click(recheck);
+      const tab = container.find(node => node.attributes.get("id") === `tab-${w1Tab.runtimeId}`);
+      assert(tab);
+      await act(async () => { tab.click(); });
+      assert.equal(fixture.preferences().views.active, w1Tab.runtimeId);
+
+      await act(async () => { resolveInventory({ agent_pid: 41, runtimes: [] }); });
+      fixture.setCatalog([w1Row]);
+      await fixture.tick(historyPoll);
+      assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), []);
+      await fixture.click(recheck);
+      assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), []);
+      await fixture.tick(historyPoll);
+      assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), [w1ObserverAttach]);
+    }, { tab: w1Tab, readiness: service });
+  });
+}
+
+test("History publication retires the restored W1 reader on a Runtime-only local claim", async () => {
+  await withProductFixture([w1Row], null, async fixture => {
+    const { calls, container } = fixture;
+    const isAttached = () => Boolean(container.find(node => node.attributes.has("data-terminal-attached")));
+    const [historyPoll] = fixture.timerIds(5000, true);
+    assert(isAttached());
+
+    fixture.setCatalog([{ ...w1Row, observation: "unavailable", original_owner: null }]);
+    await fixture.tick(historyPoll);
+    assert(isAttached());
+    assert.match(container.textContent, /Перевіряємо стан сесії · режим перегляду/);
+
+    const collision = { ...legacyRow, runtime_id: w1Tab.runtimeId, display_name: "Local Runtime claim" };
+    fixture.setCatalog([w1Row, collision]);
+    const beforeCollision = calls.length;
+    await fixture.tick(historyPoll);
+    assert.match(container.textContent, /Local Runtime claim/);
+    assert.equal(isAttached(), false);
+    assert.deepEqual(operations(calls.slice(beforeCollision)), [historyCall, { command: "terminal_detach" }]);
+    assert.deepEqual(calls[beforeCollision + 1], { command: "terminal_detach", viewId: w1View, failure: undefined });
+  }, { tab: w1Tab, readiness: service });
+});
+
+test("History retry reconciles a History-only fault", async () => {
+  await withProductFixture([], "History temporarily unavailable", async fixture => {
+    const { host, calls, container } = fixture;
+    const historyPanel = container.find(node => node.attributes.get("aria-label") === "Історія сесій");
+    assert(historyPanel);
+    const fault = historyPanel.find(node => node.attributes.get("role") === "status");
+    assert.equal(fault?.textContent, "History temporarily unavailable");
+    assert(fault?.parentNode?.find(node => node.localName === "button" && node.textContent === retryHistory));
+    assert.doesNotMatch(container.textContent, /Reconciled exact exit/);
+    assert.deepEqual(fixture.catalog(), []);
+    host.pendingExit = true;
+
+    const beforeRejected = calls.length;
+    await fixture.click(retryHistory);
+    assert.deepEqual(operations(calls.slice(beforeRejected)), [historyCall]);
+    assert.match(container.textContent, /History temporarily unavailable/);
+    assert.deepEqual(fixture.catalog(), []);
+
+    host.historyFault = null;
+    const beforeRetry = calls.length;
+    await fixture.click(retryHistory);
+    assert.deepEqual(operations(calls.slice(beforeRetry)), [historyCall]);
+    assert.deepEqual(fixture.catalog(), [pendingExit]);
+    assert.match(container.textContent, /Reconciled exact exit/);
+    assert.doesNotMatch(container.textContent, /History temporarily unavailable|Повторити завантаження історії/);
+    assert.deepEqual(fixture.writes, []);
+  });
+});
+
+for (const localFirst of [true, false]) {
+  test(`Paginated same-Session local claim retires the exact W1 View (local first: ${localFirst})`, async () => {
+    await withProductFixture([w1Row], null, async fixture => {
+      const { calls, container, host } = fixture;
+      const [poll] = fixture.timerIds(5000, true);
+      const isAttached = () => Boolean(container.find(node => node.attributes.has("data-terminal-attached")));
+      assert(isAttached());
+      host.historyPage = 1;
+      fixture.setCatalog([w1Row, w1Row]);
+      await fixture.tick(poll);
+      assert(isAttached());
+      assert.equal(container.querySelectorAll('[role="tab"]').length, 1);
+
+      const claim = { ...legacyRow, session_id: w1Tab.sessionId, display_name: "Local Session claim" };
+      fixture.setCatalog(localFirst ? [claim, w1Row] : [w1Row, claim]);
+      const start = calls.length;
+      await fixture.tick(poll);
+      assert.equal(isAttached(), false);
+      assert.deepEqual(operations(calls.slice(start)), [historyCall, historyCall, { command: "terminal_detach" }]);
+      assert.deepEqual(calls.slice(start, start + 2).map(call => call.request?.cursor), [null, "0".repeat(32)]);
+      assert.deepEqual(calls[start + 2], { command: "terminal_detach", viewId: w1View, failure: undefined });
+      assert.equal(container.find(node => node.attributes.get("aria-label") === "Відкрити Restored W1 session"), undefined);
+      assert.equal(container.find(node => node.attributes.get("aria-label") === "Відкрити Local Session claim"), undefined);
+      await fixture.tick(poll);
+      assert.equal(calls.filter(call => call.command === "terminal_attach").length, 1);
+      assert.equal(calls.filter(call => call.command === "terminal_detach").length, 1);
+    }, { tab: w1Tab, readiness: service });
+  });
+}
+
+function managedFixture(provider: ProviderProfile) {
+  const operation = originalCreate.disposition;
+  assert(operation.result === "launched");
+  const runtime = { ...operation.runtime, command: provider === "claude_code" ? "claude" : "codex" };
+  const managed = { runtime, operation: { ...originalCreate, profile: provider, disposition: { ...operation, runtime } } };
+  const tab = { runtimeId: runtime.runtime_id, sessionId: runtime.session_id };
+  const exposure: CreateExposure = {
+    ...tab, sessionId: runtime.session_id, reference: originalCreate.reference,
+    operationId: testId(9), state: "presented",
+  };
+  const other: CreateExposure = {
+    reference: testId(30), sessionId: testId(31), runtimeId: testId(32), operationId: testId(33), state: "closed",
+  };
+  const row: DesktopSessionHistoryRow = {
+    ...legacyRow, origin: "managed", provider, display_name: "Exact managed session",
+    session_id: runtime.session_id, runtime_id: runtime.runtime_id, operation_id: exposure.operationId, workspace_id: testId(6),
+  };
+  return { managed, tab, exposure, other, row };
+}
+
+for (const provider of ["claude_code", "codex"] as const) {
+  for (const state of ["closed", "presented"] as const) {
+    test(`History reopens the exact ${provider} Runtime from a ${state} exposure`, async () => {
+      const { managed, tab, exposure, other, row } = managedFixture(provider);
+      await withProductFixture([row], null, async fixture => {
+        const { host, calls, writes, attachWrites, container } = fixture;
+        const isAttached = () => Boolean(container.find(node => node.attributes.has("data-terminal-attached")));
+        if (state === "closed") {
+          assert(isAttached());
+          const close = container.find(node => node.attributes.get("aria-label")?.startsWith("Закрити вкладку ") === true);
+          assert(close);
+          await act(async () => { close.click(); });
+          assert(calls.some(call => call.command === "terminal_detach" && call.viewId === testId(40)));
+        }
+        assert.equal(isAttached(), false);
+        assert.deepEqual(fixture.preferences().views.open, []);
+        const [recovery] = fixture.timerIds(1000, false);
+        await fixture.tick(recovery);
+        assert(calls.some(call => call.command === "local_create_status" && !call.reference));
+        assert.deepEqual(fixture.preferences().views.open, []);
+        assert.deepEqual(fixture.preferences().exposures, [{ ...exposure, state }, other]);
+
+        host.createStatus = () => Promise.reject(Error("Create status unavailable"));
+        const start = calls.length;
+        const beforeWrites = writes.length;
+        await fixture.click("Відкрити Exact managed session");
+        assert.deepEqual(operations(calls.slice(start, start + 4)), [
+          historyCall, { command: "local_inventory" }, { command: "local_create_status", reference: exposure.reference },
+          { command: "terminal_attach" },
+        ]);
+        assert(isAttached());
+        const attaches = calls.filter(call => call.command === "terminal_attach");
+        assert.equal(attaches.length, state === "closed" ? 2 : 1);
+        assert.deepEqual(attaches[attaches.length - 1], { command: "terminal_attach", runtimeId: tab.runtimeId });
+        const freshView = state === "closed" ? testId(41) : testId(40);
+        assert(calls.slice(start).some(call => call.command === "terminal_read" && call.viewId === freshView));
+        const confirmation = calls.slice(start).find(call => call.command === "terminal_confirm_writer");
+        assert.deepEqual(confirmation?.expected, {
+          agent_pid: 41, session_id: tab.sessionId, operation_id: exposure.operationId, workspace_id: row.workspace_id,
+        });
+        assert.deepEqual(confirmation?.terminal, {
+          ...w1Status.terminal, view_id: freshView, target: {
+            ...w1Status.terminal.target, runtime_id: tab.runtimeId, pane: managed.runtime.pane_id, pid: managed.runtime.pane_pid,
+          },
+        });
+        assert.equal(writes.length, beforeWrites + 1);
+        assert.equal(attachWrites[attachWrites.length - 1], beforeWrites + 1);
+        assert.deepEqual(fixture.savedRecord(), {
+          version: 3, open: [tab], active: tab.sessionId, fontSize: 14, expanded: false, exposures: [exposure, other],
+        });
+        assert(!calls.some(call => call.command === "local_create_session" || call.op === "stop"));
+      }, { tab: state === "closed" ? tab : null, readiness: service, managed, exposures: [exposure, other] });
+    });
+  }
+}
+
+for (const failure of ["unresolved", "conflict", "changed marker", "changed inventory", "storage"] as const) {
+  test(`Settled History Open refuses ${failure}`, async () => {
+    const { managed, exposure, other, row } = managedFixture("codex");
+    const marker: CreateExposure = failure === "unresolved" ? { ...exposure, state: "unresolved" }
+      : failure === "conflict" ? { ...exposure, operationId: testId(34) } : exposure;
+    await withProductFixture([row], null, async fixture => {
+      const { host, calls, writes } = fixture;
+      host.createStatus = () => {
+        if (failure === "changed marker") fixture.replaceExposures([{ ...exposure, reference: testId(35) }, other]);
+        return Promise.reject(Error("Create status unavailable"));
+      };
+      host.writeFault = failure === "storage";
+      if (failure === "changed inventory") {
+        let rejectStatus!: (reason: Error) => void;
+        host.createStatus = () => new Promise<never>((_, reject) => { rejectStatus = reject; });
+        await fixture.click("Відкрити Exact managed session");
+        host.inventory = () => ({ agent_pid: 42, runtimes: [{ ...managed.runtime, pane_pid: 64 }] });
+        const inventoryPolls = fixture.timerIds(1000, false);
+        await fixture.tick(inventoryPolls[inventoryPolls.length - 1]);
+        await act(async () => { rejectStatus(Error("Create status unavailable")); });
+      } else {
+        await fixture.click("Відкрити Exact managed session");
+      }
+      assert(calls.some(call => call.command === "local_create_status" && call.reference === marker.reference));
+      assert(!calls.some(call => call.command === "terminal_attach" || call.command === "local_create_session"));
+      assert.deepEqual(fixture.preferences().views.open, []);
+      assert.deepEqual(writes, []);
+    }, { tab: null, readiness: service, managed, exposures: [marker, other] });
+  });
+}
+
+test("History Open refuses a stale bound managed pane", async () => {
+  const { managed, tab, exposure, row } = managedFixture("codex");
+  await withProductFixture([row], null, async fixture => {
+    const { host, calls, writes, container } = fixture;
+    assert(container.find(node => node.attributes.has("data-terminal-attached")));
+    host.inventory = () => ({ agent_pid: 41, runtimes: [{ ...managed.runtime, pane_pid: 64 }] });
+    host.createStatus = () => Promise.reject(Error("Create status unavailable"));
+    await fixture.click("Відкрити Exact managed session");
+    assert(calls.some(call => call.command === "local_create_status" && call.reference === exposure.reference));
+    assert.deepEqual(calls.filter(call => call.command === "terminal_detach"), [
+      { command: "terminal_detach", viewId: testId(40), failure: undefined },
+    ]);
+    assert.equal(calls.filter(call => call.command === "terminal_attach").length, 1);
+    assert.deepEqual(writes, []);
+  }, { tab, readiness: service, managed, exposures: [exposure] });
+});
+
+test("Deliberate W1 History Open works while Recheck inventory is pending", async () => {
+  const unavailable = { ...service, agent_ready: false, issue: "agent_unavailable" } as const;
+  await withProductFixture([w1Row], null, async fixture => {
+    const { host, calls, container } = fixture;
+    host.readiness = service;
+    let publish!: (inventory: Inventory) => void;
+    const pending = new Promise<Inventory>(resolve => { publish = resolve; });
+    host.inventory = () => pending;
+    await fixture.click(recheck);
+    assert(!calls.some(call => call.command === "terminal_attach"));
+    await fixture.click("Відкрити Restored W1 session");
+    assert(container.find(node => node.attributes.has("data-terminal-attached")));
+    await act(async () => { publish({ agent_pid: 41, runtimes: [] }); });
+    assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), [{
+      command: "terminal_attach", runtimeId: w1Tab.runtimeId, observer: true, historyTarget: { session_id: w1Tab.sessionId },
+    }]);
+  }, { tab: w1Tab, readiness: unavailable });
+});
+
+function withRestoredControlFixture(run: (fixture: ReturnType<typeof productFixture>) => Promise<void>) {
+  const { managed, tab, exposure, row } = managedFixture("codex");
+  return withProductFixture([row, w1Row], null, run, {
+    tab, backgroundTab: w1Tab, readiness: service, managed, exposures: [exposure],
+  });
+}
+
+const requestControl = "Запросити керування";
+const observerView = testId(40);
+const admittedView = testId(41);
+
+function writerOutput(fixture: ReturnType<typeof productFixture>, data: number[]): Chunk {
+  const status = fixture.terminalStatus(admittedView);
+  return {
+    data, writable: true, closed: false, geometry: null, paste_incarnation: testId(44),
+    status: { ...status, epoch: { agent: status.terminal.agent_epoch, owner: testId(45) } },
+  };
+}
+
+async function backgroundTabAction(fixture: ReturnType<typeof productFixture>, action: "close" | "select") {
+  const tab = fixture.container.find(node => node.attributes.get("id") === `tab-${w1Tab.runtimeId}`);
+  assert(tab);
+  if (action === "close") await fixture.click(`Закрити вкладку ${tab.textContent}`);
+  else await act(async () => { tab.click(); });
+}
+
+test("closing a background tab preserves the admitted writer renderer and output", async () => {
+  await withRestoredControlFixture(async fixture => {
+    const { calls, container } = fixture;
+    assert.equal(container.querySelectorAll('[role="tab"]').length, 2);
+    await fixture.click(requestControl);
+    assert.deepEqual(calls.filter(call => call.command === "terminal_confirm_writer").map(call => call.terminal?.view_id), [admittedView]);
+    await fixture.deliver(admittedView, writerOutput(fixture, [66]));
+    const [observer, writer] = await fixture.renderedTerminals();
+    assert(observer?.disposed && writer?.opened && !writer.disposed);
+    assert.deepEqual(writer.output, [66]);
+    assert.match(container.textContent, /Ви керуєте/);
+
+    const beforeClose = calls.length;
+    const active = fixture.preferences().views.active;
+    await backgroundTabAction(fixture, "close");
+    assert.deepEqual(fixture.preferences().views, { active, open: [active] });
+    await fixture.deliver(admittedView, writerOutput(fixture, [67]));
+
+    assert.equal((await fixture.renderedTerminals()).length, 2);
+    assert.equal(writer.disposed, false);
+    assert.deepEqual(writer.output, [66, 67]);
+    assert.match(container.textContent, /Ви керуєте/);
+    assert.deepEqual(calls.slice(beforeClose).filter(call => call.command === "terminal_read").map(call => call.viewId), [admittedView]);
+
+    const status = fixture.terminalStatus(admittedView);
+    await fixture.deliver(admittedView, {
+      data: [68], writable: false, observer_ready: true, closed: false,
+      geometry: null, status: { ...status, epoch: { agent: status.terminal.agent_epoch, owner: testId(45) } },
+    });
+    assert.deepEqual(writer.output, [66, 67, 68]);
+    assert.equal(writer.disposed, false);
+    assert.match(container.textContent, /Режим перегляду/);
+    assert.deepEqual(calls.filter(call => call.command === "terminal_detach").map(call => call.viewId), [observerView]);
+    assert(!calls.some(call => call.op === "stop"));
+  });
+});
+
+for (const action of ["close", "select"] as const) {
+  test(`a background tab ${action} invalidates a parked writer confirmation`, async () => {
+    await withRestoredControlFixture(async fixture => {
+      const { host, calls, container } = fixture;
+      let confirm!: () => void;
+      host.confirmWriter = () => new Promise<void>(resolve => { confirm = resolve; });
+      await fixture.click(requestControl);
+      assert(calls.some(call => call.command === "terminal_confirm_writer" && call.terminal?.view_id === admittedView));
+      const [observer, candidate] = await fixture.renderedTerminals();
+      assert(observer?.opened && candidate && !candidate.opened);
+
+      const active = fixture.preferences().views.active;
+      await backgroundTabAction(fixture, action);
+      assert.equal(fixture.preferences().views.active, action === "close" ? active : w1Tab.runtimeId);
+      assert.equal(candidate.disposed, true);
+      await act(async () => { confirm(); });
+
+      assert.equal(observer.disposed, action === "select");
+      assert.equal(candidate.opened, false);
+      assert.equal(candidate.disposed, true);
+      assert.doesNotMatch(container.textContent, /Ви керуєте/);
+      assert(!calls.some(call => call.command === "terminal_read" && call.viewId === admittedView));
+      assert.deepEqual(calls.filter(call => call.command === "terminal_detach" && call.viewId === admittedView)
+        .map(call => call.viewId), [admittedView]);
+      assert(!calls.some(call => call.op === "stop"));
+    });
+  });
+}
+
+for (const change of ["selection", "identity", "stream"] as const) {
+  test(`an admitted writer detaches on a real ${change} change`, async () => {
+    await withRestoredControlFixture(async fixture => {
+      const { calls, container, host } = fixture;
+      await fixture.click(requestControl);
+      const [, writer] = await fixture.renderedTerminals();
+      assert(writer?.opened && !writer.disposed);
+      await fixture.deliver(admittedView, writerOutput(fixture, [66]));
+      assert.match(container.textContent, /Ви керуєте/);
+
+      if (change === "selection") {
+        await backgroundTabAction(fixture, "select");
+        assert.equal(fixture.preferences().views.active, w1Tab.runtimeId);
+      } else if (change === "identity") {
+        const { managed } = managedFixture("codex");
+        host.inventory = () => ({ agent_pid: 41, runtimes: [{ ...managed.runtime, pane_pid: 64 }] });
+        const polls = fixture.timerIds(1000, false);
+        await fixture.tick(polls[polls.length - 1]);
+      } else {
+        const chunk = writerOutput(fixture, [67]);
+        const status = fixture.terminalStatus(admittedView);
+        await fixture.deliver(admittedView, { ...chunk, status: {
+          ...status, terminal: { ...status.terminal, view_id: testId(46) },
+        } });
+      }
+      assert.equal(writer.disposed, true);
+      assert.deepEqual(writer.output, [66]);
+      assert.equal(calls.filter(call => call.command === "terminal_detach" && call.viewId === admittedView).length, 1);
+      assert(!calls.some(call => call.op === "stop"));
+    });
+  });
+}

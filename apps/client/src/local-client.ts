@@ -16,7 +16,42 @@ export interface RuntimeInfo {
   readonly workspace_id?: string | null;
   readonly operation_id?: string | null;
 }
-export interface Inventory { readonly agent_pid: number; readonly runtimes: readonly RuntimeInfo[] }
+export interface Inventory {
+  readonly agent_pid: number;
+  readonly runtimes: readonly RuntimeInfo[];
+  readonly sourceId?: string;
+}
+
+export interface SessionHistoryRow {
+  readonly session_id: string;
+  readonly runtime_id: string | null;
+  readonly provider: ProviderProfile | null;
+  readonly workspace_id: string | null;
+  readonly workspace_label: string | null;
+  readonly display_name: string | null;
+  readonly origin: "managed" | "legacy_managed" | "enrolled_w1";
+  readonly observation: "running" | "confirmed_exited" | "unavailable";
+  readonly operation_id: string | null;
+  readonly source_id: string | null;
+  readonly original_owner: Inventory | null;
+}
+export interface StopIdentity {
+  readonly session_id: string;
+  readonly runtime_id: string;
+  readonly mutation_id: string;
+}
+const stopStatuses = ["stopped", "already_exited", "refused", "not_stopped", "unconfirmed", "conflict"] as const;
+type StopStatus = typeof stopStatuses[number];
+export interface DesktopSessionHistoryRow extends SessionHistoryRow {
+  readonly title_revision: number;
+  readonly can_stop: boolean;
+  readonly stop_operation: { readonly operation: StopIdentity; readonly status: "unconfirmed" | "stopped" } | null;
+}
+type SessionHistoryPage<Row extends SessionHistoryRow = DesktopSessionHistoryRow> = {
+  readonly result: "history";
+  readonly rows: readonly Row[];
+  readonly next_cursor: string | null;
+} | { readonly result: "blocked"; readonly issue: WorkspaceIssue };
 export interface Attachment { readonly view_id: string; readonly cols: number; readonly rows: number }
 export interface TerminalSize { readonly cols: number; readonly rows: number }
 export interface ResizeEpoch { readonly agent: string; readonly owner: string }
@@ -40,13 +75,32 @@ export interface TerminalRestoration {
   readonly session_id: string;
   readonly operation_id: string | null;
 }
+interface TerminalObserverUpgrade {
+  readonly restoration: TerminalRestoration;
+  readonly owner: { readonly kind: "local" } | { readonly kind: "history"; readonly source_id: string };
+}
 export interface TerminalInventoryBinding {
   readonly agent_pid: number;
   readonly session_id: string;
   readonly operation_id: string | null;
   readonly workspace_id: string | null;
 }
-export type TerminalAttachOptions = { readonly observer: true } | { readonly restoration: TerminalRestoration };
+export type TerminalAttachOptions = {
+  readonly observer: true;
+  readonly historyTarget?: { readonly session_id: string };
+  readonly restoration?: never;
+  readonly observerUpgrade?: never;
+} | {
+  readonly restoration: TerminalRestoration;
+  readonly observer?: never;
+  readonly historyTarget?: never;
+  readonly observerUpgrade?: never;
+} | {
+  readonly observerUpgrade: TerminalObserverUpgrade;
+  readonly observer?: never;
+  readonly historyTarget?: never;
+  readonly restoration?: never;
+};
 export interface CommittedGeometry {
   readonly size: TerminalSize;
   readonly revision: number;
@@ -79,6 +133,7 @@ export type TerminalClosure = { readonly reason: "overflow"; readonly high_water
   | { readonly reason: "eof" | "detached" | "geometry_timeout" };
 export interface Chunk {
   readonly writable: boolean;
+  readonly observer_ready?: boolean;
   readonly data: readonly number[];
   readonly closed: boolean;
   readonly status?: TerminalStatus | null;
@@ -158,6 +213,13 @@ export const workspaceIssueText = {
 } as const;
 type WorkspaceIssue = keyof typeof workspaceIssueText;
 type Blocked = { readonly result: "blocked"; readonly issue: WorkspaceIssue };
+type RenameReply = Blocked | {
+  readonly result: "renamed" | "title_conflict";
+  readonly session_id: string;
+  readonly display_name: string | null;
+  readonly title_revision: number;
+} | { readonly result: "rename_rejected"; readonly reason: "invalid_title" | "session_unknown" };
+type StopReply = Blocked | { readonly result: "stop"; readonly operation: StopIdentity; readonly status: StopStatus };
 export type WorkspaceSelection = Blocked | { readonly result: "cancelled" }
   | { readonly result: "selected"; readonly workspace: WorkspaceDisplay };
 export type WorkspaceReadiness = Blocked | { readonly result: "ready" };
@@ -237,6 +299,166 @@ function parseRuntime(value: unknown, inventory = false): RuntimeInfo {
   }
   throw Error("Некоректне походження сесії");
 }
+function historyLabel(value: unknown): string | null {
+  if (value === null) return null;
+  if (typeof value !== "string" || !value.trim() || new TextEncoder().encode(value).length > 512 ||
+      /[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(value)) throw Error("Некоректна назва в історії сесій");
+  return value;
+}
+
+function parseStopIdentity(value: unknown): StopIdentity {
+  const operation = record(value);
+  expectKeys(operation, "session_id", "runtime_id", "mutation_id");
+  return {
+    session_id: scopeId(operation.session_id), runtime_id: scopeId(operation.runtime_id),
+    mutation_id: scopeId(operation.mutation_id),
+  };
+}
+
+export function validSessionTitle(value: string) {
+  const title = value.trim();
+  return title.length > 0 && [...title].length <= 120 && new TextEncoder().encode(title).length <= 480 &&
+    !/[\p{Cc}\p{Cs}\u202a-\u202e\u2066-\u2069]/u.test(value);
+}
+
+export function parseSessionHistory(value: unknown): SessionHistoryPage {
+  const page = record(value);
+  if (page.result === "blocked") {
+    expectKeys(page, "result", "issue");
+    return { result: "blocked", issue: parseIssue(page.issue) };
+  }
+  expectKeys(page, "result", "rows", "next_cursor");
+  const cursor = page.next_cursor;
+  if (page.result !== "history" || !Array.isArray(page.rows) || page.rows.length > 16 ||
+      (cursor !== null && (typeof cursor !== "string" || !/^[0-9a-f]{32}$/.test(cursor)))) {
+    throw Error("Некоректна сторінка історії сесій");
+  }
+  const nullableId = (value: unknown) => value === null ? null : scopeId(value);
+  const rows = page.rows.map((value: unknown): DesktopSessionHistoryRow => {
+    const row = record(value);
+    expectKeys(row, "session_id", "runtime_id", "provider", "workspace_id", "workspace_label", "display_name",
+      "origin", "observation", "operation_id", "source_id", "original_owner", "title_revision", "can_stop", "stop_operation");
+    const { provider, origin, observation, can_stop } = row;
+    if ((provider !== null && provider !== "codex" && provider !== "claude_code") ||
+        (origin !== "managed" && origin !== "legacy_managed" && origin !== "enrolled_w1") ||
+        (observation !== "running" && observation !== "confirmed_exited" && observation !== "unavailable")) {
+      throw Error("Некоректний запис історії сесій");
+    }
+    const session_id = scopeId(row.session_id);
+    const runtime_id = nullableId(row.runtime_id);
+    const title_revision = integer(row.title_revision, 0, 0xffff_ffff);
+    const display_name = historyLabel(row.display_name);
+    if (title_revision > 0 && (display_name === null || !validSessionTitle(display_name))) {
+      throw Error("Некоректна збережена назва сесії");
+    }
+    let stop_operation: DesktopSessionHistoryRow["stop_operation"] = null;
+    if (row.stop_operation !== null) {
+      const stop = record(row.stop_operation);
+      expectKeys(stop, "operation", "status");
+      const operation = parseStopIdentity(stop.operation);
+      const { status } = stop;
+      if (origin === "enrolled_w1" ||
+          operation.session_id !== session_id || operation.runtime_id !== runtime_id ||
+          !(status === "unconfirmed" || (status === "stopped" && observation === "confirmed_exited"))) {
+        throw Error("Некоректний запис зупинки процесу");
+      }
+      stop_operation = { operation, status };
+    }
+    if (typeof can_stop !== "boolean" ||
+        (can_stop && (!runtime_id || origin === "enrolled_w1" || observation !== "running" || stop_operation))) {
+      throw Error("Некоректна можливість зупинки процесу");
+    }
+    const source_id = nullableId(row.source_id);
+    if ((origin === "enrolled_w1") !== Boolean(source_id) || (origin !== "enrolled_w1" && row.original_owner !== null)) {
+      throw Error("Некоректне джерело історії сесій");
+    }
+    let original_owner: Inventory | null = null;
+    if (row.original_owner !== null) {
+      const owner = record(row.original_owner);
+      expectKeys(owner, "source_id", "agent_pid", "session_id", "runtime_id", "operation_id", "workspace_id",
+        "pane_id", "pane_pid", "width", "height");
+      original_owner = {
+        sourceId: scopeId(owner.source_id),
+        ...parseInventory({ agent_pid: owner.agent_pid, runtimes: [{
+          session_id: owner.session_id, runtime_id: owner.runtime_id, operation_id: owner.operation_id,
+          workspace_id: owner.workspace_id, pane_id: owner.pane_id, pane_pid: owner.pane_pid,
+          width: integer(owner.width, 2, 500), height: integer(owner.height, 2, 200),
+          origin: "managed", command: "", exited: false,
+        }] }),
+      };
+    }
+    return {
+      session_id, runtime_id,
+      workspace_id: nullableId(row.workspace_id), workspace_label: historyLabel(row.workspace_label),
+      display_name, operation_id: nullableId(row.operation_id),
+      origin, observation, provider, source_id, original_owner, can_stop, stop_operation, title_revision,
+    };
+  });
+  return { result: "history", rows, next_cursor: cursor };
+}
+
+export async function readSessionHistory<Row extends SessionHistoryRow>(
+  read: (cursor: string | null) => Promise<SessionHistoryPage<Row>>,
+): Promise<readonly Row[]> {
+  const rows = new Map<string, Row>();
+  const cursors = new Set<string>();
+  let cursor: string | null = null;
+  do {
+    const page = await read(cursor);
+    if (page.result === "blocked") throw Error(workspaceIssueText[page.issue]);
+    for (const row of page.rows) rows.set(JSON.stringify(row), row);
+    cursor = page.next_cursor;
+    if (cursor && (!page.rows.length || cursors.has(cursor))) throw Error("Не вдалося прочитати всю історію сесій");
+    if (cursor) cursors.add(cursor);
+  } while (cursor);
+  return [...rows].sort(([leftKey, left], [rightKey, right]) =>
+    left.session_id.localeCompare(right.session_id) || leftKey.localeCompare(rightKey)).map(([, row]) => row);
+}
+
+const readHistoryPage = async (cursor: string | null) =>
+  parseSessionHistory(await invoke<unknown>("local_session_product", { request: { op: "history", cursor } }));
+
+function parseRenameReply(value: unknown): RenameReply {
+  const reply = record(value);
+  if (reply.result === "blocked") {
+    expectKeys(reply, "result", "issue");
+    return { result: "blocked", issue: parseIssue(reply.issue) };
+  }
+  if (reply.result === "rename_rejected") {
+    expectKeys(reply, "result", "reason");
+    if (reply.reason !== "invalid_title" && reply.reason !== "session_unknown") throw Error("Некоректна помилка перейменування");
+    return { result: reply.result, reason: reply.reason };
+  }
+  expectKeys(reply, "result", "session_id", "display_name", "title_revision");
+  const display_name = historyLabel(reply.display_name);
+  if ((reply.result !== "renamed" && reply.result !== "title_conflict") ||
+      (reply.result === "renamed" && (display_name === null || !validSessionTitle(display_name)))) {
+    throw Error("Некоректний результат перейменування");
+  }
+  return { result: reply.result, session_id: scopeId(reply.session_id), display_name,
+    title_revision: integer(reply.title_revision, reply.result === "renamed" ? 1 : 0, 0xffff_ffff) };
+}
+
+function parseStopReply(value: unknown, expected: StopIdentity): StopReply {
+  const reply = record(value);
+  if (reply.result === "blocked") {
+    expectKeys(reply, "result", "issue");
+    return { result: "blocked", issue: parseIssue(reply.issue) };
+  }
+  expectKeys(reply, "result", "operation", "status");
+  const operation = parseStopIdentity(reply.operation);
+  if (reply.result !== "stop" || !stopStatuses.some(status => status === reply.status) ||
+      operation.session_id !== expected.session_id || operation.runtime_id !== expected.runtime_id ||
+      operation.mutation_id !== expected.mutation_id) throw Error("Некоректний результат зупинки процесу");
+  return { result: "stop", operation, status: reply.status as StopStatus };
+}
+
+async function requestStop(op: "stop" | "stop_status", operation: StopIdentity) {
+  return parseStopReply(await invoke<unknown>("local_session_product", { request: {
+    op, session_id: operation.session_id, expected_runtime_id: operation.runtime_id, mutation_id: operation.mutation_id,
+  } }), operation);
+}
+
 export function parseAttachment(value: unknown): Attachment {
   const item = record(value);
   return { view_id: id(item.view_id), cols: integer(item.cols, 2, 500), rows: integer(item.rows, 2, 200) };
@@ -244,9 +466,14 @@ export function parseAttachment(value: unknown): Attachment {
 export function parseChunk(value: unknown): Chunk {
   const item = record(value);
   if (typeof item.writable !== "boolean" || typeof item.closed !== "boolean" || !Array.isArray(item.data) || item.data.length > 8192) throw Error("Некоректний потік термінала");
-  const chunk = { writable: item.writable, closed: item.closed, data: item.data.map((byte: unknown) => integer(byte, 0, 255)) };
+  const observerField = "observer_ready" in item;
+  if ((observerField && typeof item.observer_ready !== "boolean") ||
+    (item.observer_ready === true && (item.closed || item.writable))) throw Error("Некоректний стан спостерігача термінала");
+  const chunk = { writable: item.writable, closed: item.closed, data: item.data.map((byte: unknown) => integer(byte, 0, 255)),
+    ...(observerField ? { observer_ready: item.observer_ready === true } : {}) };
+  const fields = ["writable", "closed", "data", "status", "geometry", ...(observerField ? ["observer_ready"] : [])];
   if ("closure" in item) {
-    expectKeys(item, "writable", "closed", "data", "status", "geometry", "closure");
+    expectKeys(item, ...fields, "closure");
     if (!chunk.closed || chunk.writable || chunk.data.length || item.status !== null || item.geometry !== null) {
       throw Error("Некоректне закриття потоку термінала");
     }
@@ -270,7 +497,7 @@ export function parseChunk(value: unknown): Chunk {
   }
   if (!("status" in item) && !("geometry" in item)) return chunk;
   const optional = ["paste_incarnation", "paste_completion", "paste_admission"].filter(key => key in item);
-  expectKeys(item, "writable", "closed", "data", "status", "geometry", ...optional);
+  expectKeys(item, ...fields, ...optional);
   const status = item.status === null ? null : parseTerminalStatus(item.status);
   const geometry = item.geometry === null ? null : parseGeometryEvent(item.geometry);
   if (geometry && (chunk.closed || chunk.data.length || status)) throw Error("Некоректна межа зміни розміру");
@@ -898,8 +1125,68 @@ async function invokeFullscreen(action: "read" | "enter" | "exit" | "cancelExit"
   return result;
 }
 
+const providerAvailability = ["ready", "missing", "not_executable", "interpreter_unavailable"] as const;
+type ProviderAvailability = typeof providerAvailability[number];
+export interface ProviderReadiness {
+  readonly claude_code: ProviderAvailability;
+  readonly codex: ProviderAvailability;
+}
+
+export function parseProviderReadiness(value: unknown): ProviderReadiness | null {
+  const reply = record(value);
+  if (reply.result === "blocked") {
+    expectKeys(reply, "result", "issue");
+    parseWorkspaceIssue(reply);
+    return null;
+  }
+  expectKeys(reply, "result", "claude_code", "codex");
+  const availability = (value: unknown) => {
+    const status = providerAvailability.find(status => status === value);
+    if (!status) throw Error("Некоректний стан провайдера");
+    return status;
+  };
+  if (reply.result !== "provider_readiness") throw Error("Некоректна відповідь агента");
+  return { claude_code: availability(reply.claude_code), codex: availability(reply.codex) };
+}
+
+type ObserverHandoff = { observer: string; releaseRequested: boolean };
+const observerHandoffs = new Map<string, ObserverHandoff>();
+
+async function finishObserverHandoff(candidate: string, handoff: ObserverHandoff | undefined) {
+  if (!handoff || observerHandoffs.get(candidate) !== handoff) return;
+  observerHandoffs.delete(candidate);
+  if (handoff.releaseRequested) {
+    await localClient.detach(handoff.observer).catch(() => undefined);
+  }
+}
+
 export const localClient = {
+  providerReadiness: async () => parseProviderReadiness(await invoke<unknown>("local_session_product", {
+    request: { op: "provider_readiness" },
+  })),
   inventory: async () => parseInventory(await invoke<unknown>("local_inventory")),
+  history: () => readSessionHistory(readHistoryPage),
+  renameSession: async (session_id: string, mutation_id: string, expected_title_revision: number, display_name: string) =>
+    parseRenameReply(await invoke<unknown>("local_session_product", { request: {
+      op: "rename", session_id, mutation_id, expected_title_revision, display_name,
+    } })),
+  stopSession: (operation: StopIdentity) => requestStop("stop", operation),
+  stopStatus: (operation: StopIdentity) => requestStop("stop_status", operation),
+  historyOwner: async (sessionId: string): Promise<Inventory | null> => {
+    let cursor: string | null = null;
+    const visited = new Set<string>();
+    do {
+      const page = await readHistoryPage(cursor);
+      if (page.result === "blocked") return null;
+      const row = page.rows.find(row => row.session_id === sessionId);
+      if (row) return row.observation === "running" && row.origin === "enrolled_w1" &&
+        row.source_id === row.original_owner?.sourceId ? row.original_owner : null;
+      cursor = page.next_cursor;
+      if (cursor && (!page.rows.length || visited.has(cursor))) return null;
+      if (cursor) visited.add(cursor);
+    } while (cursor);
+    return null;
+  },
   windowFullscreen: () => invokeFullscreen("read"),
   enterWindowFullscreen: () => invokeFullscreen("enter"),
   exitWindowFullscreen: (intent: string) => invokeFullscreen("exit", intent),
@@ -916,8 +1203,17 @@ export const localClient = {
     parseCreateStatus(await invoke<unknown>("local_create_status", { reference, presented: true })),
   attach: async (runtimeId: string, options?: TerminalAttachOptions) =>
     parseLiveAttachment(await invoke<unknown>("terminal_attach", { runtimeId, ...options })),
+  retainObserverForConfirmation(observer: string, candidate: string) {
+    if (observer === candidate || observerHandoffs.has(candidate)) return;
+    observerHandoffs.set(candidate, { observer, releaseRequested: false });
+  },
   confirmWriter: async (terminal: TerminalScope, expected: TerminalInventoryBinding) => {
-    await invoke<void>("terminal_confirm_writer", { terminal, expected });
+    const handoff = observerHandoffs.get(terminal.view_id);
+    try {
+      await invoke<void>("terminal_confirm_writer", { terminal, expected });
+    } finally {
+      await finishObserverHandoff(terminal.view_id, handoff);
+    }
   },
   read: async (viewId: string) => parseChunk(await invoke<unknown>("terminal_read", { viewId })),
   terminalStatus: async (viewId: string): Promise<TerminalStatus> =>
@@ -942,8 +1238,20 @@ export const localClient = {
     parsePasteResult(await invoke("terminal_paste_commit", { ...gesture, bytes })),
   pasteAck: async (gesture: PasteGesture, receipt: string) =>
     parsePasteResult(await invoke("terminal_paste_ack", { ...gesture, receipt })),
-  detach: async (viewId: string, failure?: TerminalStreamFailure) => {
-    await invoke("terminal_detach", { viewId, failure });
+  detach: async (viewId: string, failure?: TerminalStreamFailure): Promise<void> => {
+    // @contract: Keep the old native observer registered until its adopted candidate settles.
+    const handoff = failure === undefined &&
+      [...observerHandoffs.values()].find(({ observer }) => observer === viewId);
+    if (handoff) {
+      handoff.releaseRequested = true;
+      return;
+    }
+    const handoffFinished = finishObserverHandoff(viewId, observerHandoffs.get(viewId));
+    try {
+      await invoke("terminal_detach", { viewId, failure });
+    } finally {
+      await handoffFinished;
+    }
   },
 };
 export function runtimeTitle(runtime: RuntimeInfo): string {

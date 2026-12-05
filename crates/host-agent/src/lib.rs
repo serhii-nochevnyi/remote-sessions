@@ -5,7 +5,2832 @@ pub mod model;
 pub mod ownership;
 pub mod product_launch;
 #[cfg(test)]
-mod w1_create_tests;
+mod w1_create_tests {
+    include!("w1_create_tests.rs");
+    use crate::model::{
+        DesktopSessionRequest, DesktopSessionResponse, HistoryObservation, RenameRejection,
+        SessionHistoryRow, StopIdentity, StopStatus,
+    };
+
+    async fn desktop(fixture: &Fixture, request: DesktopSessionRequest) -> DesktopSessionResponse {
+        let reply = product_request(&fixture.root, &ProductRequest::DesktopSession { request })
+            .await
+            .unwrap();
+        let ProductResponse::DesktopSession { response } = reply else {
+            panic!("desktop product request failed: {reply:?}");
+        };
+        response
+    }
+
+    async fn session_history(fixture: &Fixture) -> Vec<SessionHistoryRow> {
+        let DesktopSessionResponse::History {
+            rows,
+            next_cursor: None,
+        } = desktop(fixture, DesktopSessionRequest::History { cursor: None }).await
+        else {
+            panic!("expected a complete history page");
+        };
+        rows
+    }
+
+    #[tokio::test]
+    async fn w3_installed_terminal_ownership() {
+        use crate::model::{INPUT_LEASE_TTL, ResizeEpoch, TerminalView};
+        use std::time::Instant;
+
+        let fixture = Fixture::new();
+        let (_master, _slave, tty) = observation_pty();
+        fixture.birth_device(&tty);
+        let engine = fixture.engine().with_fixture_sender();
+        let clock = engine.fixture_clock();
+        let fixed = Instant::now();
+        *clock.lock().unwrap() = Some(fixed);
+        let job = fixture.serve_engine(engine, fixture.lane().await).await;
+        let workspace = fixture.register().await;
+        let CreateState::Confirmed { outcome, .. } =
+            fixture.call(&create(Uuid::new_v4(), workspace, None)).await
+        else {
+            panic!("expected a live managed launch");
+        };
+        let runtime_id = outcome.runtime.runtime_id;
+        let local = async |message| request(&fixture.root, &message).await.unwrap();
+        let Response::TerminalOpened { status } = local(Request::OpenTerminal {
+            runtime_id,
+            view_id: Uuid::new_v4(),
+        })
+        .await
+        else {
+            panic!("expected terminal scope");
+        };
+        let terminal = status.terminal;
+        let acquire = async || {
+            let Response::TerminalControl { token, epoch } = local(Request::AcquireTerminal {
+                terminal: terminal.clone(),
+            })
+            .await
+            else {
+                panic!("expected a terminal grant");
+            };
+            (token, epoch)
+        };
+        let observe = async |terminal: TerminalView, epoch| {
+            local(Request::TerminalOwnership { terminal, epoch }).await
+        };
+        let check = async |terminal: TerminalView, epoch, held| {
+            let response = observe(terminal.clone(), epoch).await;
+            let wire = serde_json::to_value(response).unwrap();
+            let expected = serde_json::json!({
+                    "result": "terminal_ownership", "terminal": terminal, "epoch": epoch, "held": held
+            });
+            assert!(
+                wire == expected,
+                "Unexpected terminal ownership fields or values"
+            );
+        };
+        let (token, epoch) = acquire().await;
+        check(terminal.clone(), epoch, true).await;
+        check(
+            TerminalView {
+                view_id: Uuid::new_v4(),
+                ..terminal.clone()
+            },
+            epoch,
+            false,
+        )
+        .await;
+        check(
+            terminal.clone(),
+            ResizeEpoch {
+                owner: Uuid::new_v4(),
+                ..epoch
+            },
+            false,
+        )
+        .await;
+        assert!(matches!(
+            observe(
+                terminal.clone(),
+                ResizeEpoch {
+                    agent: Uuid::new_v4(),
+                    ..epoch
+                }
+            )
+            .await,
+            Response::TerminalChanged {}
+        ));
+        let mut changed = terminal.clone();
+        changed.target.process_start += 1;
+        assert!(matches!(
+            observe(changed, epoch).await,
+            Response::TerminalChanged {}
+        ));
+        let mut changed = terminal.clone();
+        changed.agent_epoch = Uuid::new_v4();
+        assert!(matches!(
+            observe(changed, epoch).await,
+            Response::TerminalChanged {}
+        ));
+
+        assert!(matches!(
+            local(Request::Release { runtime_id, token }).await,
+            Response::Accepted {}
+        ));
+        check(terminal.clone(), epoch, false).await;
+        assert!(matches!(
+            local(Request::TerminalStatus { terminal: terminal.clone() }).await,
+            Response::TerminalStatus { status } if status.epoch == Some(epoch)
+        ));
+
+        let (_, epoch) = acquire().await;
+        check(terminal.clone(), epoch, true).await;
+        *clock.lock().unwrap() = Some(fixed + INPUT_LEASE_TTL);
+        check(terminal.clone(), epoch, false).await;
+        assert!(matches!(
+            local(Request::TerminalStatus { terminal: terminal.clone() }).await,
+            Response::TerminalStatus { status } if status.epoch == Some(epoch)
+        ));
+        fixture.set(&format!("{}.dead", outcome.runtime.tmux_name), "1\n");
+        assert!(matches!(
+            observe(terminal, epoch).await,
+            Response::Error { .. }
+        ));
+        stop(job).await;
+    }
+
+    fn legacy_fixture(fixture: &Fixture, slot: u32) -> (Uuid, Uuid, String) {
+        let (session, runtime) = (Uuid::new_v4(), Uuid::new_v4());
+        let name = tmux_name(session, runtime);
+        fixture.set(
+            &format!("{name}.pane"),
+            format!("${slot}|@{slot}|%{slot}|{}\n", std::process::id()),
+        );
+        fixture.set(&format!("{name}.dead"), "0\n");
+        let names = fs::read_to_string(fixture.root.join("names")).unwrap_or_default();
+        fixture.set("names", format!("{names}{name}\n"));
+        (session, runtime, name)
+    }
+
+    #[tokio::test]
+    async fn w3_rename_session() {
+        let fixture = Fixture::new();
+        let (_master, _slave, tty) = observation_pty();
+        fixture.birth_device(&tty);
+        let job = fixture.serve(fixture.lane().await).await;
+        let workspace = fixture.register().await;
+        let CreateState::Confirmed {
+            outcome,
+            current: PaneLiveness::Live,
+            ..
+        } = fixture.call(&create(Uuid::new_v4(), workspace, None)).await
+        else {
+            panic!("fixture did not settle its launch");
+        };
+        let session_id = outcome.runtime.session_id;
+        let (legacy, _, _) = legacy_fixture(&fixture, 9);
+        let rows = session_history(&fixture).await;
+        assert_eq!(rows.len(), 2);
+        let original = rows
+            .iter()
+            .find(|row| row.session_id == session_id)
+            .unwrap()
+            .clone();
+        let legacy_original = rows
+            .iter()
+            .find(|row| row.session_id == legacy)
+            .unwrap()
+            .clone();
+        assert_eq!(original.title_revision, 0);
+        assert_eq!(legacy_original.title_revision, 0);
+
+        let rename = |id, mutation_id, expected_title_revision, display_name| {
+            DesktopSessionRequest::Rename {
+                session_id: id,
+                mutation_id,
+                expected_title_revision,
+                display_name,
+            }
+        };
+        let mutation = Uuid::new_v4();
+        let long = "🧪".repeat(120);
+        let renamed = DesktopSessionResponse::Renamed {
+            session_id,
+            display_name: long.clone(),
+            title_revision: 1,
+        };
+        assert_eq!(
+            desktop(
+                &fixture,
+                rename(session_id, mutation, 0, format!(" \u{feff}{long} "))
+            )
+            .await,
+            renamed
+        );
+        assert_eq!(
+            desktop(&fixture, rename(session_id, mutation, 0, long.clone())).await,
+            renamed
+        );
+        assert_eq!(
+            desktop(&fixture, rename(session_id, mutation, 0, "Other".into())).await,
+            DesktopSessionResponse::TitleConflict {
+                session_id,
+                display_name: Some(long.clone()),
+                title_revision: 1
+            }
+        );
+        assert_eq!(
+            desktop(&fixture, rename(legacy, mutation, 0, "Other".into())).await,
+            DesktopSessionResponse::TitleConflict {
+                session_id: legacy,
+                display_name: None,
+                title_revision: 0
+            }
+        );
+        for invalid in [
+            " ".into(),
+            "\u{feff}".into(),
+            "x\n".into(),
+            "a".repeat(121),
+            "🧪".repeat(121),
+        ] {
+            assert_eq!(
+                desktop(&fixture, rename(session_id, Uuid::new_v4(), 1, invalid)).await,
+                DesktopSessionResponse::RenameRejected {
+                    reason: RenameRejection::InvalidTitle
+                }
+            );
+        }
+        assert_eq!(
+            desktop(
+                &fixture,
+                rename(Uuid::new_v4(), Uuid::new_v4(), 0, "Other".into())
+            )
+            .await,
+            DesktopSessionResponse::RenameRejected {
+                reason: RenameRejection::SessionUnknown
+            }
+        );
+        let final_name = "Наступна назва";
+        assert_eq!(
+            desktop(
+                &fixture,
+                rename(session_id, Uuid::new_v4(), 1, final_name.into())
+            )
+            .await,
+            DesktopSessionResponse::Renamed {
+                session_id,
+                display_name: final_name.into(),
+                title_revision: 2
+            }
+        );
+        assert_eq!(
+            desktop(&fixture, rename(session_id, mutation, 0, long)).await,
+            DesktopSessionResponse::TitleConflict {
+                session_id,
+                display_name: Some(final_name.into()),
+                title_revision: 2
+            }
+        );
+        let job = fixture.restart(job).await;
+        let rows = session_history(&fixture).await;
+        assert!(rows.contains(&SessionHistoryRow {
+            display_name: Some(final_name.into()),
+            title_revision: 2,
+            ..original
+        }));
+        assert!(rows.contains(&legacy_original));
+        assert_eq!(
+            desktop(
+                &fixture,
+                rename(legacy, Uuid::new_v4(), 0, "Збережена сесія".into())
+            )
+            .await,
+            DesktopSessionResponse::Renamed {
+                session_id: legacy,
+                display_name: "Збережена сесія".into(),
+                title_revision: 1
+            }
+        );
+        let job = fixture.restart(job).await;
+        assert!(
+            session_history(&fixture)
+                .await
+                .contains(&SessionHistoryRow {
+                    display_name: Some("Збережена сесія".into()),
+                    title_revision: 1,
+                    ..legacy_original
+                })
+        );
+        assert_eq!(fixture.dispatches(), 1);
+        stop(job).await;
+    }
+
+    fn stop_fixture() -> Fixture {
+        let fixture = Fixture::new();
+        let tmux = TMUX
+            .replace(
+                "if test -f names; then cat names; fi\n      if test -p capacity-gate",
+                r#"if test "${10-}" = '#{session_id}|#{session_name}'; then
+        printf 'sample\n' >> stop-followup-samples
+        test ! -f stop-followup-unavailable || exit 1
+        for name in $(cat names); do
+          if test -f "$name.pane"; then
+            session=$(cut -d '|' -f 1 "$name.pane")
+          else
+            session=$(cut -d ':' -f 1 "$name.stamp")
+          fi
+          printf '%s|%s\n' "$session" "$name"
+        done
+        exit 0
+      fi
+      if test -f names; then cat names; fi
+      if test -p capacity-gate"#,
+            )
+            .replace(
+                "          name=${9##*kill-session -t =}",
+                r#"          name=${9##*kill-session -t =}
+          printf '%s\n' "$name" >> stop-invoked"#,
+            )
+            .replace(
+                "    pane=$(cat \"$name.pane\")",
+                r#"    test ! -f stop-pane-interrupted || kill -TERM "$$"
+    grep -Fxq "$name" names || exit 1
+    if test ! -f "$name.pane"; then
+      printf 'RS_CREATE_NONCE=%s\n' "$nonce"
+      test ! -f stop-pane-read-failed || exit 1
+      exit 0
+    fi
+    pane=$(cat "$name.pane")"#,
+            )
+            .replace(
+                "if test -f reject-stop; then exit 0; fi",
+                r#"if test -f reject-stop; then
+            if test "$#" -eq 10; then printf '%s\n' "$9" | awk '{print "rs-rejected-" $6}'; fi
+            exit 0
+          fi
+          if test -f stop-intact; then exit 0; fi
+          printf '%s\n' "$name" >> stop-dispatched
+          test ! -f stop-reply-lost-before-effect || exit 1
+          if test -f stop-witness-before-effect; then
+            printf '%s\n' "$9" | awk '{print $6}'
+            exit 0
+          fi"#,
+            )
+            .replace(
+                r#"printf '%s\n' "$9" | awk '{print $6}' ;;"#,
+                r#"test ! -f stop-witness-lost || exit 1
+          printf '%s\n' "$9" | awk '{print $6}' ;;"#,
+            );
+        tests::fixture_program(&fixture.root.join("tmux"), &tmux);
+        let tty = fs::read_to_string(fixture.root.join("tty")).unwrap();
+        fixture.birth_device(&tty);
+        fixture
+    }
+
+    fn stop_request(operation: StopIdentity, submit: bool) -> DesktopSessionRequest {
+        let StopIdentity {
+            session_id,
+            runtime_id: expected_runtime_id,
+            mutation_id,
+        } = operation;
+        if submit {
+            DesktopSessionRequest::Stop {
+                session_id,
+                expected_runtime_id,
+                mutation_id,
+            }
+        } else {
+            DesktopSessionRequest::StopStatus {
+                session_id,
+                expected_runtime_id,
+                mutation_id,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn w3_exact_history_exit_uses_only_the_issued_attempt() {
+        let fixture = stop_fixture();
+        let catalog = fixture.lane().await;
+        let engine = fixture.engine();
+        let ProductResponse::WorkspaceRegistered { workspace } = catalog
+            .call(ProductRequest::RegisterWorkspace {
+                locator: fixture.workspace.to_str().unwrap().into(),
+            })
+            .await
+        else {
+            panic!("expected managed workspace");
+        };
+        let workspace_id = workspace.workspace_id;
+        let CreateState::Confirmed { outcome, .. } = engine
+            .create(
+                &catalog,
+                Uuid::new_v4(),
+                workspace_id,
+                model::ProviderProfile::Codex,
+                None,
+            )
+            .await
+        else {
+            panic!("expected managed launch");
+        };
+        let runtime = outcome.runtime;
+        let local = async |message| engine.handle(message, Some(&catalog)).await;
+        let Response::TerminalOpened { status } = local(Request::OpenTerminal {
+            runtime_id: runtime.runtime_id,
+            view_id: Uuid::new_v4(),
+        })
+        .await
+        .unwrap() else {
+            panic!("expected the original terminal scope");
+        };
+        let operation_id = runtime.operation_id.unwrap();
+        let session_id = runtime.session_id;
+        let terminal = status.terminal;
+        let observe = |terminal| Request::ExactHistoryExit {
+            terminal,
+            session_id,
+            operation_id,
+            workspace_id,
+            budget_ms: 1000,
+        };
+        assert!(local(observe(terminal.clone())).await.is_err());
+        let operation = StopIdentity {
+            session_id,
+            runtime_id: runtime.runtime_id,
+            mutation_id: Uuid::new_v4(),
+        };
+        assert_eq!(
+            engine
+                .desktop_session(&catalog, stop_request(operation, true))
+                .await,
+            DesktopSessionResponse::Stop {
+                operation,
+                status: StopStatus::Stopped
+            }
+        );
+        let (unrelated, _, name) = legacy_fixture(&fixture, 11);
+        assert!(matches!(
+            engine.desktop_session(&catalog, DesktopSessionRequest::History { cursor: None }).await,
+            DesktopSessionResponse::History { rows, .. }
+                if rows.iter().any(|row| row.session_id == unrelated && row.can_stop)
+        ));
+        let tmux_path = fixture.root.join("tmux");
+        let tmux = fs::read_to_string(&tmux_path).unwrap();
+        let probe = "        if test \"$#\" = 24; then\n";
+        assert_eq!(tmux.matches(probe).count(), 1);
+        let gate = r#"        if test "$#" = 24 && test -f "$name.history-stall"; then
+          touch history-stalled
+          exec /bin/sleep 20
+        fi
+"#;
+        tests::fixture_program(
+            &tmux_path,
+            &tmux.replacen(probe, &format!("{gate}{probe}"), 1),
+        );
+        fixture.set(&format!("{name}.history-stall"), "");
+        fixture.set("slow-discovery", "");
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), local(observe(terminal.clone())))
+                .await.expect("exact proof waited for unrelated History"),
+            Ok(Response::ExactHistoryExit {
+                terminal: proved, session_id: session, operation_id: issued,
+                workspace_id: workspace, stop_operation: Some(stop),
+            }) if proved == terminal && session == session_id && issued == operation_id
+                && workspace == workspace_id && stop.operation == operation
+                && stop.status == model::HistoryStopStatus::Stopped
+        ));
+        assert!(!fixture.root.join("history-stalled").exists());
+        let mut changed = terminal.clone();
+        changed.target.generation = Uuid::new_v4();
+        assert!(matches!(
+            local(observe(changed)).await,
+            Ok(Response::TerminalChanged {})
+        ));
+        let mut changed = terminal.clone();
+        changed.agent_epoch = Uuid::new_v4();
+        assert!(matches!(
+            local(observe(changed)).await,
+            Ok(Response::TerminalChanged {})
+        ));
+
+        for (alias_session, alias_runtime) in [
+            (session_id, Uuid::new_v4()),
+            (Uuid::new_v4(), runtime.runtime_id),
+        ] {
+            let db = rusqlite::Connection::open(fixture.catalog.join("catalog.sqlite3")).unwrap();
+            db.execute(
+                "INSERT INTO legacy_history (session_id, runtime_id, origin, proof)
+                 VALUES (?1, ?2, 'legacy_managed', '{}')",
+                rusqlite::params![alias_session.to_string(), alias_runtime.to_string()],
+            )
+            .unwrap();
+            assert!(matches!(
+                local(observe(terminal.clone())).await,
+                Err(error) if error.to_string() == "Terminal History missing or ambiguous"
+            ));
+            db.execute(
+                "DELETE FROM legacy_history WHERE session_id = ?1",
+                [alias_session.to_string()],
+            )
+            .unwrap();
+        }
+        for (alias_session, alias_runtime) in [
+            (session_id, Uuid::new_v4()),
+            (Uuid::new_v4(), runtime.runtime_id),
+        ] {
+            let db = rusqlite::Connection::open(fixture.catalog.join("catalog.sqlite3")).unwrap();
+            db.execute(
+                "INSERT INTO diagnostic_creates (session_id, runtime_id, target, nonce, generation)
+                 VALUES (?1, ?2, ?3, ?4, '{}')",
+                rusqlite::params![
+                    alias_session.to_string(),
+                    alias_runtime.to_string(),
+                    tmux_name(alias_session, alias_runtime),
+                    Uuid::new_v4().to_string(),
+                ],
+            )
+            .unwrap();
+            assert!(matches!(
+                local(observe(terminal.clone())).await,
+                Err(error) if error.to_string() == "Terminal History missing or ambiguous"
+            ));
+            db.execute(
+                "DELETE FROM diagnostic_creates WHERE runtime_id = ?1",
+                [alias_runtime.to_string()],
+            )
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn w3_stop() {
+        let fixture = stop_fixture();
+        let lane = fixture.lane().await;
+        let job = fixture.serve(lane.clone()).await;
+        let workspace = fixture.register().await;
+        let CreateState::Confirmed {
+            outcome,
+            current: PaneLiveness::Live,
+            ..
+        } = fixture.call(&create(Uuid::new_v4(), workspace, None)).await
+        else {
+            panic!("fixture did not settle its launch");
+        };
+        let (session, runtime, target) = (
+            outcome.runtime.session_id,
+            outcome.runtime.runtime_id,
+            outcome.runtime.tmux_name,
+        );
+        let (other_session, other_runtime, other_target) = legacy_fixture(&fixture, 8);
+        let rows = session_history(&fixture).await;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.can_stop));
+        lane.run(move |db, _| {
+            let proof = db.history_exact(other_session)?.unwrap().legacy.unwrap();
+            let catalog::LegacyHistoryProof::Local {
+                generation,
+                terminal,
+            } = &proof
+            else {
+                panic!("expected local legacy history");
+            };
+            let unstamped = catalog::LegacyHistoryProof::Local {
+                generation: catalog::ServerGeneration {
+                    token: Uuid::nil(),
+                    ..*generation
+                },
+                terminal: model::TerminalTarget {
+                    generation: Uuid::nil(),
+                    ..terminal.clone()
+                },
+            };
+            assert!(db.stamp_legacy_history(other_session, &unstamped, &proof)?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        drop(lane);
+        assert!(matches!(
+            desktop(
+                &fixture,
+                DesktopSessionRequest::Rename {
+                    session_id: session,
+                    mutation_id: Uuid::new_v4(),
+                    expected_title_revision: 0,
+                    display_name: "Target".into(),
+                }
+            )
+            .await,
+            DesktopSessionResponse::Renamed { .. }
+        ));
+        let identity = |session_id, runtime_id| StopIdentity {
+            session_id,
+            runtime_id,
+            mutation_id: Uuid::new_v4(),
+        };
+        let check = async |operation: StopIdentity, submit, status| {
+            assert_eq!(
+                desktop(&fixture, stop_request(operation, submit)).await,
+                DesktopSessionResponse::Stop { operation, status }
+            );
+        };
+        let wrong_runtime = identity(session, other_runtime);
+        check(wrong_runtime, true, StopStatus::Refused).await;
+        let changed_pane = identity(session, runtime);
+        let pane_file = format!("{target}.pane");
+        let pane = fs::read(fixture.root.join(&pane_file)).unwrap();
+        fixture.set(&pane_file, format!("$1|@1|%7|{}\n", std::process::id()));
+        check(changed_pane, true, StopStatus::Refused).await;
+        fixture.set(&pane_file, &pane);
+        check(changed_pane, true, StopStatus::Refused).await;
+
+        let refused = identity(session, runtime);
+        fixture.set("reject-stop", "");
+        check(refused, true, StopStatus::Refused).await;
+        fs::remove_file(fixture.root.join("reject-stop")).unwrap();
+        check(refused, false, StopStatus::Refused).await;
+        let intact = identity(session, runtime);
+        fixture.set("stop-intact", "");
+        fixture.set("stop-followup-unavailable", "");
+        check(intact, true, StopStatus::Unconfirmed).await;
+        let pending_observation = || async {
+            let rows = session_history(&fixture).await;
+            let row = rows.iter().find(|row| row.session_id == session).unwrap();
+            assert_eq!(row.runtime_id, Some(runtime));
+            assert_eq!(row.operation_id, outcome.runtime.operation_id);
+            assert_eq!(
+                row.stop_operation,
+                Some(model::HistoryStop {
+                    operation: intact,
+                    status: model::HistoryStopStatus::Unconfirmed,
+                })
+            );
+            assert!(!row.can_stop);
+            assert!(rows.iter().any(|peer| peer.session_id == other_session
+                && peer.runtime_id == Some(other_runtime)
+                && peer.observation == HistoryObservation::Running
+                && peer.can_stop));
+            row.observation
+        };
+        assert_eq!(pending_observation().await, HistoryObservation::Running);
+        fs::remove_file(fixture.root.join("stop-followup-unavailable")).unwrap();
+        fixture.set(&pane_file, format!("$1|@1|%7|{}\n", std::process::id()));
+        assert_eq!(pending_observation().await, HistoryObservation::Unavailable);
+        fixture.set(&pane_file, pane);
+        assert!(session_history(&fixture).await.iter().any(|row| {
+            row.session_id == session
+                && row.runtime_id == Some(runtime)
+                && row.stop_operation.is_none()
+                && row.observation == HistoryObservation::Running
+                && row.can_stop
+        }));
+        check(intact, false, StopStatus::NotStopped).await;
+        fs::remove_file(fixture.root.join("stop-intact")).unwrap();
+        assert!(!fixture.root.join("stopped").exists());
+
+        let accepted = identity(session, runtime);
+        fixture.set("stop-followup-unavailable", "");
+        check(accepted, true, StopStatus::Unconfirmed).await;
+        let pending = session_history(&fixture)
+            .await
+            .into_iter()
+            .find(|row| row.session_id == session)
+            .unwrap();
+        assert_eq!(pending.observation, HistoryObservation::Unavailable);
+        assert_eq!(pending.stop_operation.unwrap().operation, accepted);
+        assert!(!pending.can_stop);
+        let concurrent = identity(session, runtime);
+        check(concurrent, true, StopStatus::Conflict).await;
+        check(
+            StopIdentity {
+                runtime_id: other_runtime,
+                ..accepted
+            },
+            false,
+            StopStatus::Conflict,
+        )
+        .await;
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("names")).unwrap(),
+            format!("{other_target}\n")
+        );
+
+        let job = fixture.restart(job).await;
+        fs::remove_file(fixture.root.join("stop-followup-unavailable")).unwrap();
+        fixture.set("replacement-server", "");
+        check(accepted, false, StopStatus::Unconfirmed).await;
+        fs::remove_file(fixture.root.join("replacement-server")).unwrap();
+        let rows = session_history(&fixture).await;
+        assert!(rows.iter().any(|row| {
+            row.session_id == session
+                && row.stop_operation.is_some_and(|stop| {
+                    stop.operation == accepted && stop.status == model::HistoryStopStatus::Stopped
+                })
+        }));
+        check(accepted, false, StopStatus::Stopped).await;
+        check(accepted, true, StopStatus::Stopped).await;
+        check(identity(session, runtime), true, StopStatus::AlreadyExited).await;
+        check(concurrent, true, StopStatus::Conflict).await;
+        let rows = session_history(&fixture).await;
+        assert_eq!(rows.len(), 2);
+        let stopped = rows.iter().find(|row| row.session_id == session).unwrap();
+        assert_eq!(stopped.runtime_id, Some(runtime));
+        assert_eq!(stopped.operation_id, outcome.runtime.operation_id);
+        assert_eq!(stopped.observation, HistoryObservation::ConfirmedExited);
+        assert_eq!(stopped.display_name.as_deref(), Some("Target"));
+        assert_eq!(
+            stopped.stop_operation,
+            Some(model::HistoryStop {
+                operation: accepted,
+                status: model::HistoryStopStatus::Stopped
+            })
+        );
+        assert!(rows.iter().any(|row| row.session_id == other_session
+            && row.runtime_id == Some(other_runtime)
+            && row.observation == HistoryObservation::Running
+            && row.can_stop));
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("stopped")).unwrap(),
+            format!("{target}\n")
+        );
+
+        let uncertain = identity(other_session, other_runtime);
+        fixture.set("stop-witness-lost", "");
+        check(uncertain, true, StopStatus::Unconfirmed).await;
+        fs::remove_file(fixture.root.join("stop-witness-lost")).unwrap();
+        let job = fixture.restart(job).await;
+        check(uncertain, false, StopStatus::Unconfirmed).await;
+        check(uncertain, true, StopStatus::Unconfirmed).await;
+        let rows = session_history(&fixture).await;
+        assert!(rows.iter().any(|row| {
+            row.session_id == other_session
+                && row.runtime_id == Some(other_runtime)
+                && row.observation == HistoryObservation::Unavailable
+                && row.stop_operation
+                    == Some(model::HistoryStop {
+                        operation: uncertain,
+                        status: model::HistoryStopStatus::Unconfirmed,
+                    })
+                && !row.can_stop
+        }));
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("stopped")).unwrap(),
+            format!("{target}\n{other_target}\n")
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("stop-dispatched")).unwrap(),
+            format!("{target}\n{other_target}\n")
+        );
+        stop(job).await;
+        legacy_history_with_unconfirmed_stop_exit(ExitProjection::StopStatus).await;
+        #[cfg(target_os = "macos")]
+        {
+            stop_before_dispatch_deadline().await;
+            stop_during_repair(RepairStopCase::TemporaryContention).await;
+            stop_during_repair(RepairStopCase::DeadlineExhausted).await;
+            stop_during_repair(RepairStopCase::QueuedExpired).await;
+            stop_during_repair(RepairStopCase::TransactionCommit).await;
+            stop_during_repair(RepairStopCase::TransactionRollback).await;
+            stop_during_repair(RepairStopCase::LostReply).await;
+            stop_during_repair(RepairStopCase::DrainExpiry).await;
+            println!("w3_stop: macOS Repair drain expiry regression passed");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn stop_before_dispatch_deadline() {
+        use tokio::{sync::Notify, time::timeout};
+
+        let fixture = stop_fixture();
+        let lane = fixture.lane().await;
+        let seed = fixture.serve(lane.clone()).await;
+        let workspace = fixture.register().await;
+        let CreateState::Confirmed { outcome, .. } =
+            fixture.call(&create(Uuid::new_v4(), workspace, None)).await
+        else {
+            panic!("fixture did not settle its launch");
+        };
+        let runtime = outcome.runtime;
+        let (session_id, runtime_id, target) =
+            (runtime.session_id, runtime.runtime_id, runtime.tmux_name);
+        stop(seed).await;
+        let armed = Arc::new(Notify::new());
+        let proceed = Arc::new(Notify::new());
+        let proved = Arc::new(Notify::new());
+        let dispatch = Arc::new(Notify::new());
+        let conclusive_reply = Arc::new(engine::StopReplyPause::default());
+        let mut engine = fixture.engine();
+        engine.stop_after_arm = Some((armed.clone(), proceed.clone()));
+        engine.stop_after_target_proof = Some((proved.clone(), dispatch.clone()));
+        engine.stop_after_reply = Some(conclusive_reply.clone());
+        let runtime_lane = engine.hold_runtime_lane_fixture(runtime_id).await;
+        let job = fixture.serve_engine(engine, lane.clone()).await;
+        assert!(session_history(&fixture).await[0].can_stop);
+
+        let submit = async |operation| {
+            let mut peer = connect_agent(&fixture.root).await.unwrap();
+            let mut request = serde_json::to_vec(&ProductEnvelope {
+                product: ProductRequest::DesktopSession {
+                    request: stop_request(operation, true),
+                },
+            })
+            .unwrap();
+            request.push(b'\n');
+            timeout(IO_TIMEOUT, peer.write_all(&request))
+                .await
+                .unwrap()
+                .unwrap();
+            let mut response = Vec::new();
+            timeout(
+                IO_TIMEOUT * 2,
+                BufReader::new(peer).read_until(b'\n', &mut response),
+            )
+            .await
+            .expect("Stop did not return after its pre-effect deadline")
+            .unwrap();
+            serde_json::from_slice::<ProductEnvelope<ProductResponse>>(&response)
+                .unwrap()
+                .product
+        };
+        let identity = || StopIdentity {
+            session_id,
+            runtime_id,
+            mutation_id: Uuid::new_v4(),
+        };
+        let queued = identity();
+        assert_eq!(
+            submit(queued).await,
+            ProductResponse::DesktopSession {
+                response: DesktopSessionResponse::Blocked {
+                    issue: ProductIssue::PendingUnavailable,
+                },
+            }
+        );
+        assert!(
+            lane.run(move |db, _| db.stop_record(queued.mutation_id))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(runtime_lane);
+        assert!(!fixture.root.join("stop-invoked").exists());
+
+        let pane_file = format!("{target}.pane");
+        let original_pane = fs::read(fixture.root.join(&pane_file)).unwrap();
+        let tmux = fixture.root.join("tmux");
+        let paused_tmux = tmux.with_extension("paused");
+        #[derive(Clone, Copy)]
+        enum DispatchCase {
+            Expired,
+            PaneChanged,
+            GuardChanged,
+            SpawnFailed,
+            Normal,
+        }
+        for case in [
+            DispatchCase::Expired,
+            DispatchCase::PaneChanged,
+            DispatchCase::GuardChanged,
+            DispatchCase::SpawnFailed,
+            DispatchCase::Normal,
+        ] {
+            let operation = identity();
+            let reply = submit(operation);
+            tokio::pin!(reply);
+            tokio::select! {
+                result = &mut reply => panic!("Stop returned before its journal pause: {result:?}"),
+                result = timeout(IO_TIMEOUT, armed.notified()) => result.unwrap(),
+            }
+            let expired_after = tokio::time::Instant::now() + IO_TIMEOUT;
+            match case {
+                DispatchCase::PaneChanged => {
+                    fixture.set(&pane_file, format!("$1|@1|%999|{}\n", std::process::id()));
+                }
+                DispatchCase::GuardChanged => {
+                    fixture.set("epoch", format!("{}:{}", Uuid::new_v4(), Uuid::new_v4()));
+                }
+                _ => {}
+            }
+            proceed.notify_one();
+            if matches!(
+                case,
+                DispatchCase::Expired | DispatchCase::SpawnFailed | DispatchCase::Normal
+            ) {
+                tokio::select! {
+                    result = &mut reply => panic!("Stop returned before its final target proof: {result:?}"),
+                    result = timeout(IO_TIMEOUT, proved.notified()) => result.unwrap(),
+                }
+                match case {
+                    DispatchCase::SpawnFailed => {
+                        fs::rename(&tmux, &paused_tmux).unwrap();
+                        dispatch.notify_one();
+                    }
+                    DispatchCase::Normal => {
+                        dispatch.notify_one();
+                        tokio::select! {
+                            result = &mut reply => panic!("Stop returned before its reply pause: {result:?}"),
+                            result = timeout(IO_TIMEOUT, conclusive_reply.observed.notified()) => result.unwrap(),
+                        }
+                        tokio::time::sleep_until(expired_after).await;
+                        conclusive_reply.proceed.notify_one();
+                    }
+                    _ => {}
+                }
+            }
+            let status = if matches!(case, DispatchCase::Normal) {
+                StopStatus::Stopped
+            } else {
+                StopStatus::Refused
+            };
+            assert_eq!(
+                reply.await,
+                ProductResponse::DesktopSession {
+                    response: DesktopSessionResponse::Stop { operation, status },
+                }
+            );
+            assert_eq!(
+                desktop(&fixture, stop_request(operation, false)).await,
+                DesktopSessionResponse::Stop { operation, status },
+            );
+            match case {
+                DispatchCase::PaneChanged => fixture.set(&pane_file, &original_pane),
+                DispatchCase::GuardChanged => {
+                    fs::remove_file(fixture.root.join("epoch")).unwrap();
+                }
+                DispatchCase::SpawnFailed => {
+                    fs::rename(&paused_tmux, &tmux).unwrap();
+                }
+                _ => {}
+            }
+            if status == StopStatus::Refused {
+                assert!(!fixture.root.join("stop-invoked").exists());
+                assert!(session_history(&fixture).await[0].can_stop);
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("stop-invoked")).unwrap(),
+            format!("{target}\n")
+        );
+        stop(job).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RepairStopCase {
+        TemporaryContention,
+        DeadlineExhausted,
+        QueuedExpired,
+        TransactionCommit,
+        TransactionRollback,
+        LostReply,
+        DrainExpiry,
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn stop_during_repair(case: RepairStopCase) {
+        use crate::model::{
+            InstalledAgentIdentity, InstalledAgentMessage, InstalledAgentReply,
+            InstalledAgentRequest, LocalFileIdentity,
+        };
+        use tokio::{sync::Notify, time::timeout};
+
+        let fixture = stop_fixture();
+        let armed = Arc::new(Notify::new());
+        let proceed = Arc::new(Notify::new());
+        let reply_lost_before_effect = case == RepairStopCase::LostReply;
+        let drain_expires = case == RepairStopCase::DrainExpiry;
+        let settlement_expires = matches!(
+            case,
+            RepairStopCase::DeadlineExhausted | RepairStopCase::QueuedExpired
+        );
+        let transaction_in_flight = matches!(
+            case,
+            RepairStopCase::TransactionCommit
+                | RepairStopCase::TransactionRollback
+                | RepairStopCase::DrainExpiry
+        );
+        let witness_committed = matches!(
+            case,
+            RepairStopCase::TemporaryContention
+                | RepairStopCase::TransactionCommit
+                | RepairStopCase::DrainExpiry
+        );
+        let after_reply =
+            (!reply_lost_before_effect).then(|| Arc::new(engine::StopReplyPause::default()));
+        let mut engine = fixture.engine();
+        engine.stop_after_arm = Some((armed.clone(), proceed.clone()));
+        engine.stop_after_reply = after_reply.clone();
+        let file = LocalFileIdentity {
+            device: 1,
+            inode: 1,
+        };
+        let identity = InstalledAgentIdentity {
+            registration: Uuid::new_v4(),
+            instance: Uuid::new_v4(),
+            pid: std::process::id(),
+            birth: 1,
+            support: file,
+            run: file,
+            helper: file,
+            tmux: file,
+        };
+        let check_in = installed::CheckIn::new(
+            UnixListener::bind(fixture.root.join("check-in.sock")).unwrap(),
+            identity,
+        );
+        let lane = fixture.lane().await;
+        let mut job = FixtureServer(tokio::spawn(serve_local_with_check_in(
+            engine,
+            Arc::new(AgentLock::acquire(&fixture.root).unwrap()),
+            Some(lane.clone()),
+            Some(Arc::new(check_in)),
+        )));
+        fixture.wait_listening(&job).await;
+        let workspace = fixture.register().await;
+        let CreateState::Confirmed { outcome, .. } =
+            fixture.call(&create(Uuid::new_v4(), workspace, None)).await
+        else {
+            panic!("fixture did not settle its launch");
+        };
+        let runtime = outcome.runtime;
+        let operation = StopIdentity {
+            session_id: runtime.session_id,
+            runtime_id: runtime.runtime_id,
+            mutation_id: Uuid::new_v4(),
+        };
+        let dispatch_log = fixture.root.join("stop-dispatched");
+        let invocation_log = fixture.root.join("stop-invoked");
+        let killed = fixture.root.join("stopped");
+        if reply_lost_before_effect {
+            fixture.set("stop-reply-lost-before-effect", "");
+        } else {
+            fixture.set("stop-followup-unavailable", "");
+        }
+        let stop_submission = ProductRequest::DesktopSession {
+            request: stop_request(operation, true),
+        };
+        let submit = product_request(&fixture.root, &stop_submission);
+        tokio::pin!(submit);
+        tokio::select! {
+            result = &mut submit => panic!("Stop returned before its journal pause: {result:?}"),
+            result = tokio::time::timeout(IO_TIMEOUT, armed.notified()) => result.unwrap(),
+        }
+        let journal = |lane: CatalogLane| async move {
+            lane.run(move |db, _| Ok(db.stop_record(operation.mutation_id)?.unwrap()))
+                .await
+                .unwrap()
+        };
+        let original = journal(lane.clone()).await;
+        assert_eq!(original.operation, operation);
+        assert_eq!(original.disposition, catalog::StopDisposition::Armed);
+        assert!(original.witness.is_some());
+        assert!(!dispatch_log.exists());
+
+        let identify = || async {
+            let mut peer = connect_agent(&fixture.root).await.unwrap();
+            let identified: InstalledAgentMessage<InstalledAgentReply> = exchange_on_ref(
+                &mut peer,
+                &InstalledAgentMessage {
+                    installed: InstalledAgentRequest::Identify {},
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(identified.installed, InstalledAgentReply::Identity { identity: observed } if observed == identity)
+            );
+            peer
+        };
+        let restart = move |mut peer| async move {
+            let request = InstalledAgentMessage {
+                installed: InstalledAgentRequest::Restart { identity },
+            };
+            let client_budget = Duration::from_secs(2);
+            let started = tokio::time::Instant::now();
+            let response: InstalledAgentMessage<InstalledAgentReply> =
+                timeout(client_budget, exchange_on_ref(&mut peer, &request))
+                    .await
+                    .expect("Restart exceeded the native caller deadline")
+                    .unwrap();
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < client_budget,
+                "Restart exceeded the native caller deadline"
+            );
+            (response.installed, elapsed)
+        };
+        let transaction = if transaction_in_flight {
+            Some(lane.pause_stop_commit_fixture().await)
+        } else {
+            None
+        };
+        let mut release_catalog = if let Some(pause) = &after_reply {
+            proceed.notify_one();
+            tokio::time::timeout(IO_TIMEOUT, pause.observed.notified())
+                .await
+                .expect("Stop did not receive its guarded tmux reply");
+            assert_eq!(
+                fs::read_to_string(&killed).unwrap(),
+                format!("{}\n", runtime.tmux_name)
+            );
+            if transaction_in_flight {
+                None
+            } else {
+                let spare_slots = (case == RepairStopCase::QueuedExpired) as usize;
+                let release = lane.hold_stop_worker_fixture(spare_slots).await;
+                if spare_slots == 0 {
+                    assert_eq!(
+                        lane.call(ProductRequest::CatalogReadiness {}).await,
+                        ProductResponse::Blocked {
+                            issue: ProductIssue::CatalogBusy
+                        }
+                    );
+                }
+                Some(release)
+            }
+        } else {
+            None
+        };
+        let wait_for_settlement = || async {
+            let pause = after_reply.as_ref().unwrap();
+            pause.proceed.notify_one();
+            timeout(IO_TIMEOUT, pause.waiting.notified())
+                .await
+                .expect("Stop did not wait for catalog settlement");
+        };
+        if settlement_expires || transaction_in_flight {
+            wait_for_settlement().await;
+        }
+        let release_transaction = if let Some((entered, release)) = transaction {
+            timeout(IO_TIMEOUT, entered)
+                .await
+                .expect("Stop did not enter its settlement transaction")
+                .unwrap();
+            Some(release)
+        } else {
+            None
+        };
+        if case == RepairStopCase::QueuedExpired {
+            assert_eq!(
+                lane.call(ProductRequest::CatalogReadiness {}).await,
+                ProductResponse::Blocked {
+                    issue: ProductIssue::CatalogBusy
+                },
+                "the queued Stop must occupy the last slot before its deadline"
+            );
+        }
+        if settlement_expires || transaction_in_flight {
+            assert_eq!(
+                submit.await.unwrap(),
+                ProductResponse::DesktopSession {
+                    response: DesktopSessionResponse::Stop {
+                        operation,
+                        status: StopStatus::Unconfirmed,
+                    },
+                }
+            );
+        }
+
+        let later = StopIdentity {
+            mutation_id: Uuid::new_v4(),
+            ..operation
+        };
+        let admission_probe = StopIdentity {
+            mutation_id: Uuid::nil(),
+            ..operation
+        };
+        let peer = identify().await;
+        let mut restarting = tokio::spawn(restart(peer));
+        if !settlement_expires {
+            let wait_for_closed_admission = timeout(Duration::from_secs(1), async {
+                loop {
+                    match desktop(&fixture, stop_request(admission_probe, true)).await {
+                        DesktopSessionResponse::Blocked {
+                            issue: ProductIssue::PendingUnavailable,
+                        } => break,
+                        DesktopSessionResponse::Blocked {
+                            issue: ProductIssue::InvalidRequest,
+                        } => tokio::time::sleep(Duration::from_millis(5)).await,
+                        other => panic!("unexpected Stop admission probe: {other:?}"),
+                    }
+                }
+            });
+            tokio::select! {
+                reply = &mut restarting => panic!("Repair replied before Stop settled: {reply:?}"),
+                result = wait_for_closed_admission => {
+                    result.expect("Repair did not close Stop admission");
+                }
+            }
+            assert!(
+                !restarting.is_finished(),
+                "Repair replied before Stop settled"
+            );
+            assert!(!job.0.is_finished());
+        }
+
+        if case == RepairStopCase::TemporaryContention {
+            wait_for_settlement().await;
+            release_catalog.take().unwrap().send(()).unwrap();
+        } else if reply_lost_before_effect {
+            assert_eq!(
+                journal(lane.clone()).await.disposition,
+                catalog::StopDisposition::Armed
+            );
+            assert!(!dispatch_log.exists());
+            proceed.notify_one();
+        }
+        if drain_expires {
+            let (reply, elapsed) = restarting.await.unwrap();
+            assert!(matches!(reply, InstalledAgentReply::Refused {}));
+            assert!(elapsed >= Duration::from_millis(1500));
+            assert!(!job.0.is_finished());
+            drop(identify().await);
+            assert_eq!(
+                desktop(&fixture, stop_request(admission_probe, true)).await,
+                DesktopSessionResponse::Blocked {
+                    issue: ProductIssue::InvalidRequest,
+                },
+            );
+            let invalid_create = create(Uuid::nil(), workspace, None);
+            assert_eq!(
+                timeout(Duration::from_secs(1), fixture.call(&invalid_create))
+                    .await
+                    .expect("Repair did not reopen creation admission"),
+                CreateState::Failed {
+                    issue: ProductIssue::InvalidRequest,
+                }
+            );
+            assert!(!job.0.is_finished());
+            release_transaction.unwrap().send(true).unwrap();
+            let persisted = journal(lane.clone()).await;
+            assert_eq!(persisted.operation, original.operation);
+            assert_eq!(persisted.witness, original.witness);
+            assert_eq!(persisted.disposition, catalog::StopDisposition::Witnessed);
+            for path in [&invocation_log, &dispatch_log, &killed] {
+                assert_eq!(
+                    fs::read_to_string(path).unwrap(),
+                    format!("{}\n", runtime.tmux_name)
+                );
+            }
+            assert!(
+                matches!(restart(identify().await).await.0, InstalledAgentReply::Restarting { identity: observed } if observed == identity)
+            );
+        } else {
+            if let Some(release) = release_transaction {
+                release.send(witness_committed).unwrap();
+            }
+            assert!(
+                matches!(restarting.await.unwrap().0, InstalledAgentReply::Restarting { identity: observed } if observed == identity)
+            );
+        }
+        tokio::time::timeout(IO_TIMEOUT, &mut job.0)
+            .await
+            .expect("verified Restart did not drain the admitted Stop")
+            .unwrap()
+            .unwrap();
+        if let Some(release) = release_catalog {
+            release.send(()).unwrap();
+        }
+        drop(lane);
+        fixture.wait_restart_released().await;
+        let lane = fixture.lane().await;
+        let job = fixture.serve(lane.clone()).await;
+        let persisted = journal(lane).await;
+        assert_eq!(persisted.operation, original.operation);
+        assert_eq!(persisted.witness, original.witness);
+        assert_eq!(
+            persisted.disposition,
+            if witness_committed {
+                catalog::StopDisposition::Witnessed
+            } else {
+                catalog::StopDisposition::Armed
+            }
+        );
+
+        if reply_lost_before_effect {
+            fs::remove_file(fixture.root.join("stop-reply-lost-before-effect")).unwrap();
+        } else {
+            fs::remove_file(fixture.root.join("stop-followup-unavailable")).unwrap();
+            if witness_committed {
+                fixture.set("replacement-server", "");
+            }
+        }
+        let history = || async {
+            let rows = session_history(&fixture).await;
+            let [row] = rows.as_slice() else {
+                panic!("expected the original History row")
+            };
+            assert_eq!(row.session_id, operation.session_id);
+            assert_eq!(row.runtime_id, Some(operation.runtime_id));
+            assert_eq!(row.operation_id, runtime.operation_id);
+            assert!(!row.can_stop);
+            row.clone()
+        };
+        let pending = history().await;
+        assert_eq!(
+            pending.observation,
+            if reply_lost_before_effect {
+                HistoryObservation::Running
+            } else {
+                HistoryObservation::Unavailable
+            }
+        );
+        assert_eq!(
+            pending.stop_operation,
+            Some(model::HistoryStop {
+                operation,
+                status: model::HistoryStopStatus::Unconfirmed
+            })
+        );
+        if !witness_committed {
+            for submit in [false, true] {
+                assert_eq!(
+                    desktop(&fixture, stop_request(operation, submit)).await,
+                    DesktopSessionResponse::Stop {
+                        operation,
+                        status: StopStatus::Unconfirmed
+                    },
+                );
+            }
+            assert_eq!(
+                desktop(&fixture, stop_request(later, true)).await,
+                DesktopSessionResponse::Stop {
+                    operation: later,
+                    status: StopStatus::Conflict
+                },
+            );
+            assert_eq!(history().await, pending);
+        }
+        if reply_lost_before_effect {
+            let Response::Runtimes { runtimes } =
+                request(&fixture.root, &Request::List {}).await.unwrap()
+            else {
+                panic!("expected live Runtime inventory");
+            };
+            assert!(runtimes.iter().any(|current| {
+                current.session_id == runtime.session_id
+                    && current.runtime_id == runtime.runtime_id
+                    && current.operation_id == runtime.operation_id
+                    && current.pane_id == runtime.pane_id
+                    && !current.exited
+            }));
+            fixture.set("names", "");
+            assert_eq!(
+                history().await,
+                SessionHistoryRow {
+                    observation: HistoryObservation::Unavailable,
+                    ..pending.clone()
+                }
+            );
+            assert_eq!(
+                desktop(&fixture, stop_request(operation, false)).await,
+                DesktopSessionResponse::Stop {
+                    operation,
+                    status: StopStatus::Unconfirmed
+                },
+            );
+            fixture.set("names", format!("{}\n", runtime.tmux_name));
+            assert_eq!(history().await, pending);
+            assert!(!killed.exists());
+        } else if witness_committed {
+            fs::remove_file(fixture.root.join("replacement-server")).unwrap();
+            assert_eq!(
+                history().await,
+                SessionHistoryRow {
+                    observation: HistoryObservation::ConfirmedExited,
+                    stop_operation: Some(model::HistoryStop {
+                        operation,
+                        status: model::HistoryStopStatus::Stopped
+                    }),
+                    ..pending
+                }
+            );
+            for submit in [false, true] {
+                assert_eq!(
+                    desktop(&fixture, stop_request(operation, submit)).await,
+                    DesktopSessionResponse::Stop {
+                        operation,
+                        status: StopStatus::Stopped
+                    },
+                );
+            }
+        }
+        if !reply_lost_before_effect {
+            assert_eq!(
+                fs::read_to_string(killed).unwrap(),
+                format!("{}\n", runtime.tmux_name)
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(dispatch_log).unwrap(),
+            format!("{}\n", runtime.tmux_name)
+        );
+        if drain_expires {
+            assert_eq!(
+                fs::read_to_string(invocation_log).unwrap(),
+                format!("{}\n", runtime.tmux_name)
+            );
+        }
+        stop(job).await;
+    }
+
+    #[tokio::test]
+    async fn w3_history_lifecycle() {
+        let fixture = Fixture::new();
+        let (_master, _slave, tty) = observation_pty();
+        fixture.birth_device(&tty);
+        let lane = fixture.lane().await;
+        let job = fixture.serve(lane.clone()).await;
+        let workspace = fixture.register().await;
+        let key = Uuid::new_v4();
+        let CreateState::Confirmed {
+            outcome,
+            current: PaneLiveness::Live,
+            ..
+        } = fixture.call(&create(key, workspace, None)).await
+        else {
+            panic!("fixture did not settle its launch");
+        };
+        let runtime = outcome.runtime;
+        let row = || async {
+            let ProductResponse::DesktopSession {
+                response:
+                    DesktopSessionResponse::History {
+                        mut rows,
+                        next_cursor: None,
+                    },
+            } = product_request(
+                &fixture.root,
+                &ProductRequest::DesktopSession {
+                    request: DesktopSessionRequest::History { cursor: None },
+                },
+            )
+            .await
+            .unwrap()
+            else {
+                panic!("catalog history unavailable");
+            };
+            assert_eq!(rows.len(), 1);
+            let row = rows.pop().unwrap();
+            assert_eq!(
+                (row.session_id, row.runtime_id),
+                (runtime.session_id, Some(runtime.runtime_id))
+            );
+            assert_eq!(row.operation_id, runtime.operation_id);
+            row
+        };
+        assert_eq!(row().await.observation, HistoryObservation::Running);
+        let operation = lane
+            .run(move |db, _| db.operation(key))
+            .await
+            .unwrap()
+            .unwrap();
+        let original_target = fixture
+            .engine()
+            .history_live_target(&operation, &runtime)
+            .await
+            .unwrap();
+        let before = fs::read(fixture.root.join("generation")).unwrap();
+        fixture.set("generation", Uuid::new_v4().to_string());
+        assert_eq!(row().await.observation, HistoryObservation::Unavailable);
+        fixture.set("generation", before);
+        let wrong_operation = model::Runtime {
+            operation_id: Some(Uuid::new_v4()),
+            ..runtime.clone()
+        };
+        assert!(
+            fixture
+                .engine()
+                .history_live_target(&operation, &wrong_operation)
+                .await
+                .is_err()
+        );
+
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        {
+            crate::w1_history::check_tmux_executable_fixture(&fixture.root);
+            catalog::fixture_restore_v3(&fixture.catalog).unwrap();
+            let (identity, provision) =
+                catalog::installed_catalog_identity(&fixture.catalog).unwrap();
+            let identity = identity.map(|id| (id.device, id.inode));
+            let original_db = fs::read(fixture.catalog.join("catalog.sqlite3")).unwrap();
+            let operations =
+                catalog::w1_snapshot(&fixture.catalog, identity, provision, &[runtime.runtime_id])
+                    .unwrap();
+            assert_eq!(operations.len(), 1);
+            assert_eq!(
+                operations[0].launched_identity(),
+                operation.launched_identity()
+            );
+            assert_eq!(
+                fixture
+                    .engine()
+                    .history_live_target(&operations[0], &runtime)
+                    .await
+                    .unwrap(),
+                original_target
+            );
+            assert!(
+                catalog::w1_snapshot(
+                    &fixture.catalog,
+                    identity,
+                    Uuid::new_v4(),
+                    &[runtime.runtime_id]
+                )
+                .is_err()
+            );
+            assert_eq!(
+                fs::read(fixture.catalog.join("catalog.sqlite3")).unwrap(),
+                original_db
+            );
+
+            let history_host = Fixture::new();
+            let history_lane = history_host.lane().await;
+            let history_job = history_host.serve(history_lane.clone()).await;
+            let attempt = operation.launched_identity().unwrap();
+            let session_id = attempt.session_id;
+            let runtime_id = attempt.runtime_id;
+            let reference = model::SessionHistoryRow {
+                session_id,
+                runtime_id: Some(runtime_id),
+                workspace_id: Some(operation.workspace_id),
+                workspace_label: None,
+                display_name: None,
+                title_revision: 0,
+                can_stop: false,
+                stop_operation: None,
+                provider: Some(operation.profile),
+                operation_id: Some(operation.id),
+                origin: model::HistoryOrigin::EnrolledW1,
+                observation: HistoryObservation::Running,
+                source_id: None,
+                original_owner: None,
+            };
+            let proof = catalog::LegacyHistoryProof::W1 {
+                source_id: Uuid::nil(),
+                source: Box::new(catalog::W1Source {
+                    id: "fixture".into(),
+                    state: (0, 0),
+                    catalog: identity,
+                    provision,
+                    helper: (0, 0),
+                    tmux: fixture.root.join("tmux"),
+                    tmux_binary: (0, 0),
+                    tmux_socket: (0, 0),
+                    agent_socket: (0, 0),
+                    agent_pid: std::process::id(),
+                    agent_birth: 1,
+                    tmux_birth: 1,
+                }),
+                attempt: Box::new(attempt),
+                terminal: original_target,
+            };
+            let stalled_reference = (reference.clone(), proof.clone());
+            assert_eq!(
+                history_lane
+                    .run(move |db, _| db.retain_history(vec![(reference, proof)]))
+                    .await
+                    .unwrap(),
+                1
+            );
+            drop(history_lane);
+            let history_job = history_host.restart(history_job).await;
+            let route = crate::w1_history::resolve(&history_host.root, session_id, runtime_id)
+                .await
+                .unwrap();
+            assert!(route.open(Uuid::new_v4()).await.is_err());
+            assert!(
+                crate::w1_history::resolve(&history_host.root, session_id, Uuid::new_v4())
+                    .await
+                    .is_err()
+            );
+            let ProductResponse::DesktopSession {
+                response:
+                    DesktopSessionResponse::History {
+                        rows,
+                        next_cursor: None,
+                    },
+            } = product_request(
+                &history_host.root,
+                &ProductRequest::DesktopSession {
+                    request: DesktopSessionRequest::History { cursor: None },
+                },
+            )
+            .await
+            .unwrap()
+            else {
+                panic!("retained W1 history is unavailable");
+            };
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                (rows[0].session_id, rows[0].runtime_id),
+                (session_id, Some(runtime_id))
+            );
+            assert_eq!(rows[0].origin, model::HistoryOrigin::EnrolledW1);
+            assert_eq!(rows[0].observation, HistoryObservation::Unavailable);
+            assert!(rows[0].original_owner.is_none());
+            stop(history_job).await;
+            history_with_stalled_w1_owner(stalled_reference).await;
+        }
+        #[cfg(not(all(target_os = "macos", debug_assertions)))]
+        assert_eq!(original_target.runtime_id, runtime.runtime_id);
+
+        drop(lane);
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        let job = fixture.restart(job).await;
+        let pane = operation.launched_identity().unwrap().pane;
+        fixture.set(&format!("{}.dead", runtime.tmux_name), "1\n");
+        fixture.set(
+            &format!("{}.pane", runtime.tmux_name),
+            format!("{}|{}|{}|\n", pane.session, pane.window, pane.pane),
+        );
+        assert_eq!(row().await.observation, HistoryObservation::ConfirmedExited);
+        let job = fixture.restart(job).await;
+        fs::remove_file(fixture.root.join("generation")).unwrap();
+        assert_eq!(row().await.observation, HistoryObservation::ConfirmedExited);
+        assert_eq!(fixture.dispatches(), 1);
+        stop(job).await;
+
+        let legacy = Fixture::new();
+        let (session, runtime_id, name) = legacy_fixture(&legacy, 9);
+        let legacy_lane = legacy.lane().await;
+        let legacy_job = legacy.serve(legacy_lane.clone()).await;
+        let rows = session_history(&legacy).await;
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(
+            (row.session_id, row.runtime_id),
+            (session, Some(runtime_id))
+        );
+        assert_eq!(row.origin, model::HistoryOrigin::LegacyManaged);
+        assert_eq!(row.observation, HistoryObservation::Running);
+        assert!(row.workspace_id.is_none() && row.provider.is_none() && row.operation_id.is_none());
+
+        legacy.set("names", "");
+        fs::remove_file(legacy.root.join(format!("{name}.pane"))).unwrap();
+        fs::remove_file(legacy.root.join(format!("{name}.dead"))).unwrap();
+        let retained = vec![SessionHistoryRow {
+            observation: HistoryObservation::Unavailable,
+            can_stop: false,
+            ..row.clone()
+        }];
+        assert_eq!(session_history(&legacy).await, retained);
+
+        let new_runtime = Uuid::new_v4();
+        let diagnostic_dispatches = legacy.root.join("diagnostic-dispatched");
+        let generation_attempts = legacy.root.join("generation-attempts");
+        for (session, runtime_id) in [(session, new_runtime), (Uuid::new_v4(), runtime_id)] {
+            let response = request(
+                &legacy.root,
+                &diagnostic_create(&legacy, session, runtime_id),
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(&response, Response::Error { message }
+                    if message == "session/runtime already exists; reconcile instead of retrying creation"),
+                "unexpected diagnostic response for {session}/{runtime_id}: {response:?}"
+            );
+            assert!(
+                !diagnostic_dispatches.exists(),
+                "diagnostic creation dispatched for {session}/{runtime_id}"
+            );
+            assert!(!generation_attempts.exists());
+            let reservation = legacy_lane
+                .run(move |db, _| db.diagnostic(runtime_id, session))
+                .await
+                .unwrap();
+            assert!(reservation.is_none());
+            assert_eq!(session_history(&legacy).await, retained);
+        }
+
+        let generation = ServerGeneration {
+            pid: 42,
+            start: 100,
+            token: Uuid::new_v4(),
+        };
+        let target = tmux_name(session, new_runtime);
+        let nonce = Uuid::new_v4();
+        rusqlite::Connection::open(legacy.catalog.join("catalog.sqlite3"))
+            .unwrap()
+            .execute(
+                "INSERT INTO diagnostic_creates (session_id, runtime_id, target, nonce, generation)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    session.to_string(),
+                    new_runtime.to_string(),
+                    target,
+                    nonce.to_string(),
+                    serde_json::to_string(&generation).unwrap(),
+                ],
+            )
+            .unwrap();
+        let pid = std::process::id();
+        legacy.set("generation", generation.token.to_string());
+        legacy.set("names", format!("{target}\n"));
+        legacy.set(&format!("{target}.pane"), format!("$10|@10|%10|{pid}\n"));
+        legacy.set(&format!("{target}.dead"), "0\n");
+        legacy.set(
+            &format!("{target}.diagnostic"),
+            format!("{nonce}:$10:@10:%10:{pid}\n"),
+        );
+        let response = request(
+            &legacy.root,
+            &diagnostic_create(&legacy, session, new_runtime),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(&response, Response::Created { runtime }
+                if (runtime.session_id, runtime.runtime_id) == (session, new_runtime)
+                    && runtime.tmux_name == target && runtime.pane_id == "%10"),
+            "existing diagnostic reservation failed to recover: {response:?}"
+        );
+        let mark = diagnostic_mark(&legacy_lane, session, new_runtime).await;
+        assert_eq!(mark.nonce, nonce);
+        assert_eq!(mark.generation, generation);
+        assert_eq!(
+            mark.pane.unwrap(),
+            catalog::PaneIdentity {
+                session: "$10".into(),
+                window: "@10".into(),
+                pane: "%10".into(),
+                pid,
+            }
+        );
+        assert!(!diagnostic_dispatches.exists());
+        assert!(!generation_attempts.exists());
+        assert_eq!(legacy.dispatches(), 0);
+        assert_eq!(session_history(&legacy).await, retained);
+        stop(legacy_job).await;
+
+        use catalog::StopDisposition;
+        for (disposition, projection) in [
+            (StopDisposition::Armed, ExitProjection::StopStatus),
+            (StopDisposition::Armed, ExitProjection::History),
+            (StopDisposition::Settled, ExitProjection::ExactRow),
+            (StopDisposition::Witnessed, ExitProjection::StopStatus),
+        ] {
+            history_with_unconfirmed_stop_exit(disposition, projection).await;
+        }
+        legacy_history_with_unconfirmed_stop_exit(ExitProjection::History).await;
+        history_with_live_legacy_page().await;
+        #[cfg(target_os = "macos")]
+        history_with_admitted_stop().await;
+    }
+
+    enum ExitProjection {
+        StopStatus,
+        History,
+        ExactRow,
+    }
+
+    async fn legacy_history_with_unconfirmed_stop_exit(projection: ExitProjection) {
+        use catalog::StopDisposition;
+
+        let fixture = stop_fixture();
+        let generation = Uuid::new_v4().to_string();
+        fixture.set("generation", &generation);
+        let (session_id, runtime_id, target) = legacy_fixture(&fixture, 9);
+        let lane = fixture.lane().await;
+        let job = fixture.serve(lane.clone()).await;
+        let rows = session_history(&fixture).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].origin, model::HistoryOrigin::LegacyManaged);
+        assert_eq!(rows[0].observation, HistoryObservation::Running);
+        assert!(rows[0].can_stop);
+
+        let operation = StopIdentity {
+            session_id,
+            runtime_id,
+            mutation_id: Uuid::new_v4(),
+        };
+        let unconfirmed = DesktopSessionResponse::Stop {
+            operation,
+            status: StopStatus::Unconfirmed,
+        };
+        fixture.set("stop-witness-before-effect", "");
+        fixture.set("stop-followup-unavailable", "");
+        assert_eq!(
+            desktop(&fixture, stop_request(operation, true)).await,
+            unconfirmed
+        );
+        for fault in ["stop-witness-before-effect", "stop-followup-unavailable"] {
+            fs::remove_file(fixture.root.join(fault)).unwrap();
+        }
+
+        let saved = async |lane: &CatalogLane| {
+            lane.run(move |db, _| {
+                Ok((
+                    db.history_exact(session_id)?.unwrap(),
+                    db.stop_record(operation.mutation_id)?.unwrap(),
+                ))
+            })
+            .await
+            .unwrap()
+        };
+        let (original, journal) = saved(&lane).await;
+        assert_eq!(journal.operation, operation);
+        assert_eq!(journal.disposition, StopDisposition::Witnessed);
+        assert_eq!(
+            original.row.stop_operation,
+            Some(model::HistoryStop {
+                operation,
+                status: model::HistoryStopStatus::Unconfirmed,
+            })
+        );
+        assert_eq!(original.row.observation, HistoryObservation::Unavailable);
+        assert!(!original.row.can_stop);
+
+        let assert_unverified = async || {
+            assert_eq!(
+                desktop(&fixture, stop_request(operation, false)).await,
+                unconfirmed
+            );
+            assert_eq!(session_history(&fixture).await, vec![original.row.clone()]);
+            assert_eq!(saved(&lane).await.0.row, original.row);
+        };
+        let pane_file = format!("{target}.pane");
+        fixture.set(&format!("{target}.dead"), "1\n");
+        fixture.set(&pane_file, "$9|@99|%9|\n");
+        assert_unverified().await;
+
+        fixture.set(&pane_file, "$9|@9|%9|\n");
+        fixture.set("generation", Uuid::new_v4().to_string());
+        assert_unverified().await;
+
+        fixture.set("generation", generation);
+        let inventory_fault = format!("{target}.inventory-fault");
+        fixture.set(&inventory_fault, "");
+        assert_unverified().await;
+        fs::remove_file(fixture.root.join(inventory_fault)).unwrap();
+
+        let followup_log = fixture.root.join("stop-followup-samples");
+        let followup_samples = || fs::read(&followup_log).unwrap_or_default();
+        let prior_samples = followup_samples();
+        let exited = SessionHistoryRow {
+            observation: HistoryObservation::ConfirmedExited,
+            ..original.row
+        };
+        match projection {
+            ExitProjection::StopStatus => {
+                assert_eq!(
+                    desktop(&fixture, stop_request(operation, false)).await,
+                    unconfirmed
+                );
+            }
+            ExitProjection::History => {
+                assert_eq!(session_history(&fixture).await, vec![exited.clone()]);
+            }
+            ExitProjection::ExactRow => unreachable!("legacy History has no managed attempt"),
+        }
+        assert_eq!(saved(&lane).await.0.row, exited);
+
+        fixture.set("names", "");
+        fs::remove_file(fixture.root.join(&pane_file)).unwrap();
+        drop(lane);
+        stop(job).await;
+        fixture.wait_restart_released().await;
+        let lane = fixture.lane().await;
+        let job = fixture.serve(lane.clone()).await;
+        assert_eq!(
+            desktop(&fixture, stop_request(operation, false)).await,
+            unconfirmed
+        );
+        assert_eq!(session_history(&fixture).await, vec![exited.clone()]);
+        let (retained, current) = saved(&lane).await;
+        assert_eq!(retained.row, exited);
+        assert_eq!(retained.legacy, original.legacy);
+        assert_eq!(current.operation, journal.operation);
+        assert_eq!(current.disposition, journal.disposition);
+        assert_eq!(current.witness, journal.witness);
+        assert_eq!(followup_samples(), prior_samples);
+        for log in ["stop-invoked", "stop-dispatched"] {
+            assert_eq!(
+                fs::read_to_string(fixture.root.join(log)).unwrap(),
+                format!("{target}\n")
+            );
+        }
+        assert!(!fixture.root.join("stopped").exists());
+        stop(job).await;
+    }
+
+    async fn history_with_unconfirmed_stop_exit(
+        disposition: catalog::StopDisposition,
+        projection: ExitProjection,
+    ) {
+        use catalog::StopDisposition;
+
+        let fixture = stop_fixture();
+        let lane = fixture.lane().await;
+        let job = fixture.serve(lane.clone()).await;
+        let workspace = fixture.register().await;
+        let CreateState::Confirmed { outcome, .. } =
+            fixture.call(&create(Uuid::new_v4(), workspace, None)).await
+        else {
+            panic!("fixture did not settle its launch");
+        };
+        let runtime = outcome.runtime;
+        let exact_terminal = if matches!(projection, ExitProjection::ExactRow) {
+            let Response::TerminalOpened { status } = request(
+                &fixture.root,
+                &Request::OpenTerminal {
+                    runtime_id: runtime.runtime_id,
+                    view_id: Uuid::new_v4(),
+                },
+            )
+            .await
+            .unwrap() else {
+                panic!("expected the original terminal scope");
+            };
+            Some(status.terminal)
+        } else {
+            None
+        };
+        let operation = StopIdentity {
+            session_id: runtime.session_id,
+            runtime_id: runtime.runtime_id,
+            mutation_id: Uuid::new_v4(),
+        };
+        let unconfirmed = DesktopSessionResponse::Stop {
+            operation,
+            status: StopStatus::Unconfirmed,
+        };
+        let faults: &[&str] = match disposition {
+            StopDisposition::Armed => &["stop-reply-lost-before-effect"],
+            StopDisposition::Settled => &["stop-intact", "stop-followup-unavailable"],
+            StopDisposition::Witnessed => {
+                &["stop-witness-before-effect", "stop-followup-unavailable"]
+            }
+            _ => unreachable!("fixture requires an unconfirmed Stop"),
+        };
+        for fault in faults {
+            fixture.set(fault, "");
+        }
+        assert_eq!(
+            desktop(&fixture, stop_request(operation, true)).await,
+            unconfirmed
+        );
+        for fault in faults {
+            fs::remove_file(fixture.root.join(fault)).unwrap();
+        }
+
+        let saved = async |lane: &CatalogLane| {
+            lane.run(move |db, _| {
+                Ok((
+                    db.history_exact(operation.session_id)?.unwrap(),
+                    db.stop_record(operation.mutation_id)?.unwrap(),
+                ))
+            })
+            .await
+            .unwrap()
+        };
+        let (original, journal) = saved(&lane).await;
+        assert_eq!(journal.disposition, disposition);
+        assert_eq!(journal.operation, operation);
+        if disposition != StopDisposition::Witnessed {
+            let witness = journal.witness.clone().unwrap();
+            assert!(
+                !lane
+                    .run(move |db, _| {
+                        db.advance_stop(operation, &witness, disposition, StopDisposition::Stopped)
+                    })
+                    .await
+                    .unwrap(),
+                "the journal must require the guarded command witness before recording Stopped"
+            );
+        }
+        let expected_stop = Some(model::HistoryStop {
+            operation,
+            status: model::HistoryStopStatus::Unconfirmed,
+        });
+        assert_eq!(original.row.stop_operation, expected_stop);
+        let launch = original.operation.unwrap().launched_identity().unwrap();
+        let pane = launch.pane;
+        let target = &runtime.tmux_name;
+        let pane_file = format!("{target}.pane");
+        let stamp_file = format!("{target}.stamp");
+        let stamp = fs::read(fixture.root.join(&stamp_file)).unwrap();
+        fixture.set(&format!("{target}.dead"), "1\n");
+        let retained_pane = format!("{}|{}|{}|\n", pane.session, pane.window, pane.pane);
+        let followup_log = fixture.root.join("stop-followup-samples");
+        let followup_samples = || fs::read(&followup_log).unwrap_or_default();
+        let prior_samples = followup_samples();
+
+        // @invariant: The session stays in inventory while its pane proof is missing.
+        fs::remove_file(fixture.root.join(&pane_file)).unwrap();
+        let assert_saved_unverified = async |reason: &str| {
+            assert_eq!(
+                desktop(&fixture, stop_request(operation, false)).await,
+                unconfirmed,
+                "{reason} changed Stop status"
+            );
+            let (record, stop) = saved(&lane).await;
+            assert_eq!(record.row, original.row, "{reason} changed durable History");
+            assert_eq!(stop.operation, journal.operation);
+            assert_eq!(stop.disposition, journal.disposition);
+            assert_eq!(stop.witness, journal.witness);
+        };
+        assert_eq!(
+            session_history(&fixture).await,
+            vec![original.row.clone()],
+            "missing pane changed the History row"
+        );
+        assert_saved_unverified("missing pane").await;
+        assert_eq!(
+            followup_samples(),
+            prior_samples,
+            "a retained session without pane proof must not use the Stop absence check"
+        );
+
+        fixture.set("stop-pane-read-failed", "");
+        assert_eq!(
+            session_history(&fixture).await,
+            vec![original.row.clone()],
+            "a failed pane read after the nonce changed the History row"
+        );
+        assert_saved_unverified("failed pane read").await;
+        assert_eq!(
+            followup_samples(),
+            prior_samples,
+            "partial session evidence must not use the Stop absence check"
+        );
+        fs::remove_file(fixture.root.join("stop-pane-read-failed")).unwrap();
+
+        if disposition == StopDisposition::Witnessed {
+            fixture.set("stop-pane-interrupted", "");
+            fixture.set("names", "");
+            assert_eq!(
+                session_history(&fixture).await,
+                vec![original.row.clone()],
+                "an interrupted pane read changed the History row"
+            );
+            assert_saved_unverified("interrupted pane read").await;
+            assert_eq!(
+                followup_samples(),
+                prior_samples,
+                "an interrupted pane read must not use the Stop absence check"
+            );
+            fs::remove_file(fixture.root.join("stop-pane-interrupted")).unwrap();
+            fixture.set("names", format!("{target}\n"));
+        }
+
+        fixture.set(
+            &pane_file,
+            format!("{}|{}|%999|\n", pane.session, pane.window),
+        );
+        fixture.set(
+            &stamp_file,
+            format!("{}:{}:%999:{}\n", pane.session, pane.window, pane.pid),
+        );
+        assert_eq!(
+            session_history(&fixture).await,
+            vec![original.row.clone()],
+            "conflicting retained pane changed the History row"
+        );
+        assert_saved_unverified("conflicting retained pane").await;
+        assert_eq!(
+            followup_samples(),
+            prior_samples,
+            "conflicting retained pane must leave the exit unverified"
+        );
+
+        fixture.set(&pane_file, &retained_pane);
+        assert_eq!(
+            session_history(&fixture).await,
+            vec![original.row.clone()],
+            "conflicting launch stamp changed the History row"
+        );
+        assert_saved_unverified("conflicting launch stamp").await;
+        assert_eq!(
+            followup_samples(),
+            prior_samples,
+            "conflicting launch stamp must leave the exit unverified"
+        );
+
+        fixture.set(&stamp_file, stamp);
+        let exited = SessionHistoryRow {
+            observation: HistoryObservation::ConfirmedExited,
+            ..original.row.clone()
+        };
+        assert!(!exited.can_stop);
+        let prior_samples = followup_samples();
+        match projection {
+            ExitProjection::StopStatus => {
+                assert_eq!(
+                    desktop(&fixture, stop_request(operation, false)).await,
+                    unconfirmed
+                );
+                assert_eq!(saved(&lane).await.0.row, exited, "exit seen by Stop status");
+            }
+            ExitProjection::History => {
+                assert_eq!(session_history(&fixture).await, vec![exited.clone()]);
+            }
+            ExitProjection::ExactRow => {
+                let terminal = exact_terminal.unwrap();
+                let proof = request(
+                    &fixture.root,
+                    &Request::ExactHistoryExit {
+                        terminal: terminal.clone(),
+                        session_id: operation.session_id,
+                        operation_id: runtime.operation_id.unwrap(),
+                        workspace_id: workspace,
+                        budget_ms: 1000,
+                    },
+                )
+                .await
+                .unwrap();
+                assert!(matches!(proof, Response::ExactHistoryExit {
+                    terminal: proved, stop_operation, ..
+                } if proved == terminal && stop_operation == expected_stop));
+                let (mut exact, _) = saved(&lane).await;
+                fixture
+                    .engine()
+                    .enrich_history_row(
+                        &lane,
+                        &mut exact,
+                        tokio::time::Instant::now() + engine::HISTORY_PAGE_BUDGET,
+                    )
+                    .await;
+                assert_eq!(exact.row, exited, "exact History row");
+            }
+        }
+        fs::remove_file(fixture.root.join(&pane_file)).unwrap();
+        assert_eq!(
+            session_history(&fixture).await,
+            vec![exited.clone()],
+            "exact retained pane"
+        );
+        assert_eq!(
+            followup_samples(),
+            prior_samples,
+            "exact exit must not depend on Stop reconciliation"
+        );
+        assert_eq!(
+            saved(&lane).await.0.row,
+            exited,
+            "exact exit was not persisted"
+        );
+        assert_eq!(
+            desktop(&fixture, stop_request(operation, false)).await,
+            unconfirmed
+        );
+        stop(job).await;
+        drop(lane);
+
+        fixture.set("names", "");
+        fixture.wait_restart_released().await;
+        let lane = fixture.lane().await;
+        let job = fixture.serve(lane.clone()).await;
+        assert_eq!(
+            session_history(&fixture).await,
+            vec![exited.clone()],
+            "exact exit after restart"
+        );
+        let (persisted, stop_record) = saved(&lane).await;
+        assert_eq!(persisted.row, exited);
+        assert_eq!(stop_record.operation, operation);
+        assert_eq!(stop_record.disposition, journal.disposition);
+        assert_eq!(stop_record.witness, journal.witness);
+        for submit in [false, true] {
+            assert_eq!(
+                desktop(&fixture, stop_request(operation, submit)).await,
+                unconfirmed
+            );
+        }
+        assert_eq!(
+            followup_samples(),
+            prior_samples,
+            "saved exit must supersede later absence as Runtime evidence"
+        );
+        let (after_refresh, after_stop) = saved(&lane).await;
+        assert_eq!(after_refresh.row, exited);
+        assert_eq!(after_stop.disposition, disposition);
+        if disposition == StopDisposition::Witnessed {
+            let witness = after_stop.witness.unwrap();
+            assert!(
+                !lane
+                    .run(move |db, _| {
+                        db.advance_stop(operation, &witness, disposition, StopDisposition::Stopped)
+                    })
+                    .await
+                    .unwrap(),
+                "reconciliation with stale History must respect the persisted exit"
+            );
+        }
+        let later = StopIdentity {
+            mutation_id: Uuid::new_v4(),
+            ..operation
+        };
+        assert_eq!(
+            desktop(&fixture, stop_request(later, true)).await,
+            DesktopSessionResponse::Stop {
+                operation: later,
+                status: StopStatus::Conflict,
+            },
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("stop-invoked")).unwrap(),
+            format!("{target}\n")
+        );
+        let dispatched = fixture.root.join("stop-dispatched");
+        if disposition != StopDisposition::Settled {
+            assert_eq!(
+                fs::read_to_string(dispatched).unwrap(),
+                format!("{target}\n")
+            );
+        } else {
+            assert!(!dispatched.exists());
+        }
+        assert!(!fixture.root.join("stopped").exists());
+        stop(job).await;
+    }
+
+    async fn history_with_live_legacy_page() {
+        let fixture = Fixture::new();
+        let lane = fixture.lane().await;
+        let job = fixture.serve(lane.clone()).await;
+        let mut identities = Vec::new();
+        let mut names = String::new();
+        for slot in 10..18 {
+            fixture.set("names", "");
+            let (session, runtime, name) = legacy_fixture(&fixture, slot);
+            let rows = session_history(&fixture).await;
+            let row = rows
+                .iter()
+                .find(|row| row.session_id == session)
+                .unwrap_or_else(|| panic!("legacy fixture slot {slot} is missing from History"));
+            assert_eq!(row.runtime_id, Some(runtime), "legacy fixture slot {slot}");
+            assert_eq!(
+                row.observation,
+                HistoryObservation::Running,
+                "legacy fixture slot {slot}"
+            );
+            identities.push((session, runtime));
+            names.push_str(&format!("{name}\n"));
+        }
+        fixture.set("names", names);
+        identities.sort_unstable();
+        let DesktopSessionResponse::History {
+            rows,
+            next_cursor: None,
+        } = desktop(
+            &fixture,
+            DesktopSessionRequest::History {
+                cursor: Some(Uuid::from_u128(1).simple().to_string()),
+            },
+        )
+        .await
+        else {
+            panic!("expected a complete retained legacy page");
+        };
+        assert_eq!(rows.len(), identities.len());
+        let retained_session = identities[0].0;
+        for (row, (session, runtime)) in rows.iter().zip(identities) {
+            assert_eq!((row.session_id, row.runtime_id), (session, Some(runtime)));
+            assert_eq!(row.origin, model::HistoryOrigin::LegacyManaged);
+            assert_eq!(row.observation, HistoryObservation::Running);
+            assert!(row.can_stop);
+        }
+        let retained = lane
+            .run(move |db, _| Ok(db.history_exact(retained_session)?.unwrap()))
+            .await
+            .unwrap();
+        stop(job).await;
+        history_with_stalled_legacy_discovery(retained.row, retained.legacy.unwrap()).await;
+    }
+
+    async fn history_with_stalled_legacy_discovery(
+        reference: SessionHistoryRow,
+        proof: catalog::LegacyHistoryProof,
+    ) {
+        use model::HISTORY_PAGE_LIMIT;
+
+        let fixture = Fixture::new();
+        let mut healthy = [
+            (legacy_fixture(&fixture, 10), 10),
+            (legacy_fixture(&fixture, 12), 12),
+        ];
+        healthy.sort_unstable_by_key(|((session, _, _), _)| *session);
+        let (stalled, _, stalled_name) = legacy_fixture(&fixture, 11);
+        let [
+            ((first, first_runtime, first_name), first_pane),
+            ((second, second_runtime, second_name), second_pane),
+        ] = healthy;
+        let mut inventory = String::new();
+        let pid = std::process::id();
+        inventory.push_str(&format!(
+            "{second_name}\t%{second_pane}\t{pid}\t0\t100\t30\tfixture\n"
+        ));
+        inventory.push_str(&format!(
+            "{stalled_name}\t%11\t{pid}\t0\t100\t30\tfixture\n"
+        ));
+        for pane in 20..20 + HISTORY_PAGE_LIMIT - 2 {
+            let name = tmux_name(Uuid::new_v4(), Uuid::new_v4());
+            inventory.push_str(&format!("{name}\t%{pane}\t\t0\t100\t30\tfixture\n"));
+        }
+        inventory.push_str(&format!(
+            "{first_name}\t%{first_pane}\t{pid}\t0\t100\t30\tfixture\n"
+        ));
+        fixture.set("history-inventory", inventory);
+        let anchor = "        if test \"$#\" = 24; then\n";
+        assert_eq!(TMUX.matches(anchor).count(), 1);
+        let stall = r#"        if test "$#" = 24 && test -f "$name.history-stall"; then
+          printf '%s\n' "$name" > history-stalled
+          exec /bin/sleep 20
+        fi
+"#;
+        let list_panes = "  list-panes)\n";
+        assert_eq!(TMUX.matches(list_panes).count(), 1);
+        let inventory_override = r#"    if test "$5" = -a && test -s names; then
+      cat history-inventory
+      exit
+    fi
+"#;
+        let tmux = TMUX
+            .replacen(anchor, &format!("{stall}{anchor}"), 1)
+            .replacen(list_panes, &format!("{list_panes}{inventory_override}"), 1);
+        tests::fixture_program(&fixture.root.join("tmux"), &tmux);
+        fixture.set(&format!("{stalled_name}.history-stall"), "");
+
+        let lane = fixture.lane().await;
+        let fillers: Vec<_> = (0..HISTORY_PAGE_LIMIT - 1)
+            .rev()
+            .map(|index| Uuid::from_u128(u128::MAX - index as u128))
+            .collect();
+        let seed_ids = fillers.clone();
+        lane.run(move |db, _| {
+            let catalog::LegacyHistoryProof::Local {
+                generation,
+                terminal,
+            } = proof
+            else {
+                panic!("expected a local legacy proof");
+            };
+            let seed: Vec<_> = seed_ids
+                .into_iter()
+                .map(|session_id| {
+                    let runtime_id = Uuid::new_v4();
+                    let row = SessionHistoryRow {
+                        session_id,
+                        runtime_id: Some(runtime_id),
+                        ..reference.clone()
+                    };
+                    let proof = catalog::LegacyHistoryProof::Local {
+                        generation,
+                        terminal: model::TerminalTarget {
+                            runtime_id,
+                            ..terminal.clone()
+                        },
+                    };
+                    (row, proof)
+                })
+                .collect();
+            assert_eq!(db.retain_history(seed.clone())?, seed.len());
+            for (row, proof) in seed {
+                assert!(db.confirm_legacy_exit(row.session_id, &proof, 1)?);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let job = fixture.serve(lane.clone()).await;
+        let read_page = async |cursor| {
+            let DesktopSessionResponse::History { rows, next_cursor } = tokio::time::timeout(
+                HISTORY_RESPONSE_LIMIT,
+                desktop(&fixture, DesktopSessionRequest::History { cursor }),
+            )
+            .await
+            .expect("stalled legacy candidate exceeded the History response budget") else {
+                panic!("expected a catalog History page");
+            };
+            (rows, next_cursor)
+        };
+        let order: Vec<_> = [first, second].into_iter().chain(fillers).collect();
+        let (rows, cursor) = read_page(None).await;
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("history-stalled"))
+                .unwrap()
+                .trim(),
+            stalled_name
+        );
+        lane.run(move |db, _| {
+            assert!(db.history_exact(stalled)?.is_none());
+            for (session, runtime) in [(first, first_runtime), (second, second_runtime)] {
+                let record = db
+                    .history_exact(session)?
+                    .unwrap_or_else(|| panic!("completed legacy proof missing for {session}"));
+                assert!(matches!(
+                    record.legacy,
+                    Some(catalog::LegacyHistoryProof::Local { terminal, .. })
+                        if terminal.runtime_id == runtime
+                ));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.session_id).collect::<Vec<_>>(),
+            order[..HISTORY_PAGE_LIMIT]
+        );
+        for (row, runtime) in rows.iter().zip([first_runtime, second_runtime]) {
+            assert_eq!(row.runtime_id, Some(runtime));
+            assert_eq!(row.origin, model::HistoryOrigin::LegacyManaged);
+            assert_eq!(row.observation, HistoryObservation::Running);
+            assert!(row.can_stop);
+        }
+        assert_eq!(
+            cursor,
+            Some(order[HISTORY_PAGE_LIMIT - 1].simple().to_string())
+        );
+        let (continuation, end) = read_page(cursor.clone()).await;
+        assert_eq!(end, None);
+        assert_eq!(continuation.len(), 1);
+        assert_eq!(continuation[0].session_id, order[HISTORY_PAGE_LIMIT]);
+        assert_eq!(
+            continuation[0].observation,
+            HistoryObservation::ConfirmedExited
+        );
+
+        fixture.set("names", "");
+        let (retained, next_cursor) = read_page(None).await;
+        assert_eq!(next_cursor, cursor);
+        assert_eq!(retained.len(), rows.len());
+        for (row, previous) in retained.iter().zip(rows) {
+            if [first, second].contains(&previous.session_id) {
+                assert_eq!(
+                    *row,
+                    SessionHistoryRow {
+                        observation: HistoryObservation::Unavailable,
+                        can_stop: false,
+                        ..previous
+                    }
+                );
+            } else {
+                assert_eq!(*row, previous);
+            }
+        }
+        stop(job).await;
+    }
+
+    const HISTORY_RESPONSE_LIMIT: Duration =
+        engine::HISTORY_PAGE_BUDGET.saturating_add(Duration::from_millis(600));
+
+    #[cfg(target_os = "macos")]
+    fn assert_running_history_row(row: &SessionHistoryRow, runtime: &model::Runtime) {
+        assert_eq!(row.session_id, runtime.session_id);
+        assert_eq!(row.runtime_id, Some(runtime.runtime_id));
+        assert_eq!(row.operation_id, runtime.operation_id);
+        assert_eq!(row.workspace_id, runtime.workspace_id);
+        assert_eq!(row.origin, model::HistoryOrigin::Managed);
+        assert_eq!(row.observation, HistoryObservation::Running);
+        assert!(row.can_stop);
+        assert_eq!(row.stop_operation, None);
+        assert_eq!(row.original_owner, None);
+    }
+
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    async fn history_with_stalled_w1_owner(
+        (reference, mut proof): (SessionHistoryRow, catalog::LegacyHistoryProof),
+    ) {
+        let owner = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let owner_directory = owner.path().canonicalize().unwrap();
+        let path = owner_directory.join("agent.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        let catalog::LegacyHistoryProof::W1 { source, .. } = &mut proof else {
+            panic!("expected an enrolled W1 proof");
+        };
+        source.agent_socket = (metadata.dev(), metadata.ino());
+
+        let fixture = Fixture::new();
+        let (_master, _slave, tty) = observation_pty();
+        fixture.birth_device(&tty);
+        let lane = fixture.lane().await;
+        let mut engine = fixture.engine();
+        engine.history_owner_fixture = Some(owner_directory);
+        let job = fixture.serve_engine(engine, lane.clone()).await;
+        let workspace = fixture.register().await;
+        let CreateState::Confirmed {
+            outcome,
+            current: PaneLiveness::Live,
+            ..
+        } = fixture.call(&create(Uuid::new_v4(), workspace, None)).await
+        else {
+            panic!("healthy W3 launch was not confirmed");
+        };
+        let healthy = outcome.runtime;
+
+        let references = [Uuid::from_u128(1), Uuid::from_u128(2)].map(|session_id| {
+            let mut proof = proof.clone();
+            let catalog::LegacyHistoryProof::W1 {
+                attempt, terminal, ..
+            } = &mut proof
+            else {
+                unreachable!();
+            };
+            attempt.session_id = session_id;
+            if session_id == Uuid::from_u128(2) {
+                attempt.runtime_id = Uuid::new_v4();
+                attempt.operation_id = Uuid::new_v4();
+                terminal.runtime_id = attempt.runtime_id;
+            }
+            let row = SessionHistoryRow {
+                session_id,
+                runtime_id: Some(attempt.runtime_id),
+                operation_id: Some(attempt.operation_id),
+                ..reference.clone()
+            };
+            (row, proof)
+        });
+        let enrolled = lane
+            .run(move |db, _| {
+                let ids = references.each_ref().map(|(row, _)| row.session_id);
+                assert_eq!(db.retain_history(Vec::from(references))?, ids.len());
+                Ok(ids.map(|id| db.history_exact(id).unwrap().unwrap().row))
+            })
+            .await
+            .unwrap();
+        assert!(enrolled[0].source_id.is_some_and(|id| !id.is_nil()));
+        assert_eq!(enrolled[0].source_id, enrolled[1].source_id);
+
+        for withhold_reply in [true, false] {
+            let (page_done, page_received) = tokio::sync::oneshot::channel();
+            let page = async {
+                let rows = session_history(&fixture).await;
+                let _ = page_done.send(());
+                rows
+            };
+            let original_owner = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let frame = read_frame(&mut stream, REQUEST_LIMIT).await.unwrap();
+                assert!(matches!(
+                    serde_json::from_slice::<Request>(&frame).unwrap(),
+                    Request::Health {}
+                ));
+                let end_sample = async {
+                    if withhold_reply {
+                        assert_eq!(
+                            stream.read(&mut [0]).await.unwrap(),
+                            0,
+                            "expired Health was still connected"
+                        );
+                    } else {
+                        drop(stream);
+                    }
+                    page_received.await.unwrap();
+                };
+                tokio::select! {
+                    biased;
+                    _ = listener.accept() => panic!("History retried the same original owner within one page"),
+                    _ = end_sample => {}
+                }
+            };
+            let (rows, ()) = tokio::time::timeout(HISTORY_RESPONSE_LIMIT, async {
+                tokio::join!(page, original_owner)
+            })
+            .await
+            .expect("stalled original owner exceeded the History response budget");
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[..2], enrolled);
+            assert!(
+                enrolled
+                    .iter()
+                    .all(|row| row.observation == HistoryObservation::Unavailable
+                        && row.original_owner.is_none()
+                        && !row.can_stop)
+            );
+            assert_running_history_row(&rows[2], &healthy);
+        }
+        assert_eq!(fixture.dispatches(), 1);
+        stop(job).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn history_with_admitted_stop() {
+        use crate::model::HISTORY_PAGE_LIMIT;
+        use tokio::{sync::Notify, time::timeout};
+
+        let fixture = stop_fixture();
+        let armed = Arc::new(Notify::new());
+        let proceed = Arc::new(Notify::new());
+        let mut engine = fixture.engine();
+        engine.stop_pre_effect_budget_fixture = Some(IO_TIMEOUT * 2 + HISTORY_RESPONSE_LIMIT * 5);
+        engine.stop_after_arm = Some((armed.clone(), proceed.clone()));
+        let lane = fixture.lane().await;
+        let job = fixture.serve_engine(engine, lane.clone()).await;
+        let workspace = fixture.register().await;
+        let mut runtimes = Vec::new();
+        for _ in 0..2 {
+            let CreateState::Confirmed {
+                outcome,
+                current: PaneLiveness::Live,
+                ..
+            } = fixture.call(&create(Uuid::new_v4(), workspace, None)).await
+            else {
+                panic!("expected a live managed Runtime for the Stop fixture");
+            };
+            runtimes.push(outcome.runtime);
+        }
+        runtimes.sort_by_key(|runtime| runtime.session_id);
+        let [busy, healthy] = runtimes.as_slice() else {
+            unreachable!()
+        };
+        let before = Uuid::from_u128(1);
+        let after: Vec<_> = (0..HISTORY_PAGE_LIMIT - 1)
+            .rev()
+            .map(|index| Uuid::from_u128(u128::MAX - index as u128))
+            .collect();
+        let filler_ids: Vec<_> = std::iter::once(before)
+            .chain(after.iter().copied())
+            .collect();
+        let busy_id = busy.session_id;
+        let (target, proof) = lane
+            .run(move |db, _| {
+                let record = db.history_exact(busy_id)?.unwrap();
+                let operation = record.operation.unwrap();
+                Ok((record.row, operation))
+            })
+            .await
+            .unwrap();
+        let terminal = fixture
+            .engine()
+            .history_live_target(&proof, busy)
+            .await
+            .unwrap();
+        let generation = proof.generation;
+        let stop_target = terminal.clone();
+        lane.run(move |db, _| {
+            let fillers: Vec<_> = filler_ids
+                .into_iter()
+                .map(|session_id| {
+                    let runtime_id = Uuid::new_v4();
+                    let row = SessionHistoryRow {
+                        session_id,
+                        runtime_id: Some(runtime_id),
+                        origin: model::HistoryOrigin::LegacyManaged,
+                        ..target.clone()
+                    };
+                    let proof = catalog::LegacyHistoryProof::Local {
+                        generation,
+                        terminal: model::TerminalTarget {
+                            runtime_id,
+                            ..terminal.clone()
+                        },
+                    };
+                    (row, proof)
+                })
+                .collect();
+            assert_eq!(db.retain_history(fillers.clone())?, fillers.len());
+            for (row, proof) in fillers {
+                assert!(db.confirm_legacy_exit(row.session_id, &proof, 1)?);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let order: Vec<_> = [before, busy.session_id, healthy.session_id]
+            .into_iter()
+            .chain(after)
+            .collect();
+
+        let operation = StopIdentity {
+            session_id: busy.session_id,
+            runtime_id: busy.runtime_id,
+            mutation_id: Uuid::new_v4(),
+        };
+        let dispatch_log = fixture.root.join("stop-dispatched");
+        let stopped = fixture.root.join("stopped");
+        fixture.set("stop-reply-lost-before-effect", "");
+        let mut peer = connect_agent(&fixture.root).await.unwrap();
+        let mut frame = serde_json::to_vec(&ProductEnvelope {
+            product: ProductRequest::DesktopSession {
+                request: stop_request(operation, true),
+            },
+        })
+        .unwrap();
+        frame.push(b'\n');
+        timeout(IO_TIMEOUT, peer.write_all(&frame))
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(IO_TIMEOUT, armed.notified())
+            .await
+            .expect("Stop did not reach the armed journal barrier");
+
+        let journal = || async {
+            lane.run(move |db, _| Ok(db.stop_record(operation.mutation_id)?.unwrap()))
+                .await
+                .unwrap()
+        };
+        let original = journal().await;
+        assert_eq!(original.operation, operation);
+        assert_eq!(original.disposition, catalog::StopDisposition::Armed);
+        assert_eq!(original.witness.as_ref().unwrap().terminal, stop_target);
+
+        let read_page = async |offset: usize| {
+            let cursor = offset
+                .checked_sub(1)
+                .map(|previous| order[previous].simple().to_string());
+            let end = (offset + HISTORY_PAGE_LIMIT).min(order.len());
+            let response = timeout(
+                HISTORY_RESPONSE_LIMIT,
+                desktop(&fixture, DesktopSessionRequest::History { cursor }),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("History page at offset {offset} exceeded its budget"));
+            let DesktopSessionResponse::History { rows, next_cursor } = response else {
+                panic!(
+                    "expected a History page at offset {offset} while Stop is armed: {response:?}"
+                );
+            };
+            assert_eq!(
+                rows.iter().map(|row| row.session_id).collect::<Vec<_>>(),
+                order[offset..end]
+            );
+            assert_eq!(
+                next_cursor,
+                (end < order.len()).then(|| order[end - 1].simple().to_string())
+            );
+            assert!(
+                rows.iter()
+                    .filter(|row| row.session_id != busy.session_id
+                        && row.session_id != healthy.session_id)
+                    .all(|row| row.observation == HistoryObservation::ConfirmedExited)
+            );
+            if offset <= 1 {
+                let blocked = &rows[1 - offset];
+                assert_eq!(blocked.runtime_id, Some(busy.runtime_id));
+                assert_eq!(blocked.operation_id, busy.operation_id);
+                assert_eq!(blocked.observation, HistoryObservation::Unavailable);
+                assert_eq!(
+                    blocked.stop_operation,
+                    Some(model::HistoryStop {
+                        operation,
+                        status: model::HistoryStopStatus::Unconfirmed,
+                    })
+                );
+                assert!(!blocked.can_stop);
+                assert_running_history_row(&rows[2 - offset], healthy);
+            }
+            (rows, next_cursor)
+        };
+        let first = read_page(0).await;
+        assert_eq!(read_page(0).await, first);
+        let continuation = read_page(1).await;
+        assert_eq!(read_page(1).await, continuation);
+        read_page(HISTORY_PAGE_LIMIT).await;
+        assert!(!dispatch_log.exists());
+        assert!(!stopped.exists());
+        let during = journal().await;
+        assert_eq!(during.operation, original.operation);
+        assert_eq!(during.disposition, original.disposition);
+        assert_eq!(during.witness, original.witness);
+
+        proceed.notify_one();
+        let reply: ProductEnvelope<ProductResponse> =
+            serde_json::from_slice(&read_frame(&mut peer, RESPONSE_LIMIT).await.unwrap()).unwrap();
+        assert_eq!(
+            reply.product,
+            ProductResponse::DesktopSession {
+                response: DesktopSessionResponse::Stop {
+                    operation,
+                    status: StopStatus::Unconfirmed
+                },
+            }
+        );
+        assert_eq!(
+            desktop(&fixture, stop_request(operation, false)).await,
+            DesktopSessionResponse::Stop {
+                operation,
+                status: StopStatus::Unconfirmed
+            },
+        );
+        let DesktopSessionResponse::History { rows, .. } =
+            desktop(&fixture, DesktopSessionRequest::History { cursor: None }).await
+        else {
+            panic!("expected History after the Stop lane was released");
+        };
+        let row = &rows[1];
+        assert_eq!(row.session_id, busy.session_id);
+        assert_eq!(row.runtime_id, Some(busy.runtime_id));
+        assert_eq!(row.observation, HistoryObservation::Running);
+        assert_eq!(row.stop_operation, first.0[1].stop_operation);
+        assert!(!row.can_stop);
+        assert_running_history_row(&rows[2], healthy);
+        assert_eq!(
+            fs::read_to_string(dispatch_log).unwrap(),
+            format!("{}\n", busy.tmux_name)
+        );
+        assert!(!stopped.exists());
+        stop(job).await;
+    }
+}
 
 use anyhow::{Context, Result, ensure};
 use catalog::CatalogLane;
@@ -21,13 +2846,16 @@ use std::{
     fs::{self, File, OpenOptions},
     os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
-    sync::{Mutex, Semaphore},
+    sync::{Mutex, OwnedRwLockReadGuard, RwLock, Semaphore},
     task::JoinSet,
 };
 
@@ -177,11 +3005,18 @@ async fn exchange_on<T: Serialize, R: DeserializeOwned>(
     mut stream: UnixStream,
     request: &T,
 ) -> Result<R> {
+    exchange_on_ref(&mut stream, request).await
+}
+
+async fn exchange_on_ref<T: Serialize, R: DeserializeOwned>(
+    stream: &mut UnixStream,
+    request: &T,
+) -> Result<R> {
     let mut bytes = serde_json::to_vec(request)?;
     bytes.push(b'\n');
     ensure!(bytes.len() <= REQUEST_LIMIT, "request too large");
     tokio::time::timeout(IO_TIMEOUT, stream.write_all(&bytes)).await??;
-    let result = read_frame(&mut stream, RESPONSE_LIMIT).await?;
+    let result = read_frame(stream, RESPONSE_LIMIT).await?;
     serde_json::from_slice(&result).context("invalid agent response")
 }
 
@@ -296,6 +3131,23 @@ async fn dispatch_resize_fixture(
 
 pub async fn serve_with_catalog(directory: PathBuf, tmux: PathBuf, catalog: PathBuf) -> Result<()> {
     let service_path = std::env::var_os("PATH");
+    #[cfg(target_os = "macos")]
+    if let Some(registration) = std::env::var_os(installed::REGISTRATION_ENV) {
+        let check_in = installed::CheckIn::activate(&directory, &catalog, &tmux, &registration)?;
+        let guard = Arc::new(AgentLock::acquire(&directory)?);
+        let lane = start_catalog_worker(
+            &guard,
+            move || product_catalog_directory(&catalog),
+            ServiceProfiles::new(service_path.as_deref()),
+        );
+        return serve_local_with_check_in(
+            Engine::new(tmux, directory.join("tmux.sock")),
+            guard,
+            Some(lane),
+            Some(Arc::new(check_in)),
+        )
+        .await;
+    }
     serve_with_catalog_directory(
         directory,
         tmux,
@@ -335,6 +3187,28 @@ pub async fn serve_catalog_fixture(
         catalog,
         service_path,
         catalog::provision,
+        None,
+    )
+    .await
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn history_fixture_restore_v3(directory: &Path) -> Result<()> {
+    catalog::fixture_restore_v3(directory)
+        .map_err(|issue| anyhow::anyhow!("history fixture catalog: {issue:?}"))
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub async fn serve_history_upgrade_fixture(directory: PathBuf, tmux: PathBuf) -> Result<()> {
+    let service_path = directory.clone();
+    serve_catalog_fixture_with(
+        directory.clone(),
+        tmux,
+        directory.join("catalog"),
+        service_path.as_os_str(),
+        |_| Ok(()),
         None,
     )
     .await
@@ -389,6 +3263,887 @@ fn catalog_directory_with_guard(
     }
 }
 
+#[cfg(target_os = "macos")]
+pub mod w1_history {
+    use super::*;
+    use crate::{
+        catalog::{self, LegacyHistoryProof, Operation, W1Source},
+        installed::{
+            account, agent_connection, nofollow_options, process_identity,
+            process_working_directory,
+        },
+        model::{
+            HISTORY_PAGE_LIMIT, HistoryObservation, HistoryOrigin, HistoryOwnerObservation,
+            SessionHistoryRow, TerminalStatus, TerminalTarget,
+        },
+    };
+    use serde::Deserialize;
+    use std::{io::Read, process::Stdio};
+    use tokio::{process::Command, time::timeout};
+    use uuid::Uuid;
+
+    const ROUTE_TIMEOUT: Duration = Duration::from_millis(3500);
+    const SOURCE_LIMIT: usize = 64 * 1024;
+    const W1_LABEL: &str = "dev.remotesessions.w1.";
+    static SOURCE_SNAPSHOTS: Semaphore = Semaphore::const_new(4);
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Message<T> {
+        w1_history: T,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+    pub(crate) enum Action {
+        Enroll { manifest: PathBuf },
+        Resolve { session_id: Uuid, runtime_id: Uuid },
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
+    pub(crate) enum Reply {
+        Enrolled { count: usize },
+        Resolved { route: Box<Route> },
+        Refused {},
+    }
+
+    #[derive(Deserialize)]
+    struct Manifest {
+        id: String,
+        fixture: bool,
+        state_dir: PathBuf,
+        catalog_dir: PathBuf,
+        tmux: PathBuf,
+        targets: [String; 2],
+        startup_argv: Jobs,
+        state_identity: (u64, u64),
+        catalog_identity: (u64, u64),
+        catalog_provision_argv: Vec<PathBuf>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Jobs {
+        tmux: Vec<String>,
+        agent: Vec<String>,
+    }
+
+    struct Scope {
+        uid: u32,
+        state: PathBuf,
+        catalog: PathBuf,
+        id: String,
+    }
+
+    impl Scope {
+        fn for_id(id: &str) -> Result<Self> {
+            ensure!(
+                id.len() == 12
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "Invalid W1 source identity"
+            );
+            let (uid, home) = account()?;
+            Ok(Self {
+                uid,
+                state: fs::canonicalize("/tmp")?.join(format!("rs-w1-{id}")),
+                catalog: catalog::product_catalog_directory(
+                    &home
+                        .join("Library/Application Support")
+                        .join(format!("{W1_LABEL}{id}")),
+                )?,
+                id: id.into(),
+            })
+        }
+
+        fn target(&self, job: &str) -> String {
+            format!("gui/{}/{W1_LABEL}{}.{job}", self.uid, self.id)
+        }
+
+        fn arguments(&self, tmux: &Path) -> Result<Jobs> {
+            let path = |path: &Path| -> Result<String> {
+                let text = path.to_str().context("Unsupported W1 path")?;
+                ensure!(!text.chars().any(char::is_control), "Invalid W1 path");
+                Ok(text.into())
+            };
+            let socket = self.state.join("tmux.sock");
+            let config = self.state.join("tmux.conf");
+            let helper = self.state.join("host-agent");
+            Ok(Jobs {
+                tmux: vec![
+                    path(tmux)?,
+                    "-D".into(),
+                    "-S".into(),
+                    path(&socket)?,
+                    "-f".into(),
+                    path(&config)?,
+                ],
+                agent: vec![
+                    path(&helper)?,
+                    "--state-dir".into(),
+                    path(&self.state)?,
+                    "--tmux".into(),
+                    path(tmux)?,
+                    "--catalog-dir".into(),
+                    path(&self.catalog)?,
+                    "serve".into(),
+                ],
+            })
+        }
+    }
+
+    fn inode(metadata: &fs::Metadata) -> (u64, u64) {
+        let identity = installed::file_identity(metadata);
+        (identity.device, identity.inode)
+    }
+
+    fn private_metadata(path: &Path, uid: u32, modes: &[u32]) -> Result<fs::Metadata> {
+        let metadata = fs::symlink_metadata(path)?;
+        ensure!(
+            !metadata.file_type().is_symlink()
+                && metadata.uid() == uid
+                && modes.contains(&(metadata.mode() & 0o7777)),
+            "W1 path ownership or mode changed"
+        );
+        Ok(metadata)
+    }
+
+    fn executable(path: &Path, uid: u32) -> Result<(u64, u64)> {
+        let metadata = fs::symlink_metadata(path)?;
+        ensure!(
+            path.is_absolute()
+                && fs::canonicalize(path)? == path
+                && metadata.is_file()
+                && [0, uid].contains(&metadata.uid())
+                && metadata.mode() & 0o022 == 0
+                && metadata.mode() & 0o100 != 0,
+            "Invalid W1 executable"
+        );
+        Ok(inode(&metadata))
+    }
+
+    fn tmux_executable(path: &Path, uid: u32) -> Result<(PathBuf, (u64, u64))> {
+        ensure!(path.is_absolute(), "Invalid W1 tmux launch path");
+        let binary = fs::canonicalize(path)?;
+        let identity = executable(&binary, uid)?;
+        Ok((binary, identity))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_tmux_executable_fixture(directory: &Path) {
+        let uid = geteuid().as_raw();
+        let installed = directory.join("tmux");
+        let next = directory.join("replacement-tmux");
+        fs::copy(&installed, &next).unwrap();
+        let launcher = directory.join("tmux-link");
+        std::os::unix::fs::symlink(&installed, &launcher).unwrap();
+        let original = tmux_executable(&launcher, uid).unwrap();
+        assert_eq!(original.0, installed);
+        fs::remove_file(&launcher).unwrap();
+        std::os::unix::fs::symlink(&next, &launcher).unwrap();
+        let replacement = tmux_executable(&launcher, uid).unwrap();
+        assert_eq!(replacement.0, next);
+        assert_ne!(replacement.1, original.1);
+    }
+
+    fn socket(path: &Path, uid: u32, modes: &[u32]) -> Result<(u64, u64)> {
+        let metadata = private_metadata(path, uid, modes)?;
+        ensure!(
+            metadata.file_type().is_socket(),
+            "Unexpected W1 socket type"
+        );
+        Ok(inode(&metadata))
+    }
+
+    fn read_manifest(path: &Path, uid: u32) -> Result<Manifest> {
+        let expected = private_metadata(path, uid, &[0o600])?;
+        ensure!(
+            path.is_absolute()
+                && fs::canonicalize(path)? == path
+                && expected.is_file()
+                && expected.nlink() == 1,
+            "Invalid W1 source record"
+        );
+        let file = nofollow_options().read(true).open(path)?;
+        ensure!(
+            inode(&file.metadata()?) == inode(&expected),
+            "W1 source record changed"
+        );
+        let mut bytes = Vec::new();
+        file.take((SOURCE_LIMIT + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= SOURCE_LIMIT, "W1 source record is too large");
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    fn peer_pid(stream: &UnixStream, uid: u32) -> Result<u32> {
+        let peer = stream.peer_cred()?;
+        ensure!(peer.uid() == uid, "W1 socket peer UID changed");
+        peer.pid()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid != 0)
+            .context("W1 socket peer PID unavailable")
+    }
+
+    async fn source_health(peer: UnixStream, expected_pid: u32) -> Result<()> {
+        let health: Response = exchange_on(peer, &Request::Health {}).await?;
+        ensure!(
+            matches!(health, Response::Health { agent_pid, remote_execution_enabled: false }
+                if agent_pid == expected_pid),
+            "W1 Health identity changed"
+        );
+        Ok(())
+    }
+
+    async fn job_proof(scope: &Scope, job: &str, pid: u32, argv: &[String]) -> Result<()> {
+        let target = scope.target(job);
+        let definition = scope.state.join(format!("{job}.plist"));
+        let metadata = private_metadata(&definition, scope.uid, &[0o600])?;
+        ensure!(
+            metadata.is_file() && metadata.nlink() == 1,
+            "Unexpected W1 job definition"
+        );
+        let mut child = Command::new("/bin/launchctl")
+            .args(["print", &target])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut output = Vec::new();
+        child
+            .stdout
+            .take()
+            .context("Missing launchd output")?
+            .take((SOURCE_LIMIT + 1) as u64)
+            .read_to_end(&mut output)
+            .await?;
+        ensure!(
+            output.len() <= SOURCE_LIMIT && child.wait().await?.success(),
+            "W1 launchd job unavailable"
+        );
+        let text = std::str::from_utf8(&output)?;
+        let mut lines = text.trim_end().lines();
+        ensure!(
+            lines.next() == Some(format!("{target} = {{").as_str())
+                && lines.next_back() == Some("}"),
+            "Unexpected W1 launchd scope"
+        );
+        let lines: Vec<_> = lines.collect();
+        let first = lines.first().context("W1 launchd details missing")?;
+        let indent = &first[..first.len() - first.trim_start_matches([' ', '\t']).len()];
+        ensure!(!indent.is_empty(), "Invalid W1 launchd output");
+        let fields: Vec<_> = lines
+            .iter()
+            .filter_map(|line| line.strip_prefix(indent))
+            .filter(|field| !field.starts_with([' ', '\t']))
+            .collect();
+        let require_field = |key: &str, expected: &str| -> Result<()> {
+            let mut matching = fields.iter().filter_map(|field| field.strip_prefix(key));
+            ensure!(
+                matching.next() == Some(expected) && matching.next().is_none(),
+                "W1 launchd identity changed"
+            );
+            Ok(())
+        };
+        require_field(
+            "path = ",
+            definition.to_str().context("Invalid definition path")?,
+        )?;
+        require_field("program = ", &argv[0])?;
+        require_field(
+            "working directory = ",
+            scope.state.to_str().context("Invalid W1 state path")?,
+        )?;
+        require_field("pid = ", &pid.to_string())?;
+        let header = format!("{indent}arguments = {{");
+        let close = format!("{indent}}}");
+        let mut argument_lists = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| **line == header);
+        let start = argument_lists
+            .next()
+            .context("W1 launchd arguments unavailable")?
+            .0
+            + 1;
+        ensure!(
+            argument_lists.next().is_none(),
+            "Repeated W1 launchd arguments"
+        );
+        let prefix = indent.repeat(2);
+        let mut args = lines[start..].iter();
+        for expected in argv {
+            ensure!(
+                args.next().and_then(|line| line.strip_prefix(&prefix)) == Some(expected.as_str()),
+                "W1 launchd arguments changed"
+            );
+        }
+        ensure!(
+            args.next().copied() == Some(close.as_str()),
+            "W1 launchd arguments changed"
+        );
+        Ok(())
+    }
+
+    async fn sample(scope: &Scope, tmux: &Path) -> Result<(W1Source, PathBuf)> {
+        validate_directory(&scope.state)?;
+        ensure!(
+            fs::canonicalize(&scope.state)? == scope.state,
+            "Unexpected W1 state path"
+        );
+        let state = inode(&private_metadata(&scope.state, scope.uid, &[0o700])?);
+        let (identities, provision) = catalog::installed_catalog_identity(&scope.catalog)?;
+        let catalog = identities.map(|id| (id.device, id.inode));
+        let helper_path = scope.state.join("host-agent");
+        let helper_metadata = fs::symlink_metadata(&helper_path)?;
+        ensure!(
+            helper_metadata.uid() == scope.uid && helper_metadata.nlink() == 1,
+            "Invalid staged W1 helper"
+        );
+        let helper = executable(&helper_path, scope.uid)?;
+        let (tmux_client, tmux_binary) = tmux_executable(tmux, scope.uid)?;
+        let agent_path = scope.state.join("agent.sock");
+        let agent_socket = socket(&agent_path, scope.uid, &[0o600])?;
+        let tmux_path = scope.state.join("tmux.sock");
+        let tmux_socket = socket(&tmux_path, scope.uid, &[0o600, 0o700])?;
+
+        let peer = agent_connection(&scope.state).await?;
+        let agent_pid = peer_pid(&peer, scope.uid)?;
+        let agent = process_identity(agent_pid)?;
+        let tmux_pid = peer_pid(&UnixStream::connect(&tmux_path).await?, scope.uid)?;
+        let server = process_identity(tmux_pid)?;
+        ensure!(
+            agent.executable == helper_path
+                && server.executable == tmux_client
+                && process_working_directory(agent_pid)?
+                    == (model::LocalFileIdentity {
+                        device: state.0,
+                        inode: state.1
+                    }),
+            "Unexpected W1 peer process"
+        );
+        tokio::try_join!(source_health(peer, agent_pid), async {
+            let args = scope.arguments(tmux)?;
+            tokio::try_join!(
+                job_proof(scope, "agent", agent_pid, &args.agent),
+                job_proof(scope, "tmux", tmux_pid, &args.tmux)
+            )
+        },)?;
+        ensure!(
+            process_identity(agent_pid)? == agent
+                && process_identity(tmux_pid)? == server
+                && inode(&private_metadata(&scope.state, scope.uid, &[0o700])?) == state
+                && socket(&agent_path, scope.uid, &[0o600])? == agent_socket
+                && socket(&tmux_path, scope.uid, &[0o600, 0o700])? == tmux_socket
+                && executable(&helper_path, scope.uid)? == helper
+                && tmux_executable(tmux, scope.uid)? == (tmux_client.clone(), tmux_binary),
+            "W1 peer or route changed"
+        );
+        let source = W1Source {
+            id: scope.id.clone(),
+            state,
+            catalog,
+            provision,
+            helper,
+            tmux: tmux.into(),
+            tmux_binary,
+            tmux_socket,
+            agent_socket,
+            agent_pid,
+            agent_birth: agent.birth,
+            tmux_birth: server.birth,
+        };
+        Ok((source, tmux_client))
+    }
+
+    pub(crate) struct SourceObservation {
+        source: W1Source,
+        scope: Scope,
+        tmux_client: PathBuf,
+        runtimes: Vec<model::Runtime>,
+        operations: Vec<Operation>,
+    }
+
+    impl SourceObservation {
+        async fn read(scope: Scope, source: W1Source, tmux_client: PathBuf) -> Result<Self> {
+            let peer = Self::connection(&scope, &source).await?;
+            let Response::Runtimes { runtimes } = exchange_on(peer, &Request::List {}).await?
+            else {
+                anyhow::bail!("Original host inventory unavailable");
+            };
+            ensure!(
+                runtimes.len() <= HISTORY_PAGE_LIMIT,
+                "Original host inventory exceeds bound"
+            );
+            let ids = runtimes
+                .iter()
+                .map(|runtime| runtime.runtime_id)
+                .collect::<Vec<_>>();
+            let catalog = scope.catalog.clone();
+            let (identities, provision) = (source.catalog, source.provision);
+            let permit = SOURCE_SNAPSHOTS.acquire().await?;
+            let mut snapshot = JoinSet::new();
+            snapshot.spawn_blocking(move || {
+                // @invariant: A running SQLite read retains its permit even if its caller times out.
+                let _permit = permit;
+                catalog::w1_snapshot(&catalog, identities, provision, &ids)
+            });
+            let operations = snapshot
+                .join_next()
+                .await
+                .context("Original catalog read missing")??
+                .map_err(|issue| anyhow::anyhow!("Original catalog unavailable ({issue:?})"))?;
+            Ok(Self {
+                source,
+                scope,
+                tmux_client,
+                runtimes,
+                operations,
+            })
+        }
+
+        async fn connection(scope: &Scope, source: &W1Source) -> Result<UnixStream> {
+            let peer = agent_connection(&scope.state).await?;
+            let helper = scope.state.join("host-agent");
+            let pid = peer_pid(&peer, scope.uid)?;
+            let identity = process_identity(pid)?;
+            ensure!(
+                pid == source.agent_pid
+                    && identity.birth == source.agent_birth
+                    && identity.executable == helper
+                    && inode(&private_metadata(&scope.state, scope.uid, &[0o700])?) == source.state
+                    && executable(&helper, scope.uid)? == source.helper
+                    && socket(&scope.state.join("agent.sock"), scope.uid, &[0o600])?
+                        == source.agent_socket,
+                "Original W1 peer changed"
+            );
+            Ok(peer)
+        }
+
+        fn engine(&self) -> Engine {
+            Engine::new(self.tmux_client.clone(), self.scope.state.join("tmux.sock"))
+        }
+
+        async fn join_live(
+            &self,
+            operation: &Operation,
+            runtime: &model::Runtime,
+        ) -> Result<TerminalTarget> {
+            let attempt = operation
+                .launched_identity()
+                .context("W1 launch is unsettled")?;
+            self.check_tmux_peer(attempt.generation.pid).await?;
+            let terminal = self
+                .engine()
+                .history_live_target(operation, runtime)
+                .await?;
+            self.check_tmux_peer(attempt.generation.pid).await?;
+            Ok(terminal)
+        }
+
+        async fn check_tmux_peer(&self, pid: u32) -> Result<()> {
+            let path = self.scope.state.join("tmux.sock");
+            let peer = UnixStream::connect(&path).await?;
+            let identity = process_identity(pid)?;
+            ensure!(
+                peer_pid(&peer, self.scope.uid)? == pid
+                    && identity.birth == self.source.tmux_birth
+                    && identity.executable == self.tmux_client
+                    && tmux_executable(&self.source.tmux, self.scope.uid)?
+                        == (self.tmux_client.clone(), self.source.tmux_binary)
+                    && socket(&path, self.scope.uid, &[0o600, 0o700])? == self.source.tmux_socket,
+                "Original W1 tmux peer changed"
+            );
+            Ok(())
+        }
+
+        pub(crate) async fn observe_reference(
+            &self,
+            proof: &LegacyHistoryProof,
+        ) -> Result<Option<HistoryOwnerObservation>> {
+            let LegacyHistoryProof::W1 {
+                source_id,
+                source,
+                attempt,
+                terminal,
+            } = proof
+            else {
+                anyhow::bail!("Missing original W1 reference");
+            };
+            ensure!(
+                source.as_ref() == &self.source && !source_id.is_nil(),
+                "Original W1 source changed"
+            );
+            let operation = self
+                .operations
+                .iter()
+                .find(|operation| operation.launched_identity().as_ref() == Some(attempt.as_ref()))
+                .context("Original W1 catalog operation changed")?;
+            let runtime = self
+                .runtimes
+                .iter()
+                .find(|runtime| {
+                    runtime.session_id == attempt.session_id
+                        && runtime.runtime_id == attempt.runtime_id
+                        && runtime.operation_id == Some(attempt.operation_id)
+                        && runtime.workspace_id == Some(operation.workspace_id)
+                        && runtime.tmux_name == operation.target
+                        && runtime.pane_id == terminal.pane
+                })
+                .context("Original W1 inventory target changed")?;
+            if runtime.exited {
+                self.check_tmux_peer(attempt.generation.pid).await?;
+                self.engine()
+                    .history_retained_exit(operation, terminal)
+                    .await?;
+                self.check_tmux_peer(attempt.generation.pid).await?;
+                return Ok(None);
+            }
+            ensure!(
+                self.join_live(operation, runtime).await? == *terminal,
+                "Original W1 terminal changed"
+            );
+            let size = model::TerminalSize {
+                cols: runtime.width,
+                rows: runtime.height,
+            };
+            ensure!(size.supported(), "Unsupported W1 terminal size");
+            Ok(Some(HistoryOwnerObservation {
+                source_id: *source_id,
+                agent_pid: source.agent_pid,
+                session_id: attempt.session_id,
+                runtime_id: attempt.runtime_id,
+                operation_id: attempt.operation_id,
+                workspace_id: operation.workspace_id,
+                pane_id: terminal.pane.clone(),
+                pane_pid: terminal.pid,
+                width: size.cols,
+                height: size.rows,
+            }))
+        }
+    }
+
+    pub(crate) async fn observe_source(source: &W1Source) -> Result<SourceObservation> {
+        let scope = Scope::for_id(&source.id)?;
+        let (fresh, tmux_client) = sample(&scope, &source.tmux).await?;
+        ensure!(&fresh == source, "Original W1 source has changed");
+        SourceObservation::read(scope, fresh, tmux_client).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn observe_source_fixture(
+        directory: &Path,
+        source: &W1Source,
+    ) -> Result<SourceObservation> {
+        let uid = geteuid().as_raw();
+        let peer = agent_connection(directory).await?;
+        ensure!(
+            peer_pid(&peer, uid)? == source.agent_pid
+                && socket(&directory.join("agent.sock"), uid, &[0o600])? == source.agent_socket,
+            "Fixture W1 socket changed"
+        );
+        source_health(peer, source.agent_pid).await?;
+        anyhow::bail!("Fixture provides only W1 Health")
+    }
+
+    async fn enroll(manifest: PathBuf, catalog: &CatalogLane) -> Result<usize> {
+        let (uid, _) = account()?;
+        let manifest = read_manifest(&manifest, uid)?;
+        let scope = Scope::for_id(&manifest.id)?;
+        let args = scope.arguments(&manifest.tmux)?;
+        ensure!(
+            !manifest.fixture
+                && manifest.state_dir == scope.state
+                && manifest.catalog_dir == scope.catalog
+                && manifest.targets == [scope.target("tmux"), scope.target("agent")]
+                && manifest.startup_argv.tmux == args.tmux
+                && manifest.startup_argv.agent == args.agent
+                && manifest.catalog_provision_argv
+                    == vec![
+                        scope.state.join("host-agent"),
+                        PathBuf::from("--catalog-dir"),
+                        scope.catalog.clone(),
+                        PathBuf::from("catalog-init")
+                    ],
+            "Unexpected W1 source record"
+        );
+        let (source, tmux_client) = sample(&scope, &manifest.tmux).await?;
+        ensure!(
+            source.state == manifest.state_identity
+                && source.catalog[0] == manifest.catalog_identity,
+            "W1 source directories changed"
+        );
+        let sample = SourceObservation::read(scope, source, tmux_client).await?;
+        let mut rows = Vec::new();
+        for operation in &sample.operations {
+            let Some(attempt) = operation.launched_identity() else {
+                continue;
+            };
+            let Some(runtime) = sample
+                .runtimes
+                .iter()
+                .find(|runtime| runtime.runtime_id == attempt.runtime_id)
+            else {
+                continue;
+            };
+            let Ok(terminal) = sample.join_live(operation, runtime).await else {
+                continue;
+            };
+            rows.push((
+                SessionHistoryRow {
+                    session_id: attempt.session_id,
+                    runtime_id: Some(attempt.runtime_id),
+                    workspace_id: Some(operation.workspace_id),
+                    workspace_label: catalog::history_workspace_label(&operation.locator),
+                    provider: Some(operation.profile),
+                    display_name: None,
+                    title_revision: 0,
+                    can_stop: false,
+                    stop_operation: None,
+                    operation_id: Some(attempt.operation_id),
+                    origin: HistoryOrigin::EnrolledW1,
+                    observation: HistoryObservation::Running,
+                    source_id: None,
+                    original_owner: None,
+                },
+                LegacyHistoryProof::W1 {
+                    source_id: Uuid::nil(),
+                    source: Box::new(sample.source.clone()),
+                    attempt: Box::new(attempt),
+                    terminal,
+                },
+            ));
+        }
+        let source = sample.source;
+        let count = catalog
+            .run(move |db, _| {
+                db.retain_history(rows)?;
+                db.enrolled_w1_count(&source)
+            })
+            .await
+            .map_err(|issue| anyhow::anyhow!("W1 enrollment blocked ({issue:?})"))?;
+        ensure!(count > 0, "No verified W1 session could be enrolled");
+        Ok(count)
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Route {
+        proof: LegacyHistoryProof,
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn seed_enrolled_route_fixture(directory: &Path, route: &Route) -> Result<()> {
+        let LegacyHistoryProof::W1 { attempt, .. } = &route.proof else {
+            anyhow::bail!("Expected a W1 enrollment fixture");
+        };
+        catalog::installed_catalog_identity(directory)?;
+        let db = rusqlite::Connection::open_with_flags(
+            directory.join("catalog.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        db.execute(
+            "INSERT INTO legacy_history (session_id, runtime_id, workspace_id, origin, proof)
+             VALUES (?1, ?2, ?3, 'enrolled_w1', ?4)",
+            rusqlite::params![
+                attempt.session_id.to_string(),
+                attempt.runtime_id.to_string(),
+                attempt.workspace_id.to_string(),
+                serde_json::to_string(&route.proof)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    impl Route {
+        pub async fn open(&self, view_id: Uuid) -> Result<(PathBuf, PathBuf, TerminalStatus)> {
+            self.open_checked(view_id, async || Ok(())).await
+        }
+
+        pub async fn open_checked(
+            &self,
+            view_id: Uuid,
+            before_open: impl AsyncFnOnce() -> Result<()>,
+        ) -> Result<(PathBuf, PathBuf, TerminalStatus)> {
+            let LegacyHistoryProof::W1 {
+                source,
+                attempt,
+                terminal,
+                ..
+            } = &self.proof
+            else {
+                anyhow::bail!("Unexpected W1 route");
+            };
+            timeout(ROUTE_TIMEOUT, async {
+                let sample = observe_source(source).await?;
+                ensure!(
+                    sample.observe_reference(&self.proof).await?.is_some(),
+                    "Original W1 terminal is unavailable"
+                );
+                let peer = SourceObservation::connection(&sample.scope, source).await?;
+                before_open().await?;
+                let status = open_verified(peer, attempt.runtime_id, view_id, terminal).await?;
+                sample.check_tmux_peer(attempt.generation.pid).await?;
+                Ok((sample.scope.state, sample.tmux_client, status))
+            })
+            .await?
+        }
+    }
+
+    async fn open_verified(
+        peer: UnixStream,
+        runtime_id: Uuid,
+        view_id: Uuid,
+        terminal: &TerminalTarget,
+    ) -> Result<TerminalStatus> {
+        let Response::TerminalOpened { status } = exchange_on(
+            peer,
+            &Request::OpenTerminal {
+                runtime_id,
+                view_id,
+            },
+        )
+        .await?
+        else {
+            anyhow::bail!("Original W1 terminal attachment refused");
+        };
+        ensure!(
+            status.terminal.target == *terminal && status.terminal.view_id == view_id,
+            "Original W1 terminal attachment changed"
+        );
+        Ok(status)
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub async fn open_history_fixture(
+        directory: &Path,
+        tmux: &Path,
+        expected: &model::Runtime,
+        view_id: Uuid,
+    ) -> Result<(PathBuf, PathBuf, TerminalStatus)> {
+        let catalog = directory.join("catalog");
+        let (identities, provision) = catalog::installed_catalog_identity(&catalog)?;
+        let operations = catalog::w1_snapshot(
+            &catalog,
+            identities.map(|id| (id.device, id.inode)),
+            provision,
+            &[expected.runtime_id],
+        )
+        .map_err(|issue| anyhow::anyhow!("Fixture W1 catalog unavailable ({issue:?})"))?;
+        let original = operations
+            .first()
+            .context("Fixture W1 operation unavailable")?;
+        let peer = agent_connection(directory).await?;
+        let pid = peer_pid(&peer, geteuid().as_raw())?;
+        let Response::Health {
+            agent_pid,
+            remote_execution_enabled: false,
+        } = exchange_on(peer, &Request::Health {}).await?
+        else {
+            anyhow::bail!("Fixture W1 health unavailable");
+        };
+        ensure!(pid == agent_pid, "Fixture W1 agent changed");
+        let Response::Runtimes { runtimes } = request(directory, &Request::List {}).await? else {
+            anyhow::bail!("Fixture W1 inventory unavailable");
+        };
+        let current = runtimes
+            .iter()
+            .find(|row| {
+                row.session_id == expected.session_id
+                    && row.runtime_id == expected.runtime_id
+                    && row.operation_id == expected.operation_id
+            })
+            .context("Fixture W1 operation mismatched")?;
+        let engine = Engine::new(tmux.into(), directory.join("tmux.sock"));
+        let target = engine.history_live_target(original, current).await?;
+        let peer = agent_connection(directory).await?;
+        ensure!(
+            peer_pid(&peer, geteuid().as_raw())? == pid,
+            "Fixture W1 agent changed"
+        );
+        let status = open_verified(peer, expected.runtime_id, view_id, &target).await?;
+        Ok((directory.into(), tmux.into(), status))
+    }
+
+    pub async fn enroll_source(directory: &Path, manifest: PathBuf) -> Result<usize> {
+        let reply: Message<Reply> = exchange(
+            directory,
+            &Message {
+                w1_history: Action::Enroll { manifest },
+            },
+        )
+        .await?;
+        match reply.w1_history {
+            Reply::Enrolled { count } => Ok(count),
+            _ => anyhow::bail!("W1 source enrollment refused"),
+        }
+    }
+
+    pub async fn resolve(
+        directory: &Path,
+        session_id: Uuid,
+        runtime_id: Uuid,
+    ) -> Result<Box<Route>> {
+        resolve_on(&mut connect_agent(directory).await?, session_id, runtime_id).await
+    }
+
+    pub async fn resolve_on(
+        stream: &mut UnixStream,
+        session_id: Uuid,
+        runtime_id: Uuid,
+    ) -> Result<Box<Route>> {
+        let reply: Message<Reply> = exchange_on_ref(
+            stream,
+            &Message {
+                w1_history: Action::Resolve {
+                    session_id,
+                    runtime_id,
+                },
+            },
+        )
+        .await?;
+        match reply.w1_history {
+            Reply::Resolved { route } => Ok(route),
+            _ => anyhow::bail!("Original W1 route unavailable"),
+        }
+    }
+
+    pub(crate) async fn handle(bytes: &[u8], catalog: Option<&CatalogLane>) -> Result<Vec<u8>> {
+        let reply = async {
+            let catalog = catalog.context("W3 catalog unavailable")?;
+            let envelope: Message<Action> = serde_json::from_slice(bytes)?;
+            match envelope.w1_history {
+                Action::Enroll { manifest } => {
+                    let count = timeout(ROUTE_TIMEOUT, enroll(manifest, catalog)).await??;
+                    Ok::<_, anyhow::Error>(Reply::Enrolled { count })
+                }
+                Action::Resolve {
+                    session_id,
+                    runtime_id,
+                } => {
+                    let proof = catalog
+                        .run(move |db, _| db.w1_history_target(session_id, runtime_id))
+                        .await
+                        .ok()
+                        .flatten()
+                        .context("Original W1 reference unavailable")?;
+                    Ok(Reply::Resolved {
+                        route: Box::new(Route { proof }),
+                    })
+                }
+            }
+        }
+        .await
+        .unwrap_or(Reply::Refused {});
+        Ok(serde_json::to_vec(&Message { w1_history: reply })?)
+    }
+}
+
 async fn dispatch(
     bytes: &[u8],
     engine: &Engine,
@@ -406,6 +4161,10 @@ async fn dispatch(
         )
         .await?;
         return Ok(serde_json::to_vec(&response)?);
+    }
+    #[cfg(target_os = "macos")]
+    if envelope.get("w1_history").is_some() {
+        return w1_history::handle(bytes, catalog).await;
     }
     if envelope.get("product").is_some() {
         let product = match serde_json::from_slice::<ProductEnvelope<ProductRequest>>(bytes) {
@@ -429,6 +4188,11 @@ async fn dispatch(
                     let _creation = creations.lock().await;
                     let state = engine.create_status(lane, key).await;
                     ProductResponse::Create { state }
+                }
+                (Some(lane), ProductRequest::DesktopSession { request }) => {
+                    ProductResponse::DesktopSession {
+                        response: engine.desktop_session(lane, request).await,
+                    }
                 }
                 (Some(lane), product) => lane.call(product).await,
                 (None, _) => ProductResponse::Blocked {
@@ -460,6 +4224,43 @@ async fn serve_local(
     guard: Arc<AgentLock>,
     catalog: Option<CatalogLane>,
 ) -> Result<()> {
+    serve_local_with_check_in(
+        engine,
+        guard,
+        catalog,
+        #[cfg(target_os = "macos")]
+        None,
+    )
+    .await
+}
+
+#[derive(Default)]
+pub(crate) struct StopAdmission {
+    closed: AtomicBool,
+    active: Arc<RwLock<()>>,
+}
+
+pub(crate) type StopGuard = Arc<OwnedRwLockReadGuard<()>>;
+
+impl StopAdmission {
+    pub(crate) fn admit(&self) -> Option<StopGuard> {
+        // @invariant: Register the reader before checking admission so Repair can drain accepted Stops.
+        let guard = self.active.clone().try_read_owned().ok()?;
+        (!self.closed.load(Ordering::Acquire)).then(|| Arc::new(guard))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn close(&self) -> bool {
+        !self.closed.swap(true, Ordering::AcqRel)
+    }
+}
+
+async fn serve_local_with_check_in(
+    engine: Engine,
+    guard: Arc<AgentLock>,
+    catalog: Option<CatalogLane>,
+    #[cfg(target_os = "macos")] check_in: Option<Arc<installed::CheckIn>>,
+) -> Result<()> {
     let listener = UnixListener::bind(&guard.socket)?;
     fs::set_permissions(&guard.socket, fs::Permissions::from_mode(0o600))?;
     let engine = Arc::new(engine);
@@ -467,25 +4268,46 @@ async fn serve_local(
     let permits = Arc::new(Semaphore::new(16));
     let mut jobs = JoinSet::new();
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let shutdown = Arc::new(tokio::sync::Notify::new());
     eprintln!("local runtime spike listening; remote execution disabled");
     loop {
         tokio::select! {
             _ = term.recv() => break,
             _ = tokio::signal::ctrl_c() => break,
+            _ = shutdown.notified() => break,
             Some(_) = jobs.join_next(), if !jobs.is_empty() => {},
-            accepted = listener.accept() => {
-                let (mut stream, _) = accepted?;
+            accepted = accept_local(
+                &listener,
+                #[cfg(target_os = "macos")]
+                check_in.as_deref(),
+            ) => {
+                let (mut stream, _registration_socket) = accepted?;
                 if !stream.peer_cred().is_ok_and(|peer| peer.uid() == geteuid().as_raw()) { continue; }
                 let Ok(permit) = permits.clone().try_acquire_owned() else { continue; };
                 let engine = engine.clone();
                 let creations = creations.clone();
                 let catalog = catalog.clone();
+                #[cfg(target_os = "macos")]
+                let check_in = check_in.clone();
+                #[cfg(target_os = "macos")]
+                let shutdown = shutdown.clone();
                 jobs.spawn(async move {
                     let _permit = permit;
                     let result: Result<Vec<u8>> = async {
                         let bytes = read_frame(&mut stream, REQUEST_LIMIT).await?;
+                        #[cfg(target_os = "macos")]
+                        if let Some(check_in) = check_in
+                            && (_registration_socket || installed::is_request(&bytes))
+                        {
+                            return check_in
+                                .respond(&mut stream, &bytes, _registration_socket, &creations, &engine.stops, &shutdown)
+                                .await;
+                        }
                         dispatch(&bytes, &engine, &creations, catalog.as_ref()).await
                     }.await;
+                    if result.as_ref().is_ok_and(Vec::is_empty) {
+                        return;
+                    }
                     let response = result.or_else(|error| serde_json::to_vec(&Response::Error { message: error.to_string() }));
                     if let Ok(mut bytes) = response && bytes.len() < RESPONSE_LIMIT {
                         bytes.push(b'\n');
@@ -504,6 +4326,20 @@ async fn serve_local(
     Ok(())
 }
 
+async fn accept_local(
+    listener: &UnixListener,
+    #[cfg(target_os = "macos")] check_in: Option<&installed::CheckIn>,
+) -> std::io::Result<(UnixStream, bool)> {
+    #[cfg(target_os = "macos")]
+    if let Some(check_in) = check_in {
+        return tokio::select! {
+            result = listener.accept() => result.map(|(stream, _)| (stream, false)),
+            result = check_in.listener.accept() => result.map(|(stream, _)| (stream, true)),
+        };
+    }
+    listener.accept().await.map(|(stream, _)| (stream, false))
+}
+
 pub fn find_executable(name: &str) -> Option<PathBuf> {
     let candidate = Path::new(name);
     let executable = |path: &Path| {
@@ -518,6 +4354,425 @@ pub fn find_executable(name: &str) -> Option<PathBuf> {
             .map(|p| p.join(name))
             .find(|p| executable(p))
     })
+}
+
+#[cfg(target_os = "macos")]
+pub mod installed {
+    use super::*;
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub use crate::catalog::set_catalog_meta_provision_fixture;
+    pub use crate::catalog::{installed_catalog_identity, validate_unrecorded_installed_catalog};
+    use crate::model::{
+        InstalledAgentIdentity, InstalledAgentMessage, InstalledAgentReply, InstalledAgentRequest,
+        LocalFileIdentity,
+    };
+    use nix::libc;
+    use std::{
+        ffi::{CStr, CString, OsStr},
+        io,
+        os::{fd::FromRawFd, unix::ffi::OsStrExt},
+    };
+    use uuid::Uuid;
+
+    pub const REGISTRATION_ENV: &str = "RS_INSTALLED_REGISTRATION";
+    pub const BUNDLE_ID: &str = "dev.remotesessions.app";
+
+    unsafe extern "C" {
+        fn launch_activate_socket(
+            name: *const libc::c_char,
+            descriptors: *mut *mut libc::c_int,
+            count: *mut usize,
+        ) -> libc::c_int;
+        fn CC_SHA256(data: *const libc::c_void, len: u32, output: *mut u8) -> *mut u8;
+    }
+
+    pub fn account() -> Result<(u32, PathBuf)> {
+        let uid = geteuid();
+        let user = nix::unistd::User::from_uid(uid)?.context("Missing macOS account")?;
+        ensure!(
+            uid.as_raw() != 0 && user.dir.is_absolute(),
+            "Expected a per-user macOS home"
+        );
+        Ok((uid.as_raw(), user.dir))
+    }
+
+    pub fn startup_socket_name(registration: Uuid) -> String {
+        format!("rs-{}", registration.simple())
+    }
+
+    pub fn startup_socket(run: &Path, registration: Uuid) -> PathBuf {
+        run.join(format!("p{}", &registration.simple().to_string()[..20]))
+    }
+
+    pub fn file_identity(metadata: &fs::Metadata) -> LocalFileIdentity {
+        LocalFileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        }
+    }
+
+    pub fn nofollow_options() -> OpenOptions {
+        let mut options = OpenOptions::new();
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options
+    }
+
+    pub fn publish_new_file(from: &Path, to: &Path) -> io::Result<()> {
+        let from = CString::new(from.as_os_str().as_bytes())?;
+        let to = CString::new(to.as_os_str().as_bytes())?;
+        if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn digest(bytes: &[u8]) -> Result<String> {
+        let mut output = [0u8; 32];
+        let result = unsafe {
+            CC_SHA256(
+                bytes.as_ptr().cast(),
+                u32::try_from(bytes.len())?,
+                output.as_mut_ptr(),
+            )
+        };
+        ensure!(!result.is_null(), "SHA-256 unavailable");
+        Ok(output.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ProcessIdentity {
+        pub birth: u64,
+        pub executable: PathBuf,
+    }
+
+    pub fn process_identity(pid: u32) -> Result<ProcessIdentity> {
+        let native_pid = i32::try_from(pid)?;
+        let sample = || -> Result<u64> {
+            let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+            let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+            let read = unsafe {
+                libc::proc_pidinfo(
+                    native_pid,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    info.as_mut_ptr().cast(),
+                    size,
+                )
+            };
+            ensure!(read == size, "Process birth unavailable");
+            let info = unsafe { info.assume_init() };
+            ensure!(
+                info.pbi_pid == pid
+                    && info.pbi_uid == geteuid().as_raw()
+                    && info.pbi_start_tvsec > 0,
+                "Process identity changed"
+            );
+            Ok(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+        };
+        let birth = sample()?;
+        let mut path = [0u8; 4096];
+        let read =
+            unsafe { libc::proc_pidpath(native_pid, path.as_mut_ptr().cast(), path.len() as u32) };
+        ensure!(
+            read > 0 && sample()? == birth,
+            "Process executable unavailable"
+        );
+        let executable = PathBuf::from(OsStr::from_bytes(
+            CStr::from_bytes_until_nul(&path)?.to_bytes(),
+        ));
+        ensure!(executable.is_absolute(), "Invalid process executable");
+        Ok(ProcessIdentity { birth, executable })
+    }
+
+    pub fn process_working_directory(pid: u32) -> Result<LocalFileIdentity> {
+        let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::uninit();
+        let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as i32;
+        let read = unsafe {
+            libc::proc_pidinfo(
+                i32::try_from(pid)?,
+                libc::PROC_PIDVNODEPATHINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        ensure!(read == size, "Process working directory unavailable");
+        let cwd = unsafe { info.assume_init() }.pvi_cdir.vip_vi.vi_stat;
+        Ok(LocalFileIdentity {
+            device: cwd.vst_dev as u64,
+            inode: cwd.vst_ino,
+        })
+    }
+
+    pub async fn agent_connection(run: &Path) -> Result<UnixStream> {
+        let meta = fs::symlink_metadata(run.join("agent.sock"))?;
+        ensure!(
+            meta.file_type().is_socket()
+                && meta.uid() == geteuid().as_raw()
+                && meta.mode() & 0o777 == 0o600,
+            "Unexpected health socket"
+        );
+        connect_agent(run).await
+    }
+
+    pub async fn exchange_on_connection<T: Serialize, R: DeserializeOwned>(
+        stream: &mut UnixStream,
+        request: &T,
+    ) -> Result<R> {
+        exchange_on_ref(stream, request).await
+    }
+
+    pub async fn catalog_readiness_on(stream: &mut UnixStream) -> Result<ProductResponse> {
+        let reply: ProductEnvelope<ProductResponse> = exchange_on_ref(
+            stream,
+            &ProductEnvelope {
+                product: ProductRequest::CatalogReadiness {},
+            },
+        )
+        .await?;
+        Ok(reply.product)
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn provision_fixture(directory: &Path) -> Result<()> {
+        crate::catalog::provision(directory).map_err(|issue| anyhow::anyhow!("{issue:?}"))
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub async fn serve_fixture(
+        run: PathBuf,
+        tmux: PathBuf,
+        catalog: PathBuf,
+        service_path: std::ffi::OsString,
+        listener: std::os::unix::net::UnixListener,
+        identity: InstalledAgentIdentity,
+        lose_restart_reply: bool,
+    ) -> Result<()> {
+        let guard = Arc::new(AgentLock::acquire(&run)?);
+        let lane = start_catalog_worker(
+            &guard,
+            move || Ok(catalog),
+            ServiceProfiles::new(Some(&service_path)),
+        );
+        listener.set_nonblocking(true)?;
+        let mut check_in = CheckIn::new(UnixListener::from_std(listener)?, identity);
+        check_in.lose_restart_reply = lose_restart_reply;
+        serve_local_with_check_in(
+            Engine::new(tmux, run.join("tmux.sock")),
+            guard,
+            Some(lane),
+            Some(Arc::new(check_in)),
+        )
+        .await
+    }
+
+    pub(super) struct CheckIn {
+        pub(super) listener: UnixListener,
+        identity: InstalledAgentIdentity,
+        #[cfg(debug_assertions)]
+        lose_restart_reply: bool,
+    }
+
+    impl CheckIn {
+        pub(super) fn new(listener: UnixListener, identity: InstalledAgentIdentity) -> Self {
+            Self {
+                listener,
+                identity,
+                #[cfg(debug_assertions)]
+                lose_restart_reply: false,
+            }
+        }
+
+        pub(super) fn activate(
+            run: &Path,
+            catalog: &Path,
+            tmux: &Path,
+            registration: &OsStr,
+        ) -> Result<Self> {
+            let registration = Uuid::try_parse_ascii(registration.as_bytes())?;
+            ensure!(!registration.is_nil(), "Missing installed registration");
+            let (uid, home) = account()?;
+            let support = home.join("Library/Application Support").join(BUNDLE_ID);
+            ensure!(
+                run == support.join("run")
+                    && catalog == support.join("catalog")
+                    && run.canonicalize()? == run
+                    && std::env::current_dir()? == run,
+                "Unexpected installed state scope"
+            );
+            validate_directory(run)?;
+            let support_meta = fs::symlink_metadata(&support)?;
+            ensure!(
+                support_meta.is_dir()
+                    && support_meta.uid() == uid
+                    && support_meta.mode() & 0o7777 == 0o700
+                    && support_meta.dev() == fs::metadata("/System/Volumes/Data")?.dev(),
+                "Invalid installed support directory"
+            );
+            let pid = std::process::id();
+            let process = process_identity(pid)?;
+            ensure!(
+                process.executable.parent() == Some(support.join("helpers").as_path()),
+                "Unexpected installed executable"
+            );
+            let helper = fs::symlink_metadata(&process.executable)?;
+            ensure!(
+                helper.is_file() && helper.uid() == uid && helper.mode() & 0o777 == 0o500,
+                "Invalid staged host helper"
+            );
+            let tmux_identity = fs::symlink_metadata(tmux)?;
+            ensure!(
+                tmux.is_absolute() && tmux.canonicalize()? == tmux && tmux_identity.is_file(),
+                "Invalid installed tmux executable"
+            );
+            let name = CString::new(startup_socket_name(registration))?;
+            let mut fds = std::ptr::null_mut();
+            let mut count = 0usize;
+            let status = unsafe { launch_activate_socket(name.as_ptr(), &mut fds, &mut count) };
+            if status != 0 {
+                return Err(io::Error::from_raw_os_error(status))
+                    .context("Installed launchd check-in failed");
+            }
+            ensure!(!fds.is_null(), "Missing launchd socket descriptors");
+            let listeners: Vec<_> = unsafe {
+                let listeners = std::slice::from_raw_parts(fds, count)
+                    .iter()
+                    .map(|&fd| std::os::unix::net::UnixListener::from_raw_fd(fd))
+                    .collect();
+                libc::free(fds.cast());
+                listeners
+            };
+            ensure!(listeners.len() == 1, "Unexpected launchd socket count");
+            let listener = listeners
+                .into_iter()
+                .next()
+                .context("Missing launchd listener")?;
+            use std::os::fd::AsRawFd;
+            ensure!(
+                unsafe { libc::fcntl(listener.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == 0,
+                "Could not restrict the launchd listener to the agent"
+            );
+            let endpoint = startup_socket(run, registration);
+            ensure!(
+                listener.local_addr()?.as_pathname() == Some(endpoint.as_path()),
+                "Launchd returned an unexpected socket endpoint"
+            );
+            let metadata = fs::symlink_metadata(endpoint)?;
+            ensure!(
+                metadata.file_type().is_socket()
+                    && metadata.uid() == uid
+                    && metadata.mode() & 0o777 == 0o600,
+                "Launchd registration socket is not private"
+            );
+            listener.set_nonblocking(true)?;
+            Ok(Self::new(
+                UnixListener::from_std(listener)?,
+                InstalledAgentIdentity {
+                    registration,
+                    instance: Uuid::new_v4(),
+                    pid,
+                    birth: process.birth,
+                    support: file_identity(&support_meta),
+                    run: file_identity(&fs::symlink_metadata(run)?),
+                    helper: file_identity(&helper),
+                    tmux: file_identity(&tmux_identity),
+                },
+            ))
+        }
+
+        pub(super) async fn respond(
+            &self,
+            stream: &mut UnixStream,
+            bytes: &[u8],
+            registration_socket: bool,
+            creations: &Mutex<()>,
+            stops: &StopAdmission,
+            shutdown: &tokio::sync::Notify,
+        ) -> Result<Vec<u8>> {
+            use InstalledAgentReply as Reply;
+            use InstalledAgentRequest as Command;
+
+            let write = |reply| -> Result<Vec<u8>> {
+                let mut frame = serde_json::to_vec(&InstalledAgentMessage { installed: reply })?;
+                frame.push(b'\n');
+                Ok(frame)
+            };
+            let recognized = serde_json::from_slice::<InstalledAgentMessage<Command>>(bytes)?;
+            let identity = self.identity;
+            if !matches!(recognized.installed, Command::Identify {}) {
+                return encode_local_observation(&InstalledAgentMessage {
+                    installed: Reply::Refused {},
+                })
+                .map(String::into_bytes);
+            }
+            let frame = write(Reply::Identity { identity })?;
+            tokio::time::timeout(IO_TIMEOUT, stream.write_all(&frame)).await??;
+            if registration_socket {
+                return Ok(Vec::new());
+            }
+            let second = read_frame(stream, REQUEST_LIMIT).await;
+            let Ok(Some(InstalledAgentMessage {
+                installed: Command::Restart { identity: expected },
+            })) = second
+                .as_deref()
+                .map(|bytes| serde_json::from_slice(bytes).ok())
+            else {
+                return Ok(Vec::new());
+            };
+            // @invariant: Keep time for the typed reply inside the native client's two-second deadline.
+            let started = tokio::time::Instant::now();
+            let deadline = started + Duration::from_millis(1500);
+            let mut creation_guard = if expected == identity {
+                tokio::time::timeout_at(deadline, creations.lock())
+                    .await
+                    .ok()
+                    .filter(|_| tokio::time::Instant::now() < deadline)
+            } else {
+                None
+            };
+            let closed_stops = creation_guard.is_some() && stops.close();
+            let settled = if closed_stops {
+                tokio::time::timeout_at(deadline, stops.active.write())
+                    .await
+                    .ok()
+                    .filter(|_| tokio::time::Instant::now() < deadline)
+            } else {
+                None
+            };
+            let restart = settled.is_some();
+            let reply = if restart {
+                Reply::Restarting { identity }
+            } else {
+                if closed_stops {
+                    stops.closed.store(false, Ordering::Release);
+                }
+                drop(creation_guard.take());
+                Reply::Refused {}
+            };
+            #[cfg(debug_assertions)]
+            let suppress_reply = restart && self.lose_restart_reply;
+            #[cfg(not(debug_assertions))]
+            let suppress_reply = false;
+            if !suppress_reply {
+                let frame = write(reply)?;
+                let reply_deadline = started + Duration::from_secs(2);
+                let _ = tokio::time::timeout_at(reply_deadline, stream.write_all(&frame)).await;
+            }
+            if restart {
+                shutdown.notify_one();
+                // @invariant: Hold both guards until agent shutdown cancels this connection.
+                std::future::pending::<()>().await;
+            }
+            Ok(Vec::new())
+        }
+    }
+
+    pub(super) fn is_request(bytes: &[u8]) -> bool {
+        serde_json::from_slice::<InstalledAgentMessage<serde_json::Value>>(bytes).is_ok()
+    }
 }
 
 #[cfg(test)]
@@ -543,6 +4798,133 @@ mod tests {
         assert!(read_frame(&mut oversized, 4).await.is_err());
         let mut partial = &b"{}"[..];
         assert!(read_frame(&mut partial, 10).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn w3_provider_readiness() {
+        use crate::model::{DesktopSessionRequest, DesktopSessionResponse, ProviderAvailability};
+
+        let temp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let run = temp.path().canonicalize().unwrap();
+        let marker = run.join("provider-invoked");
+        fixture_program(
+            &run.join("claude"),
+            &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        );
+        let catalog = run.join("absent-catalog");
+        let guard = Arc::new(AgentLock::acquire(&run).unwrap());
+        let lane = start_catalog_worker(
+            &guard,
+            move || Ok(catalog),
+            ServiceProfiles::new(Some(run.as_os_str())),
+        );
+        let engine = Engine::new("/unused/tmux".into(), run.join("tmux.sock"));
+        let creations = Mutex::new(());
+        let expected = ProductResponse::DesktopSession {
+            response: DesktopSessionResponse::ProviderReadiness {
+                claude_code: ProviderAvailability::Ready,
+                codex: ProviderAvailability::Missing,
+            },
+        };
+        let request = ProductRequest::DesktopSession {
+            request: DesktopSessionRequest::ProviderReadiness {},
+        };
+        let encoded = serde_json::to_vec(&ProductEnvelope { product: request }).unwrap();
+        let reply = dispatch(&encoded, &engine, &creations, Some(&lane))
+            .await
+            .unwrap();
+        let reply: ProductEnvelope<ProductResponse> = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(reply.product, expected);
+
+        let invalid = br#"{"product":{"op":"desktop_session","request":{"op":"provider_readiness","path":"/tmp"}}}"#;
+        let reply = dispatch(invalid, &engine, &creations, Some(&lane))
+            .await
+            .unwrap();
+        let reply: ProductEnvelope<ProductResponse> = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(
+            reply.product,
+            ProductResponse::Blocked {
+                issue: ProductIssue::InvalidRequest
+            }
+        );
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn w3_installed_catalog_readiness() {
+        let temp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let run = temp.path().canonicalize().unwrap();
+        let catalog = run.join("catalog");
+        catalog::provision(&catalog).unwrap();
+        let agent = tokio::spawn(serve_with_catalog_directory(
+            run.clone(),
+            "/unused/tmux".into(),
+            {
+                let catalog = catalog.clone();
+                move || Ok(catalog)
+            },
+            ServiceProfiles::new(None),
+        ));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !matches!(
+                product_request(&run, &ProductRequest::CatalogReadiness {}).await,
+                Ok(ProductResponse::Ready {})
+            ) {
+                assert!(!agent.is_finished());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let db = catalog.join("catalog.sqlite3");
+        let original = fs::read(&db).unwrap();
+        let modified = fs::metadata(&db).unwrap().modified().unwrap();
+        let provision = fs::read(catalog.join("catalog.provision")).unwrap();
+        assert!(
+            serde_json::from_slice::<ProductEnvelope<ProductRequest>>(
+                br#"{"product":{"op":"catalog_readiness","catalog_dir":"/elsewhere"}}"#
+            )
+            .is_err()
+        );
+        assert_eq!(
+            product_request(&run, &ProductRequest::CatalogReadiness {})
+                .await
+                .unwrap(),
+            ProductResponse::Ready {}
+        );
+        assert_eq!(fs::read(&db).unwrap(), original);
+        assert_eq!(fs::metadata(&db).unwrap().modified().unwrap(), modified);
+        let moved = catalog.join("retained.sqlite3");
+        fs::rename(&db, &moved).unwrap();
+        assert_eq!(
+            product_request(&run, &ProductRequest::CatalogReadiness {})
+                .await
+                .unwrap(),
+            ProductResponse::Blocked {
+                issue: ProductIssue::CatalogMissing
+            }
+        );
+        assert!(matches!(
+            request(&run, &Request::Health {}).await.unwrap(),
+            Response::Health {
+                remote_execution_enabled: false,
+                ..
+            }
+        ));
+        assert!(!db.exists());
+        assert_eq!(fs::read(moved).unwrap(), original);
+        assert_eq!(
+            fs::read(catalog.join("catalog.provision")).unwrap(),
+            provision
+        );
+        agent.abort();
+        let _ = agent.await;
     }
 
     pub(super) fn fixture_program(path: &Path, script: &str) {

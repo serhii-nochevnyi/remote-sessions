@@ -33,6 +33,17 @@ pub enum Request {
     TerminalStatus {
         terminal: TerminalView,
     },
+    TerminalOwnership {
+        terminal: TerminalView,
+        epoch: ResizeEpoch,
+    },
+    ExactHistoryExit {
+        terminal: TerminalView,
+        session_id: Uuid,
+        operation_id: Uuid,
+        workspace_id: Uuid,
+        budget_ms: u64,
+    },
     ResizeTerminal {
         terminal: TerminalView,
         token: Uuid,
@@ -268,6 +279,18 @@ pub enum Response {
     TerminalStatus {
         status: TerminalStatus,
     },
+    TerminalOwnership {
+        terminal: TerminalView,
+        epoch: ResizeEpoch,
+        held: bool,
+    },
+    ExactHistoryExit {
+        terminal: TerminalView,
+        session_id: Uuid,
+        operation_id: Uuid,
+        workspace_id: Uuid,
+        stop_operation: Option<HistoryStop>,
+    },
     TerminalChanged {},
     ControlRecovering {
         paste_admission: PasteAdmission,
@@ -369,6 +392,10 @@ pub(crate) struct ProductEnvelope<T> {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProductRequest {
+    DesktopSession {
+        request: DesktopSessionRequest,
+    },
+    CatalogReadiness {},
     RegisterWorkspace {
         locator: String,
     },
@@ -388,9 +415,221 @@ pub enum ProductRequest {
     },
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DesktopSessionRequest {
+    ProviderReadiness {},
+    History {
+        cursor: Option<String>,
+    },
+    Rename {
+        session_id: Uuid,
+        mutation_id: Uuid,
+        expected_title_revision: u32,
+        display_name: String,
+    },
+    Stop {
+        session_id: Uuid,
+        expected_runtime_id: Uuid,
+        mutation_id: Uuid,
+    },
+    StopStatus {
+        session_id: Uuid,
+        expected_runtime_id: Uuid,
+        mutation_id: Uuid,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderAvailability {
+    Ready,
+    Missing,
+    NotExecutable,
+    InterpreterUnavailable,
+}
+
+pub const HISTORY_PAGE_LIMIT: usize = 16;
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DesktopSessionResponse {
+    ProviderReadiness {
+        claude_code: ProviderAvailability,
+        codex: ProviderAvailability,
+    },
+    History {
+        rows: Vec<SessionHistoryRow>,
+        next_cursor: Option<String>,
+    },
+    Renamed {
+        session_id: Uuid,
+        display_name: String,
+        title_revision: u32,
+    },
+    TitleConflict {
+        session_id: Uuid,
+        display_name: Option<String>,
+        title_revision: u32,
+    },
+    RenameRejected {
+        reason: RenameRejection,
+    },
+    Stop {
+        operation: StopIdentity,
+        status: StopStatus,
+    },
+    Blocked {
+        issue: ProductIssue,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RenameRejection {
+    InvalidTitle,
+    SessionUnknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopIdentity {
+    pub session_id: Uuid,
+    pub runtime_id: Uuid,
+    pub mutation_id: Uuid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopStatus {
+    Stopped,
+    AlreadyExited,
+    Refused,
+    NotStopped,
+    Unconfirmed,
+    Conflict,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryStop {
+    pub operation: StopIdentity,
+    pub status: HistoryStopStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryStopStatus {
+    Unconfirmed,
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryOrigin {
+    Managed,
+    LegacyManaged,
+    EnrolledW1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryObservation {
+    Running,
+    ConfirmedExited,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionHistoryRow {
+    pub session_id: Uuid,
+    pub runtime_id: Option<Uuid>,
+    pub provider: Option<ProviderProfile>,
+    pub workspace_id: Option<Uuid>,
+    pub workspace_label: Option<String>,
+    pub display_name: Option<String>,
+    pub title_revision: u32,
+    pub can_stop: bool,
+    pub stop_operation: Option<HistoryStop>,
+    pub origin: HistoryOrigin,
+    pub observation: HistoryObservation,
+    pub operation_id: Option<Uuid>,
+    pub source_id: Option<Uuid>,
+    pub original_owner: Option<HistoryOwnerObservation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryOwnerObservation {
+    pub source_id: Uuid,
+    pub agent_pid: u32,
+    pub session_id: Uuid,
+    pub runtime_id: Uuid,
+    pub operation_id: Uuid,
+    pub workspace_id: Uuid,
+    pub pane_id: String,
+    pub pane_pid: u32,
+    pub width: u16,
+    pub height: u16,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryTarget {
+    pub session_id: Uuid,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalFileIdentity {
+    pub device: u64,
+    pub inode: u64,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstalledAgentIdentity {
+    pub registration: Uuid,
+    pub instance: Uuid,
+    pub pid: u32,
+    pub birth: u64,
+    pub support: LocalFileIdentity,
+    pub run: LocalFileIdentity,
+    pub helper: LocalFileIdentity,
+    pub tmux: LocalFileIdentity,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum InstalledAgentRequest {
+    Identify {},
+    Restart { identity: InstalledAgentIdentity },
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
+pub enum InstalledAgentReply {
+    Identity { identity: InstalledAgentIdentity },
+    Restarting { identity: InstalledAgentIdentity },
+    Refused {},
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstalledAgentMessage<T> {
+    pub installed: T,
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProductResponse {
+    DesktopSession { response: DesktopSessionResponse },
     WorkspaceRegistered { workspace: WorkspaceDisplay },
     Ready {},
     Blocked { issue: ProductIssue },

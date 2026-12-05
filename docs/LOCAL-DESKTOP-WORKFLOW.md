@@ -119,3 +119,92 @@ The parser also supports a `--controlled-build paste` record for host, probe and
 | R7 | Distinct provider CLI and native WebView workflows and menus, one tab per native create, rapid concurrent tab switching, presentation and separate restarts, provenance, and legacy and signed-device regressions. |
 
 The verification report lists every canonical subcase and its owed witness. Native outcomes and prompt counts remain unknown. W1, P0 and pilot completion are held. [Full held case inventory](W1-VERIFICATION.md) · [GitHub issue #10](https://github.com/serhii-nochevnyi/remote-sessions/issues/10)
+
+## Installed Mac workflow (W3)
+
+Use a logged-in macOS desktop with qualified tmux 3.8, both provider CLIs, and their existing account, trust and approval settings. Open `/Applications/Remote Sessions.app` from Finder with ordinary login settings. Setup registers independent per-user host-agent and dedicated tmux services. On later launches, the app discovers those services. The host, dedicated tmux, both provider readiness rows, Session status and View control indicator show the current conditions. A closed tab detaches its View. Use history **Open** to attach to a verified existing Runtime, and request control explicitly when a View opens read-only. **Rename** changes the Session title. Confirmed **Stop** targets the selected Runtime and retains the Session in history.
+
+### Prepare a disposable acceptance run
+
+Use an isolated owned macOS account and disposable application installation. Keep private inputs and reports outside the checkout in an owned 0700 directory. Use 0600 for every raw record and observation file. Keep the candidate checkout clean, prepare the pinned Node and Cargo tools and use the locked dependencies. Save the producer digest printed by the builder independently of the private build record.
+
+Make a disposable checkout at `f74d261751647634f2719df48e17bdab938a0158`, the reviewed schema-3 W1 host revision. From that checkout build the locked runtime and save its host binary path in the operator shell.
+
+```sh
+make build-runtime
+W1_HOST="$PWD/target/debug/host-agent"
+```
+
+In a second disposable checkout, at the candidate revision, build the witness-enabled debug app for the original W1 leg. Keep this bundle and its symbols in place.
+
+```sh
+npm ci
+RS_INSTALLED_VIEW_WITNESS=1 CARGO_PROFILE_DEV_DEBUG=2 \
+  CARGO_PROFILE_DEV_SPLIT_DEBUGINFO=packed CARGO_PROFILE_DEV_STRIP=none \
+  npm run tauri -- build --debug --bundles app -- --locked
+W1_APP="$PWD/target/debug/bundle/macos/Remote Sessions.app"
+W1_LAB_CHECKOUT="$PWD"
+```
+
+In the W3 checkout, build the installed app and retain matching symbols for both legs before launching either build.
+
+```sh
+umask 077
+PRIVATE_DIR=$(mktemp -d)
+npm ci
+python3 scripts/build_installed_mac.py --build-record "$PRIVATE_DIR/w3-build.json" \
+  --w1-debug-app "$W1_APP"
+python3 tests/integration/w3_installed_mac.py --describe-native
+```
+
+The build-record invocation enables the native read witness and sets `CARGO_PROFILE_RELEASE_DEBUG=2`, `CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed` and `CARGO_PROFILE_RELEASE_STRIP=none` for the installed app build. It checks each packaged Mach-O executable and its matching Cargo dSYM with `xcrun dwarfdump --uuid`. It retains the private DWARF files as `w3-build.json.app.dwarf` and `w3-build.json.w1.dwarf` beside the record. The producer digest covers both executable digests, Mach-O UUIDs and symbol artifact digests. Keep the record and sidecars together. The normal packaging command uses its existing release profile. [Cargo profile overrides](https://doc.rust-lang.org/stable/cargo/reference/environment-variables.html) · [Apple build UUID matching](https://developer.apple.com/documentation/technotes/tn3178-checking-for-and-resolving-build-uuid-problems)
+
+From the candidate's disposable W1 checkout, stage the pinned host immediately before starting the lab. The lab copies this binary for both `catalog-init` and the W1 agent service. Leave the staged runtime in place without rebuilding it in this checkout. Launch the witness-enabled debug app through the same checkout's lab record.
+
+```sh
+cd "$W1_LAB_CHECKOUT"
+install -m 755 "$W1_HOST" target/debug/host-agent
+python3 scripts/desktop_lab.py up --w1
+cp .cache/desktop-lab-w1.json "$PRIVATE_DIR/w1-source.json"
+chmod 600 "$PRIVATE_DIR/w1-source.json"
+python3 scripts/desktop_lab.py run --w1
+```
+
+Use the byte-for-byte private copy of the original lab record for both enrollment and every collector request that takes `w1_source`. Keep the lab's own record for launching and teardown. Run the collector from the W3 checkout.
+
+Install the reported bundle at `/Applications/Remote Sessions.app` in the disposable environment. Preserve the built bundle bytes and modes. Finish installation before launch. The intake checks that the installed app executable and staged helper have not changed since their observed processes started. The intake checks the running executable's bundle ID `dev.remotesessions.app`, bundled `Contents/Resources/host-agent`, the installed service copy and running helper, launchd labels `dev.remotesessions.app.host-agent` and `dev.remotesessions.app.tmux`, and the account's `~/Library/Application Support/dev.remotesessions.app/run` with mode 0700 and a resolved path length of at most 80 bytes. A new build needs a new build record and run.
+
+### Capture and grade one lifecycle
+
+Set `W3_BUILD_RECORD_SHA256` to the independently retained producer digest and start one collector in an interactive terminal. Keep it running through the entire lifecycle. The observations path can be created as the run proceeds. Use a fresh report path.
+
+```sh
+python3 tests/integration/w3_installed_mac.py --collect-run \
+  --build-record "$PRIVATE_DIR/w3-build.json" \
+  --build-record-sha256 "$W3_BUILD_RECORD_SHA256" \
+  --observations "$PRIVATE_DIR/w3-observations.json" \
+  --report "$PRIVATE_DIR/w3-report.json"
+```
+
+The collector authenticates the build record, prints a fresh collector run ID and prompts for each event on stderr. Follow the exact event order in `--describe-native`. At each prompt, perform that step and enter one JSON object followed by Enter. Wait for the next prompt before changing the app or services. For `w1_launch`, use the JSON below with your actual absolute paths.
+
+```json
+{"event":"w1_launch","w1_source":"/private/path/w1-source.json","terminal_status":"/private/path/w1_launch-status.json"}
+```
+
+Use the same `w1_source` path at `w1_launch` through `w1_resumed` and at `repair_unavailable` and `repair`. Use a `terminal_status` path for each selected View event, including `before_quit`. For events with neither input, enter just the event, for example `{"event":"natural_exit"}`. Keep the status files private and follow the schema in `--describe-native`. Each holds the expected selection, app and client identities and app executable digest. For W1 Open, restoration and fresh control also record the settled read's control metadata. For the pre-quit snapshot record the saved order and selection from the same app's `remote-sessions.presentation` preference. Keep the selected View and its control state stable during each capture.
+
+1. In the W1 app, create one actual Claude Code or Codex Session and capture `w1_launch` with its settled managed launch and live View. The legacy fixture seeded by the lab is separate from this provider Session. Privately record the original agent's PID, process birth and executable from the lab's launchd job for the later refusal step. Continue to Finder Setup only after the capture succeeds. The collector reads the original private `catalog.sqlite3` in read-only mode and records its schema and byte digest. A confirmed incompatible schema is FAIL. An unavailable schema or digest is HOLD. Quit W1 normally and leave its catalog, agent and dedicated tmux running.
+2. Open the installed W3 app from Finder without `RS_STATE_DIR` or `RS_TMUX_BIN`. Run Setup, enroll the same original record from the **Sessions** menu, capture `setup`, then quit and relaunch normally. Capture `w1_before_open` before using history **Open**. Capture the same W1 operation, Session, Runtime, tmux pane and running process with a fresh read-only View. If requesting control, verify the grant came from the original host. Close the View. Recheck the original W1 agent's PID, birth and executable before suspending it. Keep a cleanup trap in the operator shell that verifies the same identity before resuming the agent. Capture the unavailable history and refusal, then resume and capture that exact instance. The collector compares the original schema and catalog bytes through enrollment, relaunch, Open, refusal and resume.
+3. Create a Claude Code Session and capture its View while selected. Create a Codex Session in a different approved workspace and capture its View after Claude Code detaches. Use interaction that submits no model requests. Close and reopen one tab, capture its replacement and keep it selected. Before quitting normally, take one snapshot containing the saved tab order and selected Session, both original Runtime identities, the managed launch set and the single live selected View. Record each provider’s last verified View ID from its selected capture. In the next Finder launch, verify order, selection and selected-only read-only attachment and request fresh control. Close the restored tabs. Choose **Open** from the durable history row for Claude Code and then for Codex. Capture each original Session/Runtime pair, the replacement View and the unchanged managed launch records.
+4. Repair the agent and capture the unavailable interval, new agent birth and live registration, original tmux generation and both managed Runtimes. Use the original W1 tmux as the unrelated control. Rename one W3 Session, verify its title after relaunch, and Stop its exact Runtime. Verify the other Runtime is still live, exit it normally and confirm that both history rows persist.
+
+For every selected capture the collector starts system LLDB and verifies the live app's build and birth against its packaged executable and retained symbols. A hardware breakpoint at the native read marker samples the live registry entry. The collector confirms the attached tmux client's birth and parentage and the same target on the original host. W1 Open and relaunch require read-only native control. Fresh control requires a settled native grid acknowledgement and a current restored writer lease for that View. The collector matches the native acknowledgement and registry lease to the same View, Runtime, resize epoch and renderer incarnation. It reads geometry through TerminalStatus and asks the verified original installed agent for a typed, read-only ownership observation. The agent must echo the exact View, Runtime and epoch and confirm it still holds the lease. The collector completes corroboration within the sampled lease lifetime. A released or expired lease can leave the grid unchanged and still fail the ownership check. The separately pinned W1 reader continues to use TerminalStatus. Both capture and intake enforce the control state required for each event.
+
+The breakpoint has a four-second observation window and LLDB detaches with the app resuming before the host check. The collector bounds the LLDB subprocess to 15 seconds. Missing symbols, denied attach, failed detach, an unavailable native read or missing acknowledgement leave the capture on HOLD. Missing original-host ownership evidence leaves the capture on HOLD. Complete wrong-build, registration, grid or lease evidence returns FAIL. If macOS denies debugger access under the existing developer permissions, retain HOLD. Keep raw debugger output, terminal bytes, lease tokens and credentials out of evidence. Run `make check-native` on the assembled Mac candidate. [LLDB process API](https://lldb.llvm.org/python_api/lldb.SBProcess.html)
+
+The capture checks the private tmux socket’s OS peer against the server PID and qualified executable. For W1, use the original source record and launch path for enrollment and capture. The collector resolves the launch path for OS executable comparison and checks that the resolution, peer and server generation remain stable while sampling. Keep the same W3 server running from Setup through natural exit. The managed operation digest must remain equal to the pre-quit baseline at every subsequent capture, including the Repair outage and the final two exits. Capture both durable history Opens in the Finder-launched app process observed at the tab restoration step. The verified installed agent must retain its PID, process birth and instance across the ordinary relaunches from Setup through W1 Open, from the pre-quit capture through restored tabs and History Open, and from Rename through title verification. Explicit Repair must show a new agent birth and instance while preserving the dedicated tmux and both original History rows.
+
+Record the GUI expectations in the private `w3-observations.json` as you go. Use the build record's `run_id` and independently retained `producer_sha256`, plus an `events` object with the fields listed in `--describe-native`. After the `natural_exit` capture, finish saving the 0600 file and close the collector's stdin with Control-D on an empty line. Keep the app and services live. The collector reads the expectations once, evaluates its in-memory captures and takes an independent live `natural_exit` sample. Typed History must confirm the stopped Runtime and preserve the non-nil Stop mutation ID with the exact renamed Session and Runtime in the Stop, final and independent live captures. The peer must retain its own confirmed-exited History row with no Stop operation. PASS requires the independent sample to match the final captured state. Standalone `--capture-native` outputs are diagnostic only.
+
+The collector returns 0 for PASS, 1 for a conclusive mismatch and 2 for HOLD when prerequisites or collector-owned evidence are unavailable. If interrupted, restore any suspended lab agent and return the disposable environment to its initial state. Start again at `w1_launch` with a fresh report path. A terminated process without a report leaves acceptance on HOLD. Publish the matching outcome and redacted lifecycle/build evidence together. Keep project paths, raw terminal or inspector contents, credentials and build outputs private. Use a disposable checkout for `make check-runtime`, since that target writes its report at `docs/P0-RUNTIME-EVIDENCE.json`. The W1 preference `record` and `w1_create_v2_migration_rolls_back_and_preserves_populated_operations` exercise stored-data compatibility in disposable state separately. Installed Mac acceptance remains HOLD pending independent evidence from the exact build on a logged-in Mac. Synthetic fixtures verify grading behavior. Track W1 installed and W2 physical-device acceptance separately. [W3 verification](W3-MAC-VERIFICATION.md)

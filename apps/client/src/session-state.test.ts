@@ -3,15 +3,17 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import type { TestContext } from "node:test";
 import xterm from "@xterm/xterm";
-import { localClient, parseInventory, TerminalDelivery, TerminalViewScope } from "./local-client.ts";
-import type { CreateStatus, Inventory, LocalCreate, RuntimeInfo, TerminalScope, TerminalStatus } from "./local-client.ts";
+import { localClient, parseChunk, parseInventory, readSessionHistory, TerminalDelivery, TerminalViewScope } from "./local-client.ts";
+import type { CreateStatus, Inventory, LocalCreate, RuntimeInfo, SessionHistoryRow, TerminalScope, TerminalStatus } from "./local-client.ts";
+import { PresentationStore, savedTab } from "./presentation-preferences.ts";
 import type { CreateExposure } from "./presentation-preferences.ts";
-import { acceptMountedRenderer, adoptCurrentTerminal, attachCurrentTerminal, beginTerminalReconnect, cancelTerminalReconnect,
+import { acceptMountedRenderer, acknowledgeInitialTerminalGrid, adoptCurrentTerminal, attachCurrentTerminal, beginRestoredControl, beginTerminalReconnect, cancelTerminalReconnect,
   canRestoreTerminalFocus, closeView, confirmMountedWriter, demoSessions, focusAfterClose, explicitClosedReconnect,
-  explicitTerminalOpen, inventoryOpen, makeRefusedWriterReconnect, mountedTerminal, mountedTerminalEffect, mountedTerminalEntry, moveView, openView, parseScaffoldStatus,
-  refreshTerminalRecord, restoreFullscreenExitFocus, runMountedTerminalStream, tabKey, tabStop, terminalPanel, terminalProofOnly,
-  terminalStreamAccess, TerminalAttachmentIdentityError, updateMountedStream, updateTerminalRecord } from "./session-state.ts";
-import type { ActiveTerminalEffect, AttachmentMode, BoundTerminal, MountedTerminal, SessionViews, TerminalBindingState, TerminalRecord } from "./session-state.ts";
+  explicitTerminalOpen, historyRuntime, historyWorkspaceGroups, inventoryOpen, makeRefusedWriterReconnect, mountedControlAttempt, mountedObserverReadiness, mountedTerminal, mountedTerminalEffect, mountedTerminalEntry, moveView, openView, parseScaffoldStatus,
+  confirmTerminalStop, refreshTerminalRecord, restoredTerminalPanel, restoreFullscreenExitFocus, runMountedTerminalStream, selectW1History, tabKey, tabStop, terminalHistoryRow, terminalPanel, terminalProofOnly,
+  terminalStreamAccess, TerminalAttachmentIdentityError, updateMountedStream, updateTerminalRecord, verifiedLabSavedTab, verifiedSavedTab,
+  w1HistoryInventory, withRestoredControl } from "./session-state.ts";
+import type { ActiveTerminalEffect, AttachmentMode, BoundTerminal, MountedTerminal, RestoredControl, SessionViews, TerminalBindingState, TerminalRecord, W1HistoryIntent } from "./session-state.ts";
 import { mountedResize, OrderedGeometry, sameTerminal } from "./terminal-geometry.ts";
 import { bindTerminalProtocol } from "./terminal-protocol.ts";
 
@@ -170,6 +172,10 @@ test("only the verified pane can keep a mounted view during metadata loss and re
   const pending = mountedTerminal("A", inventory(fallback), expected, null, false);
   const observing = mountedTerminal("A", inventory(fallback), expected, bound, false);
   const restored = mountedTerminal("A", inventory(), expected, bound, false);
+  const omitted = mountedTerminal("A", { agent_pid: 12, runtimes: [] }, expected, bound, false);
+  assert.equal(omitted.key, live.key);
+  assert.equal(terminalStreamAccess(omitted, bound, "ordinary", true), "retaining");
+  assert.equal(omitted.intent, undefined);
   assert.equal(live.mode, "live");
   assert.equal(pending.mode, "pending");
   assert.equal(observing.mode, "observe");
@@ -183,7 +189,7 @@ test("only the verified pane can keep a mounted view during metadata loss and re
   assert.deepEqual([pending.key, observing.key, restored.key], [undefined, live.key, live.key]);
   assert.equal(mountedTerminal("A", null, expected, bound, false).key, live.key);
   for (const replaced of [
-    { agent_pid: 12, runtimes: [] }, inventory({ ...fallback, pane_pid: 43 }), inventory({ ...fallback, pane_id: "%3" }),
+    inventory({ ...fallback, pane_pid: 43 }), inventory({ ...fallback, pane_id: "%3" }),
     inventory({ ...fallback, session_id: "another" }), inventory({ ...runtime, operation_id: "another" }),
   ]) {
     assert.equal(mountedTerminal("A", replaced, expected, bound, false).mode, "missing");
@@ -303,15 +309,24 @@ const nativeData = (data: number[], sample?: ReturnType<typeof nativeAttachment>
 });
 const nativeClosure = (closure: object) => ({ data: [], closed: true, writable: false, status: null, geometry: null, closure });
 
-function mountedNativeFixture(t: TestContext, row = nativeRuntime) {
+function mountedNativeFixture(t: TestContext, row = nativeRuntime, historyContext?: {
+  store?: PresentationStore; history: Map<string, SessionHistoryRow>;
+}) {
+  const store = historyContext?.store;
+  const history = historyContext?.history;
+  let w1: W1HistoryIntent | undefined;
   let latest: Inventory | null = null;
   let replyInventory = inventory(row);
-  let views: SessionViews = { open: [runtimeId, secondTab], active: runtimeId };
+  let views: SessionViews = store?.current.views ?? { open: [runtimeId, secondTab], active: runtimeId };
   let record: TerminalRecord | undefined;
   let selection = 0;
+  let control: RestoredControl | undefined;
+  let ready = true;
+  let pendingAdmission: ReturnType<typeof mountedControlAttempt> | undefined;
   let retained: { binding: BoundTerminal; dispose: () => void } | undefined;
   let attemptScope: TerminalViewScope | undefined;
   let activeEffect: ActiveTerminalEffect | undefined;
+  let mountedReadiness: ReturnType<typeof mountedObserverReadiness> | undefined;
   let syncMountedEffect: (() => void) | undefined;
   let detached = Promise.resolve();
   const identity = { sessionId: row.session_id, operationId: row.operation_id ?? null };
@@ -354,7 +369,14 @@ function mountedNativeFixture(t: TestContext, row = nativeRuntime) {
     return { entered: entered.promise, resolve: reply.resolve, reject: reply.reject };
   }
   const binding = () => record?.binding ?? null;
-  const selected = () => terminalPanel(views, runtimeId, latest, identity, record, false, selection);
+  const verified = () => store && verifiedSavedTab(savedTab(store.current, runtimeId),
+    history ?? null, latest, store.exposure(runtimeId));
+  const panelFor = () => store
+    ? restoredTerminalPanel(views, savedTab(store.current, runtimeId), verified(), record, selection, latest, ready)
+    : terminalPanel(views, runtimeId, w1 ? w1HistoryInventory(history?.get(w1.sessionId), w1) : latest,
+      w1 ?? identity, record, false, selection, ready, w1);
+  const selected = () => withRestoredControl(panelFor(), control);
+  const controlRequest = () => !pendingAdmission && !control && beginRestoredControl(panelFor(), mountedReadiness, delivery.mayRestore);
   const entry = () => mountedTerminalEntry(selected(), retained?.binding, delivery.mayRestore);
   function clearRetained() {
     retained?.dispose();
@@ -362,30 +384,37 @@ function mountedNativeFixture(t: TestContext, row = nativeRuntime) {
   }
   function changeSelection() {
     selection++;
+    mountedReadiness?.clear();
+    control = undefined;
     record = cancelTerminalReconnect(record);
   }
   async function publish(row: RuntimeInfo | null, pid = 12) {
     replyInventory = row ? inventory(row, pid) : { agent_pid: pid, runtimes: [] };
     latest = parseInventory(replyInventory);
+    const match = verified();
+    if (match) store?.remember(match.runtime);
     if (record) record = refreshTerminalRecord(record, latest);
     if (!selected().key) clearRetained();
     return selected();
   }
-  async function connect(expectedMode?: AttachmentMode) {
-    const panel = selected();
+  async function connect(expectedMode?: AttachmentMode, request?: RestoredControl) {
+    const panel = request ? withRestoredControl(panelFor(), request) : selected();
     const { mode, agent } = mountedTerminalEffect(panel, activeEffect, delivery.mayRestore);
-    if (!mode || agent === undefined || entry() !== mode) return;
+    if (!mode || agent === undefined || (!request && entry() !== mode)) return;
     if (expectedMode) assert.equal(mode, expectedMode);
     const effect: ActiveTerminalEffect = { mode, agent };
-    activeEffect = effect;
+    let ownsRenderer = !request;
+    if (ownsRenderer) activeEffect = effect;
+    const originalScope = attemptScope;
     const previous = binding();
     const started = record?.attempt ?? 0;
     const generation = selection;
+    const upgrade = panel.intent?.controlFrom;
     const retainedAtEntry = retained;
     const current = (expected: BoundTerminal | null = accepted ?? previous): MountedTerminal =>
-      (record?.attempt ?? 0) === started && binding() === expected &&
+      (record?.attempt ?? 0) === started && binding() === (ownsRenderer ? expected : previous) &&
         (selection === generation || selected().mode === "draining")
-        ? selected() : { mode: "missing" };
+        ? request ? withRestoredControl(panelFor(), request) : selected() : { mode: "missing" };
     function updateBinding(next: BoundTerminal, state: TerminalBindingState | "rendered", prior: BoundTerminal | null) {
       if (!views.open.includes(runtimeId)) return false;
       const updated = updateTerminalRecord(record, current(prior), next, state, prior, started, selection);
@@ -397,6 +426,7 @@ function mountedNativeFixture(t: TestContext, row = nativeRuntime) {
     let accepted: BoundTerminal | undefined;
     let proofOnly = false;
     let rendererOpened = false;
+    let readiness: ReturnType<typeof mountedObserverReadiness> | undefined;
     let replacement = false;
     let keepRenderer = false;
     let confirmation: ReturnType<typeof confirmMountedWriter> | undefined;
@@ -417,8 +447,8 @@ function mountedNativeFixture(t: TestContext, row = nativeRuntime) {
       protocol.dispose();
       displayed.dispose();
     };
-    const access = (): ReturnType<typeof terminalStreamAccess> => accepted
-      ? terminalStreamAccess(current(), accepted, mode, delivery.mayRestore) : "stale";
+    const access = (): ReturnType<typeof terminalStreamAccess> => accepted && (ownsRenderer || admission?.check())
+      ? terminalStreamAccess(current(), accepted, mode, delivery.mayRestore || accepted.restoredControl === true) : "stale";
     let routing: OrderedGeometry | undefined;
     const resize = mountedResize({
       owns: terminal => accepted !== undefined && sameTerminal(accepted.terminal, terminal) &&
@@ -438,25 +468,36 @@ function mountedNativeFixture(t: TestContext, row = nativeRuntime) {
       reconnect: error => failures.push(error),
       retire(view) {
         confirmation?.stop();
+        readiness?.clear();
+        if (mountedReadiness === readiness) mountedReadiness = undefined;
         resize.close();
         protocol.pauseInput();
         if (view) {
           const pending = localClient.detach(view, detachmentFailure);
-          detached = pending;
+          if (ownsRenderer) detached = pending;
           detachments.push(pending);
         }
         if (!eof && !keepRenderer) {
           if (activeEffect === effect) activeEffect = undefined;
-          if (!proofOnly) {
+          if (ownsRenderer && !proofOnly) {
             if (accepted) updateBinding(accepted, replacement ? "changed" : current().mode === "draining" ? "ended"
-              : confirmation?.refused ? "view-closed" : "retired", accepted);
+              : confirmation?.refused && !upgrade ? "view-closed" : "retired", accepted);
             else if (previous && retainedAtEntry) updateBinding(previous, replacement ? "changed" : "view-closed", previous);
           }
           dispose();
         }
+        if (upgrade && control?.observer === upgrade) control = undefined;
+        admission?.cancel();
       },
     }, delivery);
-    attemptScope = scope;
+    const admission = request && mountedControlAttempt(request, panelFor, () => delivery.mayRestore, admitted => {
+      pendingAdmission = undefined;
+      if (!admitted) scope.retire();
+    });
+    if (admission) {
+      pendingAdmission = admission;
+      mountedReadiness?.clear();
+    } else attemptScope = scope;
     const protocol = bindTerminalProtocol(displayed, bytes => { void scope.send(bytes); });
     cleanup.push(async () => {
       scope.retire();
@@ -465,12 +506,18 @@ function mountedNativeFixture(t: TestContext, row = nativeRuntime) {
     });
     let candidate: Awaited<ReturnType<typeof adoptCurrentTerminal>>;
     try {
-      candidate = await adoptCurrentTerminal(runtimeId, previous, mode, current, () => delivery.mayRestore, scope, next => {
+      candidate = await adoptCurrentTerminal(runtimeId, previous, mode,
+        expected => admission && !admission.check() ? { mode: "missing" } : current(expected),
+        () => delivery.mayRestore, scope, next => {
+        if (request) {
+          accepted = next;
+          return true;
+        }
         proofOnly = terminalProofOnly(current(), mode, delivery.mayRestore);
         if (!updateBinding(next, proofOnly ? "proved" : "bound", previous)) return false;
         effect.binding = accepted = next;
         return true;
-      }, detached, localClient);
+      }, detached, localClient, admission?.cancelled);
     } catch (error) {
       replacement = error instanceof TerminalAttachmentIdentityError && error.replacement;
       scope.retire();
@@ -492,22 +539,42 @@ function mountedNativeFixture(t: TestContext, row = nativeRuntime) {
     };
     const recovering = deferred<void>();
     const confirmationState = confirmMountedWriter(candidate, mode, current, () => delivery.mayRestore,
-      eligibility, recovering.resolve, localClient);
+      eligibility, recovering.resolve, localClient, admission && (() => {
+        if (!admission.admit(() => updateBinding(bound, "bound", previous))) return false;
+        originalScope?.retire();
+        ownsRenderer = true;
+        attemptScope = scope;
+        activeEffect = effect;
+        effect.binding = bound;
+        mountedReadiness = readiness;
+        syncMountedEffect = sync;
+        return true;
+      }));
     confirmation = confirmationState;
+    const observerReadiness = mountedObserverReadiness(bound, current, ready => {
+      if (ready && mountedReadiness === readiness && upgrade && control?.observer === upgrade) control = undefined;
+    });
+    readiness = observerReadiness;
+    if (ownsRenderer) mountedReadiness = readiness;
     const update = () => updateMountedStream(eligibility, confirmationState);
-    syncMountedEffect = () => {
+    const sync = () => {
+      pendingAdmission?.check();
+      readiness?.refresh();
       const refreshed = selected();
-      const next = mountedTerminalEffect(refreshed, activeEffect, delivery.mayRestore);
+      const next = mountedTerminalEffect(refreshed, activeEffect, delivery.mayRestore || accepted?.restoredControl === true);
       update();
       if (refreshed.key !== panel.key || next.mode !== mode || next.agent !== agent || (record?.attempt ?? 0) !== started) {
         scope.retire();
       }
     };
+    if (ownsRenderer) syncMountedEffect = sync;
     let streaming: Promise<void> | undefined;
     async function read() {
       try {
         await runMountedTerminalStream({
-          ...eligibility, binding: bound, routing: ordered, confirmation: confirmationState,
+          ...eligibility, binding: bound, routing: ordered, confirmation: confirmationState, observerReadiness,
+          waitForWriterAdmission: request !== undefined,
+          admissionCancelled: admission?.cancelled,
           inventory: localClient.inventory,
           acceptRenderer() {
             if (rendererOpened) return true;
@@ -519,7 +586,9 @@ function mountedNativeFixture(t: TestContext, row = nativeRuntime) {
             return true;
           },
           read: localClient.read,
+          acknowledgeInitialGrid: status => acknowledgeInitialTerminalGrid(status, fixtureId(16), false),
           async consume(view, chunk, render) {
+            if (!chunk.writable) eligibility.revokeMutations();
             return protocol.consume(scope, view, chunk, async () => {
               if (beforeConsume) await beforeConsume();
               await render();
@@ -589,16 +658,51 @@ function mountedNativeFixture(t: TestContext, row = nativeRuntime) {
       rendererOpened: () => rendererOpened,
     };
   }
-  return {
+  return { resetCalls: () => { calls.length = 0; },
     calls, counts, park, publish, selected, entry, connect, delivery,
     async refreshMounted(row: RuntimeInfo | null, pid = 12) {
       const panel = await publish(row, pid);
       syncMountedEffect?.();
       return panel;
     },
+    publishHistory(...rows: SessionHistoryRow[]) {
+      for (const row of rows) history?.set(row.session_id, row);
+      if (record) {
+        const binding = record.binding;
+        const evidence = binding ? terminalHistoryRow(binding, rows) : undefined;
+        const owner = binding?.identity.historySourceId ? evidence?.original_owner ?? null : latest;
+        record = refreshTerminalRecord(record, owner, evidence);
+      }
+      syncMountedEffect?.();
+      return selected();
+    },
+    loseHistory() {
+      history?.clear();
+      syncMountedEffect?.();
+      return selected();
+    },
+    confirmStop(original: BoundTerminal, operation: Parameters<typeof confirmTerminalStop>[2]) {
+      if (record) record = confirmTerminalStop(record, original, operation);
+      syncMountedEffect?.();
+      return selected();
+    },
+    setReady(value: boolean) { ready = value; syncMountedEffect?.(); },
     effect: () => mountedTerminalEffect(selected(), activeEffect, delivery.mayRestore),
     binding, state: () => record?.binding ? record.state : undefined,
     record: () => record, attemptScope: () => attemptScope,
+    canRequestControl: () => Boolean(controlRequest()), controlRequest,
+    requestControl() {
+      const request = controlRequest();
+      if (!request) return false;
+      control = request;
+      mountedReadiness?.clear();
+      return true;
+    },
+    openHistory(row: SessionHistoryRow) {
+      changeSelection();
+      w1 = selectW1History(row).intent;
+      if (w1) views = openView(views, w1.runtimeId, [...views.open, w1.runtimeId]);
+    },
     requestReconnect(route?: { row: RuntimeInfo; status: CreateStatus | null; exposure?: CreateExposure }) {
       const prior = binding();
       if (!prior) return false;
@@ -1394,7 +1498,7 @@ test("warm observation drops queued mutations and preserves an uncertain predece
 });
 
 for (const boundary of [
-  "missing", "session", "operation", "workspace", "pane", "pid", "agent", "epoch", "generation", "process",
+  "deadline", "session", "operation", "workspace", "pane", "pid", "agent", "epoch", "generation", "process",
   "proof", "typed closure", "close",
 ] as const) {
   test(`warm observation retires on ${boundary}`, async t => {
@@ -1409,7 +1513,7 @@ for (const boundary of [
     first.resolve(nativeData([65]));
     await parked.entered;
     const conflicts = {
-      missing: null, session: { ...degradedRuntime, session_id: secondTab },
+      deadline: null, session: { ...degradedRuntime, session_id: secondTab },
       operation: { ...nativeRuntime, operation_id: secondTab }, workspace: { ...nativeRuntime, workspace_id: secondTab },
       pane: { ...degradedRuntime, pane_id: "%3" }, pid: { ...degradedRuntime, pane_pid: 43 },
       agent: degradedRuntime,
@@ -1423,8 +1527,17 @@ for (const boundary of [
       parked.resolve(nativeData([66], nativeAttachment(firstView, agent, target)));
     }
     else {
+      if (boundary === "deadline") {
+        t.mock.timers.enable({ apis: ["setTimeout"] });
+        const retained = await fixture.refreshMounted(null);
+        assert.equal(retained.observation, mounted.binding);
+        assert.equal(retained.intent, undefined);
+        assert.equal(fixture.state(), "bound");
+        t.mock.timers.tick(10_000);
+        assert.equal(fixture.state(), "retired");
+      }
       if (boundary === "close") { fixture.close(); mounted.update(); }
-      else await fixture.refreshMounted(conflicts[boundary], boundary === "agent" ? 13 : 12);
+      else if (boundary !== "deadline") await fixture.refreshMounted(conflicts[boundary], boundary === "agent" ? 13 : 12);
       parked.resolve(nativeData([66], nativeAttachment(firstView)));
     }
     await stream;
@@ -2376,9 +2489,13 @@ for (const boundary of ["close", "replacement", "runtime identity", "detached", 
     await fixture.publish(nativeRuntime);
     const mounted = await connectFixture(fixture, "ordinary");
     const read = fixture.park("terminal_read");
+    const exited = { ...nativeRuntime, exited: true, pane_pid: null };
+    if (boundary === "geometry event") {
+      assert.equal((await fixture.refreshMounted(exited)).outputOnly, mounted.binding);
+    }
     const streaming = mounted.run();
     await read.entered;
-    await fixture.publish({ ...nativeRuntime, exited: true, pane_pid: null });
+    if (boundary !== "geometry event") await fixture.publish(exited);
     if (boundary === "close") fixture.close();
     if (boundary === "replacement") await fixture.publish({ ...nativeRuntime, pane_id: "%3", pane_pid: 43 });
     const sample = nativeAttachment(firstView);
@@ -2417,15 +2534,1526 @@ test("unbound, retired or uncorroborated exited rows cannot drain or invoke atta
   for (const sample of [
     inventory({ ...exited, pane_id: "%3" }), inventory({ ...exited, pane_pid: 43 }),
     inventory({ ...exited, session_id: secondTab }), inventory({ ...exited, workspace_id: secondTab }),
-    inventory({ ...exited, origin: "unverified", workspace_id: null, operation_id: null }), inventory(exited, 13),
+    inventory(exited, 13),
   ]) {
     const mounted = mountedTerminal(runtimeId, sample, expected, exact, false);
     assert.equal(mounted.key, undefined);
     assert.equal(mounted.intent, undefined);
     assert.equal(mounted.outputOnly, undefined);
   }
+  const { pane_id, ...withoutPane } = exited;
+  assert.equal(pane_id, exact.terminal.target.pane);
+  const incomplete = mountedTerminal(runtimeId, inventory(withoutPane), expected, exact, false);
+  assert.equal(incomplete.awaitingEvidence, true);
+  assert.equal(incomplete.intent, undefined);
+  assert.equal(incomplete.outputOnly, undefined);
   assert.equal(mountedTerminal(runtimeId, inventory(exited), expected, exact, false, "retired").key, undefined);
   assert.equal(fixture.counts("terminal_attach").length, 0);
+});
+
+const leasedHistorySource = fixtureId(41);
+const w1History: SessionHistoryRow = {
+  session_id: nativeRuntime.session_id, runtime_id: runtimeId, operation_id: fixtureId(4),
+  workspace_id: fixtureId(3), workspace_label: "Shared project", display_name: null, provider: "codex",
+  origin: "enrolled_w1", observation: "running", source_id: leasedHistorySource,
+  original_owner: { ...inventory(nativeRuntime, 62), sourceId: leasedHistorySource },
+};
+
+function restoredFixture(t: TestContext, row = { ...w1History, origin: "managed", source_id: null, original_owner: null } as SessionHistoryRow,
+  fromHistory = false) {
+  const thirdTab = fixtureId(40);
+  let saved = JSON.stringify({ version: 1, open: [thirdTab, secondTab, runtimeId], active: runtimeId, fontSize: 18, expanded: true });
+  const store = new PresentationStore({ getItem: () => saved, setItem: (_, value) => { saved = value; } });
+  const history = new Map([[row.session_id, row]]);
+  const fixture = mountedNativeFixture(t, nativeRuntime, { history, ...(fromHistory ? {} : { store }) });
+  function corroborateOwner() {
+    if (!row.original_owner) return;
+    const owner = fixture.park("local_session_product");
+    const { source_id, session_id, runtime_id, operation_id, workspace_id } = row;
+    owner.resolve({ result: "history", next_cursor: null, rows: [{
+      ...row, can_stop: false, stop_operation: null, title_revision: 0,
+      original_owner: { source_id, session_id, runtime_id, operation_id, workspace_id,
+        agent_pid: row.original_owner.agent_pid, pane_id: nativeRuntime.pane_id, pane_pid: nativeRuntime.pane_pid,
+        width: nativeRuntime.width, height: nativeRuntime.height },
+    }] });
+  }
+  async function beginAttach(mode: AttachmentMode, sample: ReturnType<typeof nativeAttachment>, request?: RestoredControl) {
+    const attach = fixture.park("terminal_attach");
+    const status = fixture.park("terminal_status");
+    const connected = fixture.connect(mode, request);
+    const args = await attach.entered;
+    corroborateOwner();
+    attach.resolve(sample);
+    assert.deepEqual(await status.entered, { viewId: sample.view_id });
+    return { connected, args, status };
+  }
+  return { ...fixture, store, beginAttach, thirdTab, historyRow: row };
+}
+
+async function observeNativeReadiness(t: TestContext, fixture: MountedFixture,
+  mounted: NonNullable<Awaited<ReturnType<MountedFixture["connect"]>>>) {
+  const read = fixture.park("terminal_read");
+  const pending = fixture.park("terminal_read");
+  t.after(() => pending.resolve(nativeData([])));
+  void mounted.run();
+  await read.entered;
+  read.resolve({ ...nativeData([]), observer_ready: true });
+  await pending.entered;
+  assert.equal(fixture.canRequestControl(), true);
+}
+
+test("saved lab tabs use the exact reconciled Session and Runtime and attach only on selection", async () => {
+  const tab = { runtimeId, sessionId: nativeRuntime.session_id };
+  const views = { open: [runtimeId, secondTab], active: runtimeId };
+  const status: CreateStatus = { issue: null, operations: [] };
+  assert.equal(inventoryOpen(status, nativeRuntime, undefined, "saved"), "inventory");
+  const approved = { sessionId: tab.sessionId, operationId: nativeRuntime.operation_id! };
+  const sample = inventory(nativeRuntime);
+  assert.equal(verifiedLabSavedTab(tab, sample, undefined), undefined);
+  assert.equal(verifiedLabSavedTab({ ...tab, sessionId: secondTab }, sample, undefined, approved), undefined);
+  assert.equal(verifiedLabSavedTab({ ...tab, runtimeId: secondTab }, sample, undefined, approved), undefined);
+  assert.equal(verifiedLabSavedTab(tab, sample, undefined, { ...approved, operationId: secondTab }), undefined);
+  const exposure: CreateExposure = { ...approved, runtimeId, state: "presented", reference: createdRef };
+  assert.equal(verifiedLabSavedTab(tab, sample, exposure)?.runtime, nativeRuntime);
+  assert.equal(verifiedLabSavedTab(tab, sample, { ...exposure, state: "closed" }, approved), undefined);
+  const verified = verifiedLabSavedTab(tab, sample, undefined, approved);
+  assert.equal(verified?.runtime, nativeRuntime);
+  const attempts: string[] = [];
+  const reply = nativeAttachment(firstView);
+  const attach = (views: SessionViews) => attachCurrentTerminal(runtimeId, null, "observer",
+    () => restoredTerminalPanel(views, tab, verified, undefined, 0).intent, () => true, () => true,
+    Promise.resolve(), {
+      async attach(id, options) { attempts.push(id); assert.deepEqual(options, { observer: true }); return reply; },
+      async detach() { assert.fail("unexpected detach"); },
+      async inventory() { return sample; },
+      async terminalStatus() { return reply.status; },
+    });
+  assert.equal(await attach({ ...views, active: secondTab }), undefined);
+  const restored = await attach(views);
+  assert.equal(restored?.binding.readOnly, true);
+  assert.equal(restored?.binding.identity.sessionId, tab.sessionId);
+  assert.equal(restored?.binding.terminal.target.runtime_id, tab.runtimeId);
+  assert.deepEqual(attempts, [runtimeId]);
+});
+
+for (const [field, enrolled, conflictFirst, exactExit] of [
+  ["runtime_id", false, true], ["runtime_id", false, false],
+  ["runtime_id", false, true, true],
+  ["operation_id", false, true], ["workspace_id", false, true],
+  ["source_id", false, true], ["source_id", true, true], ["original_owner", true, true],
+] as const) {
+  test(`fresh same-Session History retires a ${enrolled ? "W1" : "local"} View with conflicting ${field} (${conflictFirst ? "conflict first" : "conflict last"}${exactExit ? ", exact exit" : ""})`, { timeout: 5000 }, async t => {
+    const fixture = restoredFixture(t, enrolled ? w1History : undefined);
+    await fixture.publish(nativeRuntime);
+    const sample = nativeAttachment(firstView);
+    const opening = await fixture.beginAttach("observer", sample);
+    opening.status.resolve(sample.status);
+    const mounted = await opening.connected;
+    assert.ok(mounted);
+    const saved = fixture.store.current;
+    const first = fixture.park("terminal_read");
+    const pending = fixture.park("terminal_read");
+    const stream = mounted.run();
+    await first.entered;
+    first.resolve(nativeData([65]));
+    await pending.entered;
+
+    const history = fixture.historyRow;
+    const conflict = field === "original_owner"
+      ? { ...history, original_owner: { ...history.original_owner!, sourceId: secondTab } }
+      : { ...history, [field]: secondTab };
+    const exact: SessionHistoryRow = exactExit ? { ...history, observation: "confirmed_exited" } : history;
+    const claims = conflictFirst ? [conflict, exact] : [exact, conflict];
+    assert.deepEqual(fixture.publishHistory(...claims), { mode: "missing" });
+    assert.equal(fixture.state(), "changed");
+    await attemptMutations(mounted);
+    pending.resolve(nativeData([66]));
+    await stream;
+
+    assert.deepEqual(mounted.frames, [[65]]);
+    assert.equal(mounted.scope.active, false);
+    assert.equal(mounted.disposals(), 1);
+    assert.deepEqual(fixture.counts("terminal_detach"), [{ viewId: firstView, failure: undefined }]);
+    assert.deepEqual(fixture.store.current, saved);
+    assert.equal(saved.views.active, runtimeId);
+    assert.ok(saved.views.open.includes(runtimeId));
+    assert.deepEqual(savedTab(fixture.store.current, runtimeId), {
+      runtimeId, sessionId: nativeRuntime.session_id,
+    });
+    assert.equal(await fixture.connect(), undefined);
+    assert.equal(fixture.requestControl(), false);
+    assert.equal(fixture.counts("terminal_attach").length, 1);
+    assert.deepEqual(fixture.counts("terminal_confirm_writer"), []);
+    assert.deepEqual(mutatingCommands(fixture), []);
+  });
+}
+
+for (const evidence of ["missing row", "runtime_id", "operation_id", "workspace_id", "source_id", "other Session"] as const) {
+  test(`History with ${evidence} preserves bounded read-only observation`, { timeout: 5000 }, async t => {
+    const fixture = restoredFixture(t, evidence === "source_id" ? w1History : undefined);
+    await fixture.publish(nativeRuntime);
+    const sample = nativeAttachment(firstView);
+    const opening = await fixture.beginAttach("observer", sample);
+    opening.status.resolve(sample.status);
+    const mounted = await opening.connected;
+    assert.ok(mounted);
+    if (evidence !== "source_id") await fixture.refreshMounted(null);
+    const exit = { ...fixture.historyRow, observation: "confirmed_exited" as const };
+    const panel = evidence === "missing row" ? fixture.loseHistory()
+      : evidence === "other Session" ? fixture.publishHistory({ ...exit, session_id: secondTab, runtime_id: secondTab })
+      : fixture.publishHistory({ ...exit, [evidence]: null });
+
+    assert.equal(fixture.state(), "bound");
+    assert.equal(panel.key, mounted.binding.mountKey);
+    assert.equal(panel.observation, mounted.binding);
+    assert.equal(panel.outputOnly, undefined);
+    assert.equal(panel.intent, undefined);
+    assert.equal(mounted.scope.canWrite, false);
+    await attemptMutations(mounted);
+    assert.equal(await fixture.connect(), undefined);
+    assert.equal(fixture.requestControl(), false);
+    assert.equal(fixture.counts("terminal_attach").length, 1);
+    assert.deepEqual(fixture.counts("terminal_detach"), []);
+    assert.deepEqual(fixture.counts("terminal_confirm_writer"), []);
+    assert.deepEqual(mutatingCommands(fixture), []);
+  });
+}
+
+for (const order of ["history first", "inventory first"] as const) {
+  test(`a restored View renders and keeps final output after ${order} exit evidence`, { timeout: 5000 }, async t => {
+    const fixture = restoredFixture(t);
+    await fixture.publish(nativeRuntime);
+    const observerReply = nativeAttachment(firstView);
+    const opening = await fixture.beginAttach("observer", observerReply);
+    opening.status.resolve(observerReply.status);
+    const observer = await opening.connected;
+    assert.ok(observer);
+    let mounted = observer;
+    let sample = observerReply;
+    const withControl = order === "history first";
+    if (withControl) {
+      await observeNativeReadiness(t, fixture, observer);
+      assert.equal(fixture.requestControl(), true);
+      sample = nativeAttachment(finalView);
+      const preparing = await fixture.beginAttach("ordinary", sample);
+      preparing.status.resolve(sample.status);
+      const controller = await preparing.connected;
+      assert.ok(controller);
+      observer.scope.retire();
+      mounted = controller;
+    }
+
+    const ack = withControl ? fixture.park("terminal_acknowledge_grid") : undefined;
+    const grant = withControl ? fixture.park("terminal_confirm_writer") : undefined;
+    const preGrant = withControl ? fixture.park("terminal_read") : undefined;
+    const first = fixture.park("terminal_read");
+    const output = fixture.park("terminal_read");
+    const eof = fixture.park("terminal_read");
+    const streaming = mounted.run();
+    if (ack && grant && preGrant) {
+      await ack.entered;
+      const grid = { size, sampled_at_us: 1 };
+      ack.resolve({ status: sample.status, bridge_pty: grid, client: grid });
+      await grant.entered;
+      grant.resolve(undefined);
+      await mounted.confirmation.settled;
+      assert.equal(mounted.confirmation.confirmed, true);
+      await preGrant.entered;
+      preGrant.resolve(nativeData([]));
+    }
+    await first.entered;
+    first.resolve(nativeData([65], sample, nativeIncarnation));
+    await output.entered;
+    assert.equal(mounted.scope.canWrite, withControl);
+
+    const historyExit = { ...fixture.historyRow, observation: "confirmed_exited" as const };
+    const inventoryExit = { ...nativeRuntime, exited: true, pane_pid: null };
+    if (order === "history first") {
+      assert.equal(fixture.publishHistory(historyExit, { ...historyExit }, { ...historyExit, runtime_id: null }).mode, "draining");
+      assert.equal((await fixture.refreshMounted({ ...inventoryExit, operation_id: null, workspace_id: null })).mode, "draining");
+      assert.equal((await fixture.refreshMounted(inventoryExit)).mode, "draining");
+    } else {
+      assert.equal((await fixture.refreshMounted({ ...inventoryExit, operation_id: null, workspace_id: null })).mode, "draining");
+      assert.equal(fixture.publishHistory(historyExit).mode, "draining");
+    }
+    assert.equal(mounted.scope.canWrite, false);
+    assert.equal(fixture.selected().outputOnly, mounted.binding);
+    assert.equal(fixture.selected().intent, undefined);
+    output.resolve(nativeData([66, 27, 91, 54, 110]));
+    await eof.entered;
+    eof.resolve(nativeClosure({ reason: "eof" }));
+    await streaming;
+    assert.equal(mounted.completed(), 1);
+    assert.equal(mounted.disposed(), false);
+    assert.equal(mounted.displayed.buffer.active.getLine(0)?.translateToString(true), "AB");
+    assert.equal(fixture.selected().mode, "completed");
+    fixture.select(secondTab);
+    assert.equal(fixture.selected().key, mounted.binding.mountKey);
+    assert.equal(await fixture.connect(), undefined);
+    assert.equal(fixture.counts("terminal_attach").length, withControl ? 2 : 1);
+    assert.deepEqual(mutatingCommands(fixture).map(call => call.command), withControl ? ["terminal_acknowledge_grid"] : []);
+  });
+}
+
+test("a conflicting pane retires the reader during a degraded inventory-first drain", async t => {
+  const fixture = mountedNativeFixture(t);
+  await fixture.publish(nativeRuntime);
+  const mounted = await connectFixture(fixture, "ordinary");
+  const live = fixture.park("terminal_read");
+  const tail = fixture.park("terminal_read");
+  const stream = mounted.run();
+  await live.entered;
+  live.resolve(nativeData([65]));
+  await tail.entered;
+  const exited = { ...degradedRuntime, exited: true, pane_pid: null };
+  assert.equal((await fixture.refreshMounted(exited)).outputOnly, mounted.binding);
+  await attemptMutations(mounted);
+  assert.equal((await fixture.refreshMounted({ ...exited, pane_id: "%3" })).key, undefined);
+  tail.resolve(nativeData([66]));
+  await stream;
+  assert.equal(fixture.state(), "changed");
+  assert.deepEqual(mounted.frames, [[65]]);
+  assert.equal(mounted.disposals(), 1);
+  assert.equal(fixture.counts("terminal_attach").length, 1);
+  assert.equal(fixture.counts("terminal_detach").length, 1);
+  assert.deepEqual(mutatingCommands(fixture), []);
+});
+
+for (const confirmation of ["before EOF", "after EOF"] as const) {
+  test(`an omitted Runtime keeps its reader for confirmed Stop ${confirmation}`, async t => {
+    const fixture = mountedNativeFixture(t);
+    await fixture.publish(nativeRuntime);
+    const mounted = await connectFixture(fixture, "ordinary");
+    const live = fixture.park("terminal_read");
+    const tail = fixture.park("terminal_read");
+    const eof = fixture.park("terminal_read");
+    const stream = mounted.run();
+    await live.entered;
+    live.resolve(nativeData([65]));
+    await tail.entered;
+
+    const retained = await fixture.refreshMounted(null);
+    assert.equal(retained.key, mounted.binding.mountKey);
+    assert.equal(retained.observation, mounted.binding);
+    assert.equal(fixture.state(), "bound");
+    assert.equal(await fixture.connect(), undefined);
+    await attemptMutations(mounted);
+    const operation = { session_id: nativeRuntime.session_id, runtime_id: runtimeId, mutation_id: fixtureId(88) };
+    assert.equal(fixture.confirmStop({ ...mounted.binding }, operation).mode, "observe");
+    assert.equal(fixture.confirmStop(mounted.binding, { ...operation, runtime_id: secondTab }).mode, "observe");
+    if (confirmation === "before EOF") {
+      assert.equal(fixture.confirmStop(mounted.binding, operation).outputOnly, mounted.binding);
+    }
+    tail.resolve(nativeData([66], nativeAttachment(firstView)));
+    await eof.entered;
+    eof.resolve(nativeClosure({ reason: "eof" }));
+    await stream;
+    if (confirmation === "after EOF") {
+      assert.equal(fixture.state(), "view-closed");
+      assert.equal(fixture.confirmStop(mounted.binding, operation).mode, "completed");
+    }
+    assert.equal(fixture.state(), "completed");
+    assert.equal(await fixture.connect(), undefined);
+    assert.equal(mounted.disposals(), 0);
+    assert.deepEqual(mounted.frames, [[65], [66]]);
+    assert.equal(fixture.counts("terminal_read").length, 3);
+    assert.equal(fixture.counts("terminal_attach").length, 1);
+    assert.deepEqual(mutatingCommands(fixture), []);
+  });
+}
+
+async function drainAfterIssuedGrid(t: TestContext, exit: "History" | "Stop") {
+  const fixture = mountedNativeFixture(t);
+  const sample = nativeAttachment(firstView);
+  await fixture.publish(nativeRuntime);
+  const mounted = await connectFixture(fixture, "ordinary", sample);
+  const renderer = mounted.displayed;
+  const live = fixture.park("terminal_read");
+  const issued = fixture.park("terminal_read");
+  const ack = fixture.park("terminal_acknowledge_grid");
+  const firstTail = fixture.park("terminal_read");
+  const lastTail = fixture.park("terminal_read");
+  const eof = fixture.park("terminal_read");
+  const stream = mounted.run();
+  const readArgs = { viewId: firstView };
+  assert.deepEqual(await live.entered, readArgs);
+  live.resolve(nativeData([65], sample));
+  assert.deepEqual(await Promise.race([issued.entered, stream]), readArgs);
+  assert.equal(mounted.scope.canWrite, true);
+  assert.equal(renderer.options.disableStdin, false);
+
+  const dimensions = { cols: 100, rows: 30 };
+  const epoch = { agent: nativeAgent, owner: nativeOwner };
+  const status = { ...sample.status, epoch, committed: { size: dimensions, revision: 1, intent: { id: fixtureId(22), epoch } } };
+  const grid = { size: dimensions, sampled_at_us: 1 };
+  const geometry = { status, bridge_pty: grid, client: grid };
+  const acknowledgement = { ...readArgs, acknowledgement: {
+    renderer_id: fixtureId(16), epoch, revision: 1, size: dimensions, focused: false,
+  } };
+  const localGrids: { cols: number; rows: number }[] = [];
+  const resizeListener = renderer.onResize(({ cols, rows }) => {
+    localGrids.push({ cols, rows });
+    if (exit === "Stop") {
+      assert.deepEqual(fixture.counts("terminal_acknowledge_grid"), []);
+      fixture.confirmStop(mounted.binding, {
+        session_id: nativeRuntime.session_id, runtime_id: runtimeId, mutation_id: fixtureId(88),
+      });
+    }
+  });
+  t.after(() => resizeListener.dispose());
+  if (exit === "History") {
+    const draining = fixture.publishHistory({
+      ...w1History, origin: "managed", source_id: null, original_owner: null, observation: "confirmed_exited",
+    });
+    assert.equal(draining.mode, "draining");
+    assert.equal(mounted.scope.canWrite, false);
+    assert.deepEqual(localGrids, []);
+  }
+  issued.resolve({ ...nativeData([]), geometry });
+  assert.deepEqual(await Promise.race([ack.entered, stream]), acknowledgement);
+  const draining = fixture.selected();
+  assert.equal(draining.mode, "draining");
+  assert.equal(draining.outputOnly, mounted.binding);
+  assert.equal(draining.key, mounted.binding.mountKey);
+  assert.equal(draining.intent, undefined);
+  assert.deepEqual(localGrids, [dimensions]);
+  assert.equal(renderer.buffer.active.getLine(0)?.translateToString(true), "A");
+  assert.equal(fixture.counts("terminal_read").length, 2);
+  assert.equal(mounted.scope.canWrite, false);
+  assert.equal(renderer.options.disableStdin, true);
+  assert.equal(await fixture.connect(), undefined);
+  assert.equal(fixture.requestControl(), false);
+  assert.equal(fixture.requestReconnect(), false);
+  await attemptMutations(mounted);
+
+  ack.resolve(geometry);
+  assert.deepEqual(await Promise.race([firstTail.entered, stream]), readArgs);
+  firstTail.resolve({ ...nativeData([66], sample), status });
+  assert.deepEqual(await Promise.race([lastTail.entered, stream]), readArgs);
+  assert.equal(mounted.scope.canWrite, false);
+  await attemptMutations(mounted);
+  lastTail.resolve(nativeData([67]));
+  assert.deepEqual(await Promise.race([eof.entered, stream]), readArgs);
+  eof.resolve(nativeClosure({ reason: "eof" }));
+  await stream;
+
+  assert.equal(mounted.completed(), 1);
+  assert.equal(fixture.state(), "completed");
+  assert.equal(fixture.selected().key, mounted.binding.mountKey);
+  assert.equal(fixture.selected().outputOnly, mounted.binding);
+  assert.equal(mounted.disposals(), 0);
+  assert.deepEqual(mounted.frames, [[65], [66], [67]]);
+  assert.equal(renderer.buffer.active.getLine(0)?.translateToString(true), "ABC");
+  assert.deepEqual(localGrids, [dimensions]);
+  assert.equal(mounted.scope.canWrite, false);
+  assert.equal(renderer.options.disableStdin, true);
+  assert.equal(await fixture.connect(), undefined);
+  await attemptMutations(mounted);
+  assert.deepEqual(fixture.counts("terminal_attach"), [{ runtimeId }]);
+  assert.deepEqual(fixture.counts("terminal_confirm_writer"), [writerAssertions(firstView)]);
+  assert.deepEqual(fixture.counts("terminal_detach"), [{ ...readArgs, failure: undefined }]);
+  assert.deepEqual(mutatingCommands(fixture), [{ command: "terminal_acknowledge_grid", args: acknowledgement }]);
+}
+
+test("T-03-28-T1 settles issued grid and drains final bytes after matching History exit", { timeout: 5000 }, async t => {
+  await drainAfterIssuedGrid(t, "History");
+});
+
+test("T-03-28-T2 settles same issued grid after exact Stop and drains final bytes", { timeout: 5000 }, async t => {
+  await drainAfterIssuedGrid(t, "Stop");
+});
+
+for (const outcome of ["inventory omission", "History loss", "terminal conflict", "invalid grid",
+  "incomplete output boundary", "expired acknowledgement"] as const) {
+  test(`mounted issued grid with ${outcome}`, { timeout: 5000 }, async t => {
+    const restored = outcome === "inventory omission" ? undefined : restoredFixture(t, w1History);
+    const fixture = restored ?? mountedNativeFixture(t);
+    await fixture.publish(nativeRuntime, 12);
+    const sample = nativeAttachment(firstView);
+    const opening = await restored?.beginAttach("observer", sample);
+    opening?.status.resolve(sample.status);
+    const mounted = opening ? await opening.connected : await connectFixture(fixture, "ordinary");
+    assert.ok(mounted);
+    if (restored) {
+      assert.equal(mounted.binding.identity.agentPid, 62);
+      assert.equal(mounted.binding.identity.historySourceId, leasedHistorySource);
+    }
+    const renderer = mounted.displayed;
+    const first = fixture.park("terminal_read");
+    const issued = fixture.park("terminal_read");
+    const ack = fixture.park("terminal_acknowledge_grid");
+    const tail = fixture.park("terminal_read");
+    const eof = fixture.park("terminal_read");
+    const stream = mounted.run();
+    await first.entered;
+    const head = outcome === "incomplete output boundary" ? [65, 27, 91] : [65];
+    first.resolve(nativeData(head, restored ? undefined : sample));
+    assert.deepEqual(await issued.entered, { viewId: firstView });
+
+    const size = { cols: 100, rows: 30 };
+    const epoch = { agent: nativeAgent, owner: nativeOwner };
+    const status = {
+      ...sample.status, epoch, committed: { size, revision: 1, intent: { id: fixtureId(22), epoch } },
+    };
+    const grid = { size, sampled_at_us: 1 };
+    const geometry = { status, bridge_pty: grid, client: grid };
+    const chunk = { ...nativeData([]), geometry };
+    const consuming = deferred<void>();
+    const resumeConsume = deferred<void>();
+    if (outcome === "History loss") {
+      mounted.beforeConsume(() => { consuming.resolve(); return resumeConsume.promise; });
+      issued.resolve(chunk);
+      await consuming.promise;
+    }
+    const retained = restored ? restored.loseHistory() : await fixture.refreshMounted(null);
+    assert.equal(retained.observation, mounted.binding);
+    assert.equal(retained.key, mounted.binding.mountKey);
+    assert.equal(mounted.update(), "retaining");
+    assert.equal(await fixture.connect(), undefined);
+    assert.equal(fixture.requestControl(), false);
+    await attemptMutations(mounted);
+    assert.deepEqual(mutatingCommands(fixture), []);
+
+    if (outcome === "History loss") {
+      assert.equal(fixture.counts("terminal_read").length, 2);
+      assert.equal(renderer.buffer.active.getLine(0)?.translateToString(true), "A");
+      resumeConsume.resolve();
+    } else if (outcome === "terminal conflict") {
+      issued.resolve({ ...chunk, geometry: {
+        ...geometry, status: { ...status, terminal: nativeAttachment(observedView).status.terminal },
+      } });
+    } else if (outcome === "invalid grid") {
+      issued.resolve({ ...chunk, geometry: { ...geometry, client: { ...grid, size: { cols: 99, rows: 30 } } } });
+    } else issued.resolve(chunk);
+
+    const acknowledgement = { viewId: firstView, acknowledgement: {
+      renderer_id: fixtureId(16), epoch, revision: 1, size, focused: false,
+    } };
+    if (outcome === "terminal conflict" || outcome === "invalid grid" ||
+        outcome === "incomplete output boundary" || outcome === "expired acknowledgement") {
+      if (outcome === "expired acknowledgement") {
+        assert.deepEqual(await Promise.race([ack.entered, stream]), acknowledgement);
+        ack.reject(Error("Terminal grid acknowledgement expired"));
+      }
+      await stream;
+      assert.equal(fixture.state(), outcome === "terminal conflict" ? "changed" : "retired");
+      assert.deepEqual(mounted.frames, [head]);
+      assert.equal(mounted.disposals(), 1);
+      assert.equal(fixture.counts("terminal_read").length, 2);
+      assert.deepEqual(fixture.counts("terminal_acknowledge_grid"), outcome === "expired acknowledgement" ? [acknowledgement] : []);
+      assert.equal(fixture.counts("terminal_attach").length, 1);
+      assert.equal(fixture.counts("terminal_detach").length, 1);
+      return;
+    }
+
+    assert.deepEqual(await Promise.race([ack.entered, stream]), acknowledgement);
+    assert.equal(fixture.counts("terminal_read").length, 2);
+    assert.equal(renderer.buffer.active.getLine(0)?.translateToString(true), "A");
+    assert.deepEqual([renderer.cols, renderer.rows], [size.cols, size.rows]);
+    await attemptMutations(mounted);
+    assert.deepEqual(mutatingCommands(fixture).map(call => call.command), ["terminal_acknowledge_grid"]);
+    ack.resolve(geometry);
+    assert.deepEqual(await tail.entered, { viewId: firstView });
+    if (!restored) {
+      const stop = { session_id: nativeRuntime.session_id, runtime_id: runtimeId, mutation_id: fixtureId(88) };
+      assert.equal(fixture.confirmStop(mounted.binding, stop).outputOnly, mounted.binding);
+    }
+    tail.resolve({ ...nativeData([66, 67]), status });
+    assert.deepEqual(await eof.entered, { viewId: firstView });
+    eof.resolve(nativeClosure({ reason: "eof" }));
+    await stream;
+    assert.equal(fixture.state(), restored ? "view-closed" : "completed");
+    assert.equal(fixture.selected().key, mounted.binding.mountKey);
+    assert.equal(mounted.displayed, renderer);
+    assert.equal(mounted.disposals(), 0);
+    assert.deepEqual(mounted.frames, [[65], [66, 67]]);
+    assert.equal(renderer.buffer.active.getLine(0)?.translateToString(true), "ABC");
+    assert.equal(mounted.scope.canWrite, false);
+    assert.equal(fixture.counts("terminal_read").length, 4);
+    assert.equal(fixture.counts("terminal_attach").length, 1);
+    assert.deepEqual(fixture.counts("terminal_acknowledge_grid"), [acknowledgement]);
+  });
+}
+
+for (const failure of ["loss of owner proof", "a conflicting epoch"] as const) {
+  test(`W3 History loss keeps the W1 reader until ${failure}`, { timeout: 5000 }, async t => {
+    const fixture = restoredFixture(t, w1History);
+    await fixture.publish(nativeRuntime, 12);
+    const reply = nativeAttachment(firstView);
+    const opening = await fixture.beginAttach("observer", reply);
+    opening.status.resolve(reply.status);
+    const mounted = await opening.connected;
+    assert.ok(mounted);
+    assert.equal(mounted.binding.identity.agentPid, 62);
+    assert.equal(mounted.binding.identity.historySourceId, leasedHistorySource);
+
+    const first = fixture.park("terminal_read");
+    const corroborated = fixture.park("terminal_read");
+    const last = fixture.park("terminal_read");
+    const stream = mounted.run();
+    await first.entered;
+    first.resolve(nativeData([65]));
+    await corroborated.entered;
+    const retained = fixture.loseHistory();
+    assert.equal(retained.observation, mounted.binding);
+    assert.equal(retained.key, mounted.binding.mountKey);
+    assert.equal(await fixture.connect(), undefined);
+    assert.equal(fixture.requestControl(), false);
+    await attemptMutations(mounted);
+
+    corroborated.resolve(nativeData([66], reply));
+    await last.entered;
+    assert.equal(mounted.scope.active, true);
+    if (failure === "loss of owner proof") {
+      last.reject(Error("Original owner unavailable"));
+    } else {
+      last.resolve(nativeData([67], nativeAttachment(firstView, restartedAgent)));
+    }
+    await stream;
+    assert.equal(fixture.state(), failure === "loss of owner proof" ? "retired" : "changed");
+    assert.deepEqual(mounted.frames, [[65], [66]]);
+    assert.deepEqual(fixture.counts("terminal_read"), Array.from({ length: 3 }, () => ({ viewId: firstView })));
+    assert.equal(fixture.counts("terminal_attach").length, 1);
+    assert.equal(fixture.counts("terminal_detach").length, 1);
+    assert.deepEqual(mutatingCommands(fixture), []);
+  });
+}
+
+test("catalog-only readiness loss preserves a corroborated restored View through recovery", { timeout: 5000 }, async t => {
+  const fixture = restoredFixture(t);
+  await fixture.publish(nativeRuntime);
+  fixture.setReady(false);
+  assert.equal(await fixture.connect(), undefined);
+  fixture.setReady(true);
+  const sample = nativeAttachment(firstView);
+  const opening = await fixture.beginAttach("observer", sample);
+  opening.status.resolve(sample.status);
+  const mounted = await opening.connected;
+  assert.ok(mounted);
+  const read = fixture.park("terminal_read");
+  const degraded = fixture.park("terminal_read");
+  const recovered = fixture.park("terminal_read");
+  const stream = mounted.run();
+  await read.entered;
+  fixture.setReady(false);
+  assert.equal(fixture.selected().observation, mounted.binding);
+  assert.equal(fixture.requestControl(), false);
+  assert.equal(await fixture.connect(), undefined);
+  read.resolve(nativeData([65], sample, nativeIncarnation));
+  await degraded.entered;
+  const raw = { ...nativeRuntime, operation_id: null, workspace_id: null };
+  assert.equal((await fixture.refreshMounted(raw)).observation, mounted.binding);
+  await attemptMutations(mounted);
+  assert.equal(fixture.requestControl(), false);
+  degraded.resolve(nativeData([66]));
+  await recovered.entered;
+  await fixture.refreshMounted(nativeRuntime);
+  assert.equal(fixture.selected().intent, undefined);
+  fixture.setReady(true);
+  assert.equal(fixture.selected().intent?.runtime.runtime_id, runtimeId);
+  assert.equal(fixture.canRequestControl(), false);
+  recovered.resolve(nativeClosure({ reason: "eof" }));
+  await stream;
+  assert.equal(mounted.displayed.buffer.active.getLine(0)?.translateToString(true), "AB");
+  assert.equal(fixture.counts("terminal_attach").length, 1);
+  assert.deepEqual(fixture.counts("terminal_confirm_writer"), []);
+  assert.deepEqual(mutatingCommands(fixture), []);
+});
+
+test("catalog-only observation ends without the same agent and pane and keeps reconnect fenced", () => {
+  const current = inventory();
+  const tab = { runtimeId: "A", sessionId: expected.sessionId };
+  const views = { open: ["A"], active: "A" };
+  const record = { binding: bound, state: "bound" as const, attempt: 0 };
+  const selected = (observed: Inventory | null) => restoredTerminalPanel(views, tab, undefined, record, 0, observed, false);
+  assert.equal(selected(current).observation, bound);
+  assert.equal(selected(null).observation, bound);
+  assert.equal(selected({ agent_pid: 12, runtimes: [] }).awaitingEvidence, true);
+  for (const observed of [inventory(fallback, 13),
+    inventory({ ...fallback, pane_pid: 43 }), inventory({ ...fallback, pane_id: "%3" }),
+    inventory({ ...fallback, session_id: "another" })]) {
+    assert.equal(selected(observed).key, undefined);
+    assert.equal(selected(observed).intent, undefined);
+  }
+  const closed = terminalPanel(views, "A", current, expected, { ...record, state: "view-closed" }, false, 0, false);
+  assert.equal(closed.outputOnly, bound);
+  assert.equal(explicitClosedReconnect(closed), undefined);
+});
+
+test("W3 selected tab attaches read-only", async t => {
+  const fixture = restoredFixture(t);
+  assert.deepEqual(fixture.store.current.views, { open: [fixture.thirdTab, secondTab, runtimeId], active: runtimeId });
+  assert.equal(await fixture.connect(), undefined);
+  assert.deepEqual(fixture.counts("terminal_attach"), []);
+  await fixture.publish(null);
+  assert.equal(await fixture.connect(), undefined);
+  await fixture.publish(nativeRuntime);
+  assert.equal(savedTab(fixture.store.current, runtimeId).sessionId, nativeRuntime.session_id);
+  fixture.select(secondTab);
+  assert.equal(await fixture.connect(), undefined);
+  fixture.select(runtimeId);
+
+  const reply = nativeAttachment(firstView);
+  const stale = await fixture.beginAttach("observer", reply);
+  assert.deepEqual(stale.args, { runtimeId, observer: true });
+  fixture.select(secondTab);
+  fixture.select(runtimeId);
+  stale.status.resolve(reply.status);
+  assert.equal(await stale.connected, undefined);
+  assert.deepEqual(fixture.counts("terminal_detach"), [{ viewId: firstView, failure: undefined }]);
+
+  const wrong = await fixture.beginAttach("observer", nativeAttachment(finalView));
+  wrong.status.resolve(nativeAttachment(finalView, nativeAgent, { ...nativeTarget, generation: fixtureId(75) }).status);
+  assert.equal(await wrong.connected, undefined);
+  assert.deepEqual(fixture.counts("terminal_detach").slice(-1), [{ viewId: finalView, failure: undefined }]);
+  const observer = nativeAttachment(observedView);
+  const opening = await fixture.beginAttach("observer", observer);
+  opening.status.resolve(observer.status);
+  const mounted = await opening.connected;
+  assert.ok(mounted);
+  assert.equal(mounted.binding.readOnly, true);
+  assert.equal(mounted.binding.terminal.view_id, observedView);
+  assert.deepEqual(fixture.counts("terminal_attach"), Array.from({ length: 3 }, () => ({ runtimeId, observer: true })));
+  await attemptMutations(mounted);
+  assert.deepEqual(fixture.counts("terminal_confirm_writer"), []);
+  assert.deepEqual(mutatingCommands(fixture), []);
+});
+
+test("a local observer request carries an upgrade intent and the exact previous native View", async t => {
+  const fixture = restoredFixture(t);
+  await fixture.publish(nativeRuntime);
+  const sample = nativeAttachment(observedView);
+  const opening = await fixture.beginAttach("observer", sample);
+  opening.status.resolve(sample.status);
+  const observer = await opening.connected;
+  assert.ok(observer);
+  await observeNativeReadiness(t, fixture, observer);
+  assert.equal(fixture.requestControl(), true);
+
+  const attach = fixture.park("terminal_attach");
+  const upgrading = fixture.connect("ordinary");
+  const reconnect = restoration(observer.binding, 12, nativeRuntime);
+  const upgrade = {
+    runtimeId, observerUpgrade: { restoration: reconnect.restoration, owner: { kind: "local" } },
+  };
+  assert.deepEqual(await attach.entered, upgrade);
+  attach.reject(Error("Terminal observer is no longer current"));
+  await assert.rejects(upgrading, /observer is no longer current/);
+  assert.deepEqual(fixture.counts("terminal_attach"), [{ runtimeId, observer: true }, upgrade]);
+  assert.deepEqual(fixture.counts("terminal_confirm_writer"), []);
+  assert.deepEqual(mutatingCommands(fixture), []);
+});
+
+test("T-03-30-T1 gates Request Control on native observer readiness", { timeout: 5000 }, async t => {
+  const fixture = restoredFixture(t);
+  await fixture.publish(nativeRuntime);
+  const sample = nativeAttachment(firstView);
+  const opening = await fixture.beginAttach("observer", sample);
+  opening.status.resolve(sample.status);
+  const mounted = await opening.connected;
+  assert.ok(mounted);
+
+  assert.throws(() => parseChunk({ ...nativeClosure({ reason: "eof" }), observer_ready: true }));
+  assert.throws(() => parseChunk({ ...nativeData([], sample), observer_ready: true }));
+  assert.throws(() => parseChunk({ ...nativeData([]), observer_ready: "true" }));
+  const reads = Array.from({ length: 7 }, () => fixture.park("terminal_read"));
+  const end = fixture.park("terminal_read");
+  const stream = mounted.run();
+  for (const [index, ready, field] of [
+    [0, false, {}],
+    [1, false, { observer_ready: false }],
+    [2, false, { observer_ready: true }],
+    [3, true, {}],
+    [4, false, { observer_ready: true }],
+    [5, true, { observer_ready: false }],
+    [6, false, { observer_ready: true }],
+  ] as const) {
+    const read = reads[index];
+    assert.ok(read);
+    assert.deepEqual(await read.entered, { viewId: firstView });
+    assert.equal(fixture.canRequestControl(), ready);
+    if (!ready) assert.equal(fixture.requestControl(), false);
+    await attemptMutations(mounted);
+    read.resolve({ ...nativeData([65 + index]), ...field });
+  }
+  await end.entered;
+  assert.equal(fixture.canRequestControl(), true);
+  await attemptMutations(mounted);
+  assert.deepEqual(mutatingCommands(fixture), []);
+  assert.deepEqual(fixture.counts("terminal_confirm_writer"), []);
+  end.resolve({ ...nativeClosure({ reason: "eof" }), observer_ready: false });
+  await stream;
+  assert.equal(fixture.canRequestControl(), false);
+  assert.equal(fixture.requestControl(), false);
+  assert.deepEqual(mounted.frames, [[65], [66], [67], [68], [69], [70], [71]]);
+});
+
+function historyUpgradeFrom(observer: BoundTerminal) {
+  return { runtimeId, observerUpgrade: { restoration: restoration(observer, 62, nativeRuntime).restoration,
+    owner: { kind: "history", source_id: leasedHistorySource } } };
+}
+
+function initialGridReply(sample: ReturnType<typeof nativeAttachment>) {
+  const grid = { size, sampled_at_us: 1 };
+  return { status: sample.status, bridge_pty: grid, client: grid };
+}
+
+async function runningObserver(t: TestContext, fixture: ReturnType<typeof restoredFixture>) {
+  await fixture.publish(nativeRuntime);
+  const sample = nativeAttachment(observedView);
+  const opening = await fixture.beginAttach("observer", sample);
+  opening.status.resolve(sample.status);
+  const observer = await opening.connected;
+  assert.ok(observer);
+  const head = fixture.park("terminal_read");
+  const pending = fixture.park("terminal_read");
+  const stream = observer.run();
+  await head.entered;
+  head.resolve({ ...nativeData([65]), observer_ready: true });
+  await pending.entered;
+  t.after(() => pending.resolve(nativeClosure({ reason: "eof" })));
+  const request = fixture.controlRequest();
+  assert.ok(request);
+  return { observer, pending, stream, request };
+}
+
+test("readiness loss during the candidate grid ACK settles control and permits a fresh grant", { timeout: 5000 }, async t => {
+  const fixture = restoredFixture(t);
+  const { observer, pending, stream, request } = await runningObserver(t, fixture);
+  const sample = nativeAttachment(firstView);
+  const opening = await fixture.beginAttach("ordinary", sample, request);
+  opening.status.resolve(sample.status);
+  const candidate = await opening.connected;
+  assert.ok(candidate);
+  const ack = fixture.park("terminal_acknowledge_grid");
+  const candidateStream = candidate.run();
+  await ack.entered;
+  assert.equal(fixture.binding(), observer.binding);
+  assert.equal(candidate.rendererOpened(), false);
+  assert.deepEqual(fixture.counts("terminal_detach"), []);
+  fixture.setReady(false);
+  assert.equal(candidate.scope.active, false);
+  assert.equal(observer.scope.active, true);
+  await candidateStream;
+  fixture.setReady(true);
+  await attemptMutations(observer);
+  const nextRead = fixture.park("terminal_read");
+  const readyRead = fixture.park("terminal_read");
+  pending.resolve({ ...nativeData([66]), observer_ready: true });
+  await nextRead.entered;
+  assert.equal(fixture.canRequestControl(), false);
+  nextRead.resolve({ ...nativeData([]), observer_ready: true });
+  await readyRead.entered;
+  const freshRequest = fixture.controlRequest();
+  assert.ok(freshRequest);
+  assert.notEqual(freshRequest, request);
+
+  const fresh = nativeAttachment(finalView);
+  const next = await fixture.beginAttach("ordinary", fresh, freshRequest);
+  next.status.resolve(fresh.status);
+  const controller = await next.connected;
+  assert.ok(controller);
+  const freshAck = fixture.park("terminal_acknowledge_grid");
+  const grant = fixture.park("terminal_confirm_writer");
+  const writerRead = fixture.park("terminal_read");
+  const end = fixture.park("terminal_read");
+  const controlling = controller.run();
+  await freshAck.entered;
+  ack.resolve(initialGridReply(sample));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual(fixture.counts("terminal_confirm_writer"), []);
+  assert.equal(fixture.binding(), observer.binding);
+  assert.equal(observer.disposals(), 0);
+  assert.deepEqual(observer.frames, [[65], [66]]);
+  freshAck.resolve(initialGridReply(fresh));
+  await grant.entered;
+  await attemptMutations(controller);
+  assert.equal(fixture.binding(), observer.binding);
+  grant.resolve(undefined);
+  assert.deepEqual(await writerRead.entered, { viewId: finalView });
+  assert.equal(fixture.binding(), controller.binding);
+  assert.equal(observer.disposals(), 1);
+  readyRead.resolve(nativeClosure({ reason: "eof" }));
+  await stream;
+  writerRead.resolve(nativeData([], fresh, nativeIncarnation));
+  await end.entered;
+  assert.equal(controller.scope.canWrite, true);
+  end.resolve(nativeClosure({ reason: "eof" }));
+  await controlling;
+});
+
+test("readiness loss detaches a candidate while its attachment proof is parked", { timeout: 5000 }, async t => {
+  const fixture = restoredFixture(t);
+  const { observer, pending, stream, request } = await runningObserver(t, fixture);
+  const sample = nativeAttachment(firstView);
+  const opening = await fixture.beginAttach("ordinary", sample, request);
+  fixture.setReady(false);
+  assert.equal(await opening.connected, undefined);
+  fixture.setReady(true);
+  opening.status.resolve(sample.status);
+  assert.equal(fixture.binding(), observer.binding);
+  assert.equal(observer.scope.active, true);
+  assert.deepEqual(fixture.counts("terminal_detach"), [{ viewId: firstView, failure: undefined }]);
+  assert.deepEqual(fixture.counts("terminal_confirm_writer"), []);
+  assert.deepEqual(mutatingCommands(fixture), []);
+  pending.resolve(nativeClosure({ reason: "eof" }));
+  await stream;
+});
+
+test("the original control deadline settles a parked initial grid ACK", { timeout: 5000 }, async t => {
+  const fixture = restoredFixture(t);
+  const { observer, pending, stream, request } = await runningObserver(t, fixture);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const sample = nativeAttachment(firstView);
+  const opening = await fixture.beginAttach("ordinary", sample, request);
+  opening.status.resolve(sample.status);
+  const candidate = await opening.connected;
+  assert.ok(candidate);
+  const ack = fixture.park("terminal_acknowledge_grid");
+  const candidateStream = candidate.run();
+  await ack.entered;
+  t.mock.timers.tick(10_000);
+  await candidateStream;
+  assert.equal(candidate.scope.active, false);
+  assert.equal(fixture.binding(), observer.binding);
+  assert.equal(observer.scope.active, true);
+  assert.deepEqual(fixture.counts("terminal_detach"), [{ viewId: firstView, failure: undefined }]);
+  ack.reject(Error("late native ACK refusal"));
+  t.mock.timers.reset();
+  pending.resolve(nativeClosure({ reason: "eof" }));
+  await stream;
+  assert.deepEqual(fixture.counts("terminal_confirm_writer"), []);
+});
+
+async function decodedHistory(fixture: MountedFixture, row: SessionHistoryRow, stop_operation: unknown = null) {
+  const page = fixture.park("local_session_product");
+  const history = localClient.history();
+  await page.entered;
+  page.resolve({ result: "history", next_cursor: null, rows: [{ ...row, can_stop: false, title_revision: 0, stop_operation }] });
+  const [decoded] = await history;
+  assert.ok(decoded);
+  return decoded;
+}
+
+test("exact exit settles a parked writer attach and discards its late candidate", { timeout: 5000 }, async t => {
+  const fixture = restoredFixture(t);
+  const { observer, pending, stream, request } = await runningObserver(t, fixture);
+  const attach = fixture.park("terminal_attach");
+  const opening = fixture.connect("ordinary", request);
+  await attach.entered;
+
+  const operation = { session_id: nativeRuntime.session_id, runtime_id: runtimeId, mutation_id: fixtureId(92) };
+  const exited = await decodedHistory(fixture, { ...fixture.historyRow, observation: "confirmed_exited" },
+    { operation, status: "unconfirmed" });
+  assert.equal(fixture.publishHistory(exited).outputOnly, observer.binding);
+  assert.equal(await opening, undefined);
+  assert.deepEqual(fixture.counts("terminal_detach"), []);
+
+  const detach = fixture.park("terminal_detach");
+  attach.resolve(nativeAttachment(firstView));
+  assert.deepEqual(await detach.entered, { viewId: firstView, failure: undefined });
+  assert.equal(fixture.binding(), observer.binding);
+  assert.equal(observer.disposals(), 0);
+  const eof = fixture.park("terminal_read");
+  pending.resolve(nativeData([66]));
+  assert.deepEqual(await eof.entered, { viewId: observedView });
+  eof.resolve(nativeClosure({ reason: "eof" }));
+  await stream;
+  detach.resolve(undefined);
+  assert.equal(observer.completed(), 1);
+  assert.equal(observer.displayed.buffer.active.getLine(0)?.translateToString(true), "AB");
+  assert.deepEqual(fixture.counts("terminal_detach"), [
+    { viewId: firstView, failure: undefined }, { viewId: observedView, failure: undefined },
+  ]);
+  assert.deepEqual(mutatingCommands(fixture), []);
+});
+
+for (const outcome of ["exit with unconfirmed Stop", "confirmed Stop"] as const) {
+  test(`the original observer drains through typed EOF after ${outcome} during writer admission`, { timeout: 5000 }, async t => {
+    const fixture = restoredFixture(t);
+    const { observer, pending, stream, request } = await runningObserver(t, fixture);
+    const sample = nativeAttachment(firstView);
+    const opening = await fixture.beginAttach("ordinary", sample, request);
+    opening.status.resolve(sample.status);
+    const candidate = await opening.connected;
+    assert.ok(candidate);
+    const ack = fixture.park("terminal_acknowledge_grid");
+    const grant = fixture.park("terminal_confirm_writer");
+    const candidateStream = candidate.run();
+    await ack.entered;
+    ack.resolve(initialGridReply(sample));
+    await grant.entered;
+
+    const operation = { session_id: nativeRuntime.session_id, runtime_id: runtimeId, mutation_id: fixtureId(92) };
+    const draining = outcome === "confirmed Stop" ? fixture.confirmStop(observer.binding, operation) :
+      fixture.publishHistory(await decodedHistory(fixture, { ...fixture.historyRow, observation: "confirmed_exited" },
+        { operation, status: "unconfirmed" }));
+    assert.equal(draining.outputOnly, observer.binding);
+    assert.equal(candidate.scope.active, false);
+    await attemptMutations(observer);
+    assert.deepEqual(fixture.counts("terminal_detach"), [{ viewId: firstView, failure: undefined }]);
+    await candidateStream;
+    grant.resolve(undefined);
+    await candidate.confirmation.settled;
+    assert.equal(fixture.binding(), observer.binding);
+    const tail = fixture.park("terminal_read");
+    const eof = fixture.park("terminal_read");
+    pending.resolve(nativeData([66]));
+    assert.deepEqual(await tail.entered, { viewId: observedView });
+    tail.resolve(nativeData([67]));
+    assert.deepEqual(await eof.entered, { viewId: observedView });
+    eof.resolve(nativeClosure({ reason: "eof" }));
+    await stream;
+    assert.equal(observer.completed(), 1);
+    assert.equal(observer.disposals(), 0);
+    assert.equal(observer.displayed.buffer.active.getLine(0)?.translateToString(true), "ABC");
+    assert.deepEqual(fixture.counts("terminal_detach"), [
+      { viewId: firstView, failure: undefined }, { viewId: observedView, failure: undefined },
+    ]);
+  });
+}
+
+for (const claim of ["Session", "Runtime"] as const) {
+  test(`decoded local ${claim} claim retires a retained W1 reader`, { timeout: 5000 }, async t => {
+    const fixture = restoredFixture(t, w1History);
+    const { observer, pending, stream } = await runningObserver(t, fixture);
+    fixture.loseHistory();
+    assert.equal(observer.update(), "retaining");
+    const unavailable = await decodedHistory(fixture, { ...w1History, observation: "unavailable", original_owner: null });
+    assert.equal(fixture.publishHistory(unavailable).observation, observer.binding);
+    assert.equal(observer.update(), "retaining");
+    await attemptMutations(observer);
+    assert.equal(fixture.canRequestControl(), false);
+    const local = await decodedHistory(fixture, { ...w1History, origin: "managed", source_id: null, original_owner: null,
+      session_id: claim === "Runtime" ? secondTab : w1History.session_id,
+      runtime_id: claim === "Session" ? null : w1History.runtime_id,
+    });
+    fixture.publishHistory(local);
+    assert.equal(fixture.state(), "changed");
+    assert.equal(observer.scope.active, false);
+    pending.resolve(nativeClosure({ reason: "eof" }));
+    await stream;
+    assert.deepEqual(fixture.counts("terminal_detach"), [{ viewId: observedView, failure: undefined }]);
+    assert.deepEqual(mutatingCommands(fixture), []);
+  });
+}
+
+test("T-03-30-T2 requests control from a read-only W1 History observer", { timeout: 5000 }, async t => {
+  const fixture = restoredFixture(t, w1History, true);
+  fixture.openHistory(w1History);
+  assert.equal(fixture.selected().intent?.restoredSelection, undefined);
+  const sample = nativeAttachment(firstView);
+  const attach = fixture.park("terminal_attach");
+  const opening = fixture.connect("observer");
+  assert.deepEqual(await attach.entered, { runtimeId, observer: true, historyTarget: { session_id: w1History.session_id } });
+  attach.resolve(sample);
+  const observer = await opening;
+  assert.ok(observer?.binding.readOnly);
+  assert.equal(observer.binding.identity.agentPid, 62);
+  assert.equal(observer.binding.identity.historySourceId, leasedHistorySource);
+
+  const first = fixture.park("terminal_read");
+  const stale = fixture.park("terminal_read");
+  const ready = fixture.park("terminal_read");
+  const pending = fixture.park("terminal_read");
+  const stream = observer.run();
+  await first.entered;
+  first.resolve({ ...nativeData([65]), observer_ready: false });
+  await stale.entered;
+  assert.equal(observer.rendererOpened(), true);
+  assert.equal(fixture.canRequestControl(), false);
+  assert.equal(fixture.requestControl(), false);
+  fixture.setReady(false);
+  fixture.setReady(true);
+  stale.resolve({ ...nativeData([66]), observer_ready: true });
+  await ready.entered;
+  assert.equal(fixture.canRequestControl(), false);
+  assert.equal(fixture.requestControl(), false);
+  ready.resolve({ ...nativeData([67]), observer_ready: true, status: sample.status });
+  await pending.entered;
+  assert.equal(fixture.canRequestControl(), true);
+  await attemptMutations(observer);
+  assertNoHistoryMutations(fixture);
+  assert.equal(fixture.requestControl(), true);
+
+  const next = nativeAttachment(observedView);
+  const preparing = await fixture.beginAttach("ordinary", next);
+  assert.deepEqual(preparing.args, historyUpgradeFrom(observer.binding));
+  preparing.status.resolve(next.status);
+  const controller = await preparing.connected;
+  assert.ok(controller);
+  observer.scope.retire();
+  pending.resolve(nativeData([]));
+  await stream;
+  const ack = fixture.park("terminal_acknowledge_grid");
+  const grant = fixture.park("terminal_confirm_writer");
+  const beforeGrant = fixture.park("terminal_read");
+  const afterGrant = fixture.park("terminal_read");
+  const end = fixture.park("terminal_read");
+  const controlling = controller.run();
+  assert.deepEqual(await ack.entered, { viewId: next.view_id, acknowledgement: {
+    renderer_id: fixtureId(16), epoch: null, revision: 0, size, focused: false,
+  } });
+  await attemptMutations(controller);
+  assert.deepEqual(fixture.counts("terminal_confirm_writer"), []);
+  ack.resolve(initialGridReply(next));
+  assert.deepEqual(await grant.entered, writerAssertions(next.view_id, nativeRuntime, nativeAgent, 62));
+  await beforeGrant.entered;
+  await attemptMutations(controller);
+  assert.deepEqual(mutatingCommands(fixture).map(call => call.command), ["terminal_acknowledge_grid"]);
+  grant.resolve(undefined);
+  await controller.confirmation.settled;
+  beforeGrant.resolve(nativeData([], next));
+  await afterGrant.entered;
+  assert.equal(controller.scope.canWrite, false);
+  afterGrant.resolve(nativeData([], next));
+  await end.entered;
+  assert.equal(controller.scope.canWrite, true);
+  end.resolve(nativeClosure({ reason: "eof" }));
+  await controlling;
+  assert.deepEqual(fixture.counts("local_inventory"), []);
+});
+
+test("T-03-30-T3 requests control again from the retained native observer", { timeout: 5000 }, async t => {
+  const fixture = restoredFixture(t, w1History);
+  await fixture.publish(nativeRuntime);
+  const first = nativeAttachment(firstView);
+  const opening = await fixture.beginAttach("observer", first);
+  opening.status.resolve(first.status);
+  const observer = await opening.connected;
+  assert.ok(observer);
+  await observeNativeReadiness(t, fixture, observer);
+  const staleControl = fixture.controlRequest();
+  assert.ok(staleControl);
+  assert.equal(fixture.requestControl(), true);
+
+  const retained = nativeAttachment(observedView);
+  const upgrading = await fixture.beginAttach("ordinary", retained);
+  upgrading.status.resolve(retained.status);
+  const controller = await upgrading.connected;
+  assert.ok(controller);
+  observer.scope.retire();
+  const ack = fixture.park("terminal_acknowledge_grid");
+  const grant = fixture.park("terminal_confirm_writer");
+  const beforeGrant = fixture.park("terminal_read");
+  const writable = fixture.park("terminal_read");
+  const gap = fixture.park("terminal_read");
+  const registeredDuringHold = fixture.park("terminal_read");
+  const parkedDuringHold = fixture.park("terminal_read");
+  const registered = fixture.park("terminal_read");
+  const staleWriter = fixture.park("terminal_read");
+  const registeredAgain = fixture.park("terminal_read");
+  const pending = fixture.park("terminal_read");
+  const stream = controller.run();
+  await ack.entered;
+  ack.resolve(initialGridReply(retained));
+  await grant.entered;
+  await beforeGrant.entered;
+  grant.resolve(undefined);
+  await controller.confirmation.settled;
+  beforeGrant.resolve(nativeData([]));
+  await writable.entered;
+  writable.resolve(nativeData([65], retained));
+  await gap.entered;
+  assert.equal(controller.scope.canWrite, true);
+  gap.resolve({ ...nativeData([66]), observer_ready: false });
+  await registeredDuringHold.entered;
+  assert.equal(controller.scope.canWrite, false);
+  assert.equal(fixture.canRequestControl(), false);
+  assert.equal(fixture.requestControl(), false);
+  fixture.setReady(false);
+  assert.equal(fixture.requestControl(), false);
+  registeredDuringHold.resolve({ ...nativeData([67]), observer_ready: true });
+  await parkedDuringHold.entered;
+  fixture.setReady(true);
+  assert.equal(fixture.requestControl(), false);
+  parkedDuringHold.resolve({ ...nativeData([68]), observer_ready: true });
+  await registered.entered;
+  assert.equal(fixture.requestControl(), false);
+  registered.resolve({ ...nativeData([69]), observer_ready: true });
+  await staleWriter.entered;
+  assert.equal(fixture.canRequestControl(), true);
+  staleWriter.resolve(nativeData([], retained, nativeIncarnation));
+  await registeredAgain.entered;
+  assert.equal(controller.scope.canWrite, false);
+  assert.equal(fixture.requestControl(), false);
+  registeredAgain.resolve({ ...nativeData([]), observer_ready: true });
+  await pending.entered;
+  assert.equal(fixture.binding(), controller.binding);
+  assert.equal(controller.disposals(), 0);
+  assert.equal(fixture.counts("terminal_attach").length, 2);
+  assert.equal(controller.confirmation.armed, false);
+  const current = fixture.controlRequest();
+  assert.ok(current);
+  assert.equal(current.observer, controller.binding);
+  assert.equal(withRestoredControl(fixture.selected(), { ...current, selection: current.selection - 1 }).intent, undefined);
+  await attemptMutations(controller);
+  assert.equal(fixture.requestControl(), true);
+
+  const next = nativeAttachment(finalView);
+  const nextOpening = await fixture.beginAttach("ordinary", next);
+  assert.deepEqual(nextOpening.args, historyUpgradeFrom(controller.binding));
+  nextOpening.status.resolve(next.status);
+  const replacement = await nextOpening.connected;
+  assert.ok(replacement);
+  assert.equal(withRestoredControl(fixture.selected(), staleControl).intent, undefined);
+  controller.scope.retire();
+  pending.resolve(nativeData([]));
+  await stream;
+  const nextAck = fixture.park("terminal_acknowledge_grid");
+  const nextGrant = fixture.park("terminal_confirm_writer");
+  const staleGrant = fixture.park("terminal_read");
+  const freshGrant = fixture.park("terminal_read");
+  const end = fixture.park("terminal_read");
+  const controlling = replacement.run();
+  await nextAck.entered;
+  await attemptMutations(replacement);
+  assert.deepEqual(fixture.counts("terminal_confirm_writer"), [writerAssertions(retained.view_id, nativeRuntime, nativeAgent, 62)]);
+  nextAck.resolve(initialGridReply(next));
+  assert.deepEqual(await nextGrant.entered, writerAssertions(next.view_id, nativeRuntime, nativeAgent, 62));
+  await staleGrant.entered;
+  await attemptMutations(replacement);
+  nextGrant.resolve(undefined);
+  await replacement.confirmation.settled;
+  staleGrant.resolve(nativeData([], next, nativeIncarnation));
+  await freshGrant.entered;
+  await attemptMutations(replacement);
+  assert.deepEqual(mutatingCommands(fixture).map(call => call.command), ["terminal_acknowledge_grid", "terminal_acknowledge_grid"]);
+  freshGrant.resolve(nativeData([], next, fixtureId(48)));
+  await end.entered;
+  assert.equal(replacement.scope.canWrite, true);
+  end.resolve(nativeClosure({ reason: "eof" }));
+  await controlling;
+});
+
+test("W3 restored control requires a fresh grant", { timeout: 5000 }, async t => {
+  const fixture = restoredFixture(t, w1History);
+  await fixture.publish(nativeRuntime);
+  const sample = nativeAttachment(observedView);
+  const opening = await fixture.beginAttach("observer", sample);
+  const route = { runtimeId, observer: true, historyTarget: { session_id: nativeRuntime.session_id } };
+  assert.deepEqual(opening.args, route);
+  opening.status.resolve(sample.status);
+  const observer = await opening.connected;
+  assert.ok(observer);
+  assert.equal(observer.binding.identity.agentPid, 62);
+  assert.equal(observer.binding.identity.historySourceId, leasedHistorySource);
+  assert.equal(observer.confirmation.pending, false);
+  await attemptMutations(observer);
+  assertNoHistoryMutations(fixture);
+
+  await observeNativeReadiness(t, fixture, observer);
+  assert.equal(fixture.requestControl(), true);
+  const denied = nativeAttachment(firstView);
+  const preparing = await fixture.beginAttach("ordinary", denied);
+  const upgradeFrom = (source: BoundTerminal) => {
+    const reconnect = restoration(source, 62, nativeRuntime);
+    return { runtimeId, observerUpgrade: { restoration: reconnect.restoration,
+      owner: { kind: "history", source_id: leasedHistorySource } } };
+  };
+  assert.deepEqual(preparing.args, upgradeFrom(observer.binding));
+  preparing.status.resolve(denied.status);
+  const candidate = await preparing.connected;
+  assert.ok(candidate);
+  observer.scope.retire();
+  assert.deepEqual(fixture.counts("terminal_detach"), []);
+  assert.equal(candidate.binding.restoredControl, true);
+  const geometryFor = (attachment: typeof sample) => {
+    const grid = { size, sampled_at_us: 1 };
+    return { status: attachment.status, bridge_pty: grid, client: grid };
+  };
+  let ack = fixture.park("terminal_acknowledge_grid");
+  let grant = fixture.park("terminal_confirm_writer");
+  const deniedStream = candidate.run();
+  assert.deepEqual(await ack.entered, { viewId: firstView, acknowledgement: {
+    renderer_id: fixtureId(16), epoch: null, revision: 0, size, focused: false,
+  } });
+  await attemptMutations(candidate);
+  assert.deepEqual(fixture.counts("terminal_input"), []);
+  assert.deepEqual(fixture.counts("terminal_resize"), []);
+  assert.deepEqual(fixture.counts("terminal_confirm_writer"), []);
+  const refusedRead = fixture.park("terminal_read");
+  ack.resolve(geometryFor(denied));
+  assert.deepEqual(await grant.entered, writerAssertions(firstView, nativeRuntime, nativeAgent, 62));
+  await refusedRead.entered;
+  assert.deepEqual(fixture.counts("terminal_detach"), []);
+  grant.reject(Error("another owner"));
+  await candidate.confirmation.settled;
+  refusedRead.resolve(nativeData([], denied, nativeIncarnation));
+  await deniedStream;
+  assert.equal(candidate.scope.canWrite, false);
+  assert.equal(fixture.entry(), "observer");
+  assert.equal(fixture.counts("terminal_detach").some(args => (args as { viewId: string }).viewId === observedView), true);
+  assert.equal(fixture.counts("terminal_detach").some(args => (args as { viewId: string }).viewId === firstView), true);
+
+  const replacement = nativeAttachment(fixtureId(42));
+  const fallback = await fixture.beginAttach("observer", replacement);
+  assert.deepEqual(fallback.args, route);
+  fallback.status.resolve(replacement.status);
+  const nextObserver = await fallback.connected;
+  assert.ok(nextObserver);
+  await observeNativeReadiness(t, fixture, nextObserver);
+  assert.equal(fixture.requestControl(), true);
+  const fresh = nativeAttachment(finalView);
+  const granting = await fixture.beginAttach("ordinary", fresh);
+  assert.deepEqual(granting.args, upgradeFrom(nextObserver.binding));
+  granting.status.resolve(fresh.status);
+  const controller = await granting.connected;
+  assert.ok(controller);
+  nextObserver.scope.retire();
+  ack = fixture.park("terminal_acknowledge_grid");
+  grant = fixture.park("terminal_confirm_writer");
+  const parked = fixture.park("terminal_read");
+  const missingIncarnation = fixture.park("terminal_read");
+  const writable = fixture.park("terminal_read");
+  const loss = fixture.park("terminal_read");
+  const afterLoss = fixture.park("terminal_read");
+  const end = fixture.park("terminal_read");
+  const stream = controller.run();
+  await ack.entered;
+  await attemptMutations(controller);
+  assert.equal(fixture.counts("terminal_confirm_writer").length, 1);
+  ack.resolve(geometryFor(fresh));
+  assert.deepEqual(await grant.entered, writerAssertions(finalView, nativeRuntime, nativeAgent, 62));
+  await parked.entered;
+  await attemptMutations(controller);
+  assert.deepEqual(fixture.counts("terminal_input"), []);
+  assert.deepEqual(fixture.counts("terminal_resize"), []);
+  grant.resolve(undefined);
+  await controller.confirmation.settled;
+  parked.resolve(nativeData([65], fresh, nativeIncarnation));
+  await missingIncarnation.entered;
+  assert.equal(controller.scope.canWrite, false);
+  const { paste_incarnation: _, ...unproved } = nativeData([66], fresh, nativeIncarnation);
+  missingIncarnation.resolve(unproved);
+  await writable.entered;
+  assert.equal(controller.scope.canWrite, false);
+  writable.resolve(nativeData([66], fresh, newIncarnation));
+  await loss.entered;
+  assert.equal(controller.scope.canWrite, true);
+  const input = fixture.park("terminal_input");
+  const sending = controller.scope.send(Uint8Array.of(88));
+  assert.deepEqual(await input.entered, { viewId: finalView, data: [88], incarnation: newIncarnation });
+  input.resolve(undefined);
+  await sending;
+  const resize = fixture.park("terminal_resize");
+  controller.scheduleLayout();
+  const resizing = controller.flushResize();
+  assert.deepEqual(await resize.entered, { viewId: finalView, epoch: { agent: nativeAgent, owner: nativeOwner },
+    size: { cols: 100, rows: 30 }, incarnation: newIncarnation });
+  resize.resolve({ result: "busy", terminal: fresh.status.terminal, size: { cols: 100, rows: 30 } });
+  await resizing;
+  const pendingInput = fixture.park("terminal_input");
+  const outstanding = controller.scope.send(Uint8Array.of(89));
+  assert.deepEqual(await pendingInput.entered, { viewId: finalView, data: [89], incarnation: newIncarnation });
+  const queued = controller.scope.send(Uint8Array.of(90));
+  const queuedPaste = controller.scope.paste(Uint8Array.of(91));
+  assert.equal(fixture.delivery.mayRestore, false);
+  assert.equal((await fixture.refreshMounted(nativeRuntime)).key, controller.binding.mountKey);
+  assert.equal(controller.scope.owns(finalView), true);
+  controller.scheduleLayout();
+  assert.equal(controller.layoutScheduled(), true);
+  const beforeLoss = fixture.calls.length;
+  const renderer = controller.displayed;
+  controller.beforeRender(async () => {
+    assert.equal(controller.scope.canWrite, false);
+    assert.equal(renderer.options.disableStdin, true);
+    assert.equal(controller.layoutScheduled(), false);
+  });
+  loss.resolve(nativeData([67]));
+  assert.deepEqual(await afterLoss.entered, { viewId: finalView });
+  controller.beforeRender(async () => {});
+  await attemptMutations(controller);
+  assert.equal(controller.scope.canWrite, false);
+  fixture.loseHistory();
+  assert.equal(fixture.selected().observation, controller.binding);
+  pendingInput.resolve(undefined);
+  await Promise.all([outstanding, queued, queuedPaste]);
+  afterLoss.resolve(nativeData([68]));
+  assert.deepEqual(await end.entered, { viewId: finalView });
+  fixture.publishHistory(w1History);
+  assert.equal(controller.scope.owns(finalView), true);
+  assert.equal(controller.scope.canWrite, false);
+  assert.equal(renderer.buffer.active.getLine(0)?.translateToString(true), "ABBCD");
+  assert.equal(controller.disposals(), 0);
+  assert.deepEqual(fixture.calls.slice(beforeLoss).map(call => call.command), ["terminal_read", "terminal_read"]);
+
+  controller.scope.retire();
+  end.resolve(nativeData([]));
+  await stream;
+  assert.equal(fixture.entry(), "observer");
+  const recovered = nativeAttachment(fixtureId(43));
+  const reopening = await fixture.beginAttach("observer", recovered);
+  assert.deepEqual(reopening.args, route);
+  reopening.status.resolve(recovered.status);
+  const recoveredObserver = await reopening.connected;
+  assert.ok(recoveredObserver);
+  await observeNativeReadiness(t, fixture, recoveredObserver);
+  assert.equal(fixture.requestControl(), true);
+  const unselected = nativeAttachment(fixtureId(44));
+  const regrant = await fixture.beginAttach("ordinary", unselected);
+  assert.deepEqual(regrant.args, upgradeFrom(recoveredObserver.binding));
+  regrant.status.resolve(unselected.status);
+  const pendingControl = await regrant.connected;
+  assert.ok(pendingControl);
+  ack = fixture.park("terminal_acknowledge_grid");
+  grant = fixture.park("terminal_confirm_writer");
+  const pendingRead = fixture.park("terminal_read");
+  const pendingStream = pendingControl.run();
+  await ack.entered;
+  ack.resolve(geometryFor(unselected));
+  await grant.entered;
+  await pendingRead.entered;
+  fixture.select(secondTab);
+  grant.resolve(undefined);
+  await pendingControl.confirmation.settled;
+  pendingRead.resolve(nativeData([67], unselected, newIncarnation));
+  await pendingStream;
+  assert.equal(pendingControl.confirmation.confirmed, false);
+  await attemptMutations(pendingControl);
+  assert.equal(fixture.counts("terminal_input").length, 2);
+  assert.equal(fixture.counts("terminal_resize").length, 1);
+
+  fixture.select(runtimeId);
+  const observingAgain = nativeAttachment(fixtureId(45));
+  const observerOpening = await fixture.beginAttach("observer", observingAgain);
+  observerOpening.status.resolve(observingAgain.status);
+  const currentObserver = await observerOpening.connected;
+  assert.ok(currentObserver);
+  await observeNativeReadiness(t, fixture, currentObserver);
+  assert.equal(fixture.requestControl(), true);
+  const restored = nativeAttachment(fixtureId(46));
+  const restoredOpening = await fixture.beginAttach("ordinary", restored);
+  assert.deepEqual(restoredOpening.args, upgradeFrom(currentObserver.binding));
+  restoredOpening.status.resolve(restored.status);
+  const newController = await restoredOpening.connected;
+  assert.ok(newController);
+  currentObserver.scope.retire();
+  ack = fixture.park("terminal_acknowledge_grid");
+  grant = fixture.park("terminal_confirm_writer");
+  const beforeConfirmation = fixture.park("terminal_read");
+  const afterConfirmation = fixture.park("terminal_read");
+  const finalRead = fixture.park("terminal_read");
+  const restoredStream = newController.run();
+  await ack.entered;
+  ack.resolve(geometryFor(restored));
+  assert.deepEqual(await grant.entered, writerAssertions(restored.view_id, nativeRuntime, nativeAgent, 62));
+  await beforeConfirmation.entered;
+  await attemptMutations(newController);
+  grant.resolve(undefined);
+  await newController.confirmation.settled;
+  const incarnation = fixtureId(47);
+  beforeConfirmation.resolve(nativeData([69], restored, incarnation));
+  await afterConfirmation.entered;
+  assert.equal(newController.scope.canWrite, false);
+  afterConfirmation.resolve(nativeData([70], restored, incarnation));
+  await finalRead.entered;
+  assert.equal(newController.scope.canWrite, true);
+  finalRead.resolve(nativeClosure({ reason: "eof" }));
+  await restoredStream;
+  assert.deepEqual(fixture.counts("local_inventory"), []);
+});
+
+function historyOpenAttempt(row: SessionHistoryRow) {
+  const { row: saved, intent } = selectW1History(row);
+  const views: SessionViews = intent ? openView({ active: null, open: [] }, intent.runtimeId, [intent.runtimeId])
+    : { active: null, open: [] };
+  const sample = intent ? w1HistoryInventory(saved, intent) : null;
+  let record: TerminalRecord | undefined;
+  const mounted = () => terminalPanel(views, runtimeId, sample, intent, record, false, 0);
+  const scope = new TerminalViewScope({
+    input: (viewId, data, incarnation) => localClient.input({ viewId, data, incarnation }),
+    inputFailure: () => assert.fail("observer sent input"),
+    retire() {},
+    reconnect: () => assert.fail("unexpected observer reconnect"),
+  });
+  const mode = mountedTerminalEntry(mounted(), undefined, true);
+  const open = async () => {
+    if (!mode) return;
+    return adoptCurrentTerminal(runtimeId, null, mode, mounted, () => true, scope, binding => {
+      record = updateTerminalRecord(record, mounted(), binding, "bound", null, 0, 0);
+      return record !== undefined;
+    }, Promise.resolve(), localClient);
+  };
+  return { saved, scope, mode, mounted, open, binding: () => record?.binding };
+}
+
+function assertNoHistoryMutations(fixture: MountedFixture) {
+  for (const command of ["terminal_confirm_writer", "terminal_input", "terminal_resize", "local_create_session"]) {
+    assert.deepEqual(fixture.counts(command), [], command);
+  }
+  assert.equal(fixture.counts("terminal_attach").some(args => (args as { observer?: boolean }).observer !== true), false);
+  assert.deepEqual(fixture.counts("local_inventory"), []);
+}
+
+test("W1 history Open attaches read-only through the original owner", async t => {
+  const fixture = mountedNativeFixture(t);
+  const pending = fixture.park("terminal_attach");
+  const attempt = historyOpenAttempt(w1History);
+  assert.equal(attempt.binding(), undefined);
+  assert.equal(attempt.mode, "observer");
+  const opening = attempt.open();
+  const expected = { runtimeId, observer: true, historyTarget: { session_id: w1History.session_id } };
+  assert.deepEqual(await pending.entered, expected);
+  pending.resolve(nativeAttachment(observedView));
+  const result = await opening;
+  assert.ok(result);
+  assert.equal(attempt.binding(), result.binding);
+  assert.equal(result.binding.identity.historySourceId, leasedHistorySource);
+  assert.equal(result.binding.identity.agentPid, 62);
+  assert.equal(result.binding.identity.sessionId, w1History.session_id);
+  assert.equal(result.binding.terminal.target.runtime_id, runtimeId);
+  assert.equal(result.binding.terminal.view_id, observedView);
+  assert.equal(result.binding.readOnly, true);
+  const confirmation = confirmMountedWriter(result, "observer", attempt.mounted, () => true,
+    { scope: attempt.scope, access: () => "attached", revokeMutations() {}, identityChanged() {} },
+    () => assert.fail("observer started writer recovery"), localClient);
+  await confirmation.settled;
+  assert.equal(confirmation.armed, false);
+  assert.equal(attempt.scope.canWrite, false);
+  await attempt.scope.send(Uint8Array.of(65));
+  assert.deepEqual(fixture.counts("terminal_attach"), [expected]);
+  assertNoHistoryMutations(fixture);
+});
+
+test("W1 history Open refuses unavailable or mismatched source without attaching", async t => {
+  const fixture = mountedNativeFixture(t);
+  assert.ok(w1History.original_owner);
+  const cases: SessionHistoryRow[] = [
+    { ...w1History, observation: "unavailable", original_owner: null },
+    { ...w1History, original_owner: { ...w1History.original_owner, sourceId: fixtureId(42) } },
+    { ...w1History, operation_id: null },
+  ];
+  for (const row of cases) {
+    fixture.resetCalls();
+    const attempt = historyOpenAttempt(row);
+    assert.equal(attempt.saved.session_id, w1History.session_id);
+    assert.equal(attempt.saved.runtime_id, runtimeId);
+    assert.equal(attempt.saved.observation, "unavailable");
+    assert.equal(await attempt.open(), undefined);
+    assert.equal(attempt.binding(), undefined);
+    assert.equal(attempt.scope.viewId, null);
+    assert.equal(attempt.scope.canWrite, false);
+    assert.deepEqual(fixture.counts("terminal_attach"), []);
+    assertNoHistoryMutations(fixture);
+  }
+});
+
+test("history pages deduplicate by session and keep equal workspace labels distinct", async () => {
+  const second = { ...w1History, session_id: fixtureId(50), runtime_id: fixtureId(51), workspace_id: fixtureId(52) };
+  const missing = { ...w1History, session_id: fixtureId(60), runtime_id: fixtureId(61), workspace_id: null, workspace_label: null };
+  const cursor = fixtureId(80).replace(/-/g, "");
+  const rows = await readSessionHistory(async after => after === null
+    ? { result: "history", rows: [w1History, second], next_cursor: cursor }
+    : { result: "history", rows: [second, missing], next_cursor: null });
+  const result = historyWorkspaceGroups(rows);
+  assert.deepEqual(result.map(group => [group.workspaceId, group.label, group.rows.length]), [
+    [w1History.workspace_id, "Shared project", 1], [second.workspace_id, "Shared project", 1], [null, null, 1],
+  ]);
+  assert.equal(historyRuntime(w1History, inventory(nativeRuntime)), undefined);
+  const w3: SessionHistoryRow = { ...w1History, origin: "managed", source_id: null, original_owner: null };
+  assert.equal(historyRuntime(w3, inventory(nativeRuntime)), nativeRuntime);
+  assert.equal(historyRuntime(w3, inventory({ ...nativeRuntime, operation_id: fixtureId(75) })), undefined);
 });
 
 test("the sidebar, saved restore and mounted renderer use the checked production paths", () => {
@@ -2437,29 +4065,40 @@ test("the sidebar, saved restore and mounted renderer use the checked production
   assert.match(app, /!requiresTerminalReopen\(record\?\.state\) && currentAttachment[\s\S]+explicitTerminalOpen\(status, latest, store.exposure\(id\)/);
   assert.match(app, /showCreated\(decision, "user"\)[\s\S]+approveExternal\(latest\)[\s\S]+if \(retry && latestRecord\?\.state === "view-closed"\) reconnectClosedTerminal\(id, latestRecord.binding, latestRecord.attempt\)[\s\S]+if \(retry && latestRecord\?\.state === "retired"\)/);
   assert.match(app, /beginTerminalReconnect\(currentAttachment\(id, binding, attempt\)[\s\S]+onReconnectClosed=\{reconnectClosedTerminal\}/);
-  assert.match(app, /inventoryOpen\(status, observed, exposure, "saved"\)/);
-  assert.match(app, /restoreSaved\(null\);\s*void localClient.createStatus\(\)/);
-  assert.match(app, /terminalPanel\(views, id, inventory,[\s\S]+terminalPanel\(store.current.views, id, inventoryRef.current/);
-  assert.match(app, /await localClient.inventory\(\)[\s\S]+inventoryRef.current = inventory;[\s\S]+refreshTerminalRecord\(record, inventory\)[\s\S]+setRuntimes\(inventory.runtimes\)/);
+  assert.match(app, /const reconnectClosedTerminal = useCallback\([\s\S]+refreshHistory\(\).then\(rows => \{[\s\S]+w1HistoryInventory\(rows\?\.get\(w1.sessionId\), w1\)[\s\S]+reconnectCurrentTerminal\(id, binding, attempt\)/);
+  assert.match(app, /verifiedLabSavedTab\(tab, observed, exposure, externalRef.current.get\(id\)\)[\s\S]+verifiedSavedTab\(tab, historyCurrent.current, observed, exposure\)/);
+  assert.match(app, /const panelFor = useCallback\([\s\S]+restoredTerminalPanel\(views, tab, canObserve \? verifyRestored[\s\S]+return panelFor\(id, record\)/);
+  assert.match(app, /historyWorkspaceGroups\(history.rows \?\? \[\]\)[\s\S]+key=\{group.workspaceId \?\? "unavailable"\}[\s\S]+key=\{row.session_id\}[\s\S]+selectHistory\(row.session_id\)/);
+  assert.match(app, /catalogOnlyFault\(currentServices.current\)[\s\S]+terminalPanel\(views, id, w1 && canObserve \? w1HistoryInventory\(row, w1\) : observed/);
+  assert.match(app, /if \(!canObserveInventory\) \{\s*publishInventory[\s\S]+\}, \[canObserveInventory, publishInventory\]\)/);
+  assert.match(app, /Завантажуємо історію сесій…[\s\S]+Немає відкритих вкладок[\s\S]+Ще немає сесій/);
+  assert.match(controller, /historyTarget: \{ session_id: identity.sessionId \}/);
+  assert.match(native, /history_target: Option<HistoryTarget>[\s\S]+bridge\s*\.attach_history_observer\(&runtime_id, target\)/);
+  assert.match(app, /sample < appliedInventory.current[\s\S]+inventoryRef.current = inventory;[\s\S]+refreshTerminalRecord\(record, inventory\)[\s\S]+setRuntimes\(inventory.runtimes\)[\s\S]+await localClient.inventory\(\)[\s\S]+publishInventory\(sample, inventory\)/);
+  assert.match(app, /fromHistory \? await localClient.inventory\(\).catch\(\(\) => null\)[\s\S]+publishInventory\(sample, sampled\)[\s\S]+historyRuntime\(row, sampled\)/);
   assert.match(app, /updateTerminalRecord\(current, currentAttachment\(id, previous, attempt\)/);
   assert.match(app, /<TerminalView key=\{props.mounted.key\}[\s\S]+panels.map\([\s\S]+<section key=\{id\}[\s\S]+hidden=\{id !== activeId\}[\s\S]+<PanelTerminal[\s\S]+previousBinding=\{previousBinding\}[\s\S]+currentAttachment=\{currentAttachment\}/);
-  assert.match(view, /const \{ mode, agent \} = mountedTerminalEffect\(mounted, activeEffect.current, delivery.mayRestore\)/);
-  assert.match(view, /activeEffect.current = effect;[\s\S]+effect.binding = binding = accepted;[\s\S]+\[runtimeId, mode, agent, attempt, retry, currentAttachment, delivery, detached, onBinding, onReconnectClosed\]/);
-  assert.match(view, /updateEligibility.current\?\.\(\)[\s\S]+updateMountedStream\(streamEligibility, confirmation\)/);
-  assert.match(view, /inputEligible: \(\) => rendererOpened && attachmentMode === "ordinary" && access\(\) === "attached"/);
-  assert.match(view, /if \(view\) detached.current = detach\(view, failure\)/);
-  assert.match(view, /const current = \(\) => currentAttachment\(runtimeId, binding \?\? previous, attempt\)[\s\S]+if \(currentIntent\(\)\) setRetry/);
-  assert.match(view, /useEffect\(\(\) => \{\s*const mountedElement[\s\S]+const initial = currentAttachment\(runtimeId, previous, attempt\);[\s\S]+if \(mountedTerminalEntry\(initial, retainedAtEntry\?\.binding, delivery\.mayRestore\) !== mode\) return;\s*const attachmentMode = mode;/);
+  assert.match(view, /mountedTerminalEffect\(mounted, activeEffect.current,/);
+  assert.match(view, /stopMounted = startStream\(mode, previous\)[\s\S]+stopCandidate = startStream\("ordinary", request.observer, request, admission\)/);
+  assert.match(view, /controlAttempt.current\?\.check\(\)[\s\S]+updateEligibility.current\?\.\(\)[\s\S]+updateMountedStream\(streamEligibility, confirmation\)/);
+  assert.match(view, /inputEligible: \(\) => rendererOpened && !controlAttempt.current &&\s+attachmentMode === "ordinary" && access\(\) === "attached"/);
+  assert.match(view, /const pending = detach\(view, failure\);\s+if \(ownsRenderer\) detached.current = pending/);
+  assert.match(view, /const current = \(\) => resolve\(ownsRenderer \? binding \?\? previous : previous\)[\s\S]+if \(currentIntent\(\)\) setRetry/);
+  assert.match(view, /mountedTerminalEntry\(initial, retainedRenderer.current\?\.binding, delivery.mayRestore\) !== mode/);
+  assert.match(view, /admission.admit\(\(\) => onBinding\(accepted, "bound", previous, attempt\)\)[\s\S]+stopMounted\(\);\s+ownsRenderer = true/);
   assert.match(view, /makeRefusedWriterReconnect\(scope,[\s\S]+onBinding\(accepted, "view-closed", accepted, attempt\)[\s\S]+scope.retire\(\);\s+onReconnectClosed\(runtimeId, accepted, attempt\)[\s\S]+if \(confirmation\?\.refused\) \{\s+if \(binding\) void reconnectRefused\(binding, confirmation\)/);
-  assert.match(view, /adoptCurrentTerminal\(runtimeId, previous, attachmentMode,[\s\S]+terminalProofOnly\(current\(\), attachmentMode[\s\S]+onBinding\(accepted, proofOnly \? "proved" : "bound", previous, attempt\)[\s\S]+detached.current, localClient\)/);
-  assert.match(view, /if \(proofOnly\) \{\s*scope.retire\(\);\s*return;\s*\}[\s\S]+confirmMountedWriter\(candidate,[\s\S]+await runMountedTerminalStream\(\{[\s\S]+localClient.read\(view\)[\s\S]+protocol.consume\(scope, view, chunk, render\)/);
+  assert.match(view, /adoptCurrentTerminal\(runtimeId, previous, attachmentMode,[\s\S]+terminalProofOnly\(current\(\), attachmentMode[\s\S]+onBinding\(accepted, proofOnly \? "proved" : "bound", previous, attempt\)[\s\S]+detached\.current, localClient, admission\?\.cancelled\)/);
+  assert.match(view, /if \(proofOnly\) \{\s*scope.retire\(\);\s*return;\s*\}[\s\S]+confirmMountedWriter\(candidate,[\s\S]+await runMountedTerminalStream\(\{[\s\S]+localClient.read\(view\)[\s\S]+if \(!chunk.writable\) revokeMutations\(\);\s*return protocol.consume\(scope, view, chunk, \(\) => \{\s*if \(!chunk.writable\) report\(\);\s*return render\(\);/);
+  assert.match(view, /const authority = scope.canWrite \? "Ви керуєте" : owner \? `Режим перегляду/);
   assert.match(view, /acceptMountedRenderer\(current\(\), candidate.binding,[\s\S]+onBinding\(candidate.binding, "rendered", candidate.binding, attempt\)[\s\S]+retainedAtEntry\?\.dispose\(\)[\s\S]+openRenderer\(\)[\s\S]+eof\(state\) \{\s+retained = onBinding\(candidate.binding, state/);
   assert.match(view, /mounted.mode === "completed" \? "Процес завершився · режим перегляду"[\s\S]+mounted.mode === "view-closed" && !intent \? "Потік термінала закрито · режим перегляду"/);
-  assert.match(view, /disabled=\{intent\?\.reconnect === true \|\| \(!intent && !explicitClosedReconnect\(mounted\)\)\}[\s\S]+explicitClosedReconnect\(current\)[\s\S]+onReconnectClosed\(runtimeId, closedBinding, attempt\)/);
+  assert.match(view, /disabled=\{requestingControl \|\| intent\?\.reconnect === true \|\| \(!intent && !explicitClosedReconnect\(mounted\)\)\}[\s\S]+explicitClosedReconnect\(current\)[\s\S]+onReconnectClosed\(runtimeId, closedBinding, attempt\)/);
+  assert.match(view, /beginRestoredControl\(mounted, observerReadiness.current, delivery.mayRestore\)[\s\S]+currentAttachment\(runtimeId, observer, attempt\)[\s\S]+beginRestoredControl\(current, readiness, delivery.mayRestore\)[\s\S]+Запросити керування/);
   assert.match(controller, /await attachCurrentTerminal\([\s\S]+scope.bind\(terminal.view_id\)[\s\S]+accept\(binding\)/);
   assert.match(controller, /if \(!armed && confirmed && canConfirm\(\)\) \{[\s\S]+scope.setInputEligible\(true\)[\s\S]+await client.confirmWriter\(terminal,[\s\S]+confirmed = true;\s+updateEligibility\(access\)/);
-  assert.match(native, /#\[cfg\(target_os = "macos"\)\]\s*mod desktop[\s\S]+bridge.attach_observer\(&runtime_id\)[\s\S]+bridge.restore_attachment\(&runtime_id, expected\)[\s\S]+bridge.prepare_attachment\(&runtime_id\)[\s\S]+terminal_confirm_writer\([\s\S]+\.confirm_writer\(terminal, expected\)/);
+  assert.match(native, /#\[cfg\(target_os = "macos"\)\]\s*mod desktop[\s\S]+bridge.attach_observer\(&runtime_id\)[\s\S]+bridge.restore_attachment\(&runtime_id, expected\)[\s\S]+bridge.upgrade_observer\(&runtime_id, upgrade\)[\s\S]+bridge.prepare_attachment\(&runtime_id\)[\s\S]+terminal_confirm_writer\([\s\S]+\.confirm_writer\(terminal, expected\)/);
   assert.match(native, /#\[cfg\(target_os = "macos"\)\]\s*let builder = \{[\s\S]+desktop::terminal_attach,\s*desktop::terminal_confirm_writer,[\s\S]+#\[cfg\(not\(target_os = "macos"\)\)\]\s*let builder = builder.invoke_handler\(tauri::generate_handler!\[scaffold_status\]\)/);
   assert.match(bridge, /mode.check_opened\(&status.terminal\)[\s\S]+prove_attachment\(&view, &status\).await\?[\s\S]+mode.prepare_control\(&view, &status\)[\s\S]+candidate.proof = Some[\s\S]+else if matches!\(mode, AttachmentMode::Ordinary\) \{\s*start_control\(&view\)/);
-  assert.match(bridge, /pub async fn confirm_writer\([\s\S]+let \(current, _\) = views.writer_candidate\(&terminal, expected\)\?[\s\S]+views.forget_writer_candidate\(&terminal\);\s*start_control\(&view\)/);
+  assert.match(bridge, /pub async fn confirm_writer\([\s\S]+self\.confirm_writer_with\([\s\S]+\.await\s*\}/);
+  assert.match(bridge, /async fn confirm_writer_with\([\s\S]+confirm_upgrade_control\(&view, expected, writer, expires, corroborate_grant\)[\s\S]+start_control_loop\(&view, true\);[\s\S]+let \(current, _\) = views.writer_candidate\(&terminal, expected\)\?[\s\S]+views.forget_writer_candidate\(&terminal\);[\s\S]+start_control_loop\(&view, restored.is_some\(\)\)/);
 });
