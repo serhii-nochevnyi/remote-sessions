@@ -1059,6 +1059,7 @@ mod w1_create_tests {
             mutation_id: Uuid::new_v4(),
         };
         let dispatch_log = fixture.root.join("stop-dispatched");
+        let invocation_log = fixture.root.join("stop-invoked");
         let killed = fixture.root.join("stopped");
         if reply_lost_before_effect {
             fixture.set("stop-reply-lost-before-effect", "");
@@ -1248,12 +1249,16 @@ mod w1_create_tests {
                     issue: ProductIssue::InvalidRequest,
                 },
             );
+            // A nil create key reaches validation after acquiring the creation
+            // lock and returns without waiting for the still-parked catalog.
+            let invalid_create = create(Uuid::nil(), workspace, None);
             assert_eq!(
-                fixture.status(Uuid::new_v4()).await,
-                CreateState::Unknown {
-                    issue: Some(ProductIssue::WorkspaceCheckTimedOut),
-                },
-                "creation admission must reach the still-parked catalog"
+                timeout(Duration::from_secs(1), fixture.call(&invalid_create))
+                    .await
+                    .expect("Repair did not reopen creation admission"),
+                CreateState::Failed {
+                    issue: ProductIssue::InvalidRequest,
+                }
             );
             assert!(!job.0.is_finished());
             release_transaction.unwrap().send(true).unwrap();
@@ -1261,7 +1266,7 @@ mod w1_create_tests {
             assert_eq!(persisted.operation, original.operation);
             assert_eq!(persisted.witness, original.witness);
             assert_eq!(persisted.disposition, catalog::StopDisposition::Witnessed);
-            for path in [&dispatch_log, &killed] {
+            for path in [&invocation_log, &dispatch_log, &killed] {
                 assert_eq!(
                     fs::read_to_string(path).unwrap(),
                     format!("{}\n", runtime.tmux_name)
@@ -1420,6 +1425,12 @@ mod w1_create_tests {
             fs::read_to_string(dispatch_log).unwrap(),
             format!("{}\n", runtime.tmux_name)
         );
+        if drain_expires {
+            assert_eq!(
+                fs::read_to_string(invocation_log).unwrap(),
+                format!("{}\n", runtime.tmux_name)
+            );
+        }
         stop(job).await;
     }
 
