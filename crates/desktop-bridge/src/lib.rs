@@ -4855,10 +4855,13 @@ impl DesktopBridge {
         if let Ok(Response::ControlRecovering { paste_admission }) = &result {
             view.hold_paste(*paste_admission);
         }
-        control.lease = None;
-        view.publish_control(&control);
+        let releasing = Arc::new(());
+        let previous = view.publish_control_loss(&mut control, true, true, Some(&releasing));
+        // The control lock has covered the lease from submission through revocation.
+        debug_assert_eq!(previous, Some(token));
         drop(control);
         view.release(token).await;
+        drop(releasing);
         match result {
             Ok(Response::Error { message }) => bail!("{message}"),
             Err(error) => Err(error.context("Input outcome unknown; input was not retried")),
@@ -6510,6 +6513,9 @@ mod tests {
             Current,
             ReleaseStatusGap,
             ReleaseChanged,
+            InputRefused,
+            InputStatusGap,
+            InputChanged,
         }
         for scenario in [
             Confirmation::UnacknowledgedGrid,
@@ -6521,6 +6527,9 @@ mod tests {
             Confirmation::Current,
             Confirmation::ReleaseStatusGap,
             Confirmation::ReleaseChanged,
+            Confirmation::InputRefused,
+            Confirmation::InputStatusGap,
+            Confirmation::InputChanged,
         ] {
             let (restoration, source) = ipc
                 .bridge
@@ -6798,20 +6807,58 @@ mod tests {
                 });
             assert!(matches!(resized.unwrap(), ResizeResult::Busy { .. }));
             result.unwrap();
-            let (peer, request) = ipc.receive().await;
-            assert!(matches!(request, Request::Renew { token: current, .. } if current == token));
-            PasteIpc::reply(
-                peer,
-                Response::Error {
-                    message: "Refused".into(),
-                },
-            );
+            let failed_input = if matches!(
+                scenario,
+                Confirmation::InputRefused
+                    | Confirmation::InputStatusGap
+                    | Confirmation::InputChanged
+            ) {
+                let send = ipc.input(&candidate, fresh, b'f');
+                let (peer, request) = ipc.receive().await;
+                assert!(matches!(
+                    request,
+                    Request::Input { runtime_id, token: current, sequence: 1, data, paste: false }
+                        if runtime_id == candidate.terminal.target.runtime_id
+                            && current == token && data == b"f"
+                ));
+                if scenario == Confirmation::InputRefused {
+                    PasteIpc::reply(
+                        peer,
+                        Response::Error {
+                            message: "Input refused".into(),
+                        },
+                    );
+                } else {
+                    drop(peer);
+                }
+                Some(send)
+            } else {
+                let (peer, request) = ipc.receive().await;
+                assert!(
+                    matches!(request, Request::Renew { token: current, .. } if current == token)
+                );
+                PasteIpc::reply(
+                    peer,
+                    Response::Error {
+                        message: "Refused".into(),
+                    },
+                );
+                None
+            };
             let (release, request) = ipc.receive().await;
             assert!(matches!(request, Request::Release { token: current, .. } if current == token));
+            {
+                let views = ipc.bridge.views.lock().unwrap();
+                assert!(Arc::ptr_eq(&views.live[&id], &candidate));
+                assert!(views.observers.contains_key(&id));
+                assert!(candidate.release_pending(&views));
+            }
+            assert!(!refresh_control_attempt(&candidate, true, Instant::now).await);
             assert!(!refresh_control_attempt(&candidate, false, Instant::now).await);
             assert!(
                 ipc.bridge
-                    .admit_observer_upgrade(&runtime_id, upgrade_from(&candidate))
+                    .upgrade_observer(&runtime_id, upgrade_from(&candidate))
+                    .await
                     .is_err()
             );
             assert!(ipc.input(&candidate, fresh, b'x').await.unwrap().is_err());
@@ -6822,10 +6869,14 @@ mod tests {
                     .is_err()
             );
             let mut publisher = PtyPublisher::new(output);
-            if matches!(
+            let terminal_outcome = matches!(
                 scenario,
-                Confirmation::ReleaseStatusGap | Confirmation::ReleaseChanged
-            ) {
+                Confirmation::ReleaseStatusGap
+                    | Confirmation::ReleaseChanged
+                    | Confirmation::InputStatusGap
+                    | Confirmation::InputChanged
+            );
+            if terminal_outcome {
                 let first = vec![b'x'; OUTPUT_CHUNK_SIZE];
                 assert!(candidate.publish(&mut publisher, PtyRead::Bytes(&first)));
                 assert!(candidate.publish(&mut publisher, PtyRead::Bytes(b"second")));
@@ -6835,17 +6886,26 @@ mod tests {
                     assert!(
                         matches!(request, Request::TerminalStatus { terminal } if terminal == candidate.terminal)
                     );
-                    let reply = if scenario == Confirmation::ReleaseChanged {
-                        Response::TerminalChanged {}
-                    } else {
-                        Response::Error {
-                            message: "Status unavailable".into(),
+                    let reply = match scenario {
+                        Confirmation::ReleaseChanged => Response::TerminalChanged {},
+                        Confirmation::InputChanged => {
+                            let mut status = proof.clone();
+                            status.terminal.target.generation = Uuid::new_v4();
+                            Response::TerminalStatus { status }
                         }
+                        _ => Response::Error {
+                            message: "Status unavailable".into(),
+                        },
                     };
                     PasteIpc::reply(peer, reply);
                 });
-                if scenario == Confirmation::ReleaseChanged {
+                if matches!(
+                    scenario,
+                    Confirmation::ReleaseChanged | Confirmation::InputChanged
+                ) {
                     assert!(read.err().unwrap().to_string().contains("identity changed"));
+                    assert!(candidate.closed());
+                    assert!(!ipc.bridge.views.lock().unwrap().observers.contains_key(&id));
                 } else {
                     let read = read.unwrap();
                     assert_eq!(read.data, first);
@@ -6863,17 +6923,28 @@ mod tests {
                         Some(TerminalClosure::Eof)
                     );
                 }
-                PasteIpc::reply(release, Response::Accepted {});
+            } else {
+                assert!(candidate.publish(&mut publisher, PtyRead::Bytes(b"registering")));
+                let gap = ipc.bridge.read(&wire_id).await.unwrap();
+                assert_eq!(gap.data, b"registering");
+                assert!(!gap.closed && !gap.writable && !gap.observer_ready);
+            }
+            PasteIpc::reply(release, Response::Accepted {});
+            if let Some(send) = failed_input {
+                let error = send.await.unwrap().unwrap_err();
+                let expected = if scenario == Confirmation::InputRefused {
+                    "Input refused"
+                } else {
+                    "Input outcome unknown; input was not retried"
+                };
+                assert_eq!(error.to_string(), expected);
+            }
+            if terminal_outcome {
                 ipc.no_request().await;
                 assert!(ipc.bridge.read(&wire_id).await.is_err());
                 assert!(!ipc.bridge.views.lock().unwrap().observers.contains_key(&id));
                 continue;
             }
-            assert!(candidate.publish(&mut publisher, PtyRead::Bytes(b"registering")));
-            let gap = ipc.bridge.read(&wire_id).await.unwrap();
-            assert_eq!(gap.data, b"registering");
-            assert!(!gap.closed && !gap.writable && !gap.observer_ready);
-            PasteIpc::reply(release, Response::Accepted {});
             tokio::time::timeout(Duration::from_secs(1), async {
                 loop {
                     {
