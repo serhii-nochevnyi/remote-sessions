@@ -1129,29 +1129,34 @@ test("closing a background tab preserves the admitted writer renderer and output
   });
 });
 
-test("closing a background tab invalidates a parked writer confirmation", async () => {
-  await withRestoredControlFixture(async fixture => {
-    const { host, calls } = fixture;
-    let confirm!: () => void;
-    host.confirmWriter = () => new Promise<void>(resolve => { confirm = resolve; });
-    await fixture.click(requestControl);
-    assert(calls.some(call => call.command === "terminal_confirm_writer" && call.terminal?.view_id === admittedView));
-    const [observer, candidate] = await fixture.renderedTerminals();
-    assert(observer?.opened && candidate && !candidate.opened);
+for (const action of ["close", "select"] as const) {
+  test(`a background tab ${action} invalidates a parked writer confirmation`, async () => {
+    await withRestoredControlFixture(async fixture => {
+      const { host, calls, container } = fixture;
+      let confirm!: () => void;
+      host.confirmWriter = () => new Promise<void>(resolve => { confirm = resolve; });
+      await fixture.click(requestControl);
+      assert(calls.some(call => call.command === "terminal_confirm_writer" && call.terminal?.view_id === admittedView));
+      const [observer, candidate] = await fixture.renderedTerminals();
+      assert(observer?.opened && candidate && !candidate.opened);
 
-    const active = fixture.preferences().views.active;
-    await backgroundTabAction(fixture, "close");
-    assert.equal(fixture.preferences().views.active, active);
-    await act(async () => { confirm(); });
+      const active = fixture.preferences().views.active;
+      await backgroundTabAction(fixture, action);
+      assert.equal(fixture.preferences().views.active, action === "close" ? active : w1Tab.runtimeId);
+      assert.equal(candidate.disposed, true);
+      await act(async () => { confirm(); });
 
-    assert.equal(observer.disposed, false);
-    assert.equal(candidate.opened, false);
-    assert.equal(candidate.disposed, true);
-    assert(!calls.some(call => call.command === "terminal_read" && call.viewId === admittedView));
-    assert.deepEqual(calls.filter(call => call.command === "terminal_detach").map(call => call.viewId), [admittedView]);
-    assert(!calls.some(call => call.op === "stop"));
+      assert.equal(observer.disposed, action === "select");
+      assert.equal(candidate.opened, false);
+      assert.equal(candidate.disposed, true);
+      assert.doesNotMatch(container.textContent, /Ви керуєте/);
+      assert(!calls.some(call => call.command === "terminal_read" && call.viewId === admittedView));
+      assert.deepEqual(calls.filter(call => call.command === "terminal_detach" && call.viewId === admittedView)
+        .map(call => call.viewId), [admittedView]);
+      assert(!calls.some(call => call.op === "stop"));
+    });
   });
-});
+}
 
 for (const change of ["selection", "identity", "stream"] as const) {
   test(`an admitted writer detaches on a real ${change} change`, async () => {
