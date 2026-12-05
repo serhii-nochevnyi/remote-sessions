@@ -114,8 +114,6 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
       const reopening = retainedAtEntry !== null || initial.reconnectFrom !== undefined;
       const effect: ActiveTerminalEffect = { mode: attachmentMode, agent: attachmentAgent };
       let ownsRenderer = !upgrade;
-      // The selection revision fences the candidate through admission. Once handed off,
-      // the stream follows its exact active binding.
       const resolve = (binding: BoundTerminal | null) =>
         withRestoredControl(currentAttachment(runtimeId, binding, attempt), ownsRenderer ? undefined : upgrade);
       if (ownsRenderer) activeEffect.current = effect;
