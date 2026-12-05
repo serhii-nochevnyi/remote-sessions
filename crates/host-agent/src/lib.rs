@@ -1165,15 +1165,6 @@ mod w1_create_tests {
                 .await
                 .expect("Stop did not enter its settlement transaction")
                 .unwrap();
-            assert_eq!(
-                submit.await.unwrap(),
-                ProductResponse::DesktopSession {
-                    response: DesktopSessionResponse::Stop {
-                        operation,
-                        status: StopStatus::Unconfirmed,
-                    },
-                }
-            );
             Some(release)
         } else {
             None
@@ -1187,8 +1178,16 @@ mod w1_create_tests {
                 "the queued Stop must occupy the last slot before its deadline"
             );
         }
-        if settlement_expires {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+        if settlement_expires || transaction_in_flight {
+            assert_eq!(
+                submit.await.unwrap(),
+                ProductResponse::DesktopSession {
+                    response: DesktopSessionResponse::Stop {
+                        operation,
+                        status: StopStatus::Unconfirmed,
+                    },
+                }
+            );
         }
 
         let later = StopIdentity {
@@ -1201,26 +1200,30 @@ mod w1_create_tests {
         };
         let peer = identify().await;
         let restarting = tokio::spawn(restart(peer));
-        timeout(Duration::from_secs(1), async {
-            loop {
-                match desktop(&fixture, stop_request(admission_probe, true)).await {
-                    DesktopSessionResponse::Blocked {
-                        issue: ProductIssue::PendingUnavailable,
-                    } => break,
-                    DesktopSessionResponse::Blocked {
-                        issue: ProductIssue::InvalidRequest,
-                    } => tokio::task::yield_now().await,
-                    other => panic!("unexpected Stop admission probe: {other:?}"),
+        // The queue-expiry cases have already released their admission guard.
+        // Only a still-admitted Stop can hold Restart open for this probe.
+        if !settlement_expires {
+            timeout(Duration::from_secs(1), async {
+                loop {
+                    match desktop(&fixture, stop_request(admission_probe, true)).await {
+                        DesktopSessionResponse::Blocked {
+                            issue: ProductIssue::PendingUnavailable,
+                        } => break,
+                        DesktopSessionResponse::Blocked {
+                            issue: ProductIssue::InvalidRequest,
+                        } => tokio::time::sleep(Duration::from_millis(5)).await,
+                        other => panic!("unexpected Stop admission probe: {other:?}"),
+                    }
                 }
-            }
-        })
-        .await
-        .expect("Repair did not close Stop admission");
-        assert!(
-            !restarting.is_finished(),
-            "Repair replied before Stop settled"
-        );
-        assert!(!job.0.is_finished());
+            })
+            .await
+            .expect("Repair did not close Stop admission");
+            assert!(
+                !restarting.is_finished(),
+                "Repair replied before Stop settled"
+            );
+            assert!(!job.0.is_finished());
+        }
 
         if case == RepairStopCase::TemporaryContention {
             wait_for_settlement().await;
@@ -4715,6 +4718,7 @@ pub mod installed {
                 tokio::time::timeout_at(deadline, creations.lock())
                     .await
                     .ok()
+                    .filter(|_| tokio::time::Instant::now() < deadline)
             } else {
                 None
             };
