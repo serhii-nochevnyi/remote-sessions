@@ -196,6 +196,9 @@ class FixtureDocument extends FixtureElement {
     super("#document", null, 9);
     this.appendChild(this.body);
   }
+  getElementById(id: string) {
+    return this.find(node => node.attributes.get("id") === id) ?? null;
+  }
   createElement(name: string) { return new FixtureElement(name, this); }
   createTextNode(text: string) {
     const node = new FixtureElement("#text", this, 3);
@@ -629,58 +632,144 @@ test("Recheck observes readiness without reconciling History", async () => {
   });
 });
 
-test("Independent History after Recheck restores the selected W1 observer", async () => {
-  const unavailable = { ...service, agent_ready: false, issue: "agent_unavailable" } as const;
-  await withProductFixture([w1Row], null, async fixture => {
-    const { host, calls, container } = fixture;
-    const isAttached = () => Boolean(container.find(node => node.attributes.has("data-terminal-attached")));
-    assert.equal(fixture.preferences().views.active, w1Tab.runtimeId);
-    assert.match(container.textContent, /Restored W1 session/);
-    assert(calls.some(call => call.op === "history"));
-    assert(!calls.some(call => call.command === "terminal_attach"));
-    assert.equal(isAttached(), false);
+const unavailableW1Owner = { ...w1Row, observation: "unavailable", original_owner: null } as const;
+const unavailableAgent = { ...service, agent_ready: false, issue: "agent_unavailable" } as const;
+const recheckObservations = [
+  { command: "local_service_status" },
+  { command: "local_session_product", op: "provider_readiness" },
+  { command: "local_inventory" },
+];
+const w1ObserverAttach = {
+  command: "terminal_attach", runtimeId: w1Tab.runtimeId, observer: true, historyTarget: { session_id: w1Tab.sessionId },
+};
 
-    host.readiness = service;
-    let resolveInventory!: (inventory: Inventory) => void;
-    const recovered = new Promise<Inventory>(resolve => { resolveInventory = resolve; });
-    host.inventory = () => recovered;
-    const before = fixture.snapshot();
-    const beforeRecheck = calls.length;
-    const observations = [
-      { command: "local_service_status" },
-      { command: "local_session_product", op: "provider_readiness" },
-      { command: "local_inventory" },
-    ];
-    await fixture.click(recheck);
-    assert.deepEqual(operations(calls.slice(beforeRecheck)), observations);
+for (const scenario of ["service recovery", "already Ready", "inventory retry"] as const) {
+  test(`Independent History after Recheck restores the selected W1 observer (${scenario})`, async () => {
+    const recheckFromReady = scenario !== "service recovery";
+    await withProductFixture([recheckFromReady ? unavailableW1Owner : w1Row], null, async fixture => {
+      const { host, calls, container } = fixture;
+      const isAttached = () => Boolean(container.find(node => node.attributes.has("data-terminal-attached")));
+      assert.equal(fixture.preferences().views.active, w1Tab.runtimeId);
+      assert.match(container.textContent, /Restored W1 session/);
+      assert(calls.some(call => call.op === "history"));
+      assert(!calls.some(call => call.command === "terminal_attach"));
+      assert.equal(isAttached(), false);
+
+      host.readiness = service;
+      const [historyPoll] = fixture.timerIds(5000, true);
+      let resolveInventory!: (inventory: Inventory) => void;
+      let rejectInventory!: (error: Error) => void;
+      const recovered = new Promise<Inventory>((resolve, reject) => {
+        resolveInventory = resolve;
+        rejectInventory = reject;
+      });
+      let completeHistory!: () => void;
+      host.historyWait = new Promise<void>(resolve => { completeHistory = resolve; });
+      fixture.setCatalog([w1Row]);
+      const before = fixture.snapshot();
+      await fixture.tick(historyPoll);
+      host.inventory = () => recovered;
+      const beforeRecheck = calls.length;
+      await fixture.click(recheck);
+      assert.deepEqual(operations(calls.slice(beforeRecheck)), recheckObservations);
+
+      const inventory = { agent_pid: 41, runtimes: [] };
+      if (scenario === "inventory retry") {
+        const beforeFailure = fixture.timerIds(1000, false);
+        await act(async () => { rejectInventory(Error("Inventory unavailable")); });
+        assert.match(container.textContent, /Inventory unavailable/);
+        assert.equal(isAttached(), false);
+        await act(async () => { completeHistory(); });
+        host.historyWait = undefined;
+        await fixture.tick(historyPoll);
+        assert.equal(isAttached(), false);
+        const [retry] = fixture.timerIds(1000, false).filter(id => !beforeFailure.includes(id));
+        host.inventory = () => inventory;
+        await fixture.tick(retry);
+        assert.deepEqual(operations(calls.slice(beforeRecheck)), [...recheckObservations, historyCall, { command: "local_inventory" }]);
+      } else {
+        await act(async () => { resolveInventory(inventory); });
+        assert.deepEqual(operations(calls.slice(beforeRecheck)), recheckObservations);
+        assert.equal(isAttached(), false);
+        await act(async () => { completeHistory(); });
+      }
+      assert.match(container.textContent, /● Підключено/);
+      assert.deepEqual(fixture.snapshot(), before);
+      assert.equal(isAttached(), false);
+
+      host.historyWait = undefined;
+      fixture.setCatalog([unavailableW1Owner]);
+      await fixture.tick(historyPoll);
+      assert.equal(isAttached(), false);
+
+      fixture.setCatalog([w1Row]);
+      await fixture.tick(historyPoll);
+      assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), [w1ObserverAttach]);
+      assert(isAttached());
+      await fixture.tick(historyPoll);
+      assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), [w1ObserverAttach]);
+      assert(!calls.some(call => call.command === "local_create_session" ||
+        /^terminal_(input|resize|confirm_writer|paste)/.test(call.command)));
+    }, { tab: w1Tab, readiness: recheckFromReady ? service : unavailableAgent });
+  });
+}
+
+test("A superseded Recheck inventory cannot release the current W1 restoration", async () => {
+  await withProductFixture([unavailableW1Owner], null, async fixture => {
+    const { host, calls } = fixture;
+    const inventory = { agent_pid: 41, runtimes: [] };
     const [historyPoll] = fixture.timerIds(5000, true);
-    await fixture.tick(historyPoll);
-    assert.deepEqual(operations(calls.slice(beforeRecheck)), [...observations, historyCall]);
-    assert.equal(isAttached(), false);
-    let completeHistory!: () => void;
-    host.historyWait = new Promise<void>(resolve => { completeHistory = resolve; });
-    await fixture.tick(historyPoll);
-    await act(async () => { resolveInventory({ agent_pid: 41, runtimes: [] }); });
-    assert.deepEqual(operations(calls.slice(beforeRecheck)), [...observations, historyCall, historyCall]);
-    assert.deepEqual(fixture.snapshot(), before);
-    assert.equal(isAttached(), false);
-    await act(async () => { completeHistory(); });
-    assert.equal(isAttached(), false);
+    let resolveOlder!: (sample: Inventory) => void;
+    const older = new Promise<Inventory>(resolve => { resolveOlder = resolve; });
+    host.inventory = () => older;
+    const beforeOlder = calls.length;
+    await fixture.click(recheck);
+    assert.deepEqual(operations(calls.slice(beforeOlder)), recheckObservations);
 
-    host.historyWait = undefined;
-    fixture.setCatalog([{ ...w1Row, observation: "unavailable", original_owner: null }]);
-    await fixture.tick(historyPoll);
-    assert.equal(isAttached(), false);
+    let resolveCurrent!: (sample: Inventory) => void;
+    const current = new Promise<Inventory>(resolve => { resolveCurrent = resolve; });
+    host.inventory = () => current;
+    const beforeCurrent = calls.length;
+    await fixture.click(recheck);
+    assert.deepEqual(operations(calls.slice(beforeCurrent)), recheckObservations);
 
     fixture.setCatalog([w1Row]);
+    await act(async () => { resolveOlder(inventory); });
     await fixture.tick(historyPoll);
-    assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), [{
-      command: "terminal_attach", runtimeId: w1Tab.runtimeId, observer: true, historyTarget: { session_id: w1Tab.sessionId },
-    }]);
-    assert(isAttached());
-    assert(!calls.some(call => call.command === "local_create_session" ||
-      /^terminal_(input|resize|confirm_writer|paste)/.test(call.command)));
-  }, { tab: w1Tab, readiness: unavailable });
+    assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), []);
+    await act(async () => { resolveCurrent(inventory); });
+    assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), []);
+    await fixture.tick(historyPoll);
+    assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), [w1ObserverAttach]);
+  }, { tab: w1Tab, readiness: service });
+});
+
+test("Changing selection invalidates the pending W1 restoration even after returning to the tab", async () => {
+  await withProductFixture([unavailableW1Owner], null, async fixture => {
+    const { host, calls, container } = fixture;
+    const [historyPoll] = fixture.timerIds(5000, true);
+    let resolveInventory!: (sample: Inventory) => void;
+    const pending = new Promise<Inventory>(resolve => { resolveInventory = resolve; });
+    host.inventory = () => pending;
+    await fixture.click(recheck);
+
+    await fixture.click("← Усі сесії");
+    assert.equal(fixture.preferences().views.active, null);
+    await fixture.click(recheck);
+    const tab = container.find(node => node.attributes.get("id") === `tab-${w1Tab.runtimeId}`);
+    assert(tab);
+    await act(async () => { tab.click(); });
+    assert.equal(fixture.preferences().views.active, w1Tab.runtimeId);
+
+    await act(async () => { resolveInventory({ agent_pid: 41, runtimes: [] }); });
+    fixture.setCatalog([w1Row]);
+    await fixture.tick(historyPoll);
+    assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), []);
+    await fixture.click(recheck);
+    assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), []);
+    await fixture.tick(historyPoll);
+    assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), [w1ObserverAttach]);
+  }, { tab: w1Tab, readiness: service });
 });
 
 test("History publication retires the restored W1 reader on a Runtime-only local claim", async () => {
