@@ -665,11 +665,13 @@ function mountedNativeFixture(t: TestContext, row = nativeRuntime, historyContex
       syncMountedEffect?.();
       return panel;
     },
-    publishHistory(row: SessionHistoryRow) {
-      history?.set(row.session_id, row);
+    publishHistory(...rows: SessionHistoryRow[]) {
+      for (const row of rows) history?.set(row.session_id, row);
       if (record) {
-        const evidence = record.binding?.identity.historySourceId && history ? terminalHistoryRow(record.binding, history) : row;
-        record = refreshTerminalRecord(record, latest, evidence);
+        const binding = record.binding;
+        const evidence = binding ? terminalHistoryRow(binding, rows) : undefined;
+        const owner = binding?.identity.historySourceId ? evidence?.original_owner ?? null : latest;
+        record = refreshTerminalRecord(record, owner, evidence);
       }
       syncMountedEffect?.();
       return selected();
@@ -2634,11 +2636,13 @@ test("saved lab tabs use the exact reconciled Session and Runtime and attach onl
   assert.deepEqual(attempts, [runtimeId]);
 });
 
-for (const [field, enrolled] of [
-  ["runtime_id", false], ["operation_id", false], ["workspace_id", false],
-  ["source_id", false], ["source_id", true], ["original_owner", true],
+for (const [field, enrolled, conflictFirst, exactExit] of [
+  ["runtime_id", false, true], ["runtime_id", false, false],
+  ["runtime_id", false, true, true],
+  ["operation_id", false, true], ["workspace_id", false, true],
+  ["source_id", false, true], ["source_id", true, true], ["original_owner", true, true],
 ] as const) {
-  test(`fresh same-Session History retires a ${enrolled ? "W1" : "local"} View with conflicting ${field}`, { timeout: 5000 }, async t => {
+  test(`fresh same-Session History retires a ${enrolled ? "W1" : "local"} View with conflicting ${field} (${conflictFirst ? "conflict first" : "conflict last"}${exactExit ? ", exact exit" : ""})`, { timeout: 5000 }, async t => {
     const fixture = restoredFixture(t, enrolled ? w1History : undefined);
     await fixture.publish(nativeRuntime);
     const sample = nativeAttachment(firstView);
@@ -2658,7 +2662,9 @@ for (const [field, enrolled] of [
     const conflict = field === "original_owner"
       ? { ...history, original_owner: { ...history.original_owner!, sourceId: secondTab } }
       : { ...history, [field]: secondTab };
-    assert.deepEqual(fixture.publishHistory(conflict), { mode: "missing" });
+    const exact: SessionHistoryRow = exactExit ? { ...history, observation: "confirmed_exited" } : history;
+    const claims = conflictFirst ? [conflict, exact] : [exact, conflict];
+    assert.deepEqual(fixture.publishHistory(...claims), { mode: "missing" });
     assert.equal(fixture.state(), "changed");
     await attemptMutations(mounted);
     pending.resolve(nativeData([66]));
@@ -2763,7 +2769,7 @@ for (const order of ["history first", "inventory first"] as const) {
     const historyExit = { ...fixture.historyRow, observation: "confirmed_exited" as const };
     const inventoryExit = { ...nativeRuntime, exited: true, pane_pid: null };
     if (order === "history first") {
-      assert.equal(fixture.publishHistory(historyExit).mode, "draining");
+      assert.equal(fixture.publishHistory(historyExit, { ...historyExit }, { ...historyExit, runtime_id: null }).mode, "draining");
       assert.equal((await fixture.refreshMounted({ ...inventoryExit, operation_id: null, workspace_id: null })).mode, "draining");
       assert.equal((await fixture.refreshMounted(inventoryExit)).mode, "draining");
     } else {
