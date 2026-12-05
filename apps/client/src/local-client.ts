@@ -406,12 +406,13 @@ export async function readSessionHistory<Row extends SessionHistoryRow>(
   do {
     const page = await read(cursor);
     if (page.result === "blocked") throw Error(workspaceIssueText[page.issue]);
-    for (const row of page.rows) rows.set(row.session_id, row);
+    for (const row of page.rows) rows.set(JSON.stringify(row), row);
     cursor = page.next_cursor;
     if (cursor && (!page.rows.length || cursors.has(cursor))) throw Error("Не вдалося прочитати всю історію сесій");
     if (cursor) cursors.add(cursor);
   } while (cursor);
-  return [...rows.values()].sort((left, right) => left.session_id.localeCompare(right.session_id));
+  return [...rows].sort(([leftKey, left], [rightKey, right]) =>
+    left.session_id.localeCompare(right.session_id) || leftKey.localeCompare(rightKey)).map(([, row]) => row);
 }
 
 const readHistoryPage = async (cursor: string | null) =>
