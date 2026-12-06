@@ -1602,7 +1602,6 @@ def validate_events(record, digest, captures, observations):
             prior_clients.extend(live_provider(samples[previous_event], name)["clients"])
         require(client not in prior_clients,
                 "Durable history Open reused a previous attachment")
-        # Both original Runtimes were independently verified live at this Open.
         for launch in launched.values():
             observed = history_row(samples[event], launch, managed_launch=True)
             origin = field(observed, "origin")
