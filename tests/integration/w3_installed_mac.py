@@ -11,6 +11,7 @@ from pathlib import Path
 import plistlib
 import pwd
 import re
+import shutil
 import socket
 import sqlite3
 import stat
@@ -32,6 +33,14 @@ from runtime_lab import W1Record
 APP_PATH = Path("/Applications") / APP
 LABELS = [IDENTIFIER + ".host-agent", IDENTIFIER + ".tmux"]
 PROVIDERS = ("claude_code", "codex")
+VERSION_NUMBER = r"\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?"
+PROVIDER_VERSION = {
+    "claude_code": re.compile(rf"({VERSION_NUMBER}) \(Claude Code\)"),
+    "codex": re.compile(rf"codex-cli ({VERSION_NUMBER})"),
+}
+MACHO_MAGIC = {bytes.fromhex(magic) for magic in (
+    "feedface", "feedfacf", "cefaedfe", "cffaedfe", "cafebabe", "cafebabf", "bebafeca", "bfbafeca",
+)}
 EVENTS = (
     "w1_launch", "setup", "w1_before_open", "w1_open", "w1_refusal", "w1_resumed",
     "claude_code_create", "codex_create", "view_reopen", "before_quit", "relaunch",
@@ -324,6 +333,14 @@ def agent_process(agent):
     return {"pid": pid, "birth": birth, "instance": instance}
 
 
+def app_process(sample):
+    observed = field(field(sample, "app"), "process", kind=dict)
+    identity = tuple(field(observed, key) for key in ("pid", "birth"))
+    if any(type(value) is not int or value <= 0 for value in identity):
+        raise Hold("Installed app PID or process birth unavailable")
+    return identity
+
+
 def agent_sample(run, record):
     endpoint = run / "agent.sock"
     try:
@@ -516,6 +533,144 @@ def w3_operation_sample(catalog):
     return rows, token([directory[:2], database[:2], record[:2], provision])
 
 
+def provider_version(path, environment):
+    displayed = subprocess.check_output(
+        [path, "--version"], env=environment, cwd="/", text=True, timeout=10,
+    ).strip()
+    for provider, pattern in PROVIDER_VERSION.items():
+        match = pattern.fullmatch(displayed)
+        if match:
+            return provider, match[1]
+    raise Hold("Provider-branded version unavailable in the recorded service environment")
+
+
+def wrapper_script(pid):
+    """Return only the exact script argument from Darwin KERN_PROCARGS2."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                           ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+    mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2, PID
+    data = ctypes.create_string_buffer(256 * 1024)
+    size = ctypes.c_size_t(len(data))
+    if libc.sysctl(mib, len(mib), data, ctypes.byref(size), None, 0) != 0:
+        raise Hold("OS did not provide the provider interpreter arguments")
+    argc_size = ctypes.sizeof(ctypes.c_int)
+    raw = data[:size.value]
+    argc = int.from_bytes(raw[:argc_size], sys.byteorder, signed=True)
+    _, separator, args = raw[argc_size:].partition(b"\0")
+    argv = args.lstrip(b"\0").split(b"\0", 2)
+    if argc < 2 or not separator or len(argv) < 3 or not all(argv[:2]):
+        raise Hold("Provider interpreter script argument unavailable")
+    return Path(os.fsdecode(argv[1]))
+
+
+def provider_wrapper(executable, header, path, pane, environment):
+    """Resolve supported Node entrypoints and the native payload of the Codex npm launcher."""
+    if not header.startswith(b"#!") or not header.endswith(b"\n"):
+        raise Hold("Provider launcher format is unavailable or unsupported")
+    words = header[2:].split()
+    if words in ([b"/usr/bin/env", b"node"], [b"/usr/bin/env", b"-S", b"node"]):
+        node = shutil.which("node", path=environment["PATH"])
+    elif len(words) == 1 and Path(os.fsdecode(words[0])).name == "node":
+        node = os.fsdecode(words[0])
+    else:
+        raise Hold("Provider launcher interpreter is unsupported")
+    if not node or not Path(node).is_absolute():
+        raise Hold("Provider launcher interpreter unavailable in the recorded service environment")
+    interpreter = Path(node).resolve(strict=True)
+
+    if executable.name == "cli.js" and executable.parent.name == "claude-code":
+        package = executable.parent
+        expected_package = "@anthropic-ai/claude-code"
+    elif executable.name == "codex.js" and executable.parent.name == "bin":
+        package = executable.parent.parent
+        expected_package = "@openai/codex"
+    else:
+        raise Hold("Provider launcher package is unsupported")
+    manifest = json.loads((package / "package.json").read_bytes())
+    if field(manifest, "name", kind=str) != expected_package:
+        raise Hold("Provider launcher package identity is unavailable")
+
+    if path == interpreter:
+        script = wrapper_script(pane["pid"])
+        require(script == executable, "Provider interpreter is running a different script")
+    if expected_package == "@anthropic-ai/claude-code":
+        require(path == interpreter, "Provider pane is not running the prepared interpreter")
+        return executable, pane
+
+    # Codex either execs its platform binary or keeps Node and spawns it directly.
+    candidates = set()
+    for arch, target in (("arm64", "aarch64-apple-darwin"), ("x64", "x86_64-apple-darwin")):
+        dependency = f"codex-darwin-{arch}"
+        for root in (package, package.parent / dependency, package / "node_modules/@openai" / dependency):
+            for subdir in ("bin", "codex"):
+                candidate = root / "vendor" / target / subdir / "codex"
+                if candidate.is_file():
+                    candidates.add(candidate.resolve(strict=True))
+    if not candidates:
+        raise Hold("Codex launcher payload unavailable")
+    if path != interpreter:
+        require(path in candidates, "Provider pane is not running the prepared Codex payload")
+        return path, pane
+
+    children = []
+    for line in command("/bin/ps", "-axww", "-o", "pid=,ppid=").splitlines():
+        pid, parent = map(int, line.split())
+        if parent == pane["pid"]:
+            child, identity = process(pid)
+            child = child.resolve(strict=True)
+            if identity["ppid"] == pane["pid"] and child in candidates:
+                children.append((child, identity))
+    if len(children) != 1:
+        raise Hold("Expected one live native Codex child of the prepared launcher")
+    return children[0]
+
+
+def observe_provider(policy, environment, pane_path, pane):
+    prepared_path = Path(field(policy, "executable", kind=str))
+    service_path = field(policy, "path", kind=str)
+    recorded = field(policy, "executable_identity", kind=list)
+    if (not prepared_path.is_absolute() or len(recorded) != 2
+            or any(type(value) is not int or value < 0 for value in recorded)):
+        raise Hold("Prepared provider file identity unavailable")
+    executable = prepared_path.resolve(strict=True)
+    prepared = executable_witness(executable, pane)
+    require(list(prepared[:2]) == recorded, "Provider executable changed since launch")
+    with executable.open("rb") as stream:
+        header = stream.readline(512)
+    path = pane_path.resolve(strict=True)
+    live = executable_witness(path, pane)
+    service = {**environment, "PATH": service_path}
+    native = header[:4] in MACHO_MAGIC
+    if native:
+        require(live[:2] == prepared[:2], "Provider pane is not running the prepared executable")
+        effective, process_identity = path, pane
+    else:
+        effective, process_identity = provider_wrapper(executable, header, path, pane, service)
+    payload = executable_witness(effective, process_identity)
+    identity, version = provider_version(executable, service)
+    if effective != executable and payload[:2] != prepared[:2]:
+        require(provider_version(effective, service) == (identity, version),
+                "Provider launcher and live payload disagree on CLI identity or version")
+    prepared_sha256 = sha256(executable)
+    effective_sha256 = prepared_sha256 if payload[:2] == prepared[:2] else sha256(effective)
+
+    # Bracket the version probes and content reads with the same live process and file witnesses.
+    require(prepared_path.resolve(strict=True) == executable
+            and executable_witness(executable, pane) == prepared
+            and process(pane["pid"]) == (pane_path, pane)
+            and executable_witness(path, pane) == live
+            and executable_witness(effective, process_identity) == payload,
+            "Provider process or executable changed during capture")
+    if not native:
+        require(provider_wrapper(executable, header, path, pane, service) == (effective, process_identity),
+                "Provider launcher or payload changed during capture")
+    return {"provider": identity, "version": version,
+            "prepared_file": token(prepared[:2]), "executable_file": token(payload[:2]),
+            "prepared_sha256": prepared_sha256, "executable_sha256": effective_sha256,
+            "pane_process": token([pane[key] for key in ("pid", "birth", "path_digest")])}
+
+
 def operations(catalog, run, tmux, environment=None, *, agent=None, catalog_custody=False):
     """Read the complete managed operation set and corroborate live managed panes."""
     evidence = {}
@@ -565,23 +720,12 @@ def operations(catalog, run, tmux, environment=None, *, agent=None, catalog_cust
                     == [server["pid"], server["start"], server["token"]]
                     and stamp.split(":") == [nonce, sid, wid, pane_id, pid],
                     "Live tmux pane disagrees with managed inventory")
-            _, witness = process(int(pid))
+            pane_path, witness = process(int(pid))
             item["pane"] = {**witness, "session": sid, "window": wid, "pane": pane_id}
             item["clients"] = sorted(clients.get(sid, []), key=lambda client: client["pid"])
-            if environment is not None and profile not in versions:
-                prepared = json.loads(policy)
-                executable = Path(prepared["executable"])
-                meta = executable.stat()
-                require([meta.st_dev, meta.st_ino] == prepared["executable_identity"],
-                        "Provider executable changed since launch")
-                displayed = subprocess.check_output(
-                    [executable, "--version"], env={**environment, "PATH": prepared["path"]},
-                    cwd="/", text=True, timeout=10,
-                ).strip()
-                version = re.fullmatch(r"(?:codex-cli )?(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)(?: \(Claude Code\))?", displayed)
-                if not version:
-                    raise Hold("Provider version unavailable in the recorded service environment")
-                versions[profile] = version[1]
+            if environment is not None:
+                item["provider_cli"] = observe_provider(json.loads(policy), environment, pane_path, witness)
+                versions[profile] = item["provider_cli"]["version"]
     return {**evidence, "operation_set": token(rows), "operations": observed, "provider_versions": versions,
             "client_count": sum(map(len, clients.values()))}
 
@@ -1192,6 +1336,9 @@ def capture(event, record, digest, manifest, status_path=None, *, record_path=No
                                            pre_quit=event == "before_quit")
         if "agent" in sample.get("installed", {}):
             installed_ipc(installed_run(), sample["installed"]["agent"], AGENT_IDENTIFY)
+    if event in CATALOG_CUSTODY_EVENTS:
+        require(app_sample(record) == sample["installed"]["app"],
+                f"Installed app process changed while capturing {event}")
     return {**sample, "captured_ns": time.time_ns()}
 
 
@@ -1243,16 +1390,49 @@ def live_provider(sample, provider=None):
 def provider_readiness(sample):
     readiness = field(sample, "readiness", kind=dict)
     for key in ("result", *PROVIDERS):
-        field(readiness, key, kind=str)
+        if not field(readiness, key, kind=str).strip():
+            raise Hold(f"Typed provider readiness unavailable for {key}")
     return readiness
 
 
 def provider_versions(sample, providers=PROVIDERS):
     versions = field(sample, "provider_versions", kind=dict)
     for provider in dict.fromkeys((*providers, *versions)):
-        if not field(versions, provider, kind=str):
+        if not re.fullmatch(VERSION_NUMBER, field(versions, provider, kind=str)):
             raise Hold(f"Provider version witness unavailable for {provider}")
     return versions
+
+
+def provider_launches(sample, providers):
+    versions = provider_versions(sample, providers)
+    observed = {}
+    for provider in providers:
+        row = live_provider(sample, provider)
+        cli = field(row, "provider_cli", kind=dict)
+        if not all(hex_id(field(cli, key)) for key in (
+            "prepared_file", "executable_file", "prepared_sha256", "executable_sha256", "pane_process",
+        )):
+            raise Hold("Provider executable or pane identity unavailable")
+        if (field(cli, "provider", kind=str) not in PROVIDERS
+                or not re.fullmatch(VERSION_NUMBER, field(cli, "version", kind=str))):
+            raise Hold("Provider CLI identity or version unavailable")
+        pane = field(row, "pane", kind=dict)
+        pid, birth, path = (field(pane, key) for key in ("pid", "birth", "path_digest"))
+        if any(type(value) is not int or value <= 0 for value in (pid, birth)) or not hex_id(path):
+            raise Hold("Provider pane process identity unavailable")
+        observed[provider] = cli, token([pid, birth, path])
+
+    for provider, (cli, pane_identity) in observed.items():
+        require(cli["pane_process"] == pane_identity, "Provider CLI witness belongs to a different pane process")
+        require(cli["provider"] == provider, f"Live CLI identity disagrees with the {provider} launch profile")
+        require(cli["version"] == versions[provider], f"CLI version witness disagrees with the {provider} launch")
+    if len(observed) == len(PROVIDERS):
+        claude, codex = (observed[provider][0] for provider in PROVIDERS)
+        for suffix in ("file", "sha256"):
+            require({claude[f"prepared_{suffix}"], claude[f"executable_{suffix}"]}.isdisjoint(
+                {codex[f"prepared_{suffix}"], codex[f"executable_{suffix}"]}),
+                "Provider profiles resolved to the same executable")
+    return {provider: cli for provider, (cli, _) in observed.items()}
 
 
 def w1_catalog_digest(sample):
@@ -1274,8 +1454,8 @@ def managed_launch_set(sample):
 
 
 def same_runtime(before, after):
-    require({k: v for k, v in before.items() if k != "clients"}
-            == {k: v for k, v in after.items() if k != "clients"},
+    require({k: v for k, v in before.items() if k not in ("clients", "provider_cli")}
+            == {k: v for k, v in after.items() if k not in ("clients", "provider_cli")},
             "Managed operation or live Runtime witness changed")
 
 
@@ -1463,6 +1643,7 @@ def validate_events(record, digest, captures, observations):
                 require(field(agent, "helper_sha256") == record["bundle"]["helper_sha256"]
                         and identifier(field(agent, "registration")), "Unverified agent registration")
     samples = {event: captures[event]["installed"] for event in EVENTS[1:]}
+    repair_processes = {event: app_process(samples[event]) for event in CATALOG_CUSTODY_EVENTS}
     setup = samples["setup"]
     for name, sample in samples.items():
         for key in ("run_digest", "support_digest"):
@@ -1487,8 +1668,12 @@ def validate_events(record, digest, captures, observations):
     true_fields(gui["setup"], "ordinary", "setup_completed", "enrolled")
     diagnostics = field(gui["w1_open"], "diagnostics", kind=dict)
     for key in DIAGNOSTICS:
-        field(diagnostics, key, kind=str)
+        if not field(diagnostics, key, kind=str).strip():
+            raise Hold(f"W1 GUI diagnostics unavailable for {key}")
+    w1_readiness = provider_readiness(samples["w1_open"])
     require(diagnostics == DIAGNOSTICS, "W1 diagnostics did not match the observed session")
+    require(w1_readiness == {"result": "provider_readiness", **{name: diagnostics[name] for name in PROVIDERS}},
+            "Typed provider readiness disagrees with the W1 Open GUI diagnostics")
     ready = {"result": "provider_readiness", **dict.fromkeys(PROVIDERS, "ready")}
     for event in ("setup", "before_quit", "relaunch"):
         require(provider_readiness(samples[event]) == ready,
@@ -1561,9 +1746,11 @@ def validate_events(record, digest, captures, observations):
     continuity_events = ("relaunch", "fresh_control", *open_events)
     versions = {event: provider_versions(samples[event]) for event in ("before_quit", *continuity_events)}
     launched = {}
+    launched_clis = {}
     last_views = {}
     for provider_name in PROVIDERS:
         event = provider_name + "_create"
+        launched_clis.update(provider_launches(samples[event], (provider_name,)))
         launched[provider_name] = live_provider(samples[event], provider_name)
         one_view(launched[provider_name])
         true_fields(gui[event], "non_model")
@@ -1668,6 +1855,7 @@ def validate_events(record, digest, captures, observations):
 
     true_fields(gui["repair_unavailable"], "unavailable", "unrelated_tmux")
     true_fields(gui["repair"], "registration_verified", "unrelated_tmux")
+    require(len(set(repair_processes.values())) == 1, "Installed app process changed during agent-only Repair")
     require(all(field(captures[event], "unrelated_tmux") == field(w1, "tmux")
                 for event in REPAIR_EVENTS), "Unrelated W1 tmux control did not survive repair")
     prior = samples["codex_open"]
@@ -1691,6 +1879,10 @@ def validate_events(record, digest, captures, observations):
         after_state = history_liveness(after_history)
         require(history_title(before_history) == history_title(after_history) and before_state == after_state == "running",
                 f"Repair did not preserve the original running {name} History row")
+
+    for event in ("codex_create", "view_reopen", "before_quit", *continuity_events, "repair"):
+        require(provider_launches(samples[event], PROVIDERS) == launched_clis,
+                f"Provider CLI identity or version changed since launch at {event}")
 
     rename = gui["rename"]
     title = field(rename, "title_digest")
@@ -1815,6 +2007,14 @@ def fixture():
             active = ({} if event in W1_EVENTS else {claude["runtime"]: claude}
                       if event == "claude_code_create" else runtimes)
             sample["operations"] = copy.deepcopy(active)
+            for operation in sample["operations"].values():
+                provider = operation["provider"]
+                operation["provider_cli"] = {
+                    "provider": provider, "version": "1.2.3",
+                    **{key: token([provider, key]) for key in
+                       ("prepared_file", "executable_file", "prepared_sha256", "executable_sha256")},
+                    "pane_process": token([operation["pane"][key] for key in ("pid", "birth", "path_digest")]),
+                }
             sample["client_count"] = 0
             sample["operation_set"] = token(list(active))
             sample["provider_versions"] = dict.fromkeys(PROVIDERS, "1.2.3")
@@ -1879,9 +2079,11 @@ def fixture():
     }}
     for event in ("stop", "natural_exit"):
         sample(event)["operations"][claude["runtime"]].pop("pane")
+        sample(event)["operations"][claude["runtime"]].pop("provider_cli")
         sample(event)["history"][claude["session"]].update(
             observation="confirmed_exited", stop_operation=copy.deepcopy(stop))
     sample("natural_exit")["operations"][codex["runtime"]].pop("pane")
+    sample("natural_exit")["operations"][codex["runtime"]].pop("provider_cli")
     sample("natural_exit")["provider_versions"] = {}
     sample("natural_exit")["history"][codex["session"]].update(
         observation="confirmed_exited", stop_operation=None)
@@ -2702,6 +2904,8 @@ def _test_history_grading(record, digest, captures, observations):
             rejects(changed, Hold, f"Missing observation field {name}")
             versions[name] = False
             rejects(changed, Hold, f"Invalid observation field {name}")
+            versions[name] = "unknown"
+            rejects(changed, Hold, f"Provider version witness unavailable for {name}")
             versions[name] = version
         versions["codex"] = "9.9.9"
         rejects(changed, Fail, "Dedicated tmux or provider versions changed across relaunch and Open")
@@ -2722,6 +2926,76 @@ def _test_history_grading(record, digest, captures, observations):
             changed, sample = history_at(event)
             sample["history"][renamed]["title_digest"] = token(display_name)
             rejects(changed, Fail, f"Renamed title did not persist at {event}")
+
+
+def _test_provider_collection(directory):
+    root = directory / "providers"
+    package = root / "@openai/codex"
+    wrapper = package / "bin/codex.js"
+    codex = package / "vendor/aarch64-apple-darwin/bin/codex"
+    claude_wrapper = root / "@anthropic-ai/claude-code/cli.js"
+    claude, node = root / "claude", root / "node"
+    for path in (wrapper, codex, claude_wrapper, claude, node):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        header = b"#!/usr/bin/env node\n// " if path.suffix == ".js" else b"\xcf\xfa\xed\xfe"
+        path.write_bytes(header + path.name.encode())
+        path.chmod(0o700)
+    (package / "package.json").write_text('{"name":"@openai/codex"}')
+    claude_wrapper.with_name("package.json").write_text('{"name":"@anthropic-ai/claude-code"}')
+    birth = time.time_ns() // 1000 + 1_000_000
+    pane = {"pid": 51, "birth": birth, "ppid": 10, "path_digest": token("pane")}
+    child = {**pane, "pid": 52, "ppid": 51, "path_digest": token("child")}
+    versions = {claude: "1.2.3 (Claude Code)", codex: "codex-cli 1.2.3", wrapper: "codex-cli 1.2.3"}
+    versions[claude_wrapper] = versions[claude]
+
+    def policy(path):
+        metadata = path.stat()
+        return {"executable": str(path), "executable_identity": [metadata.st_dev, metadata.st_ino],
+                "path": str(root)}
+
+    def version(argv, *, env, cwd, text, timeout):
+        assert argv[1:] == ["--version"] and env["PATH"] == str(root)
+        return versions[argv[0]]
+
+    processes = {51: (claude, pane), 52: (codex, child)}
+
+    def observe(prepared):
+        return observe_provider(policy(prepared), {}, *processes[51])
+
+    with patch(__name__ + ".process", side_effect=processes.__getitem__), \
+            patch(__name__ + ".subprocess.check_output", side_effect=version), \
+            patch(__name__ + ".wrapper_script", return_value=wrapper) as script, \
+            patch(__name__ + ".command", return_value="52 51") as children:
+        native = observe(claude)
+        assert (native["provider"], native["version"]) == ("claude_code", "1.2.3")
+        processes[51] = node, pane
+        script.return_value = claude_wrapper
+        wrapped = observe(claude_wrapper)
+        assert (wrapped["provider"], wrapped["version"]) == ("claude_code", "1.2.3")
+        assert wrapped["executable_sha256"] == sha256(claude_wrapper)
+        script.return_value = wrapper
+        for observed in (codex, node):
+            processes[51] = observed, pane
+            wrapped = observe(wrapper)
+            assert (wrapped["provider"], wrapped["version"]) == ("codex", "1.2.3")
+            assert wrapped["prepared_sha256"] == sha256(wrapper)
+            assert wrapped["executable_sha256"] == sha256(codex)
+        for prepared, observed, argv, listing, displayed, expected in (
+            (claude, codex, wrapper, "52 51", versions[wrapper], Fail),
+            (wrapper, node, wrapper.with_name("other.js"), "52 51", versions[wrapper], Fail),
+            (wrapper, node, wrapper, "", versions[wrapper], Hold),
+            (wrapper, node, wrapper, "52 51", "1.2.3", Hold),
+            (wrapper, node, wrapper, "52 51", "2.0.0 (Claude Code)", Fail),
+        ):
+            processes[51] = observed, pane
+            script.return_value = argv
+            children.return_value = listing
+            versions[wrapper] = displayed
+            try:
+                observe(prepared)
+            except expected:
+                continue
+            raise AssertionError(f"Expected {expected.__name__} for provider capture {prepared.name}")
 
 
 def _test_collector_provenance(directory, producer_path, record, digest, captures, observations):
@@ -2791,6 +3065,77 @@ def _test_collector_provenance(directory, producer_path, record, digest, capture
     ] + [("natural_exit", record, digest, None)]
     assert all(call.kwargs == {"record_path": producer_path} for call in capture_live.call_args_list)
     read.assert_called_once_with(observations_path)
+
+    changed = copy.deepcopy(captures)
+    w1_open = changed["w1_open"]["installed"]
+    readiness = w1_open.pop("readiness")
+    report, _, _, _ = run("w1-open-missing-readiness", 2, samples=changed)
+    assert report["hold"] == ["Missing observation field readiness"]
+    w1_open["readiness"] = readiness
+    for key in ("result", *PROVIDERS):
+        original = readiness.pop(key)
+        report, _, _, _ = run(f"w1-open-incomplete-readiness-{key}", 2, samples=changed)
+        assert report["hold"] == [f"Missing observation field {key}"]
+        readiness[key] = False
+        report, _, _, _ = run(f"w1-open-invalid-readiness-{key}", 2, samples=changed)
+        assert report["hold"] == [f"Invalid observation field {key}"]
+        readiness[key] = "missing" if key != "result" else "history"
+        report, _, _, _ = run(f"w1-open-contradictory-readiness-{key}", 1, samples=changed)
+        assert report["fail"] == ["Typed provider readiness disagrees with the W1 Open GUI diagnostics"]
+        readiness[key] = original
+
+    changed = copy.deepcopy(captures)
+    both = changed["codex_create"]["installed"]
+    claude_cli, codex_cli = (live_provider(both, provider)["provider_cli"] for provider in PROVIDERS)
+    claude_cli["provider"], codex_cli["provider"] = "codex", "claude_code"
+    report, _, _, _ = run("swapped-providers", 1, samples=changed)
+    assert report["fail"] == ["Live CLI identity disagrees with the codex launch profile"]
+    claude_cli["provider"], codex_cli["provider"] = PROVIDERS
+    for key in ("prepared_file", "executable_file", "executable_sha256"):
+        original = codex_cli[key]
+        codex_cli[key] = claude_cli[key]
+        report, _, _, _ = run(f"shared-provider-{key}", 1, samples=changed)
+        assert report["fail"] == ["Provider profiles resolved to the same executable"]
+        codex_cli[key] = original
+    for name in PROVIDERS:
+        changed = copy.deepcopy(captures)
+        provider = live_provider(changed[name + "_create"]["installed"], name)
+        cli = provider.pop("provider_cli")
+        report, _, _, _ = run(f"missing-cli-{name}", 2, samples=changed)
+        assert report["hold"] == ["Missing observation field provider_cli"]
+        provider["provider_cli"] = cli
+        cli.pop("version")
+        report, _, _, _ = run(f"missing-cli-version-{name}", 2, samples=changed)
+        assert report["hold"] == ["Missing observation field version"]
+        cli["version"] = "1.2.3"
+        cli["pane_process"] = token("other pane process")
+        report, _, _, _ = run(f"wrong-cli-pane-{name}", 1, samples=changed)
+        assert report["fail"] == ["Provider CLI witness belongs to a different pane process"]
+        for key in ("pid", "birth", "path_digest"):
+            original = provider["pane"].pop(key)
+            report, _, _, _ = run(f"missing-cli-pane-{name}-{key}", 2, samples=changed)
+            assert report["hold"] == [f"Missing observation field {key}"]
+            provider["pane"][key] = False
+            report, _, _, _ = run(f"invalid-cli-pane-{name}-{key}", 2, samples=changed)
+            assert report["hold"] == ["Provider pane process identity unavailable"]
+            provider["pane"][key] = original
+
+    for event in CATALOG_CUSTODY_EVENTS:
+        for key in ("process", "pid", "birth"):
+            changed = copy.deepcopy(captures)
+            app = changed[event]["installed"]["app"]
+            (app if key == "process" else app["process"]).pop(key)
+            report, _, _, _ = run(f"{event}-missing-app-{key}", 2, samples=changed)
+            assert report["hold"] == [f"Missing observation field {key}"]
+    for fields in (("pid", "birth"), ("birth",), ("pid",)):
+        for events in ((REPAIR_EVENTS[0],), (REPAIR_EVENTS[1],), REPAIR_EVENTS):
+            changed = copy.deepcopy(captures)
+            for event in events:
+                app = changed[event]["installed"]["app"]["process"]
+                for key in fields:
+                    app[key] += 1000
+            report, _, _, _ = run(f"app-turnover-{'-'.join((*fields, *events))}", 1, samples=changed)
+            assert report["fail"] == ["Installed app process changed during agent-only Repair"]
 
     for event, provider in (("claude_code_open", "codex"), ("codex_open", "claude_code")):
         changed = copy.deepcopy(captures)
@@ -3063,6 +3408,7 @@ def self_test():
                     else:
                         raise AssertionError("Accepted a changed W1 executable or server generation")
         _test_collector_provenance(directory, path, record, digest, captures, observations)
+        _test_provider_collection(directory)
         original_custody, replacement_custody = _test_installed_agent_identity(
             directory, path, record, digest, captures["w1_launch"],
         )
@@ -3343,7 +3689,7 @@ def self_test():
         (Fail, lambda c, o: c["setup"]["installed"]["app"].update(bundle={})),
         (Fail, lambda c, o: c["setup"]["installed"]["agent"].update(helper_sha256="b" * 64)),
         (Fail, lambda c, o: c["codex_open"]["installed"]["tmux"].update(socket_digest=token("replacement"))),
-        (Fail, lambda c, o: c["codex_open"]["installed"]["app"].update(process=5)),
+        (Hold, lambda c, o: c["codex_open"]["installed"]["app"].update(process=5)),
         (Fail, lambda c, o: c["w1_open"]["w1"].update(operation_set=token("extra start"))),
         (Fail, lambda c, o: c["w1_open"]["w1"].update(source_digest=token("different source"))),
         (Fail, lambda c, o: c["w1_refusal"]["w1"]["peer"].update(birth=2)),
@@ -3521,7 +3867,7 @@ setup              In the installed app run normal Setup once and enroll the W1
                    record via Sessions > Add W1 sessions to history. Quit.
 w1_before_open     Relaunch W3 from Finder. Capture before Open.
 w1_open            Choose Open on the W1 history row. Observe a fresh read-only
-                   View and the five diagnostic categories. Exercise only
+                   View and the diagnostics, including both providers. Exercise only
                    non-model interaction. Close that View.
 w1_refusal         Verify the owned W1 agent PID, birth and executable against
                    w1_launch before suspending it. Keep a cleanup trap that
@@ -3544,9 +3890,9 @@ claude_code_open   Close restored tabs, then choose Claude Code's durable
                    history Open. Capture the fresh View and unchanged Runtime.
 codex_open         Choose Codex's durable history Open and capture separately.
 repair_unavailable Capture the unavailable agent during Repair, with the
-                   dedicated server and independent tmux control still usable.
+                   original app process, dedicated server and unrelated tmux still live.
 repair             Capture the verified new agent registration and both
-                   original live Runtimes. Recheck unrelated tmux control.
+                   original live Runtimes in the same app process. Recheck unrelated tmux.
 rename             Rename one Session and capture its new title digest.
 rename_relaunch    Quit, relaunch from Finder, and check its saved title.
 stop               Confirm Stop of that Runtime and check its retained history
@@ -3586,7 +3932,7 @@ def redact(value, salt, name=None):
                 for key, item in value.items()}
     if isinstance(value, list):
         return [redact(item, salt, name) for item in value]
-    if name in {"catalog_sha256", "catalog_custody_digest"}:
+    if name in {"catalog_sha256", "catalog_custody_digest", "prepared_file", "executable_file", "pane_process"}:
         return token([salt, value])
     if identifier(value) or name in {"pid", "ppid", "agent_pid", "pane_pid", "birth", "process_start", "inode", "device"}:
         return token([salt, value])
