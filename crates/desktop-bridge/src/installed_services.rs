@@ -199,7 +199,7 @@ impl CatalogIdentity {
     }
 }
 
-#[derive(Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 struct LiveCatalogRevision {
     file: LocalFileIdentity,
     size: u64,
@@ -802,6 +802,9 @@ trait Machine: Sync {
     fn restart_acknowledged(&self) {}
 
     #[cfg(all(test, debug_assertions))]
+    fn desktop_mutation_dispatched(&self) {}
+
+    #[cfg(all(test, debug_assertions))]
     fn before_repair_runtime_process(
         &self,
         _scope: &Scope,
@@ -1136,8 +1139,35 @@ async fn identify(stream: &mut UnixStream) -> Result<InstalledAgentIdentity> {
     }
 }
 
-struct AgentConnection {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AgentRegistration {
     identity: InstalledAgentIdentity,
+    startup_socket: LocalFileIdentity,
+    health_socket: LocalFileIdentity,
+}
+
+impl AgentRegistration {
+    async fn reprove(&self, machine: &impl Machine, scope: &Scope, intent: &Intent) -> Result<()> {
+        ensure!(
+            prove_agent(machine, scope, intent).await?.registration == *self,
+            "Installed agent registration changed"
+        );
+        Ok(())
+    }
+
+    fn verify(&self, machine: &impl Machine, scope: &Scope, jobs: &Jobs) -> Result<()> {
+        check_agent_job(machine, jobs, self.identity)?;
+        ensure!(
+            registration_socket_identity(scope, self.identity.registration)? == self.startup_socket
+                && health_socket_identity(scope)? == Some(self.health_socket),
+            "Installed agent registration sockets changed"
+        );
+        Ok(())
+    }
+}
+
+struct AgentConnection {
+    registration: AgentRegistration,
     stream: UnixStream,
 }
 
@@ -1145,7 +1175,7 @@ impl AgentConnection {
     async fn restart(&mut self) -> Result<InstalledAgentReply> {
         let message = InstalledAgentMessage {
             installed: InstalledAgentRequest::Restart {
-                identity: self.identity,
+                identity: self.registration.identity,
             },
         };
         let reply: InstalledAgentMessage<InstalledAgentReply> = timeout(
@@ -1162,7 +1192,7 @@ async fn observe_agent(
     scope: &Scope,
     intent: &Intent,
     registration: Option<InstalledAgentIdentity>,
-) -> Result<AgentConnection> {
+) -> Result<(InstalledAgentIdentity, UnixStream)> {
     let run = scope.run();
     let mut health = timeout(PROBE_TIMEOUT, agent_connection(&run)).await??;
     let pid = kernel_pid(&health, scope.uid)?;
@@ -1204,7 +1234,13 @@ async fn observe_agent(
             && scope.identities()? == (intent.support, intent.run),
         "Installed agent process or registration changed"
     );
-    Ok(AgentConnection { identity, stream })
+    Ok((identity, stream))
+}
+
+fn registration_socket_identity(scope: &Scope, registration: Uuid) -> Result<LocalFileIdentity> {
+    let address = startup_socket(&scope.run(), registration);
+    private_socket(&address, scope.uid, &[0o600])?;
+    Ok(file_identity(&fs::symlink_metadata(address)?))
 }
 
 async fn prove_agent(
@@ -1213,15 +1249,28 @@ async fn prove_agent(
     intent: &Intent,
 ) -> Result<AgentConnection> {
     let address = startup_socket(&scope.run(), intent.registration);
-    private_socket(&address, scope.uid, &[0o600])?;
+    let startup_socket = registration_socket_identity(scope, intent.registration)?;
+    let health_socket =
+        health_socket_identity(scope)?.context("Missing installed health socket")?;
     let mut proof = timeout(PROBE_TIMEOUT, UnixStream::connect(address)).await??;
     machine.launchd_listener(&proof)?;
-    let registration = identify(&mut proof).await?;
+    let identity = identify(&mut proof).await?;
+    let current = jobs(machine, scope).await?;
     ensure!(
-        jobs(machine, scope).await?.agent == Job::Loaded(Some(registration.pid)),
+        current.agent == Job::Loaded(Some(identity.pid)),
         "Registration is outside the fixed agent job"
     );
-    observe_agent(machine, scope, intent, Some(registration)).await
+    let (_, stream) = observe_agent(machine, scope, intent, Some(identity)).await?;
+    let registration = AgentRegistration {
+        identity,
+        startup_socket,
+        health_socket,
+    };
+    registration.verify(machine, scope, &current)?;
+    Ok(AgentConnection {
+        registration,
+        stream,
+    })
 }
 
 async fn registration_agent(
@@ -1229,7 +1278,7 @@ async fn registration_agent(
     scope: &Scope,
     intent: &Intent,
     job: Job,
-) -> Result<Option<InstalledAgentIdentity>> {
+) -> Result<Option<AgentRegistration>> {
     if job == Job::Absent {
         require_agent_vacant(machine, scope, intent).await?;
         return Ok(None);
@@ -1237,10 +1286,10 @@ async fn registration_agent(
     let Job::Loaded(Some(pid)) = job else {
         bail!("Agent job has no corroborated PID");
     };
-    let observed = observe_agent(machine, scope, intent, None).await?.identity;
+    let (observed, _) = observe_agent(machine, scope, intent, None).await?;
     ensure!(observed.pid == pid, "Agent is outside the fixed job");
-    let proved = prove_agent(machine, scope, intent).await?.identity;
-    ensure!(proved == observed, "Agent registration changed");
+    let proved = prove_agent(machine, scope, intent).await?.registration;
+    ensure!(proved.identity == observed, "Agent registration changed");
     Ok(Some(proved))
 }
 
@@ -1404,17 +1453,12 @@ struct ProductEnvelope<T> {
     product: T,
 }
 
-async fn desktop_session_on_instance(
-    machine: &impl Machine,
-    scope: &Scope,
-    agent: InstalledAgentIdentity,
+async fn desktop_session_on_connection(
+    stream: &mut UnixStream,
     request: DesktopSessionRequest,
-    before_send: impl AsyncFnOnce() -> Result<()>,
 ) -> Result<DesktopSessionResponse> {
-    let mut stream = connect_to_instance(machine, scope, agent).await?;
-    before_send().await?;
     let reply: ProductEnvelope<ProductResponse> = exchange_on_connection(
-        &mut stream,
+        stream,
         &ProductEnvelope {
             product: ProductRequest::DesktopSession { request },
         },
@@ -1425,6 +1469,16 @@ async fn desktop_session_on_instance(
         ProductResponse::Blocked { issue } => Ok(DesktopSessionResponse::Blocked { issue }),
         _ => bail!("Unexpected installed desktop response"),
     }
+}
+
+async fn desktop_session_on_instance(
+    machine: &impl Machine,
+    scope: &Scope,
+    agent: InstalledAgentIdentity,
+    request: DesktopSessionRequest,
+) -> Result<DesktopSessionResponse> {
+    let mut stream = connect_to_instance(machine, scope, agent).await?;
+    desktop_session_on_connection(&mut stream, request).await
 }
 
 fn history_before(session: Uuid) -> Option<String> {
@@ -1449,7 +1503,6 @@ async fn verify_exited_runtime(
         DesktopSessionRequest::History {
             cursor: history_before(runtime.session),
         },
-        async || Ok(()),
     )
     .await?;
     let rows = match response {
@@ -1488,7 +1541,7 @@ async fn verify_exited_runtime(
 
 #[derive(Debug, Eq, PartialEq)]
 struct ServiceInstance {
-    agent: InstalledAgentIdentity,
+    agent: AgentRegistration,
     tmux: TmuxServer,
 }
 
@@ -1502,13 +1555,10 @@ pub(crate) struct FreshAction {
 impl FreshAction {
     async fn check_instance(&self, machine: &impl Machine, scope: &Scope) -> Result<()> {
         let intent = &self.record.intent;
-        let agent = prove_agent(machine, scope, intent).await?;
-        ensure!(
-            agent.identity == self.instance.agent,
-            "Installed service instance changed"
-        );
+        let agent = &self.instance.agent;
+        agent.reprove(machine, scope, intent).await?;
         let current = check_running_tmux(machine, scope, intent, &self.instance.tmux).await?;
-        check_agent_job(machine, &current, agent.identity)
+        agent.verify(machine, scope, &current)
     }
 
     fn check_record(&self, scope: &Scope) -> Result<()> {
@@ -1725,7 +1775,6 @@ impl InstalledServices {
             return Ok((status, None));
         };
         status.agent_ready = agent.is_some();
-        let server_ready = status.tmux_server_ready;
         let path = machine.catalog_path(scope);
         let catalog_matches_record = || {
             path.as_ref()
@@ -1733,26 +1782,40 @@ impl InstalledServices {
                 .and_then(|path| CatalogIdentity::read(path).ok())
                 .is_some_and(|identity| record.catalog.as_ref() == Some(&identity))
         };
+        let revision = agent.and_then(|_| {
+            path.as_ref()
+                .ok()
+                .and_then(|path| LiveCatalogRevision::read(path).ok())
+        });
+        let live_catalog_current = || {
+            catalog_matches_record()
+                && revision
+                    .as_ref()
+                    .zip(path.as_ref().ok())
+                    .is_some_and(|(revision, path)| revision.verify_at(path).is_ok())
+        };
+        let mut vacant_catalog_proof = None;
         let catalog_intact;
-        if let Some(identity) = agent {
-            let readiness = catalog_ready(machine, scope, identity).await;
-            catalog_intact = catalog_matches_record();
+        if let Some(agent) = agent {
+            let readiness = catalog_ready(machine, scope, agent.identity).await;
+            catalog_intact = live_catalog_current();
             match readiness {
                 Ok(()) if catalog_intact => status.catalog_ready = true,
                 Ok(()) => status.catalog_issue = Some(ProductIssue::CatalogUnsafe),
                 Err(issue) => status.catalog_issue = Some(issue),
             }
         } else if let (Ok(path), Some(catalog)) = (&path, &record.catalog) {
-            catalog_intact = lock_unrecorded_catalog(path)
-                .await
-                .is_ok_and(|proof| catalog.verify_locked(&proof).is_ok());
+            vacant_catalog_proof = lock_unrecorded_catalog(path).await.ok();
+            catalog_intact = vacant_catalog_proof
+                .as_ref()
+                .is_some_and(|proof| catalog.verify_locked(proof).is_ok());
         } else {
             catalog_intact = false;
         }
         let setup_tmux = if state.tmux == Job::Absent {
             exists(&scope.run().join("tmux.sock")).is_ok_and(|present| !present)
         } else {
-            tmux_definition && record.catalog.is_some() && server_ready
+            tmux_definition && record.catalog.is_some() && status.tmux_server_ready
         };
         let mut catalog_blocked = false;
         let setup_catalog = if agent.is_some() {
@@ -1762,7 +1825,10 @@ impl InstalledServices {
             catalog_blocked = !catalog_intact;
             catalog_intact
         } else if !record.complete && status.tmux_binary_ready && setup_tmux {
-            catalog_blocked = unrecorded_catalog(machine, scope, intent).await.is_err();
+            match unrecorded_catalog(machine, scope, intent).await {
+                Ok((_, proof)) => vacant_catalog_proof = proof,
+                Err(_) => catalog_blocked = true,
+            }
             !catalog_blocked
         } else {
             false
@@ -1774,17 +1840,92 @@ impl InstalledServices {
             && agent_definition
             && tmux_definition
             && status.tmux_binary_ready
-            && server_ready
+            && status.tmux_server_ready
         {
             status.can_repair = match agent {
-                Some(identity) => {
+                Some(agent) => {
                     status.catalog_ready
-                        && managed_runtimes(machine, scope, identity, &[])
+                        && managed_runtimes(machine, scope, agent.identity, &[])
                             .await
                             .is_ok()
                 }
                 None => true,
             };
+        }
+        if observe_repair && (status.agent_ready || status.can_setup || status.can_repair) {
+            // Recheck the services after catalog readiness and Runtime observation.
+            let registration = match agent {
+                Some(agent) => agent.reprove(machine, scope, intent).await.map(|()| None),
+                None => require_agent_vacant(machine, scope, intent)
+                    .await
+                    .map(|(_, vacancy)| Some(vacancy)),
+            };
+            let current = jobs(machine, scope).await;
+            let tmux_current = match (&server, &current) {
+                (Some((_, server)), Ok(current)) if status.tmux_server_ready => {
+                    verify_running_tmux(machine, scope, intent, server, current)
+                        .await
+                        .is_ok()
+                }
+                (_, Ok(current)) if state.tmux == Job::Absent => {
+                    current.tmux == Job::Absent
+                        && exists(&scope.run().join("tmux.sock")).is_ok_and(|present| !present)
+                }
+                _ => false,
+            };
+            status.tmux_server_ready &= tmux_current;
+            let registration_current = match (registration, &current, agent) {
+                (Ok(None), Ok(current), Some(agent)) => {
+                    agent.verify(machine, scope, current).is_ok()
+                }
+                (Ok(Some(vacancy)), Ok(current), None) => {
+                    current.agent == Job::Absent && vacancy.revalidate(scope, intent).is_ok()
+                }
+                _ => false,
+            };
+            let record_current = (|| {
+                Ok::<_, anyhow::Error>(
+                    read_record(scope)?.as_ref() == Some(record)
+                        && definition_exists(scope, AGENT, &intent.agent_definition)?
+                            == agent_definition
+                        && definition_exists(scope, TMUX, &intent.tmux_definition)?
+                            == tmux_definition,
+                )
+            })()
+            .unwrap_or(false);
+            let catalog_current = if agent.is_some() {
+                status.catalog_ready && live_catalog_current()
+            } else {
+                match (&record.catalog, &vacant_catalog_proof, &path) {
+                    (Some(catalog), Some(proof), _) => catalog.verify_locked(proof).is_ok(),
+                    (None, Some(proof), _) => proof.revalidate().is_ok(),
+                    (None, None, Ok(path)) => exists(path).is_ok_and(|present| !present),
+                    _ => false,
+                }
+            };
+            status.agent_ready &= registration_current && record_current;
+            if status.catalog_ready && !(status.agent_ready && catalog_current) {
+                status.catalog_ready = false;
+                status.catalog_issue = Some(if status.agent_ready {
+                    ProductIssue::CatalogUnsafe
+                } else {
+                    ProductIssue::CatalogUnavailable
+                });
+            }
+            let recovery_current =
+                registration_current && record_current && tmux_current && catalog_current;
+            status.can_setup &= recovery_current;
+            status.can_repair &= recovery_current;
+            catalog_blocked |= !catalog_current && registration_current && record_current;
+            if !registration_current || !record_current {
+                status.setup = SetupState::Blocked;
+                status.issue = Some(if record_current {
+                    ServiceIssue::LabelOccupied
+                } else {
+                    ServiceIssue::StateUnsafe
+                });
+                return Ok((status, None));
+            }
         }
         status.issue = if !record.complete {
             Some(if catalog_blocked {
@@ -1794,7 +1935,7 @@ impl InstalledServices {
             })
         } else if !status.tmux_binary_ready {
             Some(ServiceIssue::TmuxRequired)
-        } else if !server_ready {
+        } else if !status.tmux_server_ready {
             Some(ServiceIssue::TmuxUnavailable)
         } else if !status.agent_ready {
             Some(ServiceIssue::AgentUnavailable)
@@ -1817,7 +1958,7 @@ impl InstalledServices {
         &self,
         machine: &impl Machine,
         scope: &Scope,
-    ) -> std::result::Result<FreshAction, ProductIssue> {
+    ) -> std::result::Result<(FreshAction, LiveCatalogRevision), ProductIssue> {
         self.resources()
             .map_err(|_| ProductIssue::CatalogUnavailable)?;
         let record = read_record(scope)
@@ -1849,19 +1990,25 @@ impl InstalledServices {
         action
             .check_record(scope)
             .map_err(|_| ProductIssue::CatalogUnsafe)?;
+        let revision = revision.map_err(|_| ProductIssue::CatalogUnsafe)?;
         revision
-            .and_then(|revision| revision.verify_at(&action.catalog_path))
+            .verify_at(&action.catalog_path)
             .map_err(|_| ProductIssue::CatalogUnsafe)?;
-        Ok(action)
+        Ok((action, revision))
     }
 
     pub(crate) async fn fresh_action(&self) -> std::result::Result<FreshAction, ProductIssue> {
         #[cfg(all(test, debug_assertions))]
         if let Some(fixture) = &self.fixture {
-            return self.fresh_action_on(&fixture.machine, &fixture.scope).await;
+            return self
+                .fresh_action_on(&fixture.machine, &fixture.scope)
+                .await
+                .map(|(action, _)| action);
         }
         let scope = Scope::account().map_err(|_| ProductIssue::CatalogUnavailable)?;
-        self.fresh_action_on(&System, &scope).await
+        self.fresh_action_on(&System, &scope)
+            .await
+            .map(|(action, _)| action)
     }
 
     pub(super) async fn check_local_writer_admission(
@@ -1873,7 +2020,7 @@ impl InstalledServices {
             anyhow::anyhow!("Installed terminal admission unavailable ({issue:?})")
         })?;
         ensure!(
-            agent_pid.is_none_or(|pid| action.instance.agent.pid == pid),
+            agent_pid.is_none_or(|pid| action.instance.agent.identity.pid == pid),
             "Installed terminal agent changed"
         );
         let paths = self.paths()?;
@@ -1896,23 +2043,31 @@ impl InstalledServices {
             scope: &Scope,
             request: DesktopSessionRequest,
         ) -> std::result::Result<DesktopSessionResponse, ProductIssue> {
-            let action = services.fresh_action_on(machine, scope).await?;
-            timeout(
-                Duration::from_secs(5),
-                desktop_session_on_instance(
-                    machine,
-                    scope,
-                    action.instance.agent,
-                    request,
-                    async || {
-                        action.check_instance(machine, scope).await?;
-                        action.check_record(scope)
-                    },
-                ),
-            )
+            let (action, revision) = services.fresh_action_on(machine, scope).await?;
+            timeout(Duration::from_secs(5), async {
+                let identity = action.instance.agent.identity;
+                let unavailable = |_| ProductIssue::CatalogUnavailable;
+                let unsafe_catalog = |_| ProductIssue::CatalogUnsafe;
+                let mut stream = connect_to_instance(machine, scope, identity)
+                    .await
+                    .map_err(unavailable)?;
+                catalog_ready(machine, scope, identity).await?;
+                action
+                    .check_instance(machine, scope)
+                    .await
+                    .map_err(unavailable)?;
+                action.check_record(scope).map_err(unsafe_catalog)?;
+                revision
+                    .verify_at(&action.catalog_path)
+                    .map_err(unsafe_catalog)?;
+                #[cfg(all(test, debug_assertions))]
+                machine.desktop_mutation_dispatched();
+                desktop_session_on_connection(&mut stream, request)
+                    .await
+                    .map_err(unavailable)
+            })
             .await
             .map_err(|_| ProductIssue::CatalogUnavailable)?
-            .map_err(|_| ProductIssue::CatalogUnavailable)
         }
         let result = async {
             #[cfg(all(test, debug_assertions))]
@@ -1941,7 +2096,8 @@ impl InstalledServices {
             runtime_id: Uuid,
             check_generation: impl Fn() -> Result<()>,
         ) -> Result<Box<remote_sessions_host::w1_history::Route>> {
-            let mut stream = connect_to_instance(machine, scope, action.instance.agent).await?;
+            let mut stream =
+                connect_to_instance(machine, scope, action.instance.agent.identity).await?;
             action.check_instance(machine, scope).await?;
             action.check_record(scope)?;
             check_generation()?;
@@ -2166,7 +2322,8 @@ impl InstalledServices {
             .map_err(fault(ServiceIssue::StateUnsafe))?;
         let agent = registration_agent(machine, scope, &record.intent, state.agent)
             .await
-            .map_err(fault(ServiceIssue::LabelOccupied))?;
+            .map_err(fault(ServiceIssue::LabelOccupied))?
+            .map(|agent| agent.identity);
         let live_revision = if let Some(identity) = agent {
             require(
                 has_agent && record.catalog.is_some(),
@@ -2315,7 +2472,7 @@ impl InstalledServices {
             diagnose(machine, scope, AGENT).await;
         }
         let agent = ready.map_err(fault(ServiceIssue::AgentUnavailable))?;
-        let identity = agent.identity;
+        let identity = agent.registration.identity;
         drop(agent);
         let revision = LiveCatalogRevision::read(&catalog_path)
             .map_err(fault(ServiceIssue::CatalogBlocked))?;
@@ -2326,6 +2483,7 @@ impl InstalledServices {
             prove_agent(machine, scope, &record.intent)
                 .await
                 .map_err(fault(ServiceIssue::LabelOccupied))?
+                .registration
                 .identity
                 == identity,
             "Installed agent changed before Setup completion",
@@ -2472,8 +2630,8 @@ impl InstalledServices {
             let revision = LiveCatalogRevision::read(&catalog_path)
                 .map_err(fault(ServiceIssue::CatalogBlocked))?;
             let (catalog_result, runtimes) = tokio::join!(
-                catalog_ready(machine, scope, previous),
-                managed_runtimes(machine, scope, previous, &[]),
+                catalog_ready(machine, scope, previous.identity),
+                managed_runtimes(machine, scope, previous.identity, &[]),
             );
             catalog_result
                 .map_err(|issue| (ServiceIssue::CatalogBlocked, anyhow::anyhow!("{issue:?}")))?;
@@ -2482,20 +2640,23 @@ impl InstalledServices {
                 .await
                 .map_err(fault(ServiceIssue::RepairUnverified))?;
             require(
-                agent.identity == previous,
+                agent.registration == previous,
                 "Installed agent changed before restart",
             )
             .map_err(fault(ServiceIssue::RepairUnverified))?;
             let current = verify_dependencies()
                 .await
                 .map_err(fault(ServiceIssue::RepairUnverified))?;
-            check_agent_job(machine, &current, previous)
+            previous
+                .verify(machine, scope, &current)
                 .map_err(fault(ServiceIssue::RepairUnverified))?;
             revision
                 .verify_at(&catalog_path)
                 .map_err(fault(ServiceIssue::RepairUnverified))?;
             match agent.restart().await {
-                Ok(InstalledAgentReply::Restarting { identity }) if identity == previous => {
+                Ok(InstalledAgentReply::Restarting { identity })
+                    if identity == previous.identity =>
+                {
                     #[cfg(all(test, debug_assertions))]
                     machine.restart_acknowledged();
                 }
@@ -2532,14 +2693,14 @@ impl InstalledServices {
         };
 
         let verified = wait_for(|| async {
-            let replacement = prove_agent(machine, scope, intent).await?.identity;
+            let replacement = prove_agent(machine, scope, intent).await?.registration;
+            let identity = replacement.identity;
             ensure!(
-                previous
-                    .is_none_or(|old| old.instance != replacement.instance
-                        && old.birth != replacement.birth),
+                previous.is_none_or(|old| old.identity.instance != identity.instance
+                    && old.identity.birth != identity.birth),
                 "Verified replacement agent has not appeared"
             );
-            catalog_ready(machine, scope, replacement)
+            catalog_ready(machine, scope, identity)
                 .await
                 .map_err(|issue| anyhow::anyhow!("{issue:?}"))?;
             Ok(replacement)
@@ -2551,16 +2712,20 @@ impl InstalledServices {
         let replacement = verified.map_err(fault(ServiceIssue::RepairUnverified))?;
         let verification = timeout(RECONNECT_TIMEOUT, async {
             verify_dependencies().await?;
-            let observed = managed_runtimes(machine, scope, replacement, &live).await?;
+            let identity = replacement.identity;
+            let observed = managed_runtimes(machine, scope, identity, &live).await?;
             for runtime in live.iter().filter(|runtime| !observed.contains(runtime)) {
-                verify_exited_runtime(machine, scope, replacement, runtime).await?;
+                verify_exited_runtime(machine, scope, identity, runtime).await?;
             }
-            ensure!(
-                prove_agent(machine, scope, intent).await?.identity == replacement,
-                "Installed replacement changed during repair verification"
-            );
+            // Exact History exit reconciliation may write to the catalog.
+            let revision = LiveCatalogRevision::read(&catalog_path)?;
+            catalog_ready(machine, scope, identity)
+                .await
+                .map_err(|issue| anyhow::anyhow!("{issue:?}"))?;
+            replacement.reprove(machine, scope, intent).await?;
             let current = verify_dependencies().await?;
-            check_agent_job(machine, &current, replacement)
+            replacement.verify(machine, scope, &current)?;
+            revision.verify_at(&catalog_path)
         });
         verification
             .await
@@ -2878,6 +3043,12 @@ mod tests {
         Socket,
     }
 
+    enum CatalogProbeDrift {
+        Provision(PathBuf),
+        AgentRegistration(PathBuf),
+        TmuxGeneration,
+    }
+
     #[derive(Default)]
     struct Recorded {
         commands: Vec<Vec<OsString>>,
@@ -2886,6 +3057,8 @@ mod tests {
         withhold_registration_proof: bool,
         fault_catalog_probe: bool,
         fault_catalog_on_probe: Option<usize>,
+        drift_after_catalog_probe: Option<(usize, CatalogProbeDrift)>,
+        desktop_mutations: usize,
         change_service_on_probe: Option<ProbeServiceChange>,
         changed_tmux_generation: Option<Uuid>,
         hide_agent_job: bool,
@@ -3324,7 +3497,36 @@ mod tests {
             if let Some(path) = replacement {
                 replace_catalog(&path)?;
             }
+            let mut observed = self.observations.lock().unwrap();
+            if let Some((_, drift)) =
+                observed
+                    .drift_after_catalog_probe
+                    .take_if(|(remaining, _)| {
+                        *remaining -= 1;
+                        *remaining == 0
+                    })
+            {
+                assert!(matches!(response, ProductResponse::Ready {}));
+                match drift {
+                    CatalogProbeDrift::Provision(path) => {
+                        remote_sessions_host::installed::set_catalog_meta_provision_fixture(
+                            &path,
+                            Uuid::new_v4(),
+                        )?;
+                    }
+                    CatalogProbeDrift::AgentRegistration(socket) => {
+                        fs::rename(&socket, socket.with_extension("parked"))?;
+                    }
+                    CatalogProbeDrift::TmuxGeneration => {
+                        observed.changed_tmux_generation = Some(Uuid::new_v4());
+                    }
+                }
+            }
             Ok(response)
+        }
+
+        fn desktop_mutation_dispatched(&self) {
+            self.observations.lock().unwrap().desktop_mutations += 1;
         }
 
         fn launchd_listener(&self, stream: &UnixStream) -> Result<()> {
@@ -3571,7 +3773,6 @@ exec "$tmux" "${{args[@]}}"
                 &self.scope,
                 agent,
                 DesktopSessionRequest::History { cursor },
-                async || Ok(()),
             )
             .await
             .unwrap();
@@ -3594,6 +3795,7 @@ exec "$tmux" "${{args[@]}}"
             let before = prove_agent(&self.machine, &self.scope, intent)
                 .await
                 .unwrap()
+                .registration
                 .identity;
             let restarts = self.machine.observations.lock().unwrap().restarts;
             let commands_before = self.machine.entries().len();
@@ -3621,7 +3823,6 @@ exec "$tmux" "${{args[@]}}"
                     expected_runtime_id: operation.runtime_id,
                     mutation_id: operation.mutation_id,
                 },
-                async || Ok(()),
             );
             let repair = async {
                 timeout(INVENTORY_TIMEOUT, async {
@@ -3649,7 +3850,6 @@ exec "$tmux" "${{args[@]}}"
                                     expected_runtime_id: operation.runtime_id,
                                     mutation_id: Uuid::nil(),
                                 },
-                                async || Ok(()),
                             )
                             .await
                             .unwrap()
@@ -3728,6 +3928,7 @@ exec "$tmux" "${{args[@]}}"
             let after = prove_agent(&self.machine, &self.scope, intent)
                 .await
                 .unwrap()
+                .registration
                 .identity;
             assert_eq!(after.registration, before.registration);
             assert_ne!(after.instance, before.instance);
@@ -3745,7 +3946,6 @@ exec "$tmux" "${{args[@]}}"
                     expected_runtime_id: operation.runtime_id,
                     mutation_id: operation.mutation_id,
                 },
-                async || Ok(()),
             )
             .await
             .unwrap();
@@ -4143,6 +4343,180 @@ exec "$tmux" "${{args[@]}}"
             stopped(active_stop)
         );
         bridge.detach(&observer.view_id);
+    }
+
+    #[tokio::test]
+    async fn w3_history_ipc_revalidates_rename_and_stop_at_dispatch() {
+        use remote_sessions_host::installed::set_catalog_meta_provision_fixture;
+
+        let fixture = Fixture::new(false);
+        let record = fixture.setup().await;
+        let runtime = fixture.create_managed().await;
+        let catalog = fixture.scope.catalog();
+        let identity = record.catalog.as_ref().unwrap();
+        let registration = startup_socket(&fixture.scope.run(), record.intent.registration);
+        let mutation_id = Uuid::new_v4();
+        let rename = || DesktopSessionRequest::Rename {
+            session_id: runtime.session,
+            mutation_id,
+            expected_title_revision: 0,
+            display_name: "Final proof".into(),
+        };
+        let operation = StopIdentity {
+            session_id: runtime.session,
+            runtime_id: runtime.runtime,
+            mutation_id: Uuid::new_v4(),
+        };
+        let stop = || DesktopSessionRequest::Stop {
+            session_id: operation.session_id,
+            expected_runtime_id: operation.runtime_id,
+            mutation_id: operation.mutation_id,
+        };
+        for is_rename in [true, false] {
+            for (drift, issue) in [
+                (
+                    CatalogProbeDrift::Provision(catalog.clone()),
+                    ProductIssue::CatalogUnsafe,
+                ),
+                (
+                    CatalogProbeDrift::AgentRegistration(registration.clone()),
+                    ProductIssue::CatalogUnavailable,
+                ),
+                (
+                    CatalogProbeDrift::TmuxGeneration,
+                    ProductIssue::CatalogUnavailable,
+                ),
+            ] {
+                fixture
+                    .machine
+                    .observations
+                    .lock()
+                    .unwrap()
+                    .drift_after_catalog_probe = Some((2, drift));
+                assert_eq!(
+                    fixture
+                        .bridge
+                        .local_session_product(if is_rename { rename() } else { stop() })
+                        .await,
+                    DesktopSessionResponse::Blocked { issue },
+                );
+                {
+                    let mut observed = fixture.machine.observations.lock().unwrap();
+                    assert!(observed.drift_after_catalog_probe.is_none());
+                    assert_eq!(observed.desktop_mutations, 0);
+                    observed.changed_tmux_generation = None;
+                }
+                assert_eq!(CatalogIdentity::read(&catalog).unwrap(), *identity);
+                assert_eq!(
+                    fixture
+                        .bridge
+                        .local_session_product(DesktopSessionRequest::StopStatus {
+                            session_id: operation.session_id,
+                            expected_runtime_id: operation.runtime_id,
+                            mutation_id: operation.mutation_id,
+                        })
+                        .await,
+                    DesktopSessionResponse::Stop {
+                        operation,
+                        status: StopStatus::Unconfirmed
+                    },
+                );
+                if registration.with_extension("parked").exists() {
+                    fs::rename(registration.with_extension("parked"), &registration).unwrap();
+                }
+                set_catalog_meta_provision_fixture(&catalog, identity.provision).unwrap();
+            }
+        }
+        assert!(matches!(
+            fixture.bridge.local_session_product(rename()).await,
+            DesktopSessionResponse::Renamed {
+                title_revision: 1,
+                ..
+            }
+        ));
+        assert_eq!(
+            fixture.bridge.local_session_product(stop()).await,
+            DesktopSessionResponse::Stop {
+                operation,
+                status: StopStatus::Stopped
+            },
+        );
+        assert_eq!(
+            fixture
+                .machine
+                .observations
+                .lock()
+                .unwrap()
+                .desktop_mutations,
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn w3_agent_registration_capabilities_recheck_refuses_stale_proofs() {
+        use remote_sessions_host::installed::set_catalog_meta_provision_fixture;
+
+        let fixture = Fixture::new(false);
+        let mut record = fixture.setup().await;
+        record.complete = false;
+        save_record(&fixture.scope, &record, true).unwrap();
+        let catalog = fixture.scope.catalog();
+        let identity = record.catalog.as_ref().unwrap();
+        let registration = startup_socket(&fixture.scope.run(), record.intent.registration);
+        let before = fixture.machine.bootstrap_entries();
+        for (drift, service_issue, product_issue) in [
+            (
+                CatalogProbeDrift::Provision(catalog.clone()),
+                ServiceIssue::CatalogBlocked,
+                ProductIssue::CatalogUnsafe,
+            ),
+            (
+                CatalogProbeDrift::AgentRegistration(registration.clone()),
+                ServiceIssue::LabelOccupied,
+                ProductIssue::CatalogUnavailable,
+            ),
+        ] {
+            let record_before = fs::read(fixture.scope.record()).unwrap();
+            let revision_before = LiveCatalogRevision::read(&catalog).unwrap();
+            let commands_before = fixture.machine.entries().len();
+            fixture
+                .machine
+                .observations
+                .lock()
+                .unwrap()
+                .drift_after_catalog_probe = Some((1, drift));
+            let status = fixture.bridge.service_status().await;
+            // The probe deliberately changes either the catalog contents or
+            // the registration socket. Recheck must leave the record alone.
+            assert_eq!(fs::read(fixture.scope.record()).unwrap(), record_before);
+            assert_eq!(CatalogIdentity::read(&catalog).unwrap(), *identity);
+            assert_eq!(
+                LiveCatalogRevision::read(&catalog).unwrap() != revision_before,
+                service_issue == ServiceIssue::CatalogBlocked
+            );
+            assert_observational_commands(
+                &fixture.machine.entries()[commands_before..],
+                &record.intent.tmux,
+            );
+            assert!(!status.catalog_ready && !status.can_setup && !status.can_repair);
+            assert_eq!(status.issue, Some(service_issue));
+            assert_eq!(status.catalog_issue, Some(product_issue));
+            assert_eq!(
+                status.agent_ready,
+                service_issue == ServiceIssue::CatalogBlocked
+            );
+            assert!(status.tmux_binary_ready && status.tmux_server_ready);
+            assert_eq!(status.tmux_binary_version.as_deref(), Some(TMUX_VERSION));
+            assert_eq!(status.tmux_server_version.as_deref(), Some(TMUX_VERSION));
+            if registration.with_extension("parked").exists() {
+                fs::rename(registration.with_extension("parked"), &registration).unwrap();
+            }
+            set_catalog_meta_provision_fixture(&catalog, identity.provision).unwrap();
+        }
+        assert_eq!(fixture.machine.bootstrap_entries(), before);
+        let observed = fixture.machine.observations.lock().unwrap();
+        assert_eq!(observed.restarts, 0);
+        assert_eq!(observed.desktop_mutations, 0);
     }
 
     #[tokio::test]
@@ -4721,7 +5095,7 @@ exec "$tmux" "${{args[@]}}"
         let live = observe_agent(&fixture.machine, &fixture.scope, &record.intent, None)
             .await
             .unwrap();
-        let live_pid = live.identity.pid;
+        let live_pid = live.0.pid;
         assert_eq!(
             jobs(&fixture.machine, &fixture.scope).await.unwrap().agent,
             Job::Loaded(Some(live_pid))
@@ -4962,6 +5336,51 @@ exec "$tmux" "${{args[@]}}"
     }
 
     #[tokio::test]
+    async fn w3_installed_agent_repair_revalidates_replacement_catalog() {
+        // The second probe sees the first replacement readiness. The third
+        // sees readiness again after Runtime and exact exit reconciliation.
+        for (probe, expected) in [
+            (2, "CatalogUnsafe"),
+            (3, "Installed catalog contents changed after agent proof"),
+        ] {
+            // A failed readiness probe quarantines the agent's catalog lane.
+            // Each drift must start with an independently healthy installation.
+            let fixture = Fixture::new(false);
+            let mut record = fixture.setup().await;
+            let runtime = fixture.create_managed().await;
+            record.complete = false;
+            save_record(&fixture.scope, &record, true).unwrap();
+            let machine = &fixture.machine;
+            let catalog = fixture.scope.catalog();
+            let identity = record.catalog.as_ref().unwrap();
+            let bootstraps = machine.bootstrap_entries();
+            let installed = fixture.bridge.installed.as_ref().unwrap();
+            machine
+                .observations
+                .lock()
+                .unwrap()
+                .drift_after_catalog_probe =
+                Some((probe, CatalogProbeDrift::Provision(catalog.clone())));
+            let (issue, error) = installed
+                .repair_owned(machine, &fixture.scope)
+                .await
+                .unwrap_err();
+            assert_eq!(issue, ServiceIssue::RepairUnverified);
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(read_record(&fixture.scope).unwrap().as_ref(), Some(&record));
+            assert_eq!(CatalogIdentity::read(&catalog).unwrap(), *identity);
+            let status = fixture.bridge.service_status().await;
+            assert!(status.tmux_binary_ready && status.tmux_server_ready);
+            assert!(!status.catalog_ready && !status.can_setup && !status.can_repair);
+            assert_eq!(machine.process(runtime.pid).unwrap().birth, runtime.birth);
+            assert_eq!(machine.bootstrap_entries(), bootstraps);
+            let observed = machine.observations.lock().unwrap();
+            assert!(observed.drift_after_catalog_probe.is_none());
+            assert_eq!(observed.restarts, 1);
+        }
+    }
+
+    #[tokio::test]
     async fn w3_installed_agent_repair() {
         assert_eq!(history_before(Uuid::nil()), None);
         assert_eq!(history_before(Uuid::from_u128(1)), None);
@@ -4977,7 +5396,11 @@ exec "$tmux" "${{args[@]}}"
         let intent = &record.intent;
         let bootstraps = machine.bootstrap_entries();
         let installed = fixture.bridge.installed.as_ref().unwrap();
-        let original_agent = prove_agent(machine, scope, intent).await.unwrap().identity;
+        let original_agent = prove_agent(machine, scope, intent)
+            .await
+            .unwrap()
+            .registration
+            .identity;
         let catalog = scope.catalog();
         provision_fixture(&catalog.with_file_name("replacement-catalog")).unwrap();
         for (change, expected) in [
@@ -5012,7 +5435,11 @@ exec "$tmux" "${{args[@]}}"
                 fs::rename(catalog.with_file_name("retained-catalog"), &catalog).unwrap();
             }
             assert_eq!(
-                prove_agent(machine, scope, intent).await.unwrap().identity,
+                prove_agent(machine, scope, intent)
+                    .await
+                    .unwrap()
+                    .registration
+                    .identity,
                 original_agent
             );
             assert_eq!(machine.bootstrap_entries(), bootstraps);
@@ -5127,7 +5554,11 @@ exec "$tmux" "${{args[@]}}"
             Some((natural.pane.clone(), natural.pid));
         let status = fixture.bridge.repair_agent().await;
         assert!(status.ready(), "{status:?}");
-        let replacement = prove_agent(machine, scope, intent).await.unwrap().identity;
+        let replacement = prove_agent(machine, scope, intent)
+            .await
+            .unwrap()
+            .registration
+            .identity;
         let history = fixture
             .history(replacement, history_before(natural.session))
             .await;
@@ -5305,10 +5736,18 @@ exec "$tmux" "${{args[@]}}"
         let independent_identity = file_identity(&fs::metadata(&independent_socket).unwrap());
         let before_catalog = fs::read(scope.catalog().join("catalog.sqlite3")).unwrap();
         let before_tmux = tmux_server(machine, scope, intent).await.unwrap();
-        let before = prove_agent(machine, scope, intent).await.unwrap().identity;
+        let before = prove_agent(machine, scope, intent)
+            .await
+            .unwrap()
+            .registration
+            .identity;
         let status = fixture.bridge.repair_agent().await;
         assert!(status.ready(), "{status:?}");
-        let after = prove_agent(machine, scope, intent).await.unwrap().identity;
+        let after = prove_agent(machine, scope, intent)
+            .await
+            .unwrap()
+            .registration
+            .identity;
         assert_eq!(after.registration, before.registration);
         assert_ne!(after.instance, before.instance);
         assert_ne!(after.birth, before.birth);
