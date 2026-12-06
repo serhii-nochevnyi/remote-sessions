@@ -225,7 +225,7 @@ pub mod wifi {
             self.state.clone()
         }
 
-        // Queue the request on this connection before the native owner releases its lock.
+        // @invariant: Queue the request on this connection before the native owner releases its lock.
         pub fn confirm_fingerprint(
             &self,
             attempt_id: AttemptId,
