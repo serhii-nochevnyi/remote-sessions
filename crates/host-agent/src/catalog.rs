@@ -11,7 +11,7 @@ use crate::{
 use anyhow::{Context, Result as AnyResult, ensure};
 use nix::{libc, unistd::geteuid};
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, ffi, params,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -297,25 +297,23 @@ impl CatalogFiles {
         })
     }
 
-    fn verify(&self, dir: &Path) -> CatalogResult<()> {
+    fn verify_identity(&self, dir: &Path) -> CatalogResult<()> {
         let current = Self::inspect(dir)?;
         if self.db != current.db || self.record != current.record {
             return Err(ProductIssue::CatalogUnsafe);
         }
-        let mut db = file_options()
-            .read(true)
-            .open(dir.join(DB))
-            .map_err(storage_error)?;
-        if private_file(&db.metadata().map_err(storage_error)?)? != self.db {
-            return Err(ProductIssue::CatalogUnsafe);
-        }
-        let mut header = [0; 16];
-        db.read_exact(&mut header)
-            .map_err(|_| ProductIssue::CatalogUnavailable)?;
-        if &header != b"SQLite format 3\0" {
-            return Err(ProductIssue::CatalogUnavailable);
-        }
         Ok(())
+    }
+
+    fn verify(&self, dir: &Path, db: &Connection) -> CatalogResult<()> {
+        self.verify_identity(dir)?;
+        catalog_header(db).map(drop)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_verified(&self, dir: &Path) -> CatalogResult<()> {
+        let db = open_catalog_reader(dir)?;
+        self.verify(dir, &db)
     }
 
     fn provision_id(&self, dir: &Path) -> CatalogResult<Uuid> {
@@ -335,30 +333,61 @@ impl CatalogFiles {
 
     fn read_only(&self, dir: &Path) -> CatalogResult<(Connection, fs::Metadata)> {
         let path = dir.join(DB);
-        let mut file = file_options()
-            .read(true)
-            .open(&path)
-            .map_err(storage_error)?;
-        let before = file.metadata().map_err(storage_error)?;
-        let mut header = [0; 20];
-        file.read_exact(&mut header).map_err(storage_error)?;
-        if private_file(&before)? != self.db
-            || &header[..16] != b"SQLite format 3\0"
-            || header[18..20] != [1, 1]
-        {
+        let before = fs::symlink_metadata(&path).map_err(storage_error)?;
+        if private_file(&before)? != self.db {
             return Err(ProductIssue::CatalogUnsafe);
         }
-        let db = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(database_error)?;
+        let db = open_catalog_reader(dir)?;
+        self.verify_identity(dir)?;
+        if catalog_header(&db)?[18..20] != [1, 1] {
+            return Err(ProductIssue::CatalogUnsafe);
+        }
         db.busy_timeout(Duration::from_millis(u64::from(BUSY_TIMEOUT_MS)))
             .map_err(database_error)?;
         db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;")
             .map_err(database_error)?;
         Ok((db, before))
     }
+}
+
+fn open_catalog_reader(dir: &Path) -> CatalogResult<Connection> {
+    Connection::open_with_flags(
+        dir.join(DB),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(database_error)
+}
+
+fn catalog_header(db: &Connection) -> CatalogResult<[u8; 20]> {
+    let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
+    let mut header = [0; 20];
+    // A raw descriptor close can drop this process's SQLite locks on the
+    // inode. Read through SQLite's own VFS file so SQLite owns all closes.
+    // SAFETY: The connection stays alive and is used only by this thread.
+    // FILE_POINTER returns its borrowed main file, and xRead writes exactly
+    // the requested number of bytes into the supplied buffer.
+    unsafe {
+        if ffi::sqlite3_file_control(
+            db.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_FILE_POINTER,
+            (&raw mut file).cast(),
+        ) != ffi::SQLITE_OK
+        {
+            return Err(ProductIssue::CatalogUnavailable);
+        }
+        let read = file
+            .as_ref()
+            .and_then(|file| file.pMethods.as_ref())
+            .and_then(|methods| methods.xRead)
+            .ok_or(ProductIssue::CatalogUnavailable)?;
+        if read(file, header.as_mut_ptr().cast(), header.len() as i32, 0) != ffi::SQLITE_OK
+            || &header[..16] != b"SQLite format 3\0"
+        {
+            return Err(ProductIssue::CatalogUnavailable);
+        }
+    }
+    Ok(header)
 }
 
 pub fn product_catalog_directory(path: &Path) -> AnyResult<PathBuf> {
@@ -411,7 +440,7 @@ pub fn installed_catalog_identity(
     let inspect = || -> CatalogResult<_> {
         let directory = private_directory(dir)?;
         let files = CatalogFiles::inspect(dir)?;
-        files.verify(dir)?;
+        files.open_verified(dir)?;
         let provision = files.provision_id(dir)?;
         let identities = [directory, files.db, files.record]
             .map(|(device, inode)| crate::model::LocalFileIdentity { device, inode });
@@ -441,7 +470,7 @@ impl UnrecordedInstalledCatalog {
         let validate = || -> CatalogResult<_> {
             let dir = &self.lock.dir;
             self.lock.validate()?;
-            self.files.verify(dir)?;
+            self.files.open_verified(dir)?;
             let after = fs::symlink_metadata(dir.join(DB)).map_err(storage_error)?;
             let fingerprint = |meta: &fs::Metadata| {
                 (
@@ -474,7 +503,6 @@ pub fn lock_unrecorded_installed_catalog(dir: &Path) -> AnyResult<UnrecordedInst
     let validate = || -> CatalogResult<_> {
         let lock = CatalogLock::open(dir, false, false)?;
         let files = CatalogFiles::inspect(dir)?;
-        files.verify(dir)?;
         let provision = files.provision_id(dir)?;
         let (mut db, before) = files.read_only(dir)?;
         let snapshot = db.transaction().map_err(database_error)?;
@@ -729,14 +757,15 @@ fn validate_read_only_catalog(
         return Err(ProductIssue::CatalogUnsupported);
     }
     validate_schema(snapshot, version)?;
-    let provision: String = snapshot
+    let provision: Option<String> = snapshot
         .query_row(
             "SELECT provision FROM catalog_meta WHERE singleton = 1",
             [],
             |row| row.get(0),
         )
+        .optional()
         .map_err(database_error)?;
-    if Uuid::try_parse(&provision).ok() != Some(expected_provision) {
+    if provision.as_deref().and_then(|id| Uuid::try_parse(id).ok()) != Some(expected_provision) {
         return Err(ProductIssue::CatalogUnsafe);
     }
     Ok(())
@@ -1170,17 +1199,39 @@ pub(crate) fn revalidate_w1_enrollment(
     source: &W1Source,
     expected_version: i32,
     expected: &[Operation],
-) -> CatalogResult<Connection> {
+) -> CatalogResult<W1CatalogSnapshot> {
     let ids = expected
         .iter()
         .map(|operation| operation.runtime_id)
         .collect::<Vec<_>>();
-    let (reader, version, operations) =
+    let (snapshot, version, operations) =
         read_w1_snapshot(dir, source.catalog, source.provision, &ids)?;
     if version != expected_version || operations != expected {
         return Err(ProductIssue::PendingUnavailable);
     }
-    Ok(reader)
+    Ok(snapshot)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) struct W1CatalogSnapshot {
+    reader: Connection,
+    directory: PathBuf,
+    directory_identity: Identity,
+    files: CatalogFiles,
+    provision: Uuid,
+}
+
+#[cfg(target_os = "macos")]
+impl W1CatalogSnapshot {
+    pub(crate) fn verify(&self) -> CatalogResult<()> {
+        self.files.verify(&self.directory, &self.reader)?;
+        if private_directory(&self.directory)? != self.directory_identity
+            || self.files.provision_id(&self.directory)? != self.provision
+        {
+            return Err(ProductIssue::CatalogUnsafe);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1189,10 +1240,9 @@ fn read_w1_snapshot(
     expected_catalog: [Identity; 3],
     expected_provision: Uuid,
     ids: &[Uuid],
-) -> CatalogResult<(Connection, i32, Vec<Operation>)> {
+) -> CatalogResult<(W1CatalogSnapshot, i32, Vec<Operation>)> {
     let directory = private_directory(dir)?;
     let files = CatalogFiles::inspect(dir)?;
-    files.verify(dir)?;
     if [directory, files.db, files.record] != expected_catalog
         || files.provision_id(dir)? != expected_provision
         || ids.len() > HISTORY_PAGE_LIMIT
@@ -1207,15 +1257,19 @@ fn read_w1_snapshot(
     }
     validate_read_only_catalog(&db, version, expected_provision)?;
     let operations = operations_by_runtime(&db, ids)?;
-    files.verify(dir)?;
-    if private_directory(dir)? != directory || files.provision_id(dir)? != expected_provision {
-        return Err(ProductIssue::CatalogUnsafe);
-    }
+    let snapshot = W1CatalogSnapshot {
+        reader: db,
+        directory: dir.to_owned(),
+        directory_identity: directory,
+        files,
+        provision: expected_provision,
+    };
+    snapshot.verify()?;
     let launched = operations
         .into_iter()
         .filter(|operation| operation.launched_identity().is_some())
         .collect();
-    Ok((db, version, launched))
+    Ok((snapshot, version, launched))
 }
 
 fn operations_by_runtime(connection: &Connection, ids: &[Uuid]) -> CatalogResult<Vec<Operation>> {
@@ -1356,6 +1410,8 @@ pub(crate) struct Catalog {
     stop_before_arm_commit: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     #[cfg(all(test, target_os = "macos"))]
     stop_after_arm_commit: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    #[cfg(all(test, target_os = "macos"))]
+    enrollment_before_commit: Option<(oneshot::Sender<()>, oneshot::Receiver<bool>)>,
 }
 
 impl Catalog {
@@ -1402,7 +1458,7 @@ impl Catalog {
         if quick_check != "ok" {
             return Err(ProductIssue::CatalogUnavailable);
         }
-        files.verify(dir)?;
+        files.verify(dir, &connection)?;
         if version < SCHEMA_VERSION {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1436,6 +1492,8 @@ impl Catalog {
             stop_before_arm_commit: None,
             #[cfg(all(test, target_os = "macos"))]
             stop_after_arm_commit: None,
+            #[cfg(all(test, target_os = "macos"))]
+            enrollment_before_commit: None,
         })
     }
 
@@ -1776,6 +1834,7 @@ impl Catalog {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(database_error)?;
+        validate_read_only_catalog(&tx, SCHEMA_VERSION, self.provision_id)?;
         let session = session_id.to_string();
         let mutation = mutation_id.to_string();
         let current = tx.query_row(
@@ -1850,10 +1909,46 @@ impl Catalog {
     }
 
     pub(crate) fn stop_record(&self, mutation_id: Uuid) -> CatalogResult<Option<StopRecord>> {
-        self.connection.query_row(
+        Self::read_stop_record(&self.connection, mutation_id)
+    }
+
+    fn read_stop_record(db: &Connection, mutation_id: Uuid) -> CatalogResult<Option<StopRecord>> {
+        db.query_row(
             "SELECT mutation_id, session_id, runtime_id, witness, disposition FROM stop_operations WHERE mutation_id = ?1",
             [mutation_id.to_string()], read_stop,
         ).optional().map_err(database_error)
+    }
+
+    pub(crate) fn fresh_stop_history(
+        &self,
+        session_id: Uuid,
+    ) -> CatalogResult<Option<HistoryRecord>> {
+        let snapshot = self
+            .connection
+            .unchecked_transaction()
+            .map_err(database_error)?;
+        validate_read_only_catalog(&snapshot, SCHEMA_VERSION, self.provision_id)?;
+        self.history_exact(session_id)
+    }
+
+    pub(crate) fn stop_dispatch_proof(
+        &self,
+        operation: StopIdentity,
+        witness: &StopWitness,
+    ) -> CatalogResult<Connection> {
+        let (reader, _) = self.files.read_only(&self.lock.dir)?;
+        reader
+            .execute_batch("BEGIN DEFERRED")
+            .map_err(database_error)?;
+        validate_read_only_catalog(&reader, SCHEMA_VERSION, self.provision_id)?;
+        if !Self::read_stop_record(&reader, operation.mutation_id)?.is_some_and(|saved| {
+            saved.operation == operation
+                && saved.disposition == StopDisposition::Armed
+                && saved.witness.as_ref() == Some(witness)
+        }) {
+            return Err(ProductIssue::PendingUnavailable);
+        }
+        Ok(reader)
     }
 
     pub(crate) fn record_stop(
@@ -1880,6 +1975,7 @@ impl Catalog {
         };
         let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)
             .map_err(database_error)?;
+        validate_read_only_catalog(&tx, SCHEMA_VERSION, self.provision_id)?;
         if let Some(witness) = &witness {
             let current = self.history_exact(operation.session_id)?;
             if !matches!(current, Some(record) if record.matches_stop(operation, witness)
@@ -1933,12 +2029,25 @@ impl Catalog {
         }
         let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)
             .map_err(database_error)?;
-        let current = self.history_exact(operation.session_id)?;
-        if !current.is_some_and(|record| {
-            record.has_stop_witness(operation, witness)
-                && (!matches!(to, Stopped | NotStopped)
-                    || record.row.observation != HistoryObservation::ConfirmedExited)
-        }) {
+        if (from, to) == (Armed, Refused) {
+            // A proved refusal can settle from the exact journal even when
+            // catalog drift makes the History projection unreadable.
+            let Some(saved) = self.stop_record(operation.mutation_id)?.filter(|saved| {
+                saved.operation == operation && saved.witness.as_ref() == Some(witness)
+            }) else {
+                return Ok(false);
+            };
+            if saved.disposition == Refused {
+                return Ok(true);
+            }
+        } else if !self
+            .history_exact(operation.session_id)?
+            .is_some_and(|record| {
+                record.has_stop_witness(operation, witness)
+                    && (!matches!(to, Stopped | NotStopped)
+                        || record.row.observation != HistoryObservation::ConfirmedExited)
+            })
+        {
             return Ok(false);
         }
         let changed = tx
@@ -2365,9 +2474,14 @@ impl Catalog {
             ).map_err(database_error)?;
             accepted += 1;
         }
-        // The W1 read transaction holds the corroborated operation rows
-        // stable until the destination commits.
-        let _source_proof = before_commit()?;
+        let _peers = before_commit()?;
+        #[cfg(all(test, target_os = "macos"))]
+        if let Some((entered, release)) = self.enrollment_before_commit.take() {
+            let _ = entered.send(());
+            if !matches!(release.blocking_recv(), Ok(true)) {
+                return Err(ProductIssue::PendingUnavailable);
+            }
+        }
         tx.commit().map_err(database_error)?;
         Ok(accepted)
     }
@@ -2378,11 +2492,18 @@ impl Catalog {
         old: &LegacyHistoryProof,
         stamped: &LegacyHistoryProof,
     ) -> CatalogResult<bool> {
-        self.connection.execute(
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(database_error)?;
+        validate_read_only_catalog(&tx, SCHEMA_VERSION, self.provision_id)?;
+        let changed = tx.execute(
             "UPDATE legacy_history SET proof = ?1
              WHERE session_id = ?2 AND proof IN (?3, ?1) AND origin = 'legacy_managed' AND confirmed_exit IS NULL",
             params![json(stamped)?, id.to_string(), json(old)?],
-        ).map(|changed| changed == 1).map_err(database_error)
+        ).map_err(database_error)?;
+        tx.commit().map_err(database_error)?;
+        Ok(changed == 1)
     }
 
     pub(crate) fn confirm_legacy_exit(
@@ -2434,7 +2555,7 @@ impl Catalog {
 
     fn validate_files(&self) -> CatalogResult<()> {
         self.lock.validate()?;
-        self.files.verify(&self.lock.dir)?;
+        self.files.verify(&self.lock.dir, &self.connection)?;
         if self.files.provision_id(&self.lock.dir)? != self.provision_id {
             return Err(ProductIssue::CatalogUnsafe);
         }
@@ -2557,12 +2678,13 @@ impl StopAbandonment {
             witness,
         } = self;
         runtime.spawn(async move {
-            // Once abandonment is known, a caller deadline cannot discard the
-            // write. Keep Repair fenced through queueing and file verification.
-            let _ = lane
-                .jobs
-                .send(Box::new(move |slot, _| {
-                    let _admitted = admitted;
+            // A caller timeout cannot discard affirmative non-dispatch proof.
+            // Keep Repair fenced while waiting out contention between attempts.
+            let result = loop {
+                let (finished, attempt) = oneshot::channel();
+                let witness = witness.clone();
+                let guard = admitted.clone();
+                let job: Job = Box::new(move |slot, _| {
                     let result = CatalogLane::with_catalog(slot, |catalog| {
                         catalog.advance_stop(
                             operation,
@@ -2571,15 +2693,43 @@ impl StopAbandonment {
                             StopDisposition::Refused,
                         )
                     });
-                    let _ = reply.send(result);
-                }))
-                .await;
+                    drop(guard);
+                    let _ = finished.send(result);
+                });
+                if lane.jobs.send(job).await.is_err() {
+                    break Err(ProductIssue::CatalogUnavailable);
+                }
+                match attempt.await {
+                    Ok(Err(ProductIssue::CatalogBusy)) => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    Ok(result) => break result,
+                    Err(_) => break Err(ProductIssue::CatalogUnavailable),
+                }
+            };
+            drop(admitted);
+            let _ = reply.send(result);
         });
         response
     }
 }
 
 impl CatalogLane {
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) async fn pause_enrollment_commit_fixture(
+        &self,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
+        let (entered, running) = oneshot::channel();
+        let (release, held) = oneshot::channel();
+        self.run(move |catalog, _| {
+            catalog.enrollment_before_commit = Some((entered, held));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        (running, release)
+    }
+
     #[cfg(all(test, target_os = "macos"))]
     pub(super) async fn pause_stop_arm_fixture(
         &self,
@@ -2752,15 +2902,22 @@ impl CatalogLane {
         &self,
         rows: Vec<(SessionHistoryRow, LegacyHistoryProof)>,
         source: W1Source,
-        recheck: impl FnOnce() -> CatalogResult<T> + Send + 'static,
+        directory: PathBuf,
+        expected: (i32, Vec<Operation>),
+        recheck: impl FnOnce(&W1CatalogSnapshot) -> CatalogResult<T> + Send + 'static,
     ) -> CatalogResult<usize> {
         self.submit(None, move |catalog, _, reply| {
+            // Own the source snapshot outside the destination transaction so
+            // errors in its final checks keep custody through rollback too.
+            let source_proof =
+                revalidate_w1_enrollment(&directory, &source, expected.0, &expected.1)
+                    .map_err(|_| ProductIssue::PendingUnavailable)?;
             catalog.retain_history_checked(rows, || {
-                let source_proof = recheck()?;
+                let peers = recheck(&source_proof)?;
                 if reply.is_closed() {
                     return Err(ProductIssue::WorkspaceCheckTimedOut);
                 }
-                Ok(source_proof)
+                Ok(peers)
             })?;
             catalog.enrolled_w1_count(&source)
         })
@@ -2896,9 +3053,15 @@ impl CatalogLane {
                 if !catalog.connection.is_autocommit() {
                     return Err(ProductIssue::CatalogUnavailable);
                 }
-                let value = result?;
-                catalog.validate_files()?;
-                Ok(value)
+                // Content compatibility can block fresh work while an exact
+                // existing journal remains available to status and settlement.
+                match result {
+                    Ok(_) | Err(ProductIssue::CatalogUnsafe | ProductIssue::CatalogUnsupported) => {
+                        catalog.validate_files()?;
+                        Ok(result)
+                    }
+                    Err(issue) => Err(issue),
+                }
             }),
             Err(issue) => Err(*issue),
         };
@@ -2911,7 +3074,7 @@ impl CatalogLane {
         {
             *slot = Err(*issue);
         }
-        result
+        result.and_then(|outcome| outcome)
     }
 
     async fn enqueue<T>(
