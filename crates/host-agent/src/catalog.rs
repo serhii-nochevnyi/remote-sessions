@@ -1041,6 +1041,7 @@ impl StopDisposition {
     }
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct StopRecord {
     pub operation: StopIdentity,
     pub witness: Option<StopWitness>,
@@ -1077,7 +1078,7 @@ pub(crate) struct HistoryRecord {
     pub row: SessionHistoryRow,
     pub operation: Option<Operation>,
     pub legacy: Option<LegacyHistoryProof>,
-    pub stop_witness: Option<StopWitness>,
+    pub stop: Option<StopRecord>,
 }
 
 impl HistoryRecord {
@@ -1117,11 +1118,9 @@ impl HistoryRecord {
     }
 
     pub(crate) fn has_stop_witness(&self, operation: StopIdentity, witness: &StopWitness) -> bool {
-        self.stop_witness.as_ref() == Some(witness)
-            && self
-                .row
-                .stop_operation
-                .is_some_and(|stop| stop.operation == operation)
+        self.stop.as_ref().is_some_and(|stop| {
+            stop.operation == operation && stop.witness.as_ref() == Some(witness)
+        })
     }
 
     pub(crate) fn matches_stop(&self, operation: StopIdentity, witness: &StopWitness) -> bool {
@@ -2286,7 +2285,7 @@ impl Catalog {
             row,
             operation,
             legacy,
-            stop_witness: None,
+            stop: None,
         };
         if let Some(runtime_id) = runtime_id
             && let Some(stop) = self.connection.query_row(
@@ -2295,11 +2294,11 @@ impl Catalog {
                 params![runtime_id.to_string(), session_id.to_string()], read_stop,
             ).optional()?
         {
-            let Some(witness) = stop.witness.filter(|witness| {
+            if !stop.witness.as_ref().is_some_and(|witness| {
                 !stop.operation.mutation_id.is_nil() && history.matches_stop(stop.operation, witness)
-            }) else {
+            }) {
                 return Err(invalid(1, io::Error::other("Stop witness changed")));
-            };
+            }
             let status = if stop.disposition == StopDisposition::Stopped {
                 history.row.observation = HistoryObservation::ConfirmedExited;
                 HistoryStopStatus::Stopped
@@ -2307,7 +2306,7 @@ impl Catalog {
                 HistoryStopStatus::Unconfirmed
             };
             history.row.stop_operation = Some(HistoryStop { operation: stop.operation, status });
-            history.stop_witness = Some(witness);
+            history.stop = Some(stop);
         }
         Ok(history)
     }
@@ -2634,9 +2633,9 @@ pub(crate) struct CatalogLane {
 
 // Only the initial arm creates this token. Losing it before spawn is affirmative
 // evidence that this exact operation never dispatched.
-pub(crate) struct StopDispatch(Option<StopAbandonment>);
+pub(crate) struct StopDispatch(Option<ArmedStop>);
 
-struct StopAbandonment {
+struct ArmedStop {
     lane: CatalogLane,
     admitted: StopGuard,
     runtime: tokio::runtime::Handle,
@@ -2650,25 +2649,32 @@ impl StopDispatch {
     }
 
     pub(crate) async fn abandon(mut self) -> CatalogResult<bool> {
-        let response = self.0.take().expect("unconsumed Stop dispatch").settle();
-        match tokio::time::timeout(PRODUCT_TIMEOUT, response).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(ProductIssue::CatalogUnavailable),
-            Err(_) => Err(ProductIssue::WorkspaceCheckTimedOut),
-        }
+        self.0
+            .take()
+            .expect("unconsumed Stop dispatch")
+            .wait_for_settlement(StopDisposition::Refused)
+            .await
     }
 }
 
 impl Drop for StopDispatch {
     fn drop(&mut self) {
         if let Some(abandoned) = self.0.take() {
-            drop(abandoned.settle());
+            drop(abandoned.settle(StopDisposition::Refused));
         }
     }
 }
 
-impl StopAbandonment {
-    fn settle(self) -> oneshot::Receiver<CatalogResult<bool>> {
+impl ArmedStop {
+    async fn wait_for_settlement(self, disposition: StopDisposition) -> CatalogResult<bool> {
+        match tokio::time::timeout(PRODUCT_TIMEOUT, self.settle(disposition)).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(ProductIssue::CatalogUnavailable),
+            Err(_) => Err(ProductIssue::WorkspaceCheckTimedOut),
+        }
+    }
+
+    fn settle(self, disposition: StopDisposition) -> oneshot::Receiver<CatalogResult<bool>> {
         let (reply, response) = oneshot::channel();
         let Self {
             lane,
@@ -2678,8 +2684,8 @@ impl StopAbandonment {
             witness,
         } = self;
         runtime.spawn(async move {
-            // A caller timeout cannot discard affirmative non-dispatch proof.
-            // Keep Repair fenced while waiting out contention between attempts.
+            // The caller can time out while the classified reply or non-dispatch
+            // proof is still being persisted. Keep Repair fenced through retries.
             let result = loop {
                 let (finished, attempt) = oneshot::channel();
                 let witness = witness.clone();
@@ -2690,7 +2696,7 @@ impl StopAbandonment {
                             operation,
                             &witness,
                             StopDisposition::Armed,
-                            StopDisposition::Refused,
+                            disposition,
                         )
                     });
                     drop(guard);
@@ -2787,7 +2793,7 @@ impl CatalogLane {
         release
     }
 
-    #[cfg(all(test, target_os = "macos", debug_assertions))]
+    #[cfg(all(test, target_os = "macos"))]
     pub(super) fn fixture_queue_full(&self) -> bool {
         self.jobs.capacity() == 0
     }
@@ -2936,6 +2942,17 @@ impl CatalogLane {
             .clone()
             .ok_or(ProductIssue::CatalogUnavailable)?;
         let prior = saved.disposition;
+        if prior == StopDisposition::Armed {
+            return ArmedStop {
+                lane: self.clone(),
+                admitted: admitted.clone(),
+                runtime: tokio::runtime::Handle::current(),
+                operation,
+                witness,
+            }
+            .wait_for_settlement(disposition)
+            .await;
+        }
         let settlement_deadline = AsyncInstant::now() + PRODUCT_TIMEOUT;
         self.run_stop(admitted, settlement_deadline, move |catalog| {
             catalog.advance_stop(operation, &witness, prior, disposition)
@@ -2967,7 +2984,7 @@ impl CatalogLane {
                     cancelled,
                 )?;
                 let dispatch = inserted.then(|| {
-                    StopDispatch(Some(StopAbandonment {
+                    StopDispatch(Some(ArmedStop {
                         lane,
                         admitted,
                         runtime,
@@ -3091,7 +3108,6 @@ impl CatalogLane {
             if AsyncInstant::now() >= deadline {
                 return Err(ProductIssue::CatalogBusy);
             }
-            // @invariant: Enqueue the observed Stop reply once, even if its storage response is lost.
             permit.send(job);
             deadline
         } else {

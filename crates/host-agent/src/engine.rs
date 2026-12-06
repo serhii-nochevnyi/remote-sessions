@@ -2915,6 +2915,7 @@ impl Engine {
             candidates.push(record);
         }
         if sessions.is_empty() || AsyncInstant::now() >= deadline {
+            Self::withhold_history_liveness(candidates);
             return;
         }
         let Ok(Ok(current)) = timeout_at(
@@ -2923,6 +2924,7 @@ impl Engine {
         )
         .await
         else {
+            Self::withhold_history_liveness(candidates);
             return;
         };
         for (record, current) in candidates.into_iter().zip(current) {
@@ -2934,11 +2936,22 @@ impl Engine {
             record.row.stop_operation = current.row.stop_operation;
             if current.row.observation == HistoryObservation::ConfirmedExited {
                 record.row.observation = HistoryObservation::ConfirmedExited;
+            } else if record.stop != current.stop {
+                // Liveness sampled under an older journal cannot corroborate the new Stop.
+                Self::withhold_history_liveness([&mut *record]);
             }
             // The final catalog snapshot is the publication point for the
             // journal. The Stop request acquires the Runtime lane and checks it again.
             record.row.can_stop = record.row.observation == HistoryObservation::Running
                 && record.row.stop_operation.is_none();
+        }
+    }
+
+    fn withhold_history_liveness<'a>(rows: impl IntoIterator<Item = &'a mut HistoryRecord>) {
+        for record in rows {
+            if record.row.observation == HistoryObservation::Running {
+                record.row.observation = HistoryObservation::Unavailable;
+            }
         }
     }
 
@@ -3006,8 +3019,9 @@ impl Engine {
                 || attempt.pane.pane != target.pane
                 || attempt.pane.pid != target.pid
                 || record
-                    .stop_witness
+                    .stop
                     .as_ref()
+                    .and_then(|stop| stop.witness.as_ref())
                     .is_some_and(|stop| stop.terminal != *target)
             {
                 return Ok(Response::TerminalChanged {});
@@ -3107,7 +3121,7 @@ impl Engine {
                     }
                     Ok(StopStatus::NotStopped | StopStatus::Refused) => {
                         record.row.stop_operation = None;
-                        record.stop_witness = None;
+                        record.stop = None;
                     }
                     _ => {}
                 }
@@ -3126,7 +3140,7 @@ impl Engine {
             return;
         }
         if let Some(stop) = record.row.stop_operation {
-            if let Some(witness) = &record.stop_witness
+            if let Some(witness) = record.stop.as_ref().and_then(|stop| stop.witness.as_ref())
                 && self
                     .observe_live_stop_target(catalog, stop.operation, witness)
                     .await

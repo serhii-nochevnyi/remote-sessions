@@ -1012,6 +1012,8 @@ mod w1_create_tests {
         let witness_committed = matches!(
             case,
             RepairStopCase::TemporaryContention
+                | RepairStopCase::DeadlineExhausted
+                | RepairStopCase::QueuedExpired
                 | RepairStopCase::TransactionCommit
                 | RepairStopCase::DrainExpiry
         );
@@ -1171,13 +1173,13 @@ mod w1_create_tests {
             None
         };
         if case == RepairStopCase::QueuedExpired {
-            assert_eq!(
-                lane.call(ProductRequest::CatalogReadiness {}).await,
-                ProductResponse::Blocked {
-                    issue: ProductIssue::CatalogBusy
-                },
-                "the queued Stop must occupy the last slot before its deadline"
-            );
+            timeout(IO_TIMEOUT, async {
+                while !lane.fixture_queue_full() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the queued Stop must occupy the last slot before its deadline");
         }
         if settlement_expires || transaction_in_flight {
             assert_eq!(
@@ -1239,7 +1241,17 @@ mod w1_create_tests {
             assert!(!dispatch_log.exists());
             proceed.notify_one();
         }
-        if drain_expires {
+        if settlement_expires {
+            assert!(matches!(
+                restarting.await.unwrap().0,
+                InstalledAgentReply::Refused {}
+            ));
+            assert!(!job.0.is_finished());
+            release_catalog.take().unwrap().send(()).unwrap();
+            assert!(
+                matches!(restart(identify().await).await.0, InstalledAgentReply::Restarting { identity: observed } if observed == identity)
+            );
+        } else if drain_expires {
             let (reply, elapsed) = restarting.await.unwrap();
             assert!(matches!(reply, InstalledAgentReply::Refused {}));
             assert!(elapsed >= Duration::from_millis(1500));
@@ -1288,9 +1300,6 @@ mod w1_create_tests {
             .expect("verified Restart did not drain the admitted Stop")
             .unwrap()
             .unwrap();
-        if let Some(release) = release_catalog {
-            release.send(()).unwrap();
-        }
         drop(lane);
         fixture.wait_restart_released().await;
         let lane = fixture.lane().await;
@@ -1485,6 +1494,102 @@ mod w1_create_tests {
     #[tokio::test]
     async fn w3_stop_abandonment_retries_after_reader_contention() {
         expired_stop_arm_settles_without_dispatch(true, true).await;
+        for refuse in [false, true] {
+            observed_stop_retries_after_reader_contention(refuse).await;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn observed_stop_retries_after_reader_contention(refuse: bool) {
+        use catalog::StopDisposition;
+        use tokio::time::timeout;
+
+        let fixture = stop_fixture();
+        if refuse {
+            fixture.set("reject-stop", "");
+        }
+        let lane = fixture.lane().await;
+        let mut engine = fixture.engine();
+        let pause = Arc::new(engine::StopReplyPause::default());
+        engine.stop_after_reply = Some(pause.clone());
+        let workspace = register_stop_fixture(&fixture, &lane).await;
+        let runtime = create_stop_fixture_runtime(&engine, &lane, workspace).await;
+        let operation = StopIdentity {
+            session_id: runtime.session_id,
+            runtime_id: runtime.runtime_id,
+            mutation_id: Uuid::new_v4(),
+        };
+        let submit = engine.desktop_session(&lane, stop_request(operation, true));
+        tokio::pin!(submit);
+        tokio::select! {
+            result = &mut submit => panic!("Stop returned before its guarded reply: {result:?}"),
+            result = timeout(IO_TIMEOUT, pause.observed.notified()) => result.unwrap(),
+        }
+
+        let reader = rusqlite::Connection::open_with_flags(
+            fixture.catalog.join("catalog.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        reader.execute_batch("BEGIN DEFERRED").unwrap();
+        let armed = || {
+            reader
+                .query_row(
+                    "SELECT disposition FROM stop_operations WHERE mutation_id = ?1",
+                    [operation.mutation_id.to_string()],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(armed(), "armed");
+        let (entered, commit) = lane.pause_stop_commit_fixture().await;
+        pause.proceed.notify_one();
+        tokio::select! {
+            result = &mut submit => panic!("Stop returned before trying to settle its reply: {result:?}"),
+            result = timeout(IO_TIMEOUT, entered) => result.unwrap().unwrap(),
+        }
+        commit.send(true).unwrap();
+        assert_eq!(
+            submit.await,
+            DesktopSessionResponse::Stop {
+                operation,
+                status: StopStatus::Unconfirmed,
+            }
+        );
+        assert_eq!(armed(), "armed");
+        assert!(engine.stops.active.try_write().is_err());
+        reader.execute_batch("ROLLBACK").unwrap();
+
+        drop(
+            timeout(IO_TIMEOUT, engine.stops.active.write())
+                .await
+                .unwrap(),
+        );
+        let saved = lane
+            .run(move |db, _| Ok(db.stop_record(operation.mutation_id)?.unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(saved.operation, operation);
+        assert!(saved.witness.is_some());
+        let (disposition, status) = if refuse {
+            (StopDisposition::Refused, StopStatus::Refused)
+        } else {
+            (StopDisposition::Witnessed, StopStatus::Stopped)
+        };
+        assert_eq!(saved.disposition, disposition);
+        for submit in [false, true] {
+            assert_eq!(
+                engine
+                    .desktop_session(&lane, stop_request(operation, submit))
+                    .await,
+                DesktopSessionResponse::Stop { operation, status }
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("stop-invoked")).unwrap(),
+            format!("{}\n", runtime.tmux_name)
+        );
+        assert_eq!(fixture.root.join("stopped").exists(), !refuse);
     }
 
     #[cfg(target_os = "macos")]
@@ -2856,11 +2961,16 @@ mod w1_create_tests {
             TmuxSocket,
             TmuxSocketDuringGeneration,
             TmuxGeneration,
+            PaneExit,
+            TargetGone,
         }
         let catalog_path = original.catalog.join("catalog.sqlite3");
         let saved_catalog = original.root.join("original.sqlite3");
         let tmux_path = original.root.join("tmux.sock");
         let saved_tmux = original.root.join("original-tmux.sock");
+        let target = &runtimes[1].tmux_name;
+        let dead = format!("{target}.dead");
+        let names = fs::read_to_string(original.root.join("names")).unwrap();
         for drift in [
             Drift::Agent,
             Drift::CatalogFile,
@@ -2869,6 +2979,8 @@ mod w1_create_tests {
             Drift::TmuxSocket,
             Drift::TmuxSocketDuringGeneration,
             Drift::TmuxGeneration,
+            Drift::PaneExit,
+            Drift::TargetGone,
         ] {
             source.replace_after(0);
             let release = lane.hold_stop_worker_fixture(1).await;
@@ -2908,6 +3020,8 @@ mod w1_create_tests {
                 }
                 Drift::TmuxSocketDuringGeneration => original.set("move-tmux-on-generation", ""),
                 Drift::TmuxGeneration => original.set("generation", Uuid::new_v4().to_string()),
+                Drift::PaneExit => original.set(&dead, "1\n"),
+                Drift::TargetGone => original.set("names", format!("{}\n", runtimes[0].tmux_name)),
             }
             release.send(()).unwrap();
             let error = enrollment.await.unwrap_err();
@@ -2927,6 +3041,15 @@ mod w1_create_tests {
                     fs::rename(&saved_tmux, &tmux_path).unwrap();
                 }
                 Drift::TmuxGeneration => original.set("generation", &generation),
+                Drift::PaneExit | Drift::TargetGone => {
+                    assert_eq!(
+                        fs::read(original.root.join("generation")).unwrap(),
+                        generation
+                    );
+                    assert_eq!(fs::read(&catalog_path).unwrap(), catalog_before);
+                    original.set(&dead, "0\n");
+                    original.set("names", &names);
+                }
             }
             let pinned = source.source();
             lane.run(move |db, _| {
@@ -3009,11 +3132,61 @@ mod w1_create_tests {
                 source_id: Uuid::nil(),
                 source: Box::new(source.clone()),
                 attempt: Box::new(operation.launched_identity().unwrap()),
-                terminal,
+                terminal: terminal.clone(),
             },
         )];
         let destination = Fixture::new();
         let lane = destination.lane().await;
+        let retention_check = || {
+            let handle = tokio::runtime::Handle::current();
+            let engine = original.engine();
+            let generation = operation.generation;
+            let targets = vec![(operation.clone(), runtime.clone(), terminal.clone())];
+            move |proof: &catalog::W1CatalogSnapshot| {
+                handle
+                    .block_on(w1_history::recheck_enrollment_targets(
+                        engine, generation, targets,
+                    ))
+                    .map_err(|_| ProductIssue::PendingUnavailable)?;
+                proof.verify()
+            }
+        };
+        let names = fs::read(original.root.join("names")).unwrap();
+        let dead = format!("{}.dead", runtime.tmux_name);
+        for (file, stale, live) in [
+            (dead.as_str(), b"1\n".as_slice(), b"0\n".as_slice()),
+            ("names", b"".as_slice(), names.as_slice()),
+        ] {
+            let release = lane.hold_stop_worker_fixture(1).await;
+            let enrollment = lane.run_enrollment(
+                rows.clone(),
+                source.clone(),
+                original.catalog.clone(),
+                expected.clone(),
+                retention_check(),
+            );
+            tokio::pin!(enrollment);
+            tokio::select! {
+                result = &mut enrollment => panic!("Enrollment bypassed its queued check: {result:?}"),
+                result = tokio::time::timeout(IO_TIMEOUT, async {
+                    while !lane.fixture_queue_full() {
+                        tokio::task::yield_now().await;
+                    }
+                }) => result.unwrap(),
+            }
+            original.set(file, stale);
+            release.send(()).unwrap();
+            assert_eq!(enrollment.await, Err(ProductIssue::PendingUnavailable));
+            original.set(file, live);
+            let pinned = source.clone();
+            lane.run(move |db, _| {
+                assert!(db.history_exact(session_id)?.is_none());
+                assert_eq!(db.enrolled_w1_count(&pinned)?, 0);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
         let catalog_path = original.catalog.join("catalog.sqlite3");
         let write_provision = |id| {
             let path = catalog_path.clone();
@@ -3044,7 +3217,7 @@ mod w1_create_tests {
                 source.clone(),
                 original.catalog.clone(),
                 expected.clone(),
-                catalog::W1CatalogSnapshot::verify,
+                retention_check(),
             );
             tokio::pin!(enrollment);
             tokio::select! {
@@ -3438,7 +3611,7 @@ mod w1_create_tests {
             panic!("expected the legacy History row after stamping");
         };
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].observation, HistoryObservation::Running);
+        assert_eq!(rows[0].observation, HistoryObservation::Unavailable);
         assert!(!rows[0].can_stop);
         assert_eq!(
             rows[0].stop_operation,
@@ -3579,6 +3752,8 @@ mod w1_create_tests {
         assert_eq!(original.disposition, catalog::StopDisposition::Armed);
         assert_eq!(original.witness.as_ref().unwrap().terminal, stop_target);
 
+        let names = fs::read(fixture.root.join("names")).unwrap();
+        fixture.set("names", format!("{}\n", healthy.tmux_name));
         publish.notify_one();
         let DesktopSessionResponse::History { rows, next_cursor } = late_page.await else {
             panic!("expected the continuation page during late Stop arming");
@@ -3591,7 +3766,7 @@ mod w1_create_tests {
             next_cursor,
             Some(order[HISTORY_PAGE_LIMIT].simple().to_string())
         );
-        assert_eq!(rows[0].observation, HistoryObservation::Running);
+        assert_eq!(rows[0].observation, HistoryObservation::Unavailable);
         assert!(!rows[0].can_stop);
         assert_eq!(
             rows[0].stop_operation,
@@ -3661,6 +3836,7 @@ mod w1_create_tests {
         assert_eq!(during.disposition, original.disposition);
         assert_eq!(during.witness, original.witness);
 
+        fixture.set("names", names);
         proceed.notify_one();
         assert_eq!(
             submission.await,
@@ -4719,6 +4895,7 @@ pub mod w1_history {
             runtime: &tokio::runtime::Handle,
             generation: ServerGeneration,
             proof: &catalog::W1CatalogSnapshot,
+            targets: Vec<(Operation, model::Runtime, TerminalTarget)>,
         ) -> Result<(UnixStream, UnixStream)> {
             let deadline = tokio::time::Instant::now() + ENROLLMENT_PEER_TIMEOUT;
             let (agent, tmux) = runtime.block_on(async {
@@ -4733,12 +4910,7 @@ pub mod w1_history {
                     };
                     #[cfg(not(test))]
                     let tmux = self.tmux_connection(generation.pid).await?;
-                    ensure!(
-                        self.engine().generation().await? == generation,
-                        "Original W1 tmux generation changed"
-                    );
-                    // The generation read itself can rotate the dedicated
-                    // tmux socket; re-check the exact source after it.
+                    recheck_enrollment_targets(self.engine(), generation, targets).await?;
                     self.verify_tmux_source(generation.pid)?;
                     Ok::<_, anyhow::Error>((agent, tmux))
                 })
@@ -4825,6 +4997,34 @@ pub mod w1_history {
                 height: size.rows,
             }))
         }
+    }
+
+    pub(super) async fn recheck_enrollment_targets(
+        engine: Engine,
+        generation: ServerGeneration,
+        targets: Vec<(Operation, model::Runtime, TerminalTarget)>,
+    ) -> Result<()> {
+        ensure!(
+            engine.generation().await? == generation,
+            "Original W1 tmux generation changed"
+        );
+        // Check the bounded batch together within the retention deadline.
+        let engine = Arc::new(engine);
+        let mut probes = JoinSet::new();
+        for (operation, runtime, original) in targets {
+            let engine = engine.clone();
+            probes.spawn(async move {
+                ensure!(
+                    engine.history_live_target(&operation, &runtime).await? == original,
+                    "Original W1 terminal target changed"
+                );
+                Ok::<_, anyhow::Error>(())
+            });
+        }
+        while let Some(result) = probes.join_next().await {
+            result??;
+        }
+        Ok(())
     }
 
     pub(crate) async fn observe_source(source: &W1Source) -> Result<SourceObservation> {
@@ -5068,6 +5268,7 @@ pub mod w1_history {
     async fn retain_enrollment(sample: SourceObservation, catalog: &CatalogLane) -> Result<usize> {
         let mut rows = Vec::new();
         let mut operations = Vec::new();
+        let mut targets = Vec::new();
         for operation in &sample.operations {
             let Some(attempt) = operation.launched_identity() else {
                 continue;
@@ -5083,6 +5284,7 @@ pub mod w1_history {
                 continue;
             };
             operations.push(operation.clone());
+            targets.push((operation.clone(), runtime.clone(), terminal.clone()));
             rows.push((
                 SessionHistoryRow {
                     session_id: attempt.session_id,
@@ -5126,7 +5328,7 @@ pub mod w1_history {
         let count = catalog
             .run_enrollment(rows, source, directory, expected, move |proof| {
                 sample
-                    .recheck_enrollment(&runtime, generation, proof)
+                    .recheck_enrollment(&runtime, generation, proof, targets)
                     .map_err(|_| model::ProductIssue::PendingUnavailable)
             })
             .await
