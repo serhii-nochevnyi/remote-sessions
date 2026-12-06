@@ -501,7 +501,6 @@ export default function App() {
         const ambiguousIdentity = (conflicts.has(session) || conflictedRuntimes.has(id)) && loaded.some(row =>
           matchesTerminalHistory(row, binding) && (row.stop_operation || stop?.operation.runtime_id === id));
         const managedHistoryView = binding.openedFromLocalHistory === true && binding.identity.provider != null;
-        // A contradictory provider revokes this View's writer authority for its lifetime.
         if (managedHistoryView && loaded.some(row => row.provider !== null && managedHistoryProviderMismatch(row, binding))) {
           providerFencedViews.current.add(binding);
         }

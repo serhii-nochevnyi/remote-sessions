@@ -861,7 +861,6 @@ export async function attachCurrentTerminal(
         (mode === "observer" && !previous && intent.restoredSelection === undefined && !intent.identity.historySourceId) ||
         (intent.controlFrom && intent.controlFrom !== previous)) return;
     if (previous) {
-      // A verified History Open can supply the first provider claim for a fresh attachment.
       const prior = previous.identity;
       const expected = intent.historyAdmission && prior.provider === undefined && intent.identity.provider !== undefined
         ? { ...prior, provider: intent.identity.provider } : prior;
