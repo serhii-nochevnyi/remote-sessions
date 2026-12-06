@@ -658,7 +658,8 @@ mod tests {
         let observations = supervisor.platform.observations.clone();
         let selected_interface = supervisor.platform.interfaces[0].clone();
         let alternate = WifiAddress {
-            address: Ipv4Addr::new(192, 168, 42, 19),
+            interface: "en0".into(),
+            index: selection.index + 1,
             ..selection.clone()
         };
         supervisor.platform.interfaces.push(InterfaceAddress {
@@ -666,7 +667,7 @@ mod tests {
             netmask: selected_interface.netmask,
         });
         let status = owner(&mut supervisor, WifiOwnerRequest::Status {}, now);
-        assert_eq!(status.candidates, [selection.clone(), alternate.clone()]);
+        assert_eq!(status.candidates, [alternate.clone(), selection.clone()]);
         assert_eq!(status.endpoint, None);
         assert_eq!(status.issue, None);
         assert!(observations.borrow().binds.is_empty());

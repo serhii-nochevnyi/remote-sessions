@@ -80,7 +80,7 @@ function WifiListenerControls() {
       if (current !== revision.current) return;
       setStatus(reply);
       setUnavailable(false);
-      setSelection(previous => reply.candidates.some(address => address.address === previous) ? previous : "");
+      setSelection(previous => reply.candidates.some(address => wifiAddressKey(address) === previous) ? previous : "");
     } catch {
       if (current === revision.current) setUnavailable(true);
     } finally {
@@ -106,7 +106,7 @@ function WifiListenerControls() {
     };
   }, [exchange]);
 
-  const selected = status?.candidates.find(address => address.address === selection);
+  const selected = status?.candidates.find(address => wifiAddressKey(address) === selection);
   const endpoint = status?.endpoint;
   const message = unavailable ? "Не вдалося перевірити стан порту Wi-Fi."
     : endpoint ? `Порт Wi-Fi відкрито · ${endpoint}`
@@ -114,22 +114,23 @@ function WifiListenerControls() {
     : status?.candidates.length === 0 ? "Немає доступних приватних адрес Wi-Fi."
     : status ? "Порт Wi-Fi закрито." : "Перевіряємо адреси Wi-Fi…";
   return <section aria-label="Приватний Wi-Fi" style={{ marginTop: 12 }}>
-    <label htmlFor="wifi-owner-address">Приватна адреса Wi-Fi</label>
-    <input id="wifi-owner-address" list="wifi-owner-address-options" value={selection}
-      placeholder="Виберіть адресу"
-      style={{ display: "block", width: "100%" }}
-      disabled={busy || unavailable || !!endpoint || !status?.candidates.length}
-      onChange={event => setSelection(event.currentTarget.value)} />
-    <datalist id="wifi-owner-address-options">
-      {status?.candidates.map(address => <option key={wifiAddressKey(address)} value={address.address}>
-        {address.interface}
-      </option>)}
-    </datalist>
+    {status && status.candidates.length > 0 && <>
+      <label htmlFor="wifi-owner-address">Приватна адреса Wi-Fi</label>
+      <select id="wifi-owner-address" value={selection} style={{ display: "block", width: "100%" }}
+        disabled={busy || unavailable || !!endpoint}
+        onChange={event => setSelection(event.currentTarget.value)}>
+        <option value="">Виберіть адресу</option>
+        {status.candidates.map(address => {
+          const key = wifiAddressKey(address);
+          return <option key={key} value={key}>{address.address} · {address.interface}</option>;
+        })}
+      </select>
+    </>}
     <small role="status">{message}</small>
     <div className="terminal-controls">
-      <button disabled={busy || unavailable || !!endpoint || !selected}
+      <button type="button" disabled={busy || unavailable || !!endpoint || !selected}
         onClick={() => selected && void exchange({ op: "enable", selection: selected })}>Увімкнути</button>
-      <button disabled={busy || (!endpoint && !unavailable)}
+      <button type="button" disabled={busy || (!endpoint && !unavailable)}
         onClick={() => void exchange({ op: "disable" })}>Вимкнути</button>
     </div>
   </section>;
