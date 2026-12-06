@@ -6,6 +6,13 @@ rust-version.workspace = true
 
 [dependencies]
 serde.workspace = true
+snow = { version = "=0.10.3", default-features = false, features = ["use-blake2", "use-chacha20poly1305", "use-curve25519", "use-getrandom"] }
+tokio.workspace = true
+zeroize = "1"
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+core-foundation = "=0.10.1"
 
 [dev-dependencies]
+hex = "0.4"
 serde_json.workspace = true

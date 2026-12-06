@@ -6,3 +6,8 @@ rust-version.workspace = true
 
 [dependencies]
 remote-sessions-protocol = { path = "../protocol" }
+serde.workspace = true
+tokio.workspace = true
+
+[features]
+wifi-test-fixtures = []
