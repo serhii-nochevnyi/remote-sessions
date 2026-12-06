@@ -1,4 +1,3 @@
-//! Native identity and peer-pin slots with explicit missing and denied outcomes.
 use crate::wifi_wire::{PinStatus, noise_builder};
 use zeroize::Zeroizing;
 

@@ -1,4 +1,3 @@
-//! W4 v1 native wire. The encrypted application channel carries pairing and liveness.
 use crate::wifi_keystore::StaticIdentity;
 use snow::{Builder, HandshakeState, TransportState};
 use std::time::Duration;
@@ -359,11 +358,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
         .map_err(|_| WireError::Timeout)?
     }
 
-    /// Callers retire the channel after a read or write failure.
+    // @contract: Callers retire the channel after a read or write failure.
     pub async fn next_pairing_message(&mut self) -> Result<Message, WireError> {
         loop {
             let deadline = self.pairing_io_deadline();
-            // Ready reads must not keep an expired pending connection alive.
+            // @contract: Ready reads must not keep an expired pending connection alive.
             if Instant::now() >= deadline {
                 return Err(WireError::Timeout);
             }
@@ -437,8 +436,8 @@ mod tests {
         hex::decode(hex).unwrap()
     }
 
-    // Public-domain Cacophony vector from Snow v0.10.3, tests/vectors/cacophony.txt.
-    // Upstream generator: https://github.com/haskell-cryptography/cacophony
+    // @contract: Public-domain Cacophony vector from Snow v0.10.3.
+    // @contract: Vector source: https://github.com/haskell-cryptography/cacophony
     fn cacophony_xx() {
         let prologue = from_hex("4a6f686e2047616c74");
         let init_static =
