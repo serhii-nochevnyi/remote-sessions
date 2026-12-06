@@ -89,8 +89,9 @@ export function historyStopPresentation(row: DesktopSessionHistoryRow, fault: st
   const proof = (original || pending) && exact?.observation === "running" &&
     (!evidence || exact.stop_operation?.status !== "unconfirmed") ? undefined : exact;
   const retainedExit = row.observation === "confirmed_exited" && matchesOriginal && (!evidence?.current || matchesCurrent);
-  const diagnostic = proof ? sessionDiagnostic(proof, fault, verifiedRunning)
-    : { available: false, status: retainedExit ? "confirmed_exited" : "unavailable" } as const;
+  const diagnosticRow = retainedExit && proof?.observation !== "running" ? row : proof;
+  const diagnostic = diagnosticRow ? sessionDiagnostic(diagnosticRow, fault, verifiedRunning)
+    : { available: false, status: "unavailable" } as const;
   const stopped = proof?.stop_operation?.status === "stopped";
   const refreshOperation = stopped ? undefined : original?.operation ?? pending;
   return {

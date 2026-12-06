@@ -87,6 +87,9 @@ test("History shows Running and refreshes the original unconfirmed Stop", () => 
   const settled: DesktopSessionHistoryRow = { ...exited, stop_operation: { operation, status: "stopped" } };
   const exitedPending = { ...unavailable, status: "confirmed_exited" };
   assert.deepEqual(historyStopPresentation(exited, "History unavailable", false, { ...evidence, current: undefined }), exitedPending);
+  assert.deepEqual(historyStopPresentation(exited, null, false, {
+    ...evidence, current: { ...exited, observation: "unavailable" },
+  }), exitedPending);
   assert.deepEqual(historyStopPresentation(settled, null, false, { ...evidence, current: settled, fresh: false }), exitedPending);
   assert.deepEqual(historyStopPresentation(settled, null, false, { ...evidence, current: settled }),
     { available: false, status: "stopped", canStop: false, refreshOperation: undefined });
@@ -1994,7 +1997,7 @@ test("History retains a confirmed exit and the original Stop status action throu
   const refreshStop = "Оновити стан зупинки";
   await withProductFixture([exited], null, async fixture => {
     const { host, calls, container } = fixture;
-    const [historyPoll] = fixture.timerIds(5000, true);
+    const [historyPoll, statusPoll] = fixture.timerIds(5000, true);
     const rowText = () => container.find(node => node.attributes.get("class") === "session-row" &&
       node.textContent.includes("Exact managed session"))?.textContent ?? "";
     const assertExitPending = () => {
@@ -2005,6 +2008,25 @@ test("History retains a confirmed exit and the original Stop status action throu
     };
 
     assertExitPending();
+    fixture.setCatalog([{ ...exited, observation: "running" }]);
+    let releaseHistory!: () => void;
+    host.historyWait = new Promise<void>(resolve => { releaseHistory = resolve; });
+    await fixture.tick(historyPoll);
+    host.readiness = { ...service, agent_ready: false, issue: "agent_unavailable" };
+    await fixture.tick(statusPoll);
+    await act(async () => { releaseHistory(); });
+    host.historyWait = undefined;
+    assertExitPending();
+    host.readiness = service;
+    await fixture.click(recheck);
+
+    fixture.setCatalog([{ ...exited, observation: "unavailable", stop_operation: null }]);
+    await fixture.tick(historyPoll);
+    assertExitPending();
+    fixture.setCatalog([]);
+    await fixture.tick(historyPoll);
+    assertExitPending();
+
     host.historyFault = "History temporarily unavailable";
     await fixture.tick(historyPoll);
     assert.match(container.textContent, /History temporarily unavailable/);
@@ -2022,10 +2044,15 @@ test("History retains a confirmed exit and the original Stop status action throu
     assert(!calls.some(call => call.op === "stop"));
 
     host.historyFault = null;
-    fixture.setCatalog([exited, { ...exited, session_id: testId(35), display_name: "Competing session", stop_operation: null }]);
+    fixture.setCatalog([{ ...exited, session_id: testId(35), display_name: "Competing session", stop_operation: null }]);
     await fixture.click(retryHistory);
     assert.match(rowText(), /Тимчасово недоступна/);
     assert.doesNotMatch(rowText(), /Завершена|Процес зупинено/);
+    assert(rowText().includes(refreshStop));
+
+    fixture.setCatalog([{ ...exited, observation: "unavailable", stop_operation: null }]);
+    await fixture.tick(historyPoll);
+    assert.match(rowText(), /Тимчасово недоступна/);
     assert(rowText().includes(refreshStop));
 
     fixture.setCatalog([{ ...exited, stop_operation: { operation, status: "stopped" } }]);
