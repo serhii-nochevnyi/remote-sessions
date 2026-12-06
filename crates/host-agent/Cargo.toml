@@ -16,7 +16,9 @@ tokio.workspace = true
 clap.workspace = true
 uuid.workspace = true
 nix.workspace = true
+remote-sessions-protocol = { path = "../protocol" }
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }
 
 [dev-dependencies]
 tempfile = "3"
+remote-sessions-core = { path = "../client-core", features = ["wifi-test-fixtures"] }
