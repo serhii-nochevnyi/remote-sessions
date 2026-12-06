@@ -2696,19 +2696,21 @@ for (const [field, enrolled, conflictFirst, exactExit] of [
   });
 }
 
-for (const evidence of ["missing row", "runtime_id", "operation_id", "workspace_id", "source_id", "other Session"] as const) {
+for (const evidence of ["missing row", "runtime_id", "operation_id", "workspace_id", "source_id", "provider", "other Session"] as const) {
   test(`History with ${evidence} preserves bounded read-only observation`, { timeout: 5000 }, async t => {
-    const fixture = restoredFixture(t, evidence === "source_id" ? w1History : undefined);
+    const enrolled = evidence === "source_id" || evidence === "provider";
+    const fixture = restoredFixture(t, enrolled ? w1History : undefined);
     await fixture.publish(nativeRuntime);
     const sample = nativeAttachment(firstView);
     const opening = await fixture.beginAttach("observer", sample);
     opening.status.resolve(sample.status);
     const mounted = await opening.connected;
     assert.ok(mounted);
-    if (evidence !== "source_id") await fixture.refreshMounted(null);
+    if (!enrolled) await fixture.refreshMounted(null);
     const exit = { ...fixture.historyRow, observation: "confirmed_exited" as const };
     const panel = evidence === "missing row" ? fixture.loseHistory()
       : evidence === "other Session" ? fixture.publishHistory({ ...exit, session_id: secondTab, runtime_id: secondTab })
+      : evidence === "provider" ? fixture.publishHistory({ ...exit, original_owner: null, provider: null })
       : fixture.publishHistory({ ...exit, [evidence]: null });
 
     assert.equal(fixture.state(), "bound");
@@ -3348,6 +3350,10 @@ for (const stage of ["restore", "Request Control"] as const) {
     ["outer Runtime", { last: historyPage({ ...exactW1PageRow, runtime_id: secondTab }) }],
     ["outer operation", { last: historyPage({ ...exactW1PageRow, operation_id: secondTab }) }],
     ["outer workspace", { last: historyPage({ ...exactW1PageRow, workspace_id: secondTab }) }],
+    ["later contradictory provider", { last: historyPage({ ...exactW1PageRow, provider: "claude_code" }) }],
+    ["earlier contradictory provider", {
+      first: { ...exactW1PageRow, provider: "claude_code" }, last: historyPage(exactW1PageRow),
+    }],
     ["exact exit", { last: historyPage({ ...exactW1PageRow, observation: "confirmed_exited", original_owner: null }) }],
     ["blocked continuation", { last: { result: "blocked", issue: "catalog_busy" } }],
     ["invalid continuation", { last: { ...historyPage(exactW1PageRow), next_cursor: "0".repeat(32) } }],
