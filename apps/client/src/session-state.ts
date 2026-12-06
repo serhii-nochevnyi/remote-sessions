@@ -139,22 +139,36 @@ export function selectW1History(row: SessionHistoryRow) {
   return w1HistoryInventory(row, intent) ? { row, intent } : unavailable;
 }
 
+interface VerifiedSavedTab {
+  readonly runtime: RuntimeInfo;
+  readonly inventory: Inventory;
+  readonly identity: SessionIdentity;
+  readonly managedClaim?: HistoryClaim;
+}
+
 export function verifiedSavedTab(
   tab: SavedTab,
   history: ReadonlyMap<string, SessionHistoryRow> | null,
   inventory: Inventory | null,
   exposure?: CreateExposure,
-) {
+  original?: HistoryClaim,
+): VerifiedSavedTab | undefined {
   const matches = [...(history?.values() ?? [])].filter(row => row.runtime_id === tab.runtimeId);
   const [row] = matches;
-  if (matches.length !== 1 || !row || (tab.sessionId !== null && row.session_id !== tab.sessionId) ||
+  if (matches.length !== 1 || !row || (original && !sameHistoryClaim(row, original)) ||
+      (row.origin === "managed" && !row.provider) || (tab.sessionId !== null && row.session_id !== tab.sessionId) ||
       (exposure && (exposure.state !== "presented" || exposure.runtimeId !== tab.runtimeId || row.session_id !== exposure.sessionId ||
         row.operation_id !== exposure.operationId))) return;
   const w1 = selectW1History(row).intent;
   const owner = w1 ? w1HistoryInventory(row, w1) : inventory;
   const runtime = w1 ? owner?.runtimes[0] : historyRuntime(row, owner);
   if (runtime && owner) {
-    return { runtime, inventory: owner, identity: w1 ?? { sessionId: row.session_id, operationId: row.operation_id } };
+    const managed = row.origin === "managed";
+    return {
+      runtime, inventory: owner,
+      identity: w1 ?? { sessionId: row.session_id, operationId: row.operation_id, ...(managed ? { provider: row.provider } : {}) },
+      ...(managed ? { managedClaim: row } : {}),
+    };
   }
 }
 
@@ -242,6 +256,7 @@ export interface TerminalAttachmentIntent {
   readonly reconnect?: true;
   readonly restoredSelection?: number;
   readonly historySelection?: number;
+  readonly historyRevision?: object | undefined;
   readonly controlFrom?: BoundTerminal;
   readonly historyAdmission?: {
     current(): boolean;
@@ -432,18 +447,20 @@ export function restoredTerminalPanel(
   observedInventory = verified?.inventory ?? null,
   ready = true,
   retainObservation = false,
+  historyRevision?: object,
 ): MountedTerminal {
   const id = tab.runtimeId;
   if (!views.open.includes(id)) return { mode: "inactive" };
   const bound = record?.binding;
   if (bound && (tab.sessionId !== bound.identity.sessionId || id !== bound.terminal.target.runtime_id)) return { mode: "missing" };
   const exact = verified && tab.sessionId === verified.identity.sessionId && id === verified.runtime.runtime_id &&
-    (!bound?.identity.historySourceId || sameSessionIdentity(verified.identity, bound.identity)) ? verified : undefined;
+    (!(bound?.identity.historySourceId || bound?.identity.provider !== undefined) ||
+      sameSessionIdentity(verified.identity, bound.identity)) ? verified : undefined;
   if (!exact && !bound) return { mode: views.active === id ? "missing" : "inactive" };
   const mounted = terminalPanel(views, id, exact?.inventory ?? observedInventory, exact?.identity ?? bound?.identity,
     record, false, selection, ready && exact !== undefined, undefined, retainObservation && (!ready || !exact));
   if (!mounted.intent) return mounted;
-  return withObserverControl({ ...mounted, intent: { ...mounted.intent, restoredSelection: selection } }, record, selection);
+  return withObserverControl({ ...mounted, intent: { ...mounted.intent, restoredSelection: selection, historyRevision } }, record, selection);
 }
 
 function withObserverControl(mounted: MountedTerminal, record: TerminalRecord | undefined, selection: number): MountedTerminal {
@@ -456,7 +473,7 @@ function withObserverControl(mounted: MountedTerminal, record: TerminalRecord | 
 }
 
 export function mountedObserverReadiness(binding: BoundTerminal, current: () => MountedTerminal, changed: (ready: boolean) => void) {
-  let observed: { readonly selection: number } | undefined;
+  let observed: { readonly selection: number; readonly historyRevision: object | undefined } | undefined;
   let ready = false;
   function setReady(next: boolean) {
     if (ready === next) return;
@@ -466,8 +483,9 @@ export function mountedObserverReadiness(binding: BoundTerminal, current: () => 
   function refresh(mounted = current()) {
     const target = mounted.observerControl;
     const selection = target?.binding === binding ? target.selection : undefined;
-    if (observed?.selection !== selection) {
-      observed = selection === undefined ? undefined : { selection };
+    const historyRevision = mounted.intent?.historyRevision;
+    if (observed?.selection !== selection || observed?.historyRevision !== historyRevision) {
+      observed = selection === undefined ? undefined : { selection, historyRevision };
       setReady(false);
     }
     return observed;
@@ -480,7 +498,8 @@ export function mountedObserverReadiness(binding: BoundTerminal, current: () => 
       return () => { if (read && refresh() === read) setReady(true); };
     },
     isReady(mounted: MountedTerminal) {
-      return ready && mounted.observerControl?.binding === binding && mounted.observerControl.selection === observed?.selection;
+      return ready && mounted.observerControl?.binding === binding && mounted.observerControl.selection === observed?.selection &&
+        mounted.intent?.historyRevision === observed?.historyRevision;
     },
   };
 }
@@ -492,7 +511,7 @@ export function beginRestoredControl(
 ) {
   if (!mayRestore || !mounted.intent || !mounted.observerControl || !readiness?.isReady(mounted)) return;
   const { binding: observer, selection } = mounted.observerControl;
-  return { observer, selection, runtime: mounted.intent.runtime };
+  return { observer, selection, runtime: mounted.intent.runtime, historyRevision: mounted.intent.historyRevision };
 }
 
 export type RestoredControl = NonNullable<ReturnType<typeof beginRestoredControl>>;
@@ -501,7 +520,8 @@ export function withRestoredControl(mounted: MountedTerminal, control: RestoredC
   if (!control || !mounted.intent) return mounted;
   const { intent } = mounted;
   const current = mounted.observerControl;
-  if (!current || current.selection !== control.selection || !sameRuntime(intent.runtime, control.runtime) ||
+  if (!current || current.selection !== control.selection || intent.historyRevision !== control.historyRevision ||
+      !sameRuntime(intent.runtime, control.runtime) ||
       (current.binding !== control.observer && current.binding.controlFromViewId !== control.observer.terminal.view_id)) {
     return { mode: "pending" };
   }
@@ -582,7 +602,7 @@ function historyConflicts(row: SessionHistoryRow, binding: TerminalHistoryScope)
       (row.workspace_id !== null && row.workspace_id !== identity.workspaceId));
 }
 
-export function matchesTerminalHistory(row: SessionHistoryRow, binding: TerminalHistoryScope): boolean {
+export function matchesTerminalHistory(row: HistoryClaim, binding: TerminalHistoryScope): boolean {
   const { identity, terminal } = binding;
   return row.session_id === identity.sessionId && row.runtime_id === terminal.target.runtime_id &&
     row.operation_id === identity.operationId && row.workspace_id === identity.workspaceId &&
@@ -835,6 +855,7 @@ export async function attachCurrentTerminal(
   if (await (cancelled ? Promise.race([detached, cancelled]) : detached) === false) return;
   const intent = admissible();
   if (!intent || !entry || intent.identity.provider !== entry.identity.provider ||
+      intent.historyRevision !== entry.historyRevision ||
       intent.historyAdmission !== entry.historyAdmission || intent.restoredSelection !== entry.restoredSelection ||
       intent.historySelection !== entry.historySelection) return;
   const { identity } = intent;
@@ -843,6 +864,7 @@ export async function attachCurrentTerminal(
     return latest && latest.mode === intent.mode && latest.reconnect === intent.reconnect &&
       latest.restoredSelection === intent.restoredSelection && latest.controlFrom === intent.controlFrom &&
       latest.historySelection === intent.historySelection && latest.historyAdmission === intent.historyAdmission &&
+      latest.historyRevision === intent.historyRevision &&
       sameInventoryIdentity(identity, latest.identity) &&
       sameRuntime(latest.runtime, intent.runtime) ? latest : undefined;
   };
@@ -887,6 +909,14 @@ export async function attachCurrentTerminal(
   const restored = intent.restoredSelection !== undefined || intent.controlFrom !== undefined;
   const needsFreshInventory = rollover || intent.reconnect || restored;
   const { historySourceId, workspaceId, provider } = identity;
+  const managedRestore = restored && !historySourceId && provider !== undefined;
+  const checkManagedHistory = async () => {
+    const rows = await client.history?.().catch(() => null);
+    const claims = rows?.filter(row => row.session_id === identity.sessionId || row.runtime_id === runtimeId);
+    const row = claims?.[0];
+    return claims?.length === 1 && row?.origin === "managed" && row.observation === "running" &&
+      matchesTerminalHistory(row, { identity, terminal });
+  };
   const ownerInventory = historySourceId && workspaceId && provider !== undefined
     ? async () => {
       const rows = await client.history?.().catch(() => null);
@@ -904,15 +934,16 @@ export async function attachCurrentTerminal(
   const proof = needsFreshInventory && proofMatches && stillCurrent() ? Promise.all([
     identity.historySourceId ? ownerInventory?.() ?? null : client.inventory().catch(() => null),
     restored ? client.terminalStatus?.(attachment.view_id).catch(() => null) : null,
+    managedRestore ? checkManagedHistory() : true,
   ] as const) : null;
   const proofResult = proof && await (cancelled ? Promise.race([proof, cancelled]) : proof);
-  const [fresh, checkedStatus] = proofResult || ([null, null] as const);
+  const [fresh, checkedStatus, exactHistory] = proofResult || ([null, null, !managedRestore] as const);
   const freshRow = fresh?.runtimes.find(runtime => runtime.runtime_id === runtimeId);
   const corroborated = !needsFreshInventory || (fresh !== null && fresh.agent_pid === identity.agentPid &&
     fresh.sourceId === identity.historySourceId && freshRow !== undefined && sameRuntime(freshRow, intent.runtime));
   const exactScope = !restored || (checkedStatus && sameTerminal(terminal, checkedStatus.terminal));
   const latest = stillCurrent();
-  if (!latest || !proofMatches || !corroborated || !exactScope) {
+  if (!latest || !proofMatches || !corroborated || !exactScope || !exactHistory) {
     await discard(attachment);
     if (latest && stillCurrent()) {
       if (!proofMatches) throw new TerminalAttachmentIdentityError(!sameTarget);
@@ -1065,6 +1096,7 @@ export function confirmMountedWriter(
     return !lost && !historyWriterLost && mode === "ordinary" && !binding.readOnly && scope.owns(terminal.view_id) && stream.access() === "attached" &&
       mayRestore() && intent?.mode === "live" &&
       (confirmed || historyCurrent(intent)) &&
+      (confirmed || intent.historyRevision === initialIntent?.historyRevision) &&
       (confirmed && binding.restoredControl ? mounted.observerControl?.binding === binding :
         intent.controlFrom === restored && (intent.restoredSelection === undefined || restored !== undefined) &&
         intent.restoredSelection === initialIntent?.restoredSelection) &&

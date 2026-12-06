@@ -236,6 +236,8 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
         paste: {
           stage: localClient.pasteStage,
           commit: localClient.pasteCommit,
+          canAcknowledge: view => rendererOpened && ownsRenderer && activeEffect.current === effect &&
+            binding?.terminal.view_id === view && access() !== "stale",
           ack: localClient.pasteAck,
           changed() {
             if (!scope.canWrite) protocol.pauseInput();
