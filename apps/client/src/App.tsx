@@ -666,9 +666,10 @@ export default function App() {
     const mode = mounted?.mode;
     if (mode === "draining" || mode === "completed" || mode === "exited") return "exited";
     if (mounted?.awaitingEvidence) return "missing";
+    if (mode === "observe") return "live";
     if (store.isRestored(id)) {
       const canRestore = canCreate && verifyRestored(id, inventory, attachments.get(id));
-      return mode === "observe" || mounted?.intent || canRestore ? "live"
+      return mounted?.intent || canRestore ? "live"
         : (installed ? history.rows === null && !history.fault : !online) ? "offline" : "missing";
     }
     const w1 = w1Intents.get(id);

@@ -1762,21 +1762,37 @@ test("Exact local pane proof keeps the bound History View readable past the evid
     const [, statusPoll] = fixture.timerIds(5000, true);
     await fixture.tick(statusPoll);
     await fixture.advanceTimers(1000);
-    assert.equal(fixture.timerIds(10_000, false).length, 1);
+    const [deadline] = fixture.timerIds(10_000, false);
+    assert(deadline !== undefined);
+    const tab = container.find(node => node.attributes.get("id") === `tab-${managed.runtime.runtime_id}`);
+    assert(tab);
+    assert.match(tab.textContent, /Недоступна/);
     await act(async () => { refuse(); });
 
-    host.inventory = () => ({ agent_pid: 41, runtimes: [degraded] });
+    const exactPane = { agent_pid: 41, runtimes: [degraded] };
+    let publishPane!: (inventory: Inventory) => void;
+    const parkedInventory = new Promise<Inventory>(resolve => { publishPane = resolve; });
+    host.inventory = () => parkedInventory;
     await fixture.advanceTimers(1000);
-    await fixture.deliver(view, writerOutput(fixture, [66], view));
-    const before = calls.length;
-    await fixture.advanceTimers(10_001);
-    assert(calls.slice(before).some(call => call.command === "local_service_status"));
-    assert(calls.slice(before).some(call => call.command === "local_inventory"));
+    host.inventory = () => exactPane;
+    await act(async () => {
+      publishPane(exactPane);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.deepEqual(fixture.timerIds(10_000, false), [deadline]);
+      await fixture.advanceTimers(9_001);
+    });
     assert.equal(renderer.disposed, false);
+    assert.doesNotMatch(tab.textContent, /Недоступна/);
+    assert.deepEqual(fixture.timerIds(10_000, false), []);
     const terminal = container.find(node => node.attributes.has("data-terminal-attached"));
     assert(terminal);
     Object.assign(terminal, { clientWidth: 900, clientHeight: 600 });
 
+    await fixture.deliver(view, writerOutput(fixture, [66], view));
+    const before = calls.length;
+    await fixture.advanceTimers(5000);
+    assert(calls.slice(before).some(call => call.command === "local_service_status"));
+    assert(calls.slice(before).some(call => call.command === "local_inventory"));
     await fixture.deliver(view, writerOutput(fixture, [67], view));
     await act(async () => { renderer.input("x"); });
     await fixture.click("Збільшити шрифт");
@@ -1787,6 +1803,13 @@ test("Exact local pane proof keeps the bound History View readable past the evid
     assert.equal(calls.filter(call => call.command === "terminal_attach").length, 1);
     assert.equal(calls.filter(call => call.command === "terminal_confirm_writer").length, 1);
     assert(!calls.some(call => /^terminal_(input|resize|paste|detach)/.test(call.command)));
+
+    host.inventory = () => ({ agent_pid: 41, runtimes: [] });
+    await fixture.advanceTimers(1000);
+    assert.equal(renderer.disposed, false);
+    await fixture.advanceTimers(10_001);
+    assert.equal(renderer.disposed, true);
+    assert.deepEqual(calls.filter(call => call.command === "terminal_detach").map(call => call.viewId), [view]);
   }, { tab: null, readiness: service, managed, exposures: [exposure] });
 });
 

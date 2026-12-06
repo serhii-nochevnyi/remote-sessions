@@ -1200,7 +1200,14 @@ export function confirmMountedWriter(
     if (access === "retaining" && readDeadlineTimer === undefined) {
       if (evidenceTimer === undefined) {
         evidenceDeadline = performance.now() + terminalDrainTimeout;
-        evidenceTimer = setTimeout(() => scope.retire(), terminalDrainTimeout);
+        evidenceTimer = setTimeout(() => {
+          const currentAccess = stream.access();
+          if (readDeadlineTimer === undefined && (currentAccess === "observing" || currentAccess === "attached")) {
+            resetEvidenceTimer();
+            return;
+          }
+          scope.retire();
+        }, terminalDrainTimeout);
       }
     } else {
       resetEvidenceTimer();
