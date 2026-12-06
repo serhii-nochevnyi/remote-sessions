@@ -1185,7 +1185,6 @@ export function confirmMountedWriter(
     readDeadlineTimer = setTimeout(() => scope.retire(), Math.max(0, Math.ceil(deadline - performance.now())));
   }
   function reportReadOnlyConfirmation(access: StreamAccess) {
-    // Missing evidence keeps its current deadline until proof returns or the View starts draining.
     if (access !== "retaining") {
       if (access !== "observing") armReadDeadline();
       resetEvidenceTimer();
