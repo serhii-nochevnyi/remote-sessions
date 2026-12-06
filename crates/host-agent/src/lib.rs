@@ -1631,6 +1631,7 @@ mod w1_create_tests {
             assert!(rows[0].original_owner.is_none());
             stop(history_job).await;
             history_with_stalled_w1_owner(stalled_reference).await;
+            history_with_original_w1_agent_turnover().await;
         }
         #[cfg(not(all(target_os = "macos", debug_assertions)))]
         assert_eq!(original_target.runtime_id, runtime.runtime_id);
@@ -2476,6 +2477,196 @@ mod w1_create_tests {
 
     const HISTORY_RESPONSE_LIMIT: Duration =
         engine::HISTORY_PAGE_BUDGET.saturating_add(Duration::from_millis(600));
+
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    async fn launch_history_runtime(fixture: &Fixture, workspace: Uuid) -> model::Runtime {
+        let CreateState::Confirmed {
+            outcome,
+            current: PaneLiveness::Live,
+            ..
+        } = fixture.call(&create(Uuid::new_v4(), workspace, None)).await
+        else {
+            panic!("expected a live History fixture launch");
+        };
+        outcome.runtime
+    }
+
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    async fn original_w1_agent_fixture(
+        fixture: &Fixture,
+        count: usize,
+    ) -> (crate::w1_history::LiveSourceFixture, Vec<model::Runtime>) {
+        let job = fixture.serve(fixture.lane().await).await;
+        let workspace = fixture.register().await;
+        let mut runtimes = Vec::new();
+        for _ in 0..count {
+            runtimes.push(launch_history_runtime(fixture, workspace).await);
+        }
+        stop(job).await;
+        fixture.wait_restart_released().await;
+        catalog::fixture_restore_v3(&fixture.catalog).unwrap();
+        let source = crate::w1_history::LiveSourceFixture::new(
+            &fixture.root,
+            &fixture.catalog,
+            runtimes.clone(),
+        );
+        (source, runtimes)
+    }
+
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    #[tokio::test]
+    async fn w3_history_original_w1_agent_turnover_enrollment() {
+        let original = Fixture::new();
+        let (_master, _slave, tty) = observation_pty();
+        original.birth_device(&tty);
+        let (source, runtimes) = original_w1_agent_fixture(&original, 2).await;
+        let catalog_before = fs::read(original.catalog.join("catalog.sqlite3")).unwrap();
+        let generation = fs::read(original.root.join("generation")).unwrap();
+        let destination = Fixture::new();
+        let lane = destination.lane().await;
+        let session_ids = [runtimes[0].session_id, runtimes[1].session_id];
+
+        for joined in [1, 2] {
+            source.replace_after(joined);
+            let err = source.enroll(&lane).await.unwrap_err();
+            assert_eq!(err.to_string(), "Original W1 peer changed");
+            let pinned = source.source();
+            lane.run(move |db, _| {
+                assert_eq!(db.enrolled_w1_count(&pinned)?, 0);
+                for id in session_ids {
+                    assert!(db.history_exact(id)?.is_none());
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                fs::read(original.root.join("generation")).unwrap(),
+                generation
+            );
+            assert_eq!(
+                fs::read(original.catalog.join("catalog.sqlite3")).unwrap(),
+                catalog_before
+            );
+            source.restore(2);
+        }
+
+        assert_eq!(source.enroll(&lane).await.unwrap(), runtimes.len());
+        let pinned = source.source();
+        lane.run(move |db, _| {
+            assert_eq!(db.enrolled_w1_count(&pinned)?, runtimes.len());
+            for runtime in runtimes {
+                let record = db.history_exact(runtime.session_id)?.unwrap();
+                assert_eq!(record.row.runtime_id, Some(runtime.runtime_id));
+                assert_eq!(record.row.operation_id, runtime.operation_id);
+                assert!(record.row.source_id.is_some_and(|id| !id.is_nil()));
+                assert!(matches!(
+                    record.legacy,
+                    Some(catalog::LegacyHistoryProof::W1 { source, .. }) if *source == pinned
+                ));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    async fn history_with_original_w1_agent_turnover() {
+        let original = Fixture::new();
+        let (_original_master, _original_slave, tty) = observation_pty();
+        original.birth_device(&tty);
+        let (source, runtimes) = original_w1_agent_fixture(&original, 1).await;
+        let runtime = &runtimes[0];
+        let generation = fs::read(original.root.join("generation")).unwrap();
+        let source = Arc::new(source);
+
+        let history = Fixture::new();
+        let (_history_master, _history_slave, tty) = observation_pty();
+        history.birth_device(&tty);
+        let lane = history.lane().await;
+        assert_eq!(source.enroll(&lane).await.unwrap(), 1);
+        let mut engine = history.engine();
+        engine.history_live_source_fixture = Some(source.clone());
+        let job = history.serve_engine(engine, lane.clone()).await;
+        let workspace = history.register().await;
+        let healthy = launch_history_runtime(&history, workspace).await;
+
+        let page = || async {
+            let DesktopSessionResponse::History {
+                mut rows,
+                next_cursor: None,
+            } = tokio::time::timeout(
+                HISTORY_RESPONSE_LIMIT,
+                desktop(
+                    &history,
+                    DesktopSessionRequest::History {
+                        cursor: Some(Uuid::from_u128(1).simple().to_string()),
+                    },
+                ),
+            )
+            .await
+            .expect("original W1 probe exceeded the History response budget")
+            else {
+                panic!("expected a complete retained History page");
+            };
+            assert_eq!(rows.len(), 2);
+            let healthy_index = rows
+                .iter()
+                .position(|row| row.session_id == healthy.session_id);
+            assert_running_history_row(&rows.remove(healthy_index.unwrap()), &healthy);
+            rows.pop().unwrap()
+        };
+
+        let running = page().await;
+        let session_id = runtime.session_id;
+        let record = lane
+            .run(move |db, _| Ok(db.history_exact(session_id)?.unwrap()))
+            .await
+            .unwrap();
+        let Some(catalog::LegacyHistoryProof::W1 { terminal, .. }) = record.legacy else {
+            panic!("expected retained original terminal proof");
+        };
+        assert_eq!(running.session_id, runtime.session_id);
+        assert_eq!(running.origin, model::HistoryOrigin::EnrolledW1);
+        assert_eq!(running.observation, HistoryObservation::Running);
+        assert_eq!(
+            running.original_owner,
+            Some(model::HistoryOwnerObservation {
+                source_id: running.source_id.unwrap(),
+                agent_pid: source.source().agent_pid,
+                session_id: runtime.session_id,
+                runtime_id: runtime.runtime_id,
+                operation_id: runtime.operation_id.unwrap(),
+                workspace_id: runtime.workspace_id.unwrap(),
+                pane_id: terminal.pane,
+                pane_pid: terminal.pid,
+                width: runtime.width,
+                height: runtime.height,
+            })
+        );
+
+        source.replace_after(1);
+        assert_eq!(
+            page().await,
+            SessionHistoryRow {
+                observation: HistoryObservation::Unavailable,
+                original_owner: None,
+                ..running.clone()
+            }
+        );
+        assert_eq!(
+            fs::read(original.root.join("generation")).unwrap(),
+            generation
+        );
+        source.restore(1);
+        assert_eq!(
+            page().await,
+            running,
+            "turnover must not persist a confirmed exit"
+        );
+        stop(job).await;
+    }
 
     #[cfg(target_os = "macos")]
     fn assert_running_history_row(row: &SessionHistoryRow, runtime: &model::Runtime) {
@@ -3329,11 +3520,14 @@ pub mod w1_history {
         agent: Vec<String>,
     }
 
+    #[derive(Clone)]
     struct Scope {
         uid: u32,
         state: PathBuf,
         catalog: PathBuf,
         id: String,
+        #[cfg(test)]
+        fixture_agent_executable: Option<PathBuf>,
     }
 
     impl Scope {
@@ -3355,6 +3549,8 @@ pub mod w1_history {
                         .join(format!("{W1_LABEL}{id}")),
                 )?,
                 id: id.into(),
+                #[cfg(test)]
+                fixture_agent_executable: None,
             })
         }
 
@@ -3665,6 +3861,8 @@ pub mod w1_history {
         tmux_client: PathBuf,
         runtimes: Vec<model::Runtime>,
         operations: Vec<Operation>,
+        #[cfg(test)]
+        turnover: Option<Arc<AgentTurnover>>,
     }
 
     impl SourceObservation {
@@ -3702,18 +3900,26 @@ pub mod w1_history {
                 tmux_client,
                 runtimes,
                 operations,
+                #[cfg(test)]
+                turnover: None,
             })
         }
 
         async fn connection(scope: &Scope, source: &W1Source) -> Result<UnixStream> {
             let peer = agent_connection(&scope.state).await?;
             let helper = scope.state.join("host-agent");
+            let expected_executable = helper.as_path();
+            #[cfg(test)]
+            let expected_executable = scope
+                .fixture_agent_executable
+                .as_deref()
+                .unwrap_or(expected_executable);
             let pid = peer_pid(&peer, scope.uid)?;
             let identity = process_identity(pid)?;
             ensure!(
                 pid == source.agent_pid
                     && identity.birth == source.agent_birth
-                    && identity.executable == helper
+                    && identity.executable == expected_executable
                     && inode(&private_metadata(&scope.state, scope.uid, &[0o700])?) == source.state
                     && executable(&helper, scope.uid)? == source.helper
                     && socket(&scope.state.join("agent.sock"), scope.uid, &[0o600])?
@@ -3741,10 +3947,20 @@ pub mod w1_history {
                 .history_live_target(operation, runtime)
                 .await?;
             self.check_tmux_peer(attempt.generation.pid).await?;
+            #[cfg(test)]
+            if let Some(turnover) = &self.turnover {
+                turnover.after_join(&self.scope.state);
+            }
+            Self::connection(&self.scope, &self.source).await?;
             Ok(terminal)
         }
 
         async fn check_tmux_peer(&self, pid: u32) -> Result<()> {
+            #[cfg(test)]
+            if self.turnover.is_some() {
+                // This fixture uses the scripted tmux client without a tmux server process.
+                return Ok(());
+            }
             let path = self.scope.state.join("tmux.sock");
             let peer = UnixStream::connect(&path).await?;
             let identity = process_identity(pid)?;
@@ -3849,6 +4065,152 @@ pub mod w1_history {
         anyhow::bail!("Fixture provides only W1 Health")
     }
 
+    #[cfg(test)]
+    #[derive(Default)]
+    struct AgentTurnover {
+        joins: std::sync::atomic::AtomicUsize,
+        replace_at: std::sync::atomic::AtomicUsize,
+        replacement: std::sync::Mutex<Option<UnixListener>>,
+    }
+
+    #[cfg(test)]
+    impl AgentTurnover {
+        fn after_join(&self, directory: &Path) {
+            use std::sync::atomic::Ordering::Relaxed;
+
+            let joined = self.joins.fetch_add(1, Relaxed) + 1;
+            if joined == self.replace_at.load(Relaxed) {
+                let path = directory.join("agent.sock");
+                fs::rename(&path, directory.join("original.sock")).unwrap();
+                let listener = UnixListener::bind(&path).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+                *self.replacement.lock().unwrap() = Some(listener);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) struct LiveSourceFixture {
+        scope: Scope,
+        source: W1Source,
+        turnover: Arc<AgentTurnover>,
+        inventory: tokio::task::JoinHandle<()>,
+    }
+
+    #[cfg(test)]
+    impl LiveSourceFixture {
+        #[cfg(debug_assertions)]
+        pub(crate) fn new(
+            directory: &Path,
+            catalog_dir: &Path,
+            runtimes: Vec<model::Runtime>,
+        ) -> Self {
+            let uid = geteuid().as_raw();
+            let path = directory.join("agent.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            let helper = directory.join("host-agent");
+            fs::copy(directory.join("tmux"), &helper).unwrap();
+            let agent_pid = std::process::id();
+            let identity = process_identity(agent_pid).unwrap();
+            let (catalog, provision) = catalog::installed_catalog_identity(catalog_dir).unwrap();
+            let tmux = directory.join("tmux");
+            let source = W1Source {
+                id: "fixture".into(),
+                state: inode(&private_metadata(directory, uid, &[0o700]).unwrap()),
+                catalog: catalog.map(|id| (id.device, id.inode)),
+                provision,
+                helper: executable(&helper, uid).unwrap(),
+                tmux_binary: executable(&tmux, uid).unwrap(),
+                tmux,
+                tmux_socket: (0, 0),
+                agent_socket: socket(&path, uid, &[0o600]).unwrap(),
+                agent_pid,
+                agent_birth: identity.birth,
+                tmux_birth: 1,
+            };
+            let mut reply = serde_json::to_vec(&Response::Runtimes { runtimes }).unwrap();
+            reply.push(b'\n');
+            let inventory = tokio::spawn(async move {
+                loop {
+                    let (mut peer, _) = listener.accept().await.unwrap();
+                    // Proof-only connections close without making a request.
+                    if let Ok(frame) = read_frame(&mut peer, REQUEST_LIMIT).await {
+                        assert!(matches!(
+                            serde_json::from_slice::<Request>(&frame).unwrap(),
+                            Request::List {}
+                        ));
+                        peer.write_all(&reply).await.unwrap();
+                    }
+                }
+            });
+            Self {
+                scope: Scope {
+                    uid,
+                    state: directory.into(),
+                    catalog: catalog_dir.into(),
+                    id: source.id.clone(),
+                    fixture_agent_executable: Some(identity.executable),
+                },
+                source,
+                turnover: Arc::default(),
+                inventory,
+            }
+        }
+
+        pub(crate) async fn observe(&self, source: &W1Source) -> Result<SourceObservation> {
+            ensure!(*source == self.source, "Fixture W1 source changed");
+            let mut sample =
+                SourceObservation::read(self.scope.clone(), source.clone(), source.tmux.clone())
+                    .await?;
+            sample.turnover = Some(self.turnover.clone());
+            Ok(sample)
+        }
+
+        #[cfg(debug_assertions)]
+        pub(crate) async fn enroll(&self, catalog: &CatalogLane) -> Result<usize> {
+            timeout(ROUTE_TIMEOUT, async {
+                retain_enrollment(self.observe(&self.source).await?, catalog).await
+            })
+            .await?
+        }
+
+        #[cfg(debug_assertions)]
+        pub(crate) fn source(&self) -> W1Source {
+            self.source.clone()
+        }
+
+        #[cfg(debug_assertions)]
+        pub(crate) fn replace_after(&self, joins: usize) {
+            use std::sync::atomic::Ordering::Relaxed;
+
+            self.turnover.joins.store(0, Relaxed);
+            self.turnover.replace_at.store(joins, Relaxed);
+        }
+
+        #[cfg(debug_assertions)]
+        pub(crate) fn restore(&self, expected_joins: usize) {
+            use std::sync::atomic::Ordering::Relaxed;
+
+            assert_eq!(self.turnover.joins.load(Relaxed), expected_joins);
+            self.turnover.replace_at.store(0, Relaxed);
+            let path = self.scope.state.join("agent.sock");
+            assert_ne!(
+                socket(&path, self.scope.uid, &[0o600]).unwrap(),
+                self.source.agent_socket
+            );
+            drop(self.turnover.replacement.lock().unwrap().take().unwrap());
+            fs::rename(self.scope.state.join("original.sock"), path).unwrap();
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for LiveSourceFixture {
+        fn drop(&mut self) {
+            self.inventory.abort();
+        }
+    }
+
     async fn enroll(manifest: PathBuf, catalog: &CatalogLane) -> Result<usize> {
         let (uid, _) = account()?;
         let manifest = read_manifest(&manifest, uid)?;
@@ -3877,6 +4239,10 @@ pub mod w1_history {
             "W1 source directories changed"
         );
         let sample = SourceObservation::read(scope, source, tmux_client).await?;
+        retain_enrollment(sample, catalog).await
+    }
+
+    async fn retain_enrollment(sample: SourceObservation, catalog: &CatalogLane) -> Result<usize> {
         let mut rows = Vec::new();
         for operation in &sample.operations {
             let Some(attempt) = operation.launched_identity() else {
@@ -3917,6 +4283,8 @@ pub mod w1_history {
                 },
             ));
         }
+        // A successful earlier join does not authorize retaining rows after peer turnover.
+        SourceObservation::connection(&sample.scope, &sample.source).await?;
         let source = sample.source;
         let count = catalog
             .run(move |db, _| {
