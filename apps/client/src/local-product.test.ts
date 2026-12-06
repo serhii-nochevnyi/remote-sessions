@@ -324,6 +324,7 @@ function productFixture(initialRows: readonly FixtureHistoryRow[], initialFault:
     writeFault: false,
     historyPage: undefined as number | undefined,
     historyWait: undefined as Promise<void> | undefined,
+    attachWait: undefined as Promise<void> | undefined,
     confirmWriter: (): void | Promise<void> => undefined,
     inventory: (): Inventory | Promise<Inventory> => ({
       agent_pid: 41, runtimes: terminalFixture?.managed ? [terminalFixture.managed.runtime] : [],
@@ -361,7 +362,8 @@ function productFixture(initialRows: readonly FixtureHistoryRow[], initialFault:
         statuses.set(terminalStatus.terminal.view_id, terminalStatus);
         if (!args.observerUpgrade) initialReads.add(terminalStatus.terminal.view_id);
         attachWrites.push(writes.length);
-        return { ...w1Size, view_id: terminalStatus.terminal.view_id, status: terminalStatus };
+        const reply = { ...w1Size, view_id: terminalStatus.terminal.view_id, status: terminalStatus };
+        return host.attachWait?.then(() => reply) ?? reply;
       }
       if (command === "terminal_confirm_writer" && terminalFixture.managed) return host.confirmWriter();
       if (command === "terminal_acknowledge_grid") {
@@ -997,6 +999,68 @@ for (const provider of ["claude_code", "codex"] as const) {
       }, { tab: state === "closed" ? tab : null, readiness: service, managed, exposures: [exposure, other] });
     });
   }
+}
+
+for (const publication of ["identical claim", "provider", "conflict", "exit", "unavailable"] as const) {
+  test(`Managed History Open checks ${publication} while native attach is parked`, async () => {
+    const { managed, tab, exposure, row } = managedFixture("codex");
+    await withProductFixture([row], null, async fixture => {
+      const { calls, container, host } = fixture;
+      const isAttached = () => Boolean(container.find(node => node.attributes.has("data-terminal-attached")));
+      host.createStatus = () => Promise.reject(Error("Create status unavailable"));
+      let release!: () => void;
+      host.attachWait = new Promise<void>(resolve => { release = resolve; });
+      const start = calls.length;
+      await fixture.click("Відкрити Exact managed session");
+      assert.deepEqual(calls.slice(start).filter(call => call.command === "terminal_attach"),
+        [{ command: "terminal_attach", runtimeId: tab.runtimeId }]);
+      assert.equal(isAttached(), false);
+      assert.deepEqual(fixture.preferences().views.open, [tab.runtimeId]);
+      assert.deepEqual(fixture.preferences().exposures, [exposure]);
+
+      const [poll] = fixture.timerIds(5000, true);
+      if (publication === "identical claim") fixture.setCatalog([{ ...row, display_name: "Renamed managed session" }]);
+      if (publication === "provider") fixture.setCatalog([{ ...row, provider: "claude_code" }]);
+      if (publication === "conflict") fixture.setCatalog([row, { ...row, operation_id: testId(34) }]);
+      if (publication === "exit") fixture.setCatalog([{ ...row, observation: "confirmed_exited", can_stop: false }]);
+      if (publication === "unavailable") host.historyFault = "History temporarily unavailable";
+      await fixture.tick(poll);
+      if (publication === "unavailable") {
+        host.historyFault = null;
+        await fixture.tick(poll);
+        assert.equal(calls.filter(call => call.command === "terminal_attach").length, 1);
+      }
+      host.attachWait = undefined;
+      await act(async () => { release(); });
+
+      const candidate = testId(40);
+      const relevant = calls.slice(start);
+      const detaches = relevant.filter(call => call.command === "terminal_detach");
+      const confirms = relevant.filter(call => call.command === "terminal_confirm_writer");
+      if (publication === "identical claim") {
+        assert(isAttached());
+        assert.equal(confirms.length, 1);
+        assert.equal(confirms[0]?.terminal?.view_id, candidate);
+        assert.deepEqual(detaches, []);
+        return;
+      }
+      assert.equal(isAttached(), false);
+      assert.deepEqual(detaches, [{ command: "terminal_detach", viewId: candidate, failure: undefined }]);
+      assert.deepEqual(confirms, []);
+      assert.deepEqual(relevant.filter(call => ["terminal_acknowledge_grid", "terminal_input", "terminal_resize", "terminal_read"]
+        .includes(call.command)), []);
+      assert.deepEqual(fixture.preferences().views.open, [tab.runtimeId]);
+
+      host.historyFault = null;
+      fixture.setCatalog([row]);
+      await fixture.tick(poll);
+      assert.equal(isAttached(), false);
+      assert.equal(calls.filter(call => call.command === "terminal_attach").length, 1);
+      await fixture.click("Відкрити Exact managed session");
+      assert(isAttached());
+      assert.equal(calls.filter(call => call.command === "terminal_attach").length, 2);
+    }, { tab: null, readiness: service, managed, exposures: [exposure] });
+  });
 }
 
 for (const failure of ["unresolved", "conflict", "changed marker", "changed inventory", "storage"] as const) {

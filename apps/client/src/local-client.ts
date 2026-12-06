@@ -1172,21 +1172,6 @@ export const localClient = {
     } })),
   stopSession: (operation: StopIdentity) => requestStop("stop", operation),
   stopStatus: (operation: StopIdentity) => requestStop("stop_status", operation),
-  historyOwner: async (sessionId: string): Promise<Inventory | null> => {
-    let cursor: string | null = null;
-    const visited = new Set<string>();
-    do {
-      const page = await readHistoryPage(cursor);
-      if (page.result === "blocked") return null;
-      const row = page.rows.find(row => row.session_id === sessionId);
-      if (row) return row.observation === "running" && row.origin === "enrolled_w1" &&
-        row.source_id === row.original_owner?.sourceId ? row.original_owner : null;
-      cursor = page.next_cursor;
-      if (cursor && (!page.rows.length || visited.has(cursor))) return null;
-      if (cursor) visited.add(cursor);
-    } while (cursor);
-    return null;
-  },
   windowFullscreen: () => invokeFullscreen("read"),
   enterWindowFullscreen: () => invokeFullscreen("enter"),
   exitWindowFullscreen: (intent: string) => invokeFullscreen("exit", intent),

@@ -85,6 +85,13 @@ export function historyRuntime(row: SessionHistoryRow, inventory: Inventory | nu
   if (rows?.length === 1 && matchesHistoryRuntime(row, rows[0]!)) return rows[0];
 }
 
+export function sameRunningHistoryClaim(current: SessionHistoryRow | undefined, selected: SessionHistoryRow): boolean {
+  return current?.observation === "running" && selected.observation === "running" &&
+    current.session_id === selected.session_id && current.runtime_id === selected.runtime_id &&
+    current.operation_id === selected.operation_id && current.workspace_id === selected.workspace_id &&
+    current.origin === selected.origin && current.provider === selected.provider;
+}
+
 function matchesHistoryRuntime(row: SessionHistoryRow, runtime: RuntimeInfo): boolean {
   return row.observation === "running" && row.origin !== "enrolled_w1" && runtime.runtime_id === row.runtime_id &&
     runtime.session_id === row.session_id && !runtime.exited && Boolean(runtime.pane_id && runtime.pane_pid) &&
@@ -173,6 +180,8 @@ export interface BoundTerminal {
   readonly ownerInventory?: () => Promise<Inventory | null>;
 }
 
+type TerminalHistoryScope = Pick<BoundTerminal, "identity" | "terminal">;
+
 interface SessionIdentity {
   readonly sessionId: string;
   readonly operationId: string | null;
@@ -225,6 +234,10 @@ export interface TerminalAttachmentIntent {
   readonly reconnect?: true;
   readonly restoredSelection?: number;
   readonly controlFrom?: BoundTerminal;
+  readonly historyAdmission?: {
+    current(): boolean;
+    complete(): void;
+  };
 }
 
 export interface MountedTerminal {
@@ -260,7 +273,7 @@ function sameSessionIdentity(left: SessionIdentity, right: SessionIdentity) {
   return left.sessionId === right.sessionId && left.operationId === right.operationId && left.historySourceId === right.historySourceId;
 }
 
-function inventoryConflicts(runtime: RuntimeInfo, expected: SessionIdentity, bound: BoundTerminal | null) {
+function inventoryConflicts(runtime: RuntimeInfo, expected: SessionIdentity, bound: TerminalHistoryScope | null) {
   return runtime.session_id !== expected.sessionId ||
     (runtime.operation_id != null && runtime.operation_id !== expected.operationId) ||
     (runtime.origin === "legacy" && expected.operationId !== null) ||
@@ -534,13 +547,16 @@ export function cancelTerminalReconnect(record: TerminalRecord | undefined): Ter
   return record;
 }
 
-function localHistoryClaimsW1(row: SessionHistoryRow, binding: BoundTerminal): boolean {
+function localHistoryClaimsW1(row: SessionHistoryRow, binding: TerminalHistoryScope): boolean {
   return Boolean(binding.identity.historySourceId) && row.origin !== "enrolled_w1" &&
     (row.session_id === binding.identity.sessionId || row.runtime_id === binding.terminal.target.runtime_id);
 }
 
-function historyConflicts(row: SessionHistoryRow, binding: BoundTerminal): boolean {
+function historyConflicts(row: SessionHistoryRow, binding: TerminalHistoryScope): boolean {
   const { identity, terminal } = binding;
+  if (identity.historySourceId && row.runtime_id === terminal.target.runtime_id && row.session_id !== identity.sessionId) {
+    return true;
+  }
   return row.session_id === identity.sessionId &&
     ((row.source_id !== null && row.source_id !== (identity.historySourceId ?? null)) ||
       (identity.historySourceId !== undefined && row.original_owner !== null &&
@@ -551,7 +567,7 @@ function historyConflicts(row: SessionHistoryRow, binding: BoundTerminal): boole
       (row.workspace_id !== null && row.workspace_id !== identity.workspaceId));
 }
 
-function exactHistoryExit(row: SessionHistoryRow, binding: BoundTerminal): boolean {
+function exactHistoryExit(row: SessionHistoryRow, binding: TerminalHistoryScope): boolean {
   const { identity, terminal } = binding;
   return row.observation === "confirmed_exited" && row.session_id === identity.sessionId &&
     row.runtime_id === terminal.target.runtime_id && row.operation_id === identity.operationId &&
@@ -559,7 +575,7 @@ function exactHistoryExit(row: SessionHistoryRow, binding: BoundTerminal): boole
 }
 
 export function terminalHistoryRow(
-  binding: BoundTerminal,
+  binding: TerminalHistoryScope,
   rows: ReadonlyMap<string, SessionHistoryRow> | readonly SessionHistoryRow[],
 ): SessionHistoryRow | undefined {
   let matching: SessionHistoryRow | undefined;
@@ -767,7 +783,7 @@ export class TerminalAttachmentIdentityError extends Error {
 }
 
 type AttachmentClient = Pick<typeof localClient, "attach" | "detach" | "inventory"> &
-  Partial<Pick<typeof localClient, "historyOwner" | "terminalStatus" | "retainObserverForConfirmation">>;
+  Partial<Pick<typeof localClient, "history" | "terminalStatus" | "retainObserverForConfirmation">>;
 
 export async function attachCurrentTerminal(
   runtimeId: string,
@@ -782,7 +798,7 @@ export async function attachCurrentTerminal(
 ) {
   const admissible = () => {
     const intent = current();
-    if (!active() || !intent || desiredTerminalMode(intent, undefined, mayRestore()) !== mode ||
+    if (!active() || !intent || intent.historyAdmission?.current() === false || desiredTerminalMode(intent, undefined, mayRestore()) !== mode ||
         intent.runtime.runtime_id !== runtimeId ||
         (mode === "observer" && !previous && intent.restoredSelection === undefined && !intent.identity.historySourceId) ||
         (intent.controlFrom && intent.controlFrom !== previous) ||
@@ -795,14 +811,16 @@ export async function attachCurrentTerminal(
             : !sameInventoryIdentity(previous.identity, intent.identity))))) return;
     return intent;
   };
+  const historyAdmission = current()?.historyAdmission;
   if (await (cancelled ? Promise.race([detached, cancelled]) : detached) === false) return;
   const intent = admissible();
-  if (!intent) return;
+  if (!intent || intent.historyAdmission !== historyAdmission) return;
   const { identity } = intent;
   const stillCurrent = () => {
     const latest = admissible();
     return latest && latest.mode === intent.mode && latest.reconnect === intent.reconnect &&
       latest.restoredSelection === intent.restoredSelection && latest.controlFrom === intent.controlFrom &&
+      latest.historyAdmission === intent.historyAdmission &&
       sameInventoryIdentity(identity, latest.identity) &&
       sameRuntime(latest.runtime, intent.runtime) ? latest : undefined;
   };
@@ -846,13 +864,24 @@ export async function attachCurrentTerminal(
   const proofMatches = matchesPane(intent.runtime, terminal) && sameTarget && matchesAttempt;
   const restored = intent.restoredSelection !== undefined || intent.controlFrom !== undefined;
   const needsFreshInventory = rollover || intent.reconnect || restored;
-  const ownerInventory = identity.historySourceId
+  const { historySourceId, workspaceId } = identity;
+  const ownerInventory = historySourceId && workspaceId
     ? async () => {
-      const inventory = await client.historyOwner?.(identity.sessionId).catch(() => null);
-      return inventory && inventory.sourceId === identity.historySourceId ? inventory : null;
+      const rows = await client.history?.().catch(() => null);
+      if (!rows) return null;
+      const expected = { ...identity, historySourceId, workspaceId, runtimeId };
+      const inventory = w1HistoryInventory(terminalHistoryRow({ identity, terminal }, rows), expected);
+      if (!inventory) return null;
+      // Every claim for the selected Session must corroborate the original owner.
+      for (const row of rows) {
+        if (row.session_id !== identity.sessionId) continue;
+        const owner = w1HistoryInventory(row, expected);
+        if (!owner || owner.agent_pid !== identity.agentPid || !sameRuntime(owner.runtimes[0]!, intent.runtime)) return null;
+      }
+      return inventory;
     } : undefined;
   const proof = needsFreshInventory && proofMatches && stillCurrent() ? Promise.all([
-    (ownerInventory ? ownerInventory() : client.inventory().catch(() => null)) ?? null,
+    identity.historySourceId ? ownerInventory?.() ?? null : client.inventory().catch(() => null),
     restored ? client.terminalStatus?.(attachment.view_id).catch(() => null) : null,
   ] as const) : null;
   const proofResult = proof && await (cancelled ? Promise.race([proof, cancelled]) : proof);
@@ -878,7 +907,7 @@ export async function attachCurrentTerminal(
     ...(intent.controlFrom ? { restoredControl: true as const, controlFromViewId: intent.controlFrom.terminal.view_id } : {}),
     ...(ownerInventory ? { ownerInventory } : {}),
   };
-  return { attachment, runtime: intent.runtime, binding, isCurrent: () => {
+  return { attachment, runtime: intent.runtime, binding, historyAdmission: intent.historyAdmission, isCurrent: () => {
     const latest = stillCurrent();
     return latest !== undefined && matchesPane(latest.runtime, terminal);
   } };
@@ -910,6 +939,7 @@ export async function adoptCurrentTerminal(
     scope.retire();
     return;
   }
+  if (binding.readOnly) candidate.historyAdmission?.complete();
   if (binding.restoredControl && previous && scope.owns(terminal.view_id)) {
     client.retainObserverForConfirmation?.(previous.terminal.view_id, terminal.view_id);
   }
@@ -987,7 +1017,8 @@ export function makeRefusedWriterReconnect(
 }
 
 export function confirmMountedWriter(
-  candidate: { readonly binding: BoundTerminal; readonly runtime: RuntimeInfo },
+  candidate: { readonly binding: BoundTerminal; readonly runtime: RuntimeInfo;
+    readonly historyAdmission?: TerminalAttachmentIntent["historyAdmission"] },
   mode: AttachmentMode,
   current: () => MountedTerminal,
   mayRestore: () => boolean,
@@ -1113,15 +1144,21 @@ export function confirmMountedWriter(
     if (!scope.owns(terminal.view_id)) return;
     const access = updateMountedStream(stream);
     if (access === "stale") return;
-    if (admit && (!canConfirm() || !admit())) {
+    if (candidate.historyAdmission?.current() === false || (admit && (!canConfirm() || !admit()))) {
       scope.retire();
       return;
     }
+    candidate.historyAdmission?.complete();
     confirmed = true;
     updateEligibility(access);
   }
   function startConfirmation() {
-    if (started || !canConfirm()) return;
+    if (started || mode !== "ordinary") return;
+    if (candidate.historyAdmission?.current() === false) {
+      scope.retire();
+      return;
+    }
+    if (!canConfirm()) return;
     started = pending = true;
     settled = confirm();
   }
