@@ -34,6 +34,29 @@ pub mod wifi {
         task: Option<JoinHandle<()>>,
     }
 
+    struct ConnectionTaskStatus(watch::Sender<ConnectionState>);
+
+    impl ConnectionTaskStatus {
+        fn finish(self, state: ConnectionState) {
+            self.0.send_replace(state);
+        }
+    }
+
+    impl Drop for ConnectionTaskStatus {
+        fn drop(&mut self) {
+            self.0.send_if_modified(|state| {
+                if matches!(
+                    state,
+                    ConnectionState::Connecting | ConnectionState::PairingPending { .. }
+                ) {
+                    *state = ConnectionState::Disconnected;
+                    return true;
+                }
+                false
+            });
+        }
+    }
+
     impl PhoneConnection {
         #[cfg(target_os = "ios")]
         pub fn connect(endpoint: &str) -> Result<Self, EndpointError> {
@@ -73,15 +96,15 @@ pub mod wifi {
             }))
         }
 
-        #[cfg(any(target_os = "ios", feature = "wifi-test-fixtures"))]
         fn start<F: Future<Output = ConnectionState> + Send + 'static>(
             run: impl FnOnce(watch::Sender<ConnectionState>) -> F,
         ) -> Self {
             let (updates, state) = watch::channel(ConnectionState::Connecting);
-            let final_update = updates.clone();
+            let task_status = ConnectionTaskStatus(updates.clone());
             let operation = run(updates.clone());
             let task = tokio::spawn(async move {
-                final_update.send_replace(operation.await);
+                let result = operation.await;
+                task_status.finish(result);
             });
             Self {
                 state,
@@ -106,7 +129,7 @@ pub mod wifi {
             self.updates.send_replace(ConnectionState::Disconnected);
         }
 
-        #[cfg(feature = "wifi-test-fixtures")]
+        #[cfg(any(feature = "wifi-test-fixtures", test))]
         #[doc(hidden)]
         pub fn over_test_stream<S, K>(stream: S, store: K) -> Self
         where
@@ -222,6 +245,42 @@ pub mod wifi {
             fn add(&self, _: Slot, _: &KeyValue) -> Result<Add, KeyStoreError> {
                 panic!("fixture identities are preloaded")
             }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn dropping_phone_owner_clears_pairing_and_closes_stream() {
+            let identity = load_or_create_identity(&FixtureKeys, Slot::HostStatic).unwrap();
+            let (phone_stream, host_stream) = duplex(256);
+            let host = tokio::spawn(async move {
+                let mut host = Channel::handshake(host_stream, Role::Host, &identity)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    host.next_pairing_message().await,
+                    Ok(Message::PhoneHello(PinStatus::NeedsHostPin))
+                );
+                host.send(Message::HostHello).await.unwrap();
+                host.send(Message::PairingPending).await.unwrap();
+                host.next_pairing_message().await
+            });
+            let phone = PhoneConnection::over_test_stream(phone_stream, FixtureKeys);
+            let mut observed = phone.subscribe();
+            timeout(
+                Duration::from_secs(1),
+                observed.wait_for(|state| matches!(state, ConnectionState::PairingPending { .. })),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+            drop(phone);
+
+            let closed = timeout(Duration::from_secs(1), host)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(closed, Err(WireError::Closed));
+            assert_eq!(*observed.borrow(), ConnectionState::Disconnected);
         }
 
         #[tokio::test(start_paused = true)]
