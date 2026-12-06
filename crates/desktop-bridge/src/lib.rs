@@ -3282,8 +3282,10 @@ async fn poll_output(
         let registry = view.views.upgrade().context("View detached")?;
         let mut views = registry.lock().unwrap();
         if let Some(status) = refresh {
-            drain_budget(output.drain_started, now())?;
             let closure = arbitrate_status(&mut views, view, &status)?;
+            if closure.is_none() {
+                drain_budget(output.drain_started, now())?;
+            }
             if view.closed() && closure.is_none() {
                 status.map_err(StatusFailure::into_error)?;
                 bail!("View detached");
@@ -3300,7 +3302,9 @@ async fn poll_output(
             }
         }
         let draining_at = now();
-        if output.status.committed.revision > output.applied_revision {
+        if view.drain_closure().is_none()
+            && output.status.committed.revision > output.applied_revision
+        {
             match view.reader_state.compare_exchange(
                 RESUME,
                 DRAIN,
@@ -8464,6 +8468,84 @@ mod tests {
                 bytes.extend(chunk.data);
             }
             assert_eq!(bytes, b"first second");
+            ipc.no_request().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn w3_issued_grid_observer_eof_during_status_refresh() {
+        for conflict in [false, true] {
+            let ipc = PasteIpc::new();
+            let allocation = ipc.bridge.reserve(0, None).unwrap();
+            let (view, sender) = ipc.attach_with_slots(Arc::downgrade(&allocation), 4);
+            let id = view.terminal.view_id.to_string();
+            ipc.bridge
+                .views
+                .lock()
+                .unwrap()
+                .observers
+                .insert(view.terminal.view_id, Arc::new(ObserverSource::Local));
+            let mut status = {
+                let mut output = view.output.lock().await;
+                output.refresh_at = Instant::now();
+                output.status.clone()
+            };
+            status.committed.revision += 1;
+            let (initial, ()) = tokio::join!(ipc.bridge.read(&id), async {
+                let (peer, request) = ipc.receive().await;
+                assert!(
+                    matches!(request, Request::TerminalStatus { terminal } if terminal == view.terminal)
+                );
+                PasteIpc::reply(
+                    peer,
+                    Response::TerminalStatus {
+                        status: status.clone(),
+                    },
+                );
+            });
+            assert!(initial.unwrap().geometry.is_none());
+            let deadline = {
+                let mut output = view.output.lock().await;
+                output.refresh_at = Instant::now();
+                output.drain_started.unwrap() + DRAIN_TIMEOUT
+            };
+            let first_bytes = vec![b'x'; OUTPUT_CHUNK_SIZE];
+            let mut publisher = PtyPublisher::new(sender);
+            tokio::time::timeout_at(deadline.into(), async {
+                let (first, ()) = tokio::join!(ipc.bridge.read(&id), async {
+                    let (peer, request) = ipc.receive().await;
+                    assert!(matches!(request, Request::TerminalStatus { terminal } if terminal == view.terminal));
+                    assert_eq!(view.reader_state.load(Ordering::Acquire), DRAIN);
+                    assert!(view.publish(&mut publisher, PtyRead::Bytes(&first_bytes)));
+                    assert!(view.publish(&mut publisher, PtyRead::Bytes(b"second")));
+                    view.retire(Retirement::Eof);
+                    assert!(view.eof_draining());
+                    let reply = if conflict {
+                        Response::TerminalChanged {}
+                    } else {
+                        Response::TerminalStatus { status }
+                    };
+                    PasteIpc::reply(peer, reply);
+                });
+                if conflict {
+                    assert!(first.err().unwrap().to_string().contains("identity changed"));
+                    assert!(ipc.bridge.read(&id).await.is_err());
+                } else {
+                    for (chunk, expected) in [
+                        (first.unwrap(), first_bytes.as_slice()),
+                        (ipc.bridge.read(&id).await.unwrap(), b"second".as_slice()),
+                    ] {
+                        assert_eq!(chunk.data, expected);
+                        assert!(!chunk.closed && !chunk.writable && !chunk.observer_ready);
+                        assert!(chunk.status.is_none() && chunk.geometry.is_none());
+                    }
+                    let eof = ipc.bridge.read(&id).await.unwrap();
+                    assert!(eof.closed && eof.data.is_empty());
+                    assert_eq!(eof.closure, Some(TerminalClosure::Eof));
+                }
+            })
+            .await
+            .expect("Observer drain exceeded its original deadline");
             ipc.no_request().await;
         }
     }
