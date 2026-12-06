@@ -1,4 +1,4 @@
-
+//! W4 v1 native wire. The encrypted application channel carries pairing and liveness.
 use crate::wifi_keystore::StaticIdentity;
 use snow::{Builder, HandshakeState, TransportState};
 use std::time::Duration;
@@ -339,16 +339,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
         self.established + CONNECTION_LIFETIME
     }
 
-    pub async fn send(&mut self, message: Message) -> Result<(), WireError> {
-        let frame = self.codec.seal(message)?;
-        write_frame(&mut self.stream, &frame, TAG_BYTES, MAX_CIPHERTEXT).await
+    fn pairing_io_deadline(&self) -> Instant {
+        self.lifetime_deadline()
+            .min(self.approval_deadline())
+            .min(self.last_received + IDLE_TIMEOUT)
     }
 
+    pub async fn send(&mut self, message: Message) -> Result<(), WireError> {
+        let deadline = self.pairing_io_deadline();
+        if Instant::now() >= deadline {
+            return Err(WireError::Timeout);
+        }
+        let frame = self.codec.seal(message)?;
+        timeout_at(
+            deadline,
+            write_frame(&mut self.stream, &frame, TAG_BYTES, MAX_CIPHERTEXT),
+        )
+        .await
+        .map_err(|_| WireError::Timeout)?
+    }
+
+    /// Callers retire the channel after a read or write failure.
     pub async fn next_pairing_message(&mut self) -> Result<Message, WireError> {
         loop {
-            let deadline = self
-                .lifetime_deadline()
-                .min(self.last_received + IDLE_TIMEOUT);
+            let deadline = self.pairing_io_deadline();
+            // Ready reads must not keep an expired pending connection alive.
+            if Instant::now() >= deadline {
+                return Err(WireError::Timeout);
+            }
             let result = timeout_at(deadline, async {
                 let first = tokio::select! {
                     biased;
@@ -360,6 +378,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
                     first = read_start(&mut self.stream) => first?,
                 };
                 let frame = read_rest(&mut self.stream, first, TAG_BYTES, MAX_CIPHERTEXT).await?;
+                if Instant::now() >= deadline {
+                    return Err(WireError::Timeout);
+                }
                 let message = self.codec.open(&frame)?;
                 self.last_received = Instant::now();
                 match message {
@@ -416,6 +437,8 @@ mod tests {
         hex::decode(hex).unwrap()
     }
 
+    // Public-domain Cacophony vector from Snow v0.10.3, tests/vectors/cacophony.txt.
+    // Upstream generator: https://github.com/haskell-cryptography/cacophony
     fn cacophony_xx() {
         let prologue = from_hex("4a6f686e2047616c74");
         let init_static =
@@ -602,6 +625,21 @@ mod tests {
                 .unwrap();
             assert_eq!(host.codec.open(&cipher[..length]), Err(WireError::Message));
         }
+
+        let (mut phone, mut host) = pair().await;
+        phone
+            .send(Message::PhoneHello(PinStatus::PinnedMatch))
+            .await
+            .unwrap();
+        host.established = Instant::now() - APPROVAL_TIMEOUT;
+        assert_eq!(host.next_pairing_message().await, Err(WireError::Timeout));
+
+        let (mut phone, mut host) = pair().await;
+        phone.send(Message::Ping).await.unwrap();
+        host.last_received = Instant::now() - IDLE_TIMEOUT;
+        assert_eq!(host.next_pairing_message().await, Err(WireError::Timeout));
+        phone.established = Instant::now() - CONNECTION_LIFETIME;
+        assert_eq!(phone.send(Message::Ping).await, Err(WireError::Timeout));
 
         let store = MemoryStore::default();
         let key = load_or_create_identity(&store, Slot::PhoneStatic).unwrap();
