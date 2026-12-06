@@ -637,16 +637,19 @@ def installed_run():
     return home / "Library/Application Support" / IDENTIFIER / "run"
 
 
+def agent_unavailable(run):
+    try:
+        health(run)
+    except (FileNotFoundError, ConnectionRefusedError):
+        return True
+    except (Hold, OSError, ValueError) as error:
+        raise Hold("Agent Health could not establish the catalog outage") from error
+    return False
+
+
 def installed_sample(event, record):
     run = installed_run()
     home = Path(pwd.getpwuid(os.getuid()).pw_dir)
-    if event == "repair_unavailable":
-        try:
-            health(run)
-        except (FileNotFoundError, ConnectionError, TimeoutError):
-            pass
-        else:
-            raise Fail("Agent remained reachable during the unavailable sample")
     metadata = run.lstat()
     length = len(os.fsencode(run.resolve(strict=True)))
     require(stat.S_ISDIR(metadata.st_mode) and metadata.st_uid == os.getuid()
@@ -667,8 +670,12 @@ def installed_sample(event, record):
         "macos_build": command("/usr/bin/sw_vers", "-buildVersion"),
     }
     if event == "repair_unavailable":
+        require(agent_unavailable(run), "Agent remained reachable during the unavailable sample")
         rows, custody = w3_operation_sample(run.parent / "catalog")
-        return {**observed, "operation_set": token(rows), "catalog_custody_digest": custody}
+        if not agent_unavailable(run):
+            raise Hold("Agent recovered during catalog custody sampling")
+        return {**observed, "operation_set": token(rows), "catalog_custody_digest": custody,
+                "catalog_outage_verified": True}
     agent, environment = agent_sample(run, record)
     tmux_meta = tmux.stat()
     require(agent["tmux_file"] == {"device": tmux_meta.st_dev, "inode": tmux_meta.st_ino},
@@ -1595,12 +1602,13 @@ def validate_events(record, digest, captures, observations):
             prior_clients.extend(live_provider(samples[previous_event], name)["clients"])
         require(client not in prior_clients,
                 "Durable history Open reused a previous attachment")
-        original_history = {
-            provider: history_row(samples[event], launch, managed_launch=True)
-            for provider, launch in launched.items()
-        }
-        require(history_liveness(original_history[name]) == "running",
-                "Durable history Open did not confirm a running Runtime")
+        # Both original Runtimes were independently verified live at this Open.
+        for launch in launched.values():
+            observed = history_row(samples[event], launch, managed_launch=True)
+            origin = field(observed, "origin")
+            liveness = history_liveness(observed)
+            require(origin == "managed", "Durable history Open did not preserve the managed origin")
+            require(liveness == "running", "Durable history Open did not confirm a running Runtime")
 
     true_fields(gui["repair_unavailable"], "unavailable", "unrelated_tmux")
     true_fields(gui["repair"], "registration_verified", "unrelated_tmux")
@@ -1608,6 +1616,8 @@ def validate_events(record, digest, captures, observations):
                 for event in REPAIR_EVENTS), "Unrelated W1 tmux control did not survive repair")
     prior = samples["codex_open"]
     repaired = samples["repair"]
+    if field(samples["repair_unavailable"], "catalog_outage_verified") is not True:
+        raise Hold("Catalog custody outage window was not verified")
     custody = [field(samples[event], "catalog_custody_digest") for event in CATALOG_CUSTODY_EVENTS]
     if not all(map(hex_id, custody)):
         raise Hold("Private W3 catalog identity unavailable")
@@ -1755,6 +1765,8 @@ def fixture():
             sample["history"] = {item["session"]: row(item) for item in active.values()}
             if event in CATALOG_CUSTODY_EVENTS:
                 sample["catalog_custody_digest"] = token("original W3 catalog")
+            if event == "repair_unavailable":
+                sample["catalog_outage_verified"] = True
         if event in GUI_FIELDS:
             gui[event] = dict.fromkeys(GUI_FIELDS[event], True)
             if "view" in gui[event]:
@@ -2271,11 +2283,46 @@ def test_installed_agent_identity(directory, producer_path, record, digest, firs
             custody = before["catalog_custody_digest"]
             assert hex_id(custody)
             active = None
+            requests.clear()
             unavailable = capture("repair_unavailable", record, digest, manifest)
+            assert requests == [("health", None), ("health", None)]
             assert unavailable["unrelated_tmux"] == {"pid": 11}
             assert unavailable["installed"]["operation_set"] == stable["operation_set"]
             assert unavailable["installed"]["catalog_custody_digest"] == custody
+            assert unavailable["installed"]["catalog_outage_verified"] is True
             assert not {"agent", "history", "readiness", "operations"} & unavailable["installed"].keys()
+
+            sample_catalog = w3_operation_sample
+
+            def sample_during_recovery(catalog):
+                nonlocal active
+                assert requests == [("health", None)]
+                active = repaired
+                return sample_catalog(catalog)
+
+            requests.clear()
+            with patch(__name__ + ".w3_operation_sample", side_effect=sample_during_recovery):
+                try:
+                    capture("repair_unavailable", record, digest, manifest)
+                except Hold as error:
+                    assert str(error) == "Agent recovered during catalog custody sampling"
+                else:
+                    raise AssertionError("Recovery during sampling yielded outage custody")
+            assert requests == [("health", None), ("health", None)]
+
+            for incomplete in (Hold("Typed agent response unavailable"), TimeoutError(),
+                               Fail("Typed health disagrees with the OS peer")):
+                for probes in ([incomplete], [ConnectionRefusedError(), incomplete]):
+                    with patch(__name__ + ".health", side_effect=probes) as probe, \
+                            patch(__name__ + ".w3_operation_sample", wraps=sample_catalog) as acquire:
+                        try:
+                            capture("repair_unavailable", record, digest, manifest)
+                        except Hold as error:
+                            assert str(error) == "Agent Health could not establish the catalog outage"
+                        else:
+                            raise AssertionError("Incomplete Health yielded outage custody")
+                    assert probe.call_count == len(probes) and acquire.call_count == len(probes) - 1
+
             active = repaired
             after = capture("repair", record, digest, manifest)["installed"]
             assert all(after["agent"][key] == repaired[key] for key in ("pid", "birth", "instance", "registration"))
@@ -2284,9 +2331,13 @@ def test_installed_agent_identity(directory, producer_path, record, digest, firs
             catalog = support / "catalog"
             catalog.rename(support / "original-catalog")
             create_w3_catalog_fixture(catalog)
+            active = None
+            replacement_outage = capture("repair_unavailable", record, digest, manifest)["installed"]
+            assert replacement_outage["catalog_outage_verified"] is True
+            active = repaired
             replacement_sample = capture("repair", record, digest, manifest)["installed"]
             replacement_custody = replacement_sample["catalog_custody_digest"]
-            assert replacement_custody != custody
+            assert replacement_custody == replacement_outage["catalog_custody_digest"] != custody
             assert all(replacement_sample[key] == after[key]
                        for key in ("history", "operations", "operation_set", "agent", "tmux"))
             return custody, replacement_custody
@@ -2317,6 +2368,15 @@ def test_catalog_custody_grading(record, digest, captures, observations, origina
         sample["catalog_custody_digest"] = "invalid"
         rejects(changed, Hold, "Private W3 catalog identity unavailable")
 
+    changed = copy.deepcopy(captures)
+    sample = changed["repair_unavailable"]["installed"]
+    sample["catalog_custody_digest"] = replacement
+    sample.pop("catalog_outage_verified")
+    rejects(changed, Hold, "Missing observation field catalog_outage_verified")
+    for incomplete in (False, 1):
+        sample["catalog_outage_verified"] = incomplete
+        rejects(changed, Hold, "Catalog custody outage window was not verified")
+
     for events in (("repair_unavailable",), ("repair",), REPAIR_EVENTS):
         changed = copy.deepcopy(captures)
         for event in events:
@@ -2339,6 +2399,18 @@ def test_history_grading(record, digest, captures, observations):
 
     renamed = live_provider(captures["repair"]["installed"], "claude_code")["session"]
     peer = live_provider(captures["repair"]["installed"], "codex")["session"]
+    validate_events(record, digest, captures, observations)
+    for event, session in (("claude_code_open", peer), ("codex_open", renamed)):
+        changed, sample = history_at(event)
+        row = sample["history"][session]
+        row["origin"] = "enrolled_w1"
+        rejects(changed, Fail, "Durable history Open did not preserve the managed origin")
+        for key in ("origin", "observation"):
+            original = captures[event]["installed"]["history"][session][key]
+            row.pop(key)
+            rejects(changed, Hold, f"Missing observation field {key}")
+            row[key] = original
+
     original_panes = captures["rename_relaunch"]["installed"]["lifecycle_panes"]
     changed, sample = history_at("rename_relaunch")
     sample["history"][renamed]["stop_operation"] = captures["stop"]["installed"]["history"][renamed]["stop_operation"]
@@ -2416,9 +2488,10 @@ def test_history_grading(record, digest, captures, observations):
          "W1 history did not corroborate the original peer and refusal"),
         ("claude_code_open", renamed, "confirmed_exited",
          "Durable history Open did not confirm a running Runtime"),
+        ("claude_code_open", peer, "confirmed_exited", "Durable history Open did not confirm a running Runtime"),
         ("codex_open", peer, "confirmed_exited", "Durable history Open did not confirm a running Runtime"),
         ("codex_open", renamed, "confirmed_exited",
-         "Repair did not preserve the original running claude_code History row"),
+         "Durable history Open did not confirm a running Runtime"),
         ("repair", peer, "confirmed_exited", "Repair did not preserve the original running codex History row"),
         ("stop", renamed, "running", "Typed history did not confirm the exact stopped Runtime"),
         ("stop", peer, "confirmed_exited", "Stop did not preserve the running peer in History"),
@@ -2530,6 +2603,18 @@ def test_collector_provenance(directory, producer_path, record, digest, captures
     ] + [("natural_exit", record, digest, None)]
     assert all(call.kwargs == {"record_path": producer_path} for call in capture_live.call_args_list)
     read.assert_called_once_with(observations_path)
+
+    for event, provider in (("claude_code_open", "codex"), ("codex_open", "claude_code")):
+        changed = copy.deepcopy(captures)
+        installed = changed[event]["installed"]
+        session = live_provider(installed, provider)["session"]
+        row = installed["history"][session]
+        row["observation"] = "confirmed_exited"
+        report, _, _, _ = run(f"{event}-peer-exited", 1, samples=changed)
+        assert report["fail"] == ["Durable history Open did not confirm a running Runtime"]
+        row["observation"] = "unavailable"
+        report, _, _, _ = run(f"{event}-peer-unavailable", 2, samples=changed)
+        assert report["hold"] == ["Required History liveness unavailable"]
 
     for name, lines, count in (
         ("interrupted", requests[:-1], len(EVENTS) - 1),
