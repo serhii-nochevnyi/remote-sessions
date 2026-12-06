@@ -596,7 +596,8 @@ export default function App() {
   const panelFor = useCallback((id: string, record: TerminalRecord | undefined): MountedTerminal => {
     const { views } = store.current;
     const actionsAvailable = actionsReady();
-    const canObserve = actionsAvailable || catalogOnlyFault(currentServices.current);
+    const catalogFault = catalogOnlyFault(currentServices.current);
+    const canObserve = actionsAvailable || catalogFault;
     const observed = canObserve ? inventoryRef.current : null;
     const exposure = store.exposure(id);
     const w1 = w1IntentsRef.current.get(id);
@@ -614,8 +615,9 @@ export default function App() {
     const admitted = admission?.current() !== false;
     const conflictedStop = record?.binding && contestedStopViews.current.has(record.binding);
     const ready = actionsAvailable && admitted && !conflictedStop;
-    const historyReader = record?.binding &&
-      (record.binding.openedFromLocalHistory || w1 || (restoring && currentServices.current?.setup !== "lab"));
+    const binding = record?.binding;
+    const historyReader = binding &&
+      (binding.openedFromLocalHistory || w1 || (restoring && currentServices.current?.setup !== "lab")) ? binding : null;
     const providerFenced = historyBinding && providerFencedViews.current.has(historyBinding);
     const matchesReaderClaim = row && (!historyBinding || boundProvider == null ||
       matchesTerminalHistory(row, historyBinding) ||
@@ -624,11 +626,14 @@ export default function App() {
       : !row || !matchesReaderClaim || !historyRuntime(row, observed);
     const retainObservation = Boolean(historyReader &&
       (!actionsAvailable || conflictedStop || missingHistoryProof || (!admitted && !providerFenced)));
+    const observationRetention = !historyReader ? false
+      : catalogFault && !historyReader.identity.historySourceId && !conflictedStop && !providerFenced ? "same-pane" : "awaiting-history";
     const mounted = restoring
       ? restoredTerminalPanel(views, tab, canObserve ? verifyRestored(id, observed, record, Boolean(admission && admitted)) : undefined,
-        record, selected, observed, ready && !providerFenced, Boolean(historyReader), managedRestorations.current.get(id)?.revision)
+        record, selected, observed, ready && !providerFenced, observationRetention, managedRestorations.current.get(id)?.revision)
       : terminalPanel(views, id, w1 && canObserve ? w1HistoryInventory(row, w1) : observed, expected,
-        record, exposure?.state === "closed", selected, ready && !retainObservation && !providerFenced, w1, retainObservation);
+        record, exposure?.state === "closed", selected, ready && !retainObservation && !providerFenced, w1,
+        retainObservation && observationRetention);
     const original = restoring ? managedRestorations.current.get(id)?.claim : undefined;
     if (!record?.binding && row?.runtime_id === id && row.observation === "confirmed_exited" &&
         (!tab.provider || row.provider === tab.provider) &&
@@ -661,9 +666,10 @@ export default function App() {
     const mode = mounted?.mode;
     if (mode === "draining" || mode === "completed" || mode === "exited") return "exited";
     if (mounted?.awaitingEvidence) return "missing";
+    if (mode === "observe") return "live";
     if (store.isRestored(id)) {
       const canRestore = canCreate && verifyRestored(id, inventory, attachments.get(id));
-      return mode === "observe" || mounted?.intent || canRestore ? "live"
+      return mounted?.intent || canRestore ? "live"
         : (installed ? history.rows === null && !history.fault : !online) ? "offline" : "missing";
     }
     const w1 = w1Intents.get(id);
