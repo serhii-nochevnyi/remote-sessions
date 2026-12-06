@@ -1,9 +1,9 @@
 use crate::wifi_keystore::StaticIdentity;
 use snow::{Builder, HandshakeState, TransportState};
-use std::time::Duration;
+use std::{io, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    time::{Instant, sleep_until, timeout, timeout_at},
+    time::{Instant, sleep_until, timeout_at},
 };
 
 const SUITE: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
@@ -35,6 +35,12 @@ pub enum WireError {
     Length,
     Noise,
     Message,
+}
+
+impl From<io::Error> for WireError {
+    fn from(_: io::Error) -> Self {
+        Self::Io
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -183,6 +189,23 @@ fn check_length(length: usize, min: usize, max: usize) -> Result<(), WireError> 
     }
 }
 
+async fn finish_before<T>(
+    deadline: Instant,
+    operation: impl Future<Output = Result<T, WireError>>,
+) -> Result<T, WireError> {
+    if Instant::now() >= deadline {
+        return Err(WireError::Timeout);
+    }
+    let result = timeout_at(deadline, operation)
+        .await
+        .map_err(|_| WireError::Timeout)?;
+    // @security: Tokio can poll ready I/O before checking its timeout.
+    if Instant::now() >= deadline {
+        return Err(WireError::Timeout);
+    }
+    result
+}
+
 async fn read_start(stream: &mut (impl AsyncRead + Unpin)) -> Result<u8, WireError> {
     let mut first = [0];
     match stream.read(&mut first).await {
@@ -198,19 +221,15 @@ async fn read_rest(
     min: usize,
     max: usize,
 ) -> Result<Vec<u8>, WireError> {
-    timeout(FRAME_TIMEOUT, async {
-        let second = stream.read_u8().await.map_err(|_| WireError::Io)?;
+    finish_before(Instant::now() + FRAME_TIMEOUT, async {
+        let second = stream.read_u8().await?;
         let length = usize::from(u16::from_be_bytes([first, second]));
         check_length(length, min, max)?;
         let mut frame = vec![0; length];
-        stream
-            .read_exact(&mut frame)
-            .await
-            .map_err(|_| WireError::Io)?;
+        stream.read_exact(&mut frame).await?;
         Ok(frame)
     })
     .await
-    .map_err(|_| WireError::Timeout)?
 }
 
 async fn read_frame(
@@ -229,16 +248,15 @@ async fn write_frame(
     max: usize,
 ) -> Result<(), WireError> {
     check_length(frame.len(), min, max)?;
-    timeout(FRAME_TIMEOUT, async {
+    finish_before(Instant::now() + FRAME_TIMEOUT, async {
         stream
             .write_all(&(frame.len() as u16).to_be_bytes())
             .await?;
         stream.write_all(frame).await?;
-        stream.flush().await
+        stream.flush().await?;
+        Ok(())
     })
     .await
-    .map_err(|_| WireError::Timeout)?
-    .map_err(|_| WireError::Io)
 }
 
 async fn read_handshake(
@@ -280,7 +298,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
         role: Role,
         identity: &StaticIdentity,
     ) -> Result<Self, WireError> {
-        let codec = timeout(HANDSHAKE_TIMEOUT, async {
+        let codec = finish_before(Instant::now() + HANDSHAKE_TIMEOUT, async {
             let builder = noise_builder()?
                 .prologue(PROLOGUE)
                 .map_err(|_| WireError::Noise)?
@@ -302,8 +320,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
             }
             Codec::finish(role, state)
         })
-        .await
-        .map_err(|_| WireError::Timeout)??;
+        .await?;
 
         let established = Instant::now();
         Ok(Self {
@@ -345,28 +362,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
     }
 
     pub async fn send(&mut self, message: Message) -> Result<(), WireError> {
-        let deadline = self.pairing_io_deadline();
-        if Instant::now() >= deadline {
-            return Err(WireError::Timeout);
-        }
-        let frame = self.codec.seal(message)?;
-        timeout_at(
-            deadline,
-            write_frame(&mut self.stream, &frame, TAG_BYTES, MAX_CIPHERTEXT),
-        )
+        finish_before(self.pairing_io_deadline(), async {
+            let frame = self.codec.seal(message)?;
+            write_frame(&mut self.stream, &frame, TAG_BYTES, MAX_CIPHERTEXT).await
+        })
         .await
-        .map_err(|_| WireError::Timeout)?
     }
 
     // @contract: Callers retire the channel after a read or write failure.
     pub async fn next_pairing_message(&mut self) -> Result<Message, WireError> {
         loop {
             let deadline = self.pairing_io_deadline();
-            // @contract: Ready reads must not keep an expired pending connection alive.
-            if Instant::now() >= deadline {
-                return Err(WireError::Timeout);
-            }
-            let result = timeout_at(deadline, async {
+            let result = finish_before(deadline, async {
                 let first = tokio::select! {
                     biased;
                     _ = sleep_until(self.next_ping) => {
@@ -389,8 +396,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
                 }
                 Ok(None)
             })
-            .await
-            .map_err(|_| WireError::Timeout)??;
+            .await?;
             if let Some(message) = result {
                 return Ok(message);
             }
@@ -411,12 +417,17 @@ mod tests {
     struct MemoryStore {
         values: RefCell<[Option<KeyValue>; 3]>,
         denied: Cell<bool>,
+        missing_once: Cell<Option<Slot>>,
     }
 
     impl KeyStore for MemoryStore {
         fn read(&self, slot: Slot) -> Result<Option<KeyValue>, KeyStoreError> {
             if self.denied.get() {
                 return Err(KeyStoreError::AccessDenied);
+            }
+            if self.missing_once.get() == Some(slot) {
+                self.missing_once.set(None);
+                return Ok(None);
             }
             Ok(self.values.borrow()[slot as usize].clone())
         }
@@ -644,6 +655,10 @@ mod tests {
         let key = load_or_create_identity(&store, Slot::PhoneStatic).unwrap();
         let reloaded = load_or_create_identity(&store, Slot::PhoneStatic).unwrap();
         assert!(key.private_key() == reloaded.private_key());
+        // @contract: Simulate an identity added by another caller after the initial read.
+        store.missing_once.set(Some(Slot::PhoneStatic));
+        let raced = load_or_create_identity(&store, Slot::PhoneStatic).unwrap();
+        assert!(key.private_key() == raced.private_key());
         assert_eq!(
             host_pin_status(&store, &[3; 32]),
             Ok(PinStatus::NeedsHostPin)

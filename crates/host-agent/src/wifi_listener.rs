@@ -189,9 +189,17 @@ impl<P: Platform> Supervisor<P> {
                 request_issue = Some(WifiListenerIssue::AddressUnavailable);
             }
         }
+        self.owner_reply(&eligible, request_issue)
+    }
+
+    fn owner_reply(
+        &self,
+        eligible: &[InterfaceAddress],
+        request_issue: Option<WifiListenerIssue>,
+    ) -> OwnerEnvelope<WifiOwnerReply> {
         let mut candidates: Vec<_> = eligible
             .iter()
-            .filter(|interface| selected_interface(&eligible, &interface.selection).is_some())
+            .filter(|interface| selected_interface(eligible, &interface.selection).is_some())
             .map(|interface| interface.selection.clone())
             .collect();
         candidates.sort_unstable();
@@ -635,8 +643,18 @@ mod macos {
                     let Some(call) = call else { break };
                     if let WifiOwnerRequest::Enable { selection } = &call.request.wifi_owner
                         && supervisor.active.is_none()
-                        && selected_interface(&supervisor.refresh(Instant::now()), selection).is_some()
                     {
+                        let eligible = supervisor.refresh(Instant::now());
+                        if selected_interface(&eligible, selection).is_none() {
+                            // @security: End this enable attempt before a later refresh can bind
+                            // an interface that was absent when the identity check was reached.
+                            let reply = supervisor.owner_reply(
+                                &eligible,
+                                Some(WifiListenerIssue::AddressUnavailable),
+                            );
+                            let _ = call.reply.send(reply);
+                            continue;
+                        }
                         identity = match spawn_blocking(|| {
                             load_or_create_identity(&AppleKeyStore::new()?, Slot::HostStatic)
                         }).await {

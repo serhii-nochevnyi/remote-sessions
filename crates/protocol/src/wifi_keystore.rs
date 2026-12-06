@@ -137,11 +137,14 @@ mod apple {
     }
 
     #[cfg(target_os = "macos")]
+    const KEYCHAIN_UNLOCKED: u32 = 1;
+    #[cfg(target_os = "macos")]
     #[link(name = "Security", kind = "framework")]
     unsafe extern "C" {
         static kSecMatchSearchList: CFStringRef;
         static kSecUseKeychain: CFStringRef;
         fn SecKeychainOpen(path: *const std::ffi::c_char, keychain: *mut CFTypeRef) -> i32;
+        fn SecKeychainGetStatus(keychain: CFTypeRef, status: *mut u32) -> i32;
         fn SecKeychainSetUserInteractionAllowed(allowed: u8) -> i32;
     }
 
@@ -172,6 +175,17 @@ mod apple {
         #[cfg(target_os = "ios")]
         pub fn new() -> Self {
             Self {}
+        }
+
+        #[cfg(target_os = "macos")]
+        fn require_unlocked(&self) -> Result<(), KeyStoreError> {
+            let mut status = 0;
+            // @security: login is the live SecKeychainRef obtained from SecKeychainOpen.
+            check(unsafe { SecKeychainGetStatus(self.login.as_CFTypeRef(), &mut status) })?;
+            if status & KEYCHAIN_UNLOCKED == 0 {
+                return Err(KeyStoreError::AccessDenied);
+            }
+            Ok(())
         }
 
         fn query(
@@ -235,6 +249,9 @@ mod apple {
                 SecItemCopyMatching(query.as_concrete_TypeRef().cast(), &mut result)
             };
             if status == ITEM_NOT_FOUND {
+                // @security: A locked file-based Keychain can also report a missing item.
+                #[cfg(target_os = "macos")]
+                self.require_unlocked()?;
                 return Ok(None);
             }
             check(status)?;
@@ -250,6 +267,8 @@ mod apple {
 
         fn add(&self, slot: Slot, value: &KeyValue) -> Result<Add, KeyStoreError> {
             let mut query = self.query(slot, true)?;
+            #[cfg(target_os = "macos")]
+            self.require_unlocked()?;
             let status = unsafe {
                 query.set(
                     CFString::wrap_under_get_rule(kSecValueData),
@@ -268,7 +287,7 @@ mod apple {
     fn check(status: i32) -> Result<(), KeyStoreError> {
         match status {
             0 => Ok(()),
-            -128 | -25293 | -25308 | -34018 => Err(KeyStoreError::AccessDenied),
+            -128 | -25293 | -25308 | -25315 | -34018 => Err(KeyStoreError::AccessDenied),
             _ => Err(KeyStoreError::Unavailable),
         }
     }
