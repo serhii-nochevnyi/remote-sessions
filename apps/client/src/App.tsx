@@ -6,7 +6,7 @@ import { TerminalToolbar } from "./TerminalToolbar";
 import type { FullscreenExitFocus } from "./TerminalToolbar";
 import { CreateSessionDialog } from "./CreateSessionDialog";
 import { SessionTabs } from "./SessionTabs";
-import { beginTerminalReconnect, cancelTerminalReconnect, canRestoreTerminalFocus, explicitTerminalOpen, historyRuntime, historyWorkspaceGroups, inventoryOpen, moveView, openView,
+import { beginTerminalReconnect, cancelTerminalReconnect, canRestoreTerminalFocus, explicitTerminalOpen, historyRuntime, historyWorkspaceGroups, inventoryOpen, matchesTerminalHistory, moveView, openView,
   confirmTerminalStop, refreshTerminalRecord, requiresTerminalReopen, restoredTerminalPanel, restoreFullscreenExitFocus, sameRunningHistoryClaim, sameRuntime, savedInventoryRuntime, terminalHistoryRow, terminalPanel,
   updateTerminalRecord, selectW1History, verifiedLabSavedTab, verifiedSavedTab, viewAvailability, w1HistoryInventory } from "./session-state.ts";
 import type { BoundTerminal, MountedTerminal, SessionViews, TerminalAttachmentIntent, TerminalBindingState, TerminalFocusTarget, TerminalRecord, W1HistoryIntent } from "./session-state.ts";
@@ -84,6 +84,18 @@ interface RenameFeedback {
 
 const invalidTitle = "Введіть від 1 до 120 символів без керівних знаків.";
 const stopUnconfirmed = "Зупинку процесу не підтверджено.";
+
+function sameStop(left: StopIdentity | undefined, right: StopIdentity): boolean {
+  return left?.session_id === right.session_id && left.runtime_id === right.runtime_id && left.mutation_id === right.mutation_id;
+}
+
+function matchesStopTarget(row: SessionHistoryRow, operation: StopIdentity): boolean {
+  return row.source_id === null && row.session_id === operation.session_id && row.runtime_id === operation.runtime_id;
+}
+
+function conflictsWithStop(row: DesktopSessionHistoryRow, operation: StopIdentity): boolean {
+  return !matchesStopTarget(row, operation) || Boolean(row.stop_operation && !sameStop(row.stop_operation.operation, operation));
+}
 
 function SessionActionDialog({ action, onDismiss, onRename, onStop }: {
   readonly action: SessionAction;
@@ -192,20 +204,20 @@ interface FullscreenFocusIntent {
   target: HTMLElement | null;
 }
 
-interface RecheckRestoration {
+interface W1Restoration {
   readonly runtimeId: string;
   readonly sessionId: string;
   readonly selection: number;
-  inventoryPublished: boolean;
+  awaitingInventory: boolean;
 }
 
-interface ManagedHistoryClaim {
+interface LocalHistoryClaim {
   readonly row: SessionHistoryRow;
   invalidated: boolean;
 }
 
-interface ManagedHistoryOpen {
-  readonly claim: ManagedHistoryClaim;
+interface LocalHistoryOpen {
+  readonly claim: LocalHistoryClaim;
   readonly admission: NonNullable<TerminalAttachmentIntent["historyAdmission"]>;
   selection: number;
 }
@@ -227,6 +239,11 @@ export default function App() {
   const [sessionAction, setSessionAction] = useState<SessionAction | null>(null);
   const actionCurrent = useRef<SessionAction | null>(null);
   const [pendingStops, setPendingStops] = useState<ReadonlyMap<string, StopIdentity>>(() => new Map());
+  const pendingStopsRef = useRef(pendingStops);
+  const publishPendingStops = useCallback((next: ReadonlyMap<string, StopIdentity>) => {
+    pendingStopsRef.current = next;
+    setPendingStops(next);
+  }, []);
   const statusReads = useRef(new Set<string>());
   const stopBindings = useRef(new Map<string, BoundTerminal>());
   const localDesktop = isTauri() && navigator.userAgent.includes("Macintosh");
@@ -242,12 +259,17 @@ export default function App() {
   const canObserveInventory = canCreate || (localDesktop && catalogOnlyFault(services));
   const actionsReady = useCallback(() => localDesktop && serviceReady(currentServices.current) &&
     (!serviceRequest.current || serviceRequest.current.action === "check"), [localDesktop]);
-  const recheckRestoration = useRef<RecheckRestoration | null>(null);
-  const deferredW1Tabs = useRef(new Set<string>());
-  const diagnosticInventory = useRef<{ restoration: RecheckRestoration | null } | null>(null);
+  const recheckRestoration = useRef<W1Restoration | null>(null);
+  const diagnosticInventory = useRef<{ restoration: W1Restoration | null } | null>(null);
   const [inventoryRecheck, setInventoryRecheck] = useState(0);
+  const selectingLocalHistory = useRef<LocalHistoryClaim | null>(null);
+  const localHistoryOpens = useRef(new Map<string, LocalHistoryOpen>());
+  const invalidateLocalHistoryOpens = useCallback(() => {
+    if (selectingLocalHistory.current) selectingLocalHistory.current.invalidated = true;
+    for (const { claim } of localHistoryOpens.current.values()) claim.invalidated = true;
+  }, []);
   const inspectServices = useCallback(async (action: ServiceAction, mode: "foreground" | "background" | "initial" = "foreground",
-    restoration: RecheckRestoration | null = null) => {
+    restoration: W1Restoration | null = null) => {
     const background = mode === "background";
     const allowed = recoveryActions(currentServices.current);
     if ((action === "setup" && !allowed.setup) ||
@@ -266,10 +288,12 @@ export default function App() {
       if (serviceRequest.current !== request) return;
       if ((action === "check" || (action === "repair" && serviceReady(status))) && mode === "foreground" &&
           (serviceReady(status) || catalogOnlyFault(status)) &&
-          (restoration || (!serviceReady(currentServices.current) && !catalogOnlyFault(currentServices.current)))) {
-        diagnosticInventory.current = { restoration };
+          ((restoration && recheckRestoration.current === restoration) ||
+            (!serviceReady(currentServices.current) && !catalogOnlyFault(currentServices.current)))) {
+        diagnosticInventory.current = { restoration: recheckRestoration.current === restoration ? restoration : null };
         setInventoryRecheck(revision => revision + 1);
       }
+      if (!serviceReady(status)) invalidateLocalHistoryOpens();
       currentServices.current = status;
       setServices(status);
       setServiceFault(false);
@@ -280,6 +304,7 @@ export default function App() {
       }
     } catch {
       if (serviceRequest.current !== request) return;
+      invalidateLocalHistoryOpens();
       currentServices.current = null;
       setServices(null);
       setServiceFault(true);
@@ -297,7 +322,7 @@ export default function App() {
     }
     const readiness = await localClient.providerReadiness().catch(() => null);
     if (providerRequest.current === request) setProviders(readiness);
-  }, []);
+  }, [invalidateLocalHistoryOpens]);
   useEffect(() => {
     if (localDesktop) void inspectServices("check", "initial");
     return () => {
@@ -321,16 +346,16 @@ export default function App() {
   const installed = localDesktop && services?.setup !== "lab";
   const [history, setHistory] = useState<{ rows: readonly DesktopSessionHistoryRow[] | null; fault: string | null }>({ rows: null, fault: null });
   const historyCurrent = useRef<ReadonlyMap<string, DesktopSessionHistoryRow> | null>(null);
+  const historyConflicts = useRef({ sessions: new Set<string>(), runtimes: new Set<string>() });
   const historyRequest = useRef<object | null>(null);
-  const selectingManagedHistory = useRef<ManagedHistoryClaim | null>(null);
-  const managedHistoryOpens = useRef(new Map<string, ManagedHistoryOpen>());
+  const contestedStopViews = useRef(new Set<BoundTerminal>());
   const publishHistoryClaims = useCallback((current: ReadonlyMap<string, DesktopSessionHistoryRow> | null) => {
     historyCurrent.current = current;
-    const revalidate = (claim: ManagedHistoryClaim) => {
+    const revalidate = (claim: LocalHistoryClaim) => {
       if (!sameRunningHistoryClaim(current?.get(claim.row.session_id), claim.row)) claim.invalidated = true;
     };
-    if (selectingManagedHistory.current) revalidate(selectingManagedHistory.current);
-    for (const { claim } of managedHistoryOpens.current.values()) revalidate(claim);
+    if (selectingLocalHistory.current) revalidate(selectingLocalHistory.current);
+    for (const { claim } of localHistoryOpens.current.values()) revalidate(claim);
   }, []);
   const [w1Intents, setW1Intents] = useState<ReadonlyMap<string, W1HistoryIntent>>(() => new Map());
   const w1IntentsRef = useRef(w1Intents);
@@ -345,7 +370,7 @@ export default function App() {
     attachmentsRef.current = next;
     setAttachments(next);
   }, []);
-  const isCurrentRestoration = useCallback((attempt: RecheckRestoration) =>
+  const isCurrentRestoration = useCallback((attempt: W1Restoration) =>
     recheckRestoration.current === attempt && attempt.selection === selectionRevision.current &&
     store.current.views.active === attempt.runtimeId && store.isRestored(attempt.runtimeId) &&
     savedTab(store.current, attempt.runtimeId).sessionId === attempt.sessionId, [store]);
@@ -355,7 +380,8 @@ export default function App() {
     const verified = currentServices.current?.setup === "lab"
       ? verifiedLabSavedTab(tab, observed, exposure, externalRef.current.get(id))
       : verifiedSavedTab(tab, historyCurrent.current, observed, exposure);
-    if (verified?.inventory.sourceId && deferredW1Tabs.current.has(id)) return;
+    const deferred = recheckRestoration.current;
+    if (verified?.inventory.sourceId && deferred?.runtimeId === id && deferred.selection === selectionRevision.current) return;
     return verified;
   }, [store]);
   const migrateSavedTabs = useCallback(() => {
@@ -376,21 +402,13 @@ export default function App() {
     const inLab = () => currentServices.current?.setup === "lab";
     if (inLab() || (mode === "background" && historyRequest.current)) return null;
     const deferred = recheckRestoration.current;
-    // @invariant: Only History started after the observational publication can release this attempt.
-    const afterRecheck = deferred?.inventoryPublished;
+    // @invariant: Only History started for this selection after any required inventory can release it.
+    const canReleaseRestoration = deferred && !deferred.awaitingInventory && actionsReady();
     const request = {};
     historyRequest.current = request;
     try {
       const loaded = await localClient.history();
       if (request !== historyRequest.current || inLab()) return null;
-      for (const [id, record] of attachmentsRef.current) {
-        const binding = record.binding;
-        if (!binding) continue;
-        const row = terminalHistoryRow(binding, loaded);
-        const owner = binding.identity.historySourceId ? row?.original_owner ?? null : inventoryRef.current;
-        const next = refreshTerminalRecord(record, owner, row);
-        if (next !== record) updateAttachment(id, next);
-      }
       const display = new Map<string, DesktopSessionHistoryRow>();
       const conflicts = new Set<string>();
       const runtimeClaims = new Map<string, string>();
@@ -406,31 +424,51 @@ export default function App() {
         }
         display.set(row.session_id, row);
       }
+      const conflictedRuntimes = new Set(loaded.flatMap(row =>
+        row.runtime_id && conflicts.has(row.session_id) ? [row.runtime_id] : []));
+      historyConflicts.current = { sessions: conflicts, runtimes: conflictedRuntimes };
       const rows = [...display.values()].map(row => conflicts.has(row.session_id)
-        ? { ...row, observation: "unavailable" as const, original_owner: null, can_stop: false }
+        ? { ...row, observation: "unavailable" as const, original_owner: null, can_stop: false, stop_operation: null }
         : row.origin === "enrolled_w1" ? { ...row, ...selectW1History(row).row } : row);
       const current = new Map(rows.filter(row => !conflicts.has(row.session_id)).map(row => [row.session_id, row]));
       publishHistoryClaims(current);
-      if (afterRecheck && deferred && isCurrentRestoration(deferred) && actionsReady()) {
-        const tab = savedTab(store.current, deferred.runtimeId);
-        const verified = verifiedSavedTab(tab, current, inventoryRef.current, store.exposure(deferred.runtimeId));
-        const row = verified && current.get(verified.runtime.session_id);
-        const w1 = row && selectW1History(row).intent;
-        if (w1 && w1HistoryInventory(row, w1)) {
-          deferredW1Tabs.current.delete(deferred.runtimeId);
-          recheckRestoration.current = null;
+
+      const pending = new Map(pendingStopsRef.current);
+      for (const [id, row] of current) {
+        const journal = row.stop_operation;
+        if (!journal) continue;
+        const original = pending.get(id);
+        if (journal.status === "unconfirmed" && !original) pending.set(id, journal.operation);
+        if (journal.status === "stopped" && original && sameStop(journal.operation, original)) {
+          pending.delete(id);
+          stopBindings.current.delete(original.mutation_id);
         }
       }
-      for (const row of rows) {
-        if (row.stop_operation?.status === "stopped") stopBindings.current.delete(row.stop_operation.operation.mutation_id);
+      const contested = new Set<BoundTerminal>();
+      for (const [id, record] of attachmentsRef.current) {
+        const binding = record.binding;
+        if (!binding) continue;
+        const session = binding.identity.sessionId;
+        const stop = pending.get(session);
+        // A contested journal cannot settle a View that still has its exact History claim.
+        const ambiguousIdentity = (conflicts.has(session) || conflictedRuntimes.has(id)) && loaded.some(row =>
+          matchesTerminalHistory(row, binding) && (row.stop_operation || stop?.runtime_id === id));
+        const row = terminalHistoryRow(binding, loaded);
+        const ambiguousJournal = row?.observation === "confirmed_exited" && row.stop_operation && stop && matchesTerminalHistory(row, binding) &&
+          conflictsWithStop(row, stop);
+        const ambiguous = ambiguousIdentity || ambiguousJournal;
+        if (ambiguous) contested.add(binding);
+        const owner = binding.identity.historySourceId ? row?.original_owner ?? null : inventoryRef.current;
+        const next = refreshTerminalRecord(record, ambiguous ? null : owner, ambiguous ? undefined : row);
+        if (next !== record) updateAttachment(id, next);
       }
-      setPendingStops(previous => {
-        const resolved = [...previous.keys()].filter(id => current.get(id)?.stop_operation?.status === "stopped");
-        if (!resolved.length) return previous;
-        const next = new Map(previous);
-        resolved.forEach(id => next.delete(id));
-        return next;
-      });
+      contestedStopViews.current = contested;
+      publishPendingStops(pending);
+      if (canReleaseRestoration && isCurrentRestoration(deferred) && actionsReady()) {
+        const tab = savedTab(store.current, deferred.runtimeId);
+        const verified = verifiedSavedTab(tab, current, inventoryRef.current, store.exposure(deferred.runtimeId));
+        if (verified?.inventory.sourceId) recheckRestoration.current = null;
+      }
       setHistory({ rows, fault: null });
       migrateSavedTabs();
       return current;
@@ -443,7 +481,7 @@ export default function App() {
     } finally {
       if (request === historyRequest.current) historyRequest.current = null;
     }
-  }, [actionsReady, isCurrentRestoration, migrateSavedTabs, publishHistoryClaims, store, updateAttachment]);
+  }, [actionsReady, isCurrentRestoration, migrateSavedTabs, publishHistoryClaims, publishPendingStops, store, updateAttachment]);
   useEffect(() => {
     if (!localDesktop) return;
     void refreshHistory();
@@ -456,7 +494,9 @@ export default function App() {
   }, [localDesktop, publishHistoryClaims, refreshHistory]);
   const advanceSelection = useCallback(() => {
     const selection = ++selectionRevision.current;
-    selectingManagedHistory.current = null;
+    selectingLocalHistory.current = null;
+    recheckRestoration.current = null;
+    if (diagnosticInventory.current?.restoration) diagnosticInventory.current = null;
     setMenuSession(null);
     actionCurrent.current = null;
     setSessionAction(null);
@@ -493,8 +533,8 @@ export default function App() {
   const inventory = online ? { agent_pid: agentPid, runtimes } : null;
   const panelFor = useCallback((id: string, record: TerminalRecord | undefined): MountedTerminal => {
     const { views } = store.current;
-    const ready = actionsReady();
-    const canObserve = ready || catalogOnlyFault(currentServices.current);
+    const actionsAvailable = actionsReady();
+    const canObserve = actionsAvailable || catalogOnlyFault(currentServices.current);
     const observed = canObserve ? inventoryRef.current : null;
     const exposure = store.exposure(id);
     const w1 = w1IntentsRef.current.get(id);
@@ -502,23 +542,32 @@ export default function App() {
     const restoring = store.isRestored(id);
     const tab = savedTab(store.current, id);
     const expected = w1 ?? exposure ?? externalRef.current.get(id);
-    const managedOpen = managedHistoryOpens.current.get(id);
-    const sessionId = managedOpen?.claim.row.session_id ?? (restoring ? tab.sessionId : expected?.sessionId);
+    const historyOpen = localHistoryOpens.current.get(id);
+    const sessionId = historyOpen?.claim.row.session_id ?? (restoring ? tab.sessionId : expected?.sessionId);
     const row = sessionId ? historyCurrent.current?.get(sessionId) : undefined;
+    const admission = historyOpen?.admission;
+    const admitted = admission?.current() !== false;
+    const conflictedStop = record?.binding && contestedStopViews.current.has(record.binding);
+    const ready = actionsAvailable && admitted && !conflictedStop;
+    const historyReader = record?.binding &&
+      (record.binding.openedFromLocalHistory || w1 || (restoring && currentServices.current?.setup !== "lab"));
+    const missingHistoryProof = w1 ? !w1HistoryInventory(row, w1) : !row || !historyRuntime(row, observed);
+    const retainObservation = Boolean(historyReader && (!ready || missingHistoryProof));
     const mounted = restoring
-      ? restoredTerminalPanel(views, tab, canObserve ? verifyRestored(id, observed) : undefined, record, selected, observed, ready)
+      ? restoredTerminalPanel(views, tab, canObserve ? verifyRestored(id, observed) : undefined,
+        record, selected, observed, ready, Boolean(historyReader))
       : terminalPanel(views, id, w1 && canObserve ? w1HistoryInventory(row, w1) : observed, expected,
-        record, exposure?.state === "closed", selected, ready, w1);
+        record, exposure?.state === "closed", selected, ready && !retainObservation, w1, retainObservation);
     if (!record?.binding && row?.runtime_id === id && row.observation === "confirmed_exited" && !mounted.outputOnly) return { mode: "exited" };
-    if (!managedOpen) return mounted;
-    if (!managedOpen.admission.current()) {
+    if (!admitted) {
+      if (mounted.observation) return { ...mounted, awaitingEvidence: true };
       if (mounted.outputOnly && !mounted.reconnectFrom) {
         return { mode: mounted.mode, key: mounted.outputOnly.mountKey, outputOnly: mounted.outputOnly };
       }
       return { mode: views.active === id ? "missing" : "inactive" };
     }
-    return mounted.intent
-      ? { ...mounted, intent: { ...mounted.intent, historyAdmission: managedOpen.admission } }
+    return mounted.intent && admission
+      ? { ...mounted, intent: { ...mounted.intent, historyAdmission: admission } }
       : mounted;
   }, [actionsReady, store, verifyRestored]);
   const panels = views.open.map(id => {
@@ -574,9 +623,9 @@ export default function App() {
   const reconnectCurrentTerminal = useCallback((id: string, binding: BoundTerminal, attempt: number) => {
     const next = beginTerminalReconnect(currentAttachment(id, binding, attempt), binding, selectionRevision.current + 1);
     if (!next) return;
-    const managedOpen = managedHistoryOpens.current.get(id);
+    const historyOpen = localHistoryOpens.current.get(id);
     const selection = advanceSelection();
-    if (managedOpen) managedOpen.selection = selection;
+    if (historyOpen) historyOpen.selection = selection;
     updateAttachment(id, next);
   }, [advanceSelection, currentAttachment, updateAttachment]);
   const reconnectClosedTerminal = useCallback((id: string, binding: BoundTerminal, attempt: number) => {
@@ -607,8 +656,29 @@ export default function App() {
     if (sample < appliedInventory.current) return false;
     appliedInventory.current = sample;
     inventoryRef.current = inventory;
+    for (const { claim, admission } of localHistoryOpens.current.values()) {
+      if (!admission.current()) claim.invalidated = true;
+    }
     for (const [id, record] of attachmentsRef.current) {
-      if (record.binding?.identity.historySourceId) continue;
+      const historySourceId = record.binding?.identity.historySourceId;
+      if (historySourceId) {
+        // A catalog-only observation is still useful for fencing a replaced
+        // pane, but must not be allowed to replace a corroborated History
+        // identity. Treat only the deliberately degraded, same-runtime
+        // observation as a scoped pane check and retain the History source.
+        const observed = inventory?.runtimes.find(runtime => runtime.runtime_id === id);
+        if (!inventory || !observed || observed.origin !== "unverified" || observed.operation_id !== null || observed.workspace_id !== null) continue;
+        const target = record.binding.terminal.target;
+        if ((observed.pane_id !== undefined && observed.pane_id !== target.pane) ||
+            (observed.pane_pid !== null && observed.pane_pid !== target.pid)) {
+          updateAttachment(id, { binding: record.binding, state: "changed", attempt: record.attempt });
+          continue;
+        }
+        const scoped: Inventory = inventory.sourceId === undefined ? { ...inventory, sourceId: historySourceId } : inventory;
+        const next = refreshTerminalRecord(record, scoped);
+        if (next !== record) updateAttachment(id, next);
+        continue;
+      }
       const next = refreshTerminalRecord(record, inventory);
       if (next !== record) updateAttachment(id, next);
     }
@@ -639,7 +709,7 @@ export default function App() {
       const diagnostic = diagnosticInventory.current;
       const restoration = diagnostic?.restoration;
       const current = () => !disposed && diagnosticInventory.current === diagnostic &&
-        (!restoration || recheckRestoration.current === restoration);
+        (!restoration || isCurrentRestoration(restoration));
       const sample = ++inventorySequence.current;
       try {
         const inventory = await localClient.inventory();
@@ -647,7 +717,7 @@ export default function App() {
           ? publishInventory(sample, inventory, "recheck")
           : publishInventory(sample, inventory));
         if (published) {
-          if (restoration && isCurrentRestoration(restoration)) restoration.inventoryPublished = true;
+          if (restoration && isCurrentRestoration(restoration)) restoration.awaitingInventory = false;
           if (diagnostic) diagnosticInventory.current = null;
           setMessage("Mac підключено");
         }
@@ -911,8 +981,8 @@ export default function App() {
     if (!actionsReady()) return;
     cancelTerminalFocusRestore();
     const selection = advanceSelection();
-    const claim = fromHistory?.origin === "managed" ? { row: fromHistory, invalidated: false } : null;
-    selectingManagedHistory.current = claim;
+    const claim = fromHistory ? { row: fromHistory, invalidated: false } : null;
+    selectingLocalHistory.current = claim;
     const sample = fromHistory ? ++inventorySequence.current : 0;
     const sampled = fromHistory ? await localClient.inventory().catch(() => null) : inventoryRef.current;
     if (!actionsReady() || selection !== selectionRevision.current || claim?.invalidated) return;
@@ -952,30 +1022,30 @@ export default function App() {
       setNotice("Не вдалося підтвердити цей термінал. Оновіть запис створення.");
       return;
     }
-    const previousOpen = managedHistoryOpens.current.get(id);
+    const previousOpen = localHistoryOpens.current.get(id);
     if (claim) {
-      const attempt: ManagedHistoryOpen = {
+      const attempt: LocalHistoryOpen = {
         claim, selection,
         admission: {
           current() {
             const observed = inventoryRef.current;
             const runtime = historyRuntime(claim.row, observed);
-            return !claim.invalidated && managedHistoryOpens.current.get(id) === attempt &&
+            return actionsReady() && !claim.invalidated && localHistoryOpens.current.get(id) === attempt &&
               attempt.selection === selectionRevision.current && observed?.agent_pid === current?.agent_pid &&
               runtime !== undefined && sameRuntime(runtime, latest) &&
               sameRunningHistoryClaim(historyCurrent.current?.get(claim.row.session_id), claim.row);
           },
           complete() {
-            if (managedHistoryOpens.current.get(id) === attempt) managedHistoryOpens.current.delete(id);
+            if (localHistoryOpens.current.get(id) === attempt) localHistoryOpens.current.delete(id);
           },
         },
       };
-      managedHistoryOpens.current.set(id, attempt);
-      selectingManagedHistory.current = null;
+      localHistoryOpens.current.set(id, attempt);
+      selectingLocalHistory.current = null;
     }
     const restorePreviousOpen = () => {
-      if (previousOpen) managedHistoryOpens.current.set(id, previousOpen);
-      else managedHistoryOpens.current.delete(id);
+      if (previousOpen) localHistoryOpens.current.set(id, previousOpen);
+      else localHistoryOpens.current.delete(id);
     };
     if (decision !== "inventory" && decision !== "settled-history") {
       if (!showCreated(decision, "user")) {
@@ -1025,8 +1095,6 @@ export default function App() {
     if (!intent || !observed || !store.refresh()) return;
     const record = attachmentsRef.current.get(id);
     if (record?.state === "changed" || (record?.binding && record.binding.identity.historySourceId !== intent.historySourceId)) return;
-    deferredW1Tabs.current.delete(id);
-    if (recheckRestoration.current?.runtimeId === id) recheckRestoration.current = null;
     const next = new Map(w1IntentsRef.current).set(id, intent);
     w1IntentsRef.current = next;
     setW1Intents(next);
@@ -1042,7 +1110,7 @@ export default function App() {
     advanceSelection();
     if (focusRuntime.current === id) focusRuntime.current = null;
     const result = store.close(id);
-    managedHistoryOpens.current.delete(id);
+    localHistoryOpens.current.delete(id);
     if (w1IntentsRef.current.has(id)) {
       const next = new Map(w1IntentsRef.current);
       next.delete(id);
@@ -1052,8 +1120,6 @@ export default function App() {
     updateAttachment(id, result === "pending" ? { binding: null, state: "closed", attempt: selectionRevision.current } : null);
     setPreferences(store.current);
     if (result === "closed") {
-      deferredW1Tabs.current.delete(id);
-      if (recheckRestoration.current?.runtimeId === id) recheckRestoration.current = null;
       setCloseFault(current => current?.runtimeId === id ? null : current);
       setNotice("Вкладку закрито. Доступні сесії можна відкрити знову зі списку.");
     } else {
@@ -1065,7 +1131,14 @@ export default function App() {
     cancelTerminalFocusRestore();
     focusRuntime.current = null;
     if (id === activeId) return;
-    advanceSelection();
+    const selection = advanceSelection();
+    const tab = savedTab(store.current, id);
+    const row = tab.sessionId ? historyCurrent.current?.get(tab.sessionId) : undefined;
+    if (tab.sessionId && store.isRestored(id) && !attachmentsRef.current.get(id)?.binding &&
+        currentServices.current?.setup !== "lab" && (!row || row.origin === "enrolled_w1")) {
+      // A reselected W1 tab can use the next complete History result directly.
+      recheckRestoration.current = { runtimeId: id, sessionId: tab.sessionId, selection, awaitingInventory: false };
+    }
     setViews(value => openView(value, id, value.open));
   }
   function title(id: string) {
@@ -1100,7 +1173,7 @@ export default function App() {
     } else {
       const sample = inventoryRef.current;
       const runtime = current.can_stop && historyRuntime(current, sample);
-      if (!sample || !runtime || pendingStops.has(row.session_id) || current.stop_operation) return;
+      if (!sample || !runtime || pendingStopsRef.current.has(row.session_id) || current.stop_operation) return;
       action = { ...base, kind, runtime, agentPid: sample.agent_pid, operation: {
         session_id: current.session_id, runtime_id: runtime.runtime_id, mutation_id: crypto.randomUUID(),
       } };
@@ -1115,7 +1188,7 @@ export default function App() {
     const row = current?.get(sessionId);
     if (current && row) {
       const updated = patch(row);
-      historyCurrent.current = new Map(current).set(sessionId, updated);
+      publishHistoryClaims(new Map(current).set(sessionId, updated));
     }
     setHistory(previous => ({ ...previous, rows: previous.rows?.map(row => row.session_id === sessionId ? patch(row) : row) ?? null }));
   }
@@ -1160,7 +1233,7 @@ export default function App() {
     const sample = inventoryRef.current;
     const current = row?.can_stop && historyRuntime(row, sample);
     return action.selection === selectionRevision.current && sample?.agent_pid === action.agentPid &&
-      current && sameRuntime(current, action.runtime);
+      !pendingStopsRef.current.has(action.row.session_id) && current && sameRuntime(current, action.runtime);
   }
   useLayoutEffect(() => {
     if (sessionAction && (!canCreate || (sessionAction.kind === "stop" && !currentStopTarget(sessionAction)))) {
@@ -1176,7 +1249,8 @@ export default function App() {
   async function readStop(operation: StopIdentity, submit: boolean) {
     if (submit && !actionsReady()) return;
     const { session_id, runtime_id, mutation_id } = operation;
-    if (statusReads.current.has(mutation_id)) return;
+    const originalOperation = pendingStopsRef.current.get(session_id);
+    if (statusReads.current.has(mutation_id) || (originalOperation && !sameStop(originalOperation, operation))) return;
     if (submit) {
       const binding = attachmentsRef.current.get(runtime_id)?.binding;
       if (binding && !binding.identity.historySourceId && binding.identity.agentPid === inventoryRef.current?.agent_pid) {
@@ -1185,17 +1259,19 @@ export default function App() {
     }
     const original = stopBindings.current.get(mutation_id);
     statusReads.current.add(mutation_id);
-    setPendingStops(previous => new Map(previous).set(session_id, operation));
+    publishPendingStops(new Map(pendingStopsRef.current).set(session_id, operation));
     try {
       const result = await (submit ? localClient.stopSession(operation) : localClient.stopStatus(operation)).catch(() => null);
       if (!result || result.result === "blocked" || result.status === "unconfirmed") return;
+      const conflicts = historyConflicts.current;
+      const row = historyCurrent.current?.get(session_id);
+      if (!sameStop(pendingStopsRef.current.get(session_id), operation) ||
+          conflicts.sessions.has(session_id) || conflicts.runtimes.has(runtime_id) ||
+          (row && conflictsWithStop(row, operation))) return;
       stopBindings.current.delete(mutation_id);
-      setPendingStops(previous => {
-        if (previous.get(session_id)?.mutation_id !== mutation_id) return previous;
-        const next = new Map(previous);
-        next.delete(session_id);
-        return next;
-      });
+      const pending = new Map(pendingStopsRef.current);
+      pending.delete(session_id);
+      publishPendingStops(pending);
       const status = result.status;
       if (status === "stopped" || status === "already_exited") {
         const record = attachmentsRef.current.get(runtime_id);
@@ -1203,7 +1279,7 @@ export default function App() {
           const next = confirmTerminalStop(record, original, result.operation);
           if (next !== record) updateAttachment(runtime_id, next);
         }
-        patchHistoryRow(session_id, row => row.source_id === null && row.runtime_id === runtime_id ? {
+        patchHistoryRow(session_id, row => matchesStopTarget(row, operation) ? {
           ...row, observation: "confirmed_exited", can_stop: false,
           stop_operation: status === "stopped" ? { operation, status } : row.stop_operation,
         } : row);
@@ -1271,9 +1347,8 @@ export default function App() {
     const row = tab?.sessionId ? historyCurrent.current?.get(tab.sessionId) : undefined;
     const restoration = id && tab?.sessionId && store.isRestored(id) && !attachmentsRef.current.get(id)?.binding &&
       currentServices.current?.setup !== "lab" && (!row || row.origin === "enrolled_w1")
-      ? { runtimeId: id, sessionId: tab.sessionId, selection: selectionRevision.current, inventoryPublished: false }
+      ? { runtimeId: id, sessionId: tab.sessionId, selection: selectionRevision.current, awaitingInventory: action === "check" }
       : null;
-    if (restoration) deferredW1Tabs.current.add(restoration.runtimeId);
     recheckRestoration.current = restoration;
     void inspectServices(action, "foreground", restoration);
   }
@@ -1335,9 +1410,13 @@ export default function App() {
             {group.rows.map(saved => {
               const row = historyBySession.get(saved.session_id);
               if (!row) return null;
-              const { available, status, canStop, refreshOperation } = historyStopPresentation(row, history.fault,
-                row.origin === "enrolled_w1" ? Boolean(selectW1History(row).intent) : Boolean(historyRuntime(row, inventory)),
-                pendingStops.get(row.session_id));
+              const pending = pendingStops.get(row.session_id);
+              const stopRow = pending && row.stop_operation && conflictsWithStop(row, pending)
+                ? { ...row, stop_operation: null, can_stop: false,
+                  observation: row.observation === "confirmed_exited" ? "unavailable" as const : row.observation } : row;
+              const { available, status, canStop, refreshOperation: journalOperation } = historyStopPresentation(stopRow, history.fault,
+                row.origin === "enrolled_w1" ? Boolean(selectW1History(row).intent) : Boolean(historyRuntime(row, inventory)), pending);
+              const refreshOperation = pending ?? journalOperation;
               const menuOpen = menuSession === row.session_id;
               return <div className="session-row" key={row.session_id} aria-current={(menuSession ?? activeSessionId) === row.session_id ? "true" : undefined}>
                 <span className="session-icon" aria-hidden="true">›_</span>
@@ -1359,7 +1438,7 @@ export default function App() {
                       }}>Дії сесії</summary>
                     <div className="terminal-controls">
                       <button type="button" onClick={event => openSessionAction("rename", row, event.currentTarget)}>Перейменувати сесію…</button>
-                      {canStop &&
+                      {canStop && !refreshOperation &&
                         <button type="button" style={{ color: "light-dark(#a12626, #f2a5a5)" }}
                           onClick={event => openSessionAction("stop", row, event.currentTarget)}>Зупинити процес…</button>}
                     </div>
@@ -1398,18 +1477,18 @@ export default function App() {
           requestAnimationFrame(focusSidebar);
         }}>← Усі сесії</button>
         <div className="session-content" onKeyDownCapture={handleZoomShortcut}>
-          {showServicePanel ? <section className="empty-state" aria-label="Локальні служби"
+          {showServicePanel && <section className="empty-state" aria-label="Локальні служби"
             style={{ minHeight: 0, minWidth: 0, padding: "24px", overflowWrap: "anywhere" }}>
             <h2>Локальні служби</h2>
             {services?.setup === "required" && <p>Налаштування реєструє локальний агент і виділений tmux. Вони працюють незалежно, тому закриття застосунку не зупиняє сесії.</p>}
             <p role="status">{serviceMessage || "Перевіряємо локальні служби…"}</p>
             {serviceControls(true)}
-          </section> : <>
-          <TerminalToolbar title={activeId ? title(activeId) : undefined} fontSize={fontSize} expanded={expanded}
+          </section>}
+          {!showServicePanel && <TerminalToolbar title={activeId ? title(activeId) : undefined} fontSize={fontSize} expanded={expanded}
             nativeWindow={localDesktop} onZoom={zoom} onExpand={() => {
               updatePreferences(value => ({ ...value, expanded: !value.expanded }));
               focusTerminal();
-            }} onReturnFocus={activeId ? focusTerminal : focusSidebar} onFullscreenExit={captureFullscreenFocus} />
+            }} onReturnFocus={activeId ? focusTerminal : focusSidebar} onFullscreenExit={captureFullscreenFocus} />}
           {panels.map(({ id, mounted, previousBinding, attempt }) => {
             const exited = mounted.mode === "exited";
             return <section key={id} ref={id === activeId ? panel : undefined}
@@ -1432,7 +1511,7 @@ export default function App() {
               </div>}
             </section>;
           })}
-          {!activeId && <div className="empty-state">
+          {!showServicePanel && !activeId && <div className="empty-state">
             {installed ? history.rows?.length ? views.open.length === 0 ? <>
               <h2>Немає відкритих вкладок</h2>
               <p>Виберіть сесію ліворуч; закриття вкладки не зупиняє процес.</p>
@@ -1445,8 +1524,6 @@ export default function App() {
               <p>{isTauri() ? "Наявні сесії можна переглядати у вкладках." : "Браузерний перегляд не має доступу до локальних процесів."}</p>
             </>}
           </div>}
-
-          </>}
         </div>
         <footer><span>{serviceResult || (showServicePanel ? "Локальні служби" : message)}</span></footer>
       </main>
