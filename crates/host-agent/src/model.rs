@@ -691,6 +691,33 @@ pub fn parse_name(name: &str) -> Option<(Uuid, Uuid)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn committed_geometry_requires_both_dimensions_and_revision() {
+        let geometry = CommittedGeometry {
+            size: TerminalSize { cols: 80, rows: 24 },
+            revision: 0,
+            intent: None,
+        };
+        let wire = json!({"size": {"cols": 80, "rows": 24}, "revision": 0, "intent": null});
+        assert_eq!(serde_json::to_value(geometry).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<CommittedGeometry>(wire).unwrap(),
+            geometry
+        );
+        for incomplete in [
+            json!({"revision": 0}),
+            json!({"size": {"rows": 24}, "revision": 0}),
+            json!({"size": {"cols": 80}, "revision": 0}),
+            json!({"size": {"cols": 80, "rows": 24}}),
+            json!({"size": {"cols": true, "rows": 24}, "revision": 0}),
+            json!({"size": {"cols": 80, "rows": 24}, "revision": "0"}),
+        ] {
+            assert!(serde_json::from_value::<CommittedGeometry>(incomplete).is_err());
+        }
+    }
+
     #[test]
     fn managed_names_have_distinct_session_and_runtime_identity() {
         let session = Uuid::new_v4();
