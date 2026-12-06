@@ -1298,10 +1298,45 @@ test("An admitted managed History View stays read-only after a provider contradi
     fixture.setCatalog([row]);
     await fixture.tick(historyPoll);
     await fixture.deliver(view, writerOutput(fixture, [69], view));
+    await act(async () => { renderer.input("z"); });
+    await fixture.click("Збільшити шрифт");
+    for (const frame of fixture.timerIds(0, false)) await fixture.tick(frame);
+    assert.deepEqual(mutations(), before);
     assert.match(container.textContent, /режим перегляду/i);
     assert.doesNotMatch(container.textContent, /Ви керуєте/);
     assert.deepEqual(renderer.output, [65, 66, 67, 68, 69]);
     assert(!calls.some(call => call.command === "terminal_detach"));
+    const close = container.find(node => node.attributes.get("aria-label")?.startsWith("Закрити вкладку ") === true);
+    assert(close);
+    await act(async () => { close.click(); });
+    assert.deepEqual(calls.filter(call => call.command === "terminal_detach").map(call => call.viewId), [view]);
+  }, { tab: null, readiness: service, managed, exposures: [exposure] });
+});
+
+test("A provider contradiction during writer confirmation preserves the exact History reader", async () => {
+  const { managed, exposure, row } = managedFixture("codex");
+  await withProductFixture([row], null, async fixture => {
+    const { calls, container, host } = fixture;
+    const view = testId(40);
+    host.createStatus = () => Promise.reject(Error("Create status unavailable"));
+    let confirm!: () => void;
+    host.confirmWriter = () => new Promise<void>(resolve => { confirm = resolve; });
+    await fixture.click("Відкрити Exact managed session");
+    const [renderer] = await fixture.renderedTerminals();
+    assert(renderer?.opened);
+    assert.deepEqual(calls.filter(call => call.command === "terminal_confirm_writer").map(call => call.terminal?.view_id), [view]);
+
+    fixture.setCatalog([{ ...row, provider: "claude_code" }]);
+    await fixture.tick(fixture.timerIds(5000, true)[0]);
+    await act(async () => { confirm(); });
+    await fixture.deliver(view, writerOutput(fixture, [66], view));
+    await act(async () => { renderer.input("x"); });
+    assert.deepEqual(renderer.output, [65, 66]);
+    assert.match(container.textContent, /режим перегляду/i);
+    assert.doesNotMatch(container.textContent, /Ви керуєте/);
+    assert.deepEqual(fixture.timerIds(9_000, false, 10_000), []);
+    assert(!calls.some(call => /^terminal_(input|resize|paste|detach)/.test(call.command)));
+
     const close = container.find(node => node.attributes.get("aria-label")?.startsWith("Закрити вкладку ") === true);
     assert(close);
     await act(async () => { close.click(); });

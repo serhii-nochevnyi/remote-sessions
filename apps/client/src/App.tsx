@@ -611,10 +611,14 @@ export default function App() {
     const ready = actionsAvailable && admitted && !conflictedStop;
     const historyReader = record?.binding &&
       (record.binding.openedFromLocalHistory || w1 || (restoring && currentServices.current?.setup !== "lab"));
-    const missingHistoryProof = w1 ? !w1HistoryInventory(row, w1)
-      : !row || !historyRuntime(row, observed) || (boundProvider != null && row.provider === null);
-    const retainObservation = Boolean(historyReader && (!ready || missingHistoryProof));
     const providerFenced = historyBinding && providerFencedViews.current.has(historyBinding);
+    const matchesReaderClaim = row && (!historyBinding || boundProvider == null ||
+      matchesTerminalHistory(row, historyBinding) ||
+      (providerFenced && row.provider !== null && managedHistoryProviderMismatch(row, historyBinding)));
+    const missingHistoryProof = w1 ? !w1HistoryInventory(row, w1)
+      : !row || !matchesReaderClaim || !historyRuntime(row, observed);
+    const retainObservation = Boolean(historyReader &&
+      (!actionsAvailable || conflictedStop || missingHistoryProof || (!admitted && !providerFenced)));
     const allowManagedRestore = (record?.state === "bound" && record.binding.identity.agentPid === observed?.agent_pid) ||
       (managedRestoreAfterHistory.current === null && record?.state !== "retired") || Boolean(admission && admitted);
     const mounted = restoring
@@ -627,7 +631,7 @@ export default function App() {
         (!tab.provider || row.provider === tab.provider) &&
         (!original || sameHistoryClaim(row, original)) && !mounted.outputOnly) return { mode: "exited" };
     if (!admitted) {
-      if (mounted.observation) return { ...mounted, awaitingEvidence: true };
+      if (mounted.observation) return mounted;
       if (mounted.outputOnly && !mounted.reconnectFrom) {
         return { mode: mounted.mode, key: mounted.outputOnly.mountKey, outputOnly: mounted.outputOnly };
       }

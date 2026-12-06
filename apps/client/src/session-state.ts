@@ -1154,6 +1154,11 @@ export function confirmMountedWriter(
     const deadline = Math.min(recovery?.deadline ?? Infinity, performance.now() + terminalDrainTimeout);
     readDeadlineTimer = setTimeout(() => scope.retire(), Math.max(0, Math.ceil(deadline - performance.now())));
   }
+  function reportReadOnlyConfirmation(access: StreamAccess) {
+    if (access !== "observing") armReadDeadline();
+    resetEvidenceTimer();
+    recovering();
+  }
   function updateEligibility(access: StreamAccess) {
     if (historyAdmission && !confirmed && access !== "attached") historyWriterLost = true;
     if (access === "draining") {
@@ -1191,9 +1196,7 @@ export function confirmMountedWriter(
       stream.revokeMutations();
       // The adopted History View already has read custody and its native stream checks the terminal scope.
       if (access === "draining" || historyAdmission) {
-        armReadDeadline();
-        resetEvidenceTimer();
-        recovering();
+        reportReadOnlyConfirmation(access);
         return;
       }
       if (restored || access === "retaining") {
@@ -1257,9 +1260,7 @@ export function confirmMountedWriter(
     if (historyWriterLost || !historyCurrent(current().intent)) {
       // A late native grant cannot arm a History writer whose admission has lapsed.
       refused = true;
-      armReadDeadline();
-      resetEvidenceTimer();
-      recovering();
+      reportReadOnlyConfirmation(access);
       return;
     }
     if (admit && (!canConfirm() || !admit())) {
