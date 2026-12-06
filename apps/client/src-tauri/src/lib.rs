@@ -10,9 +10,9 @@ mod desktop {
         DesktopSessionResponse, GeometryEvent, GridAcknowledgement, HistoryTarget, Inventory,
         LocalCreateStatus, PasteAction, PasteResult, ProductIssue, ProviderProfile, ResizeEpoch,
         ResizeResult, TerminalInputError, TerminalInventoryBinding, TerminalObserverUpgrade,
-        TerminalRestoration, TerminalSize, TerminalStatus, TerminalView, WorkspaceReadiness,
-        WorkspaceSelection, encode_local_observation, encode_renderer_observation,
-        installed_services::ServiceStatus,
+        TerminalRestoration, TerminalSize, TerminalStatus, TerminalView, WifiOwnerReply,
+        WifiOwnerRequest, WorkspaceReadiness, WorkspaceSelection, encode_local_observation,
+        encode_renderer_observation, installed_services::ServiceStatus,
     };
     use tauri::{AppHandle, Manager, State, WebviewWindow, async_runtime, menu::MenuItem};
     use tauri_plugin_dialog::{DialogExt, FilePath};
@@ -87,6 +87,17 @@ mod desktop {
         let status = bridge.service_status().await;
         update_w1_menu(&app, &bridge, &status);
         Ok(status)
+    }
+
+    #[tauri::command]
+    pub async fn wifi_owner_listener(
+        request: WifiOwnerRequest,
+        bridge: State<'_, DesktopBridge>,
+    ) -> Result<WifiOwnerReply, String> {
+        bridge
+            .wifi_owner_listener(request)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     #[tauri::command]
@@ -1066,6 +1077,7 @@ pub fn run() {
             .invoke_handler(tauri::generate_handler![
                 scaffold_status,
                 desktop::local_service_status,
+                desktop::wifi_owner_listener,
                 desktop::local_setup_services,
                 desktop::local_repair_agent,
                 desktop::local_inventory,

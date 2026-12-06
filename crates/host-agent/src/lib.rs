@@ -1,9 +1,11 @@
-//! Local-only P0 runtime adapter. Network transport is absent; local input requires an exclusive lease.
+//! Runtime access is local-only, and input requires an exclusive lease.
 mod catalog;
 pub mod engine;
 pub mod model;
 pub mod ownership;
 pub mod product_launch;
+#[cfg(any(target_os = "macos", test))]
+mod wifi_listener;
 #[cfg(test)]
 mod w1_create_tests {
     include!("w1_create_tests.rs");
@@ -1046,6 +1048,7 @@ mod w1_create_tests {
             Arc::new(AgentLock::acquire(&fixture.root).unwrap()),
             Some(lane.clone()),
             Some(Arc::new(check_in)),
+            None,
         )));
         fixture.wait_listening(&job).await;
         let workspace = fixture.register().await;
@@ -4209,6 +4212,8 @@ use tokio::{
 };
 
 pub use catalog::{initialize_catalog, product_catalog_directory};
+#[cfg(target_os = "macos")]
+pub use wifi_listener::{WifiAddress, WifiListenerIssue, WifiOwnerReply, WifiOwnerRequest};
 
 #[doc(hidden)]
 pub fn encode_local_observation(value: &impl Serialize) -> Result<String> {
@@ -4310,6 +4315,17 @@ pub async fn product_request(
     let reply: ProductEnvelope<ProductResponse> =
         exchange(directory, &ProductEnvelope { product }).await?;
     Ok(reply.product)
+}
+
+#[cfg(target_os = "macos")]
+pub async fn wifi_owner_request(
+    directory: &Path,
+    wifi_owner: &WifiOwnerRequest,
+) -> Result<WifiOwnerReply> {
+    use wifi_listener::OwnerEnvelope;
+    let reply: OwnerEnvelope<WifiOwnerReply> =
+        exchange(directory, &OwnerEnvelope { wifi_owner }).await?;
+    Ok(reply.wifi_owner)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4494,6 +4510,7 @@ pub async fn serve_with_catalog(directory: PathBuf, tmux: PathBuf, catalog: Path
             guard,
             Some(lane),
             Some(Arc::new(check_in)),
+            Some(wifi_listener::OwnerListener::start()),
         )
         .await;
     }
@@ -5905,6 +5922,10 @@ async fn dispatch(
     catalog: Option<&CatalogLane>,
 ) -> Result<Vec<u8>> {
     let envelope = serde_json::from_slice::<serde_json::Value>(bytes)?;
+    ensure!(
+        envelope.get("wifi_owner").is_none(),
+        "invalid or unavailable Wi-Fi owner request"
+    );
     #[cfg(debug_assertions)]
     if let Some(target) = engine.resize_fixture_target() {
         let response = dispatch_resize_fixture(
@@ -5984,6 +6005,8 @@ async fn serve_local(
         catalog,
         #[cfg(target_os = "macos")]
         None,
+        #[cfg(target_os = "macos")]
+        None,
     )
     .await
 }
@@ -6014,6 +6037,7 @@ async fn serve_local_with_check_in(
     guard: Arc<AgentLock>,
     catalog: Option<CatalogLane>,
     #[cfg(target_os = "macos")] check_in: Option<Arc<installed::CheckIn>>,
+    #[cfg(target_os = "macos")] wifi: Option<wifi_listener::OwnerListener>,
 ) -> Result<()> {
     let listener = UnixListener::bind(&guard.socket)?;
     fs::set_permissions(&guard.socket, fs::Permissions::from_mode(0o600))?;
@@ -6023,6 +6047,8 @@ async fn serve_local_with_check_in(
     let mut jobs = JoinSet::new();
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let shutdown = Arc::new(tokio::sync::Notify::new());
+    #[cfg(target_os = "macos")]
+    let wifi_owner = wifi.as_ref().map(wifi_listener::OwnerListener::handle);
     eprintln!("local runtime spike listening; remote execution disabled");
     loop {
         tokio::select! {
@@ -6045,6 +6071,8 @@ async fn serve_local_with_check_in(
                 let check_in = check_in.clone();
                 #[cfg(target_os = "macos")]
                 let shutdown = shutdown.clone();
+                #[cfg(target_os = "macos")]
+                let wifi_owner = wifi_owner.clone();
                 jobs.spawn(async move {
                     let _permit = permit;
                     let result: Result<Vec<u8>> = async {
@@ -6056,6 +6084,13 @@ async fn serve_local_with_check_in(
                             return check_in
                                 .respond(&mut stream, &bytes, _registration_socket, &creations, &engine.stops, &shutdown)
                                 .await;
+                        }
+                        #[cfg(target_os = "macos")]
+                        if !_registration_socket
+                            && let Some(wifi_owner) = wifi_owner
+                            && let Ok(request) = serde_json::from_slice::<wifi_listener::OwnerEnvelope<WifiOwnerRequest>>(&bytes)
+                        {
+                            return wifi_owner.call(request).await;
                         }
                         dispatch(&bytes, &engine, &creations, catalog.as_ref()).await
                     }.await;
@@ -6070,6 +6105,10 @@ async fn serve_local_with_check_in(
                 });
             }
         }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(wifi) = wifi {
+        wifi.shutdown().await;
     }
     jobs.abort_all();
     while jobs.join_next().await.is_some() {}
@@ -6322,6 +6361,7 @@ pub mod installed {
             guard,
             Some(lane),
             Some(Arc::new(check_in)),
+            None,
         )
         .await
     }

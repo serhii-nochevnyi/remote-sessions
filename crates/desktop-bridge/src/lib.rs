@@ -206,6 +206,8 @@ pub use remote_sessions_host::model::{
 pub use remote_sessions_host::model::{
     ResizeEpoch, ResizeResult, TerminalSize, TerminalStatus, TerminalView,
 };
+#[cfg(target_os = "macos")]
+pub use remote_sessions_host::{WifiAddress, WifiListenerIssue, WifiOwnerReply, WifiOwnerRequest};
 use remote_sessions_host::{
     engine::set_local_pty_nonblocking,
     model::{
@@ -3680,6 +3682,15 @@ impl DesktopBridge {
             Some(installed) => installed.status().await,
             None => installed_services::ServiceStatus::lab(),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn wifi_owner_listener(&self, request: WifiOwnerRequest) -> Result<WifiOwnerReply> {
+        let installed = self
+            .installed
+            .as_ref()
+            .context("Installed Mac agent required")?;
+        remote_sessions_host::wifi_owner_request(&installed.paths()?.run, &request).await
     }
 
     #[cfg(target_os = "macos")]
