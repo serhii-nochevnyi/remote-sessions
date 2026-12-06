@@ -2489,6 +2489,32 @@ async fn status_reply(view: &View) -> Result<TerminalStatus, StatusFailure> {
     }
 }
 
+async fn preissuance_status(
+    view: &View,
+    remaining: Option<Duration>,
+) -> Result<Result<TerminalStatus, StatusFailure>> {
+    let observer = view.views.upgrade().is_some_and(|registry| {
+        let views = registry.lock().unwrap();
+        let id = view.terminal.view_id;
+        views.observers.contains_key(&id)
+            && views
+                .live
+                .get(&id)
+                .is_some_and(|registered| std::ptr::eq(registered.as_ref(), view))
+    });
+    let wait = match (observer, remaining) {
+        (true, Some(time)) => time.min(STATUS_REFRESH_INTERVAL),
+        (true, None) => return Ok(status_reply(view).await),
+        (false, Some(time)) => time,
+        (false, None) => return Ok(status_reply(view).await),
+    };
+    match tokio::time::timeout(wait, status_reply(view)).await {
+        Ok(reply) => Ok(reply),
+        Err(error) if observer => Ok(Err(StatusFailure::Unavailable(error.into()))),
+        Err(_) => bail!(DRAIN_TIMEOUT_ERROR),
+    }
+}
+
 fn arbitrate_status(
     views: &mut Views,
     view: &View,
@@ -2647,7 +2673,8 @@ async fn prepare_unissued_drain(
             (binding.operation_id, binding.workspace_id)
     {
         let remaining = drain_budget(output.drain_started, now())?.context(DRAIN_TIMEOUT_ERROR)?;
-        let budget_ms = remaining.as_millis() as u64;
+        let probe_budget = remaining / 4;
+        let budget_ms = probe_budget.as_millis() as u64;
         if budget_ms != 0 {
             let request = Request::ExactHistoryExit {
                 terminal: view.terminal.clone(),
@@ -2657,7 +2684,8 @@ async fn prepare_unissued_drain(
                 budget_ms,
             };
             // @invariant: The PTY owns closure when status proof is absent.
-            if let Ok(reply) = tokio::time::timeout(remaining, view.agent_request(&request)).await
+            if let Ok(reply) =
+                tokio::time::timeout(probe_budget, view.agent_request(&request)).await
                 && matches!(
                     classify_history_exit(
                         view,
@@ -2992,12 +3020,7 @@ async fn poll_output(
     let remaining = drain_budget(output.drain_started, reading_at)?;
     let historical = matches!(&output.pending, Some(GridBarrier::HistoricalDrain));
     let refresh = if !historical && !view.output_only() && reading_at >= output.refresh_at {
-        Some(match remaining {
-            Some(time) => tokio::time::timeout(time, status_reply(view))
-                .await
-                .context(DRAIN_TIMEOUT_ERROR)?,
-            None => status_reply(view).await,
-        })
+        Some(preissuance_status(view, remaining).await?)
     } else {
         None
     };
@@ -3078,10 +3101,8 @@ async fn poll_output(
             {
                 return Ok(chunk);
             }
-            let status =
-                tokio::time::timeout(remaining.context(DRAIN_TIMEOUT_ERROR)?, status_reply(view))
-                    .await
-                    .context(DRAIN_TIMEOUT_ERROR)?;
+            let remaining = remaining.context(DRAIN_TIMEOUT_ERROR)?;
+            let status = preissuance_status(view, Some(remaining)).await?;
             let remaining =
                 drain_budget(output.drain_started, now())?.context(DRAIN_TIMEOUT_ERROR)?;
             {
@@ -3133,23 +3154,7 @@ async fn read_chunk(view: &View, output: &mut Output, now: impl Fn() -> Instant)
             let successor = successor.clone();
             let remaining =
                 drain_budget(output.drain_started, now())?.context(DRAIN_TIMEOUT_ERROR)?;
-            let observer = view.views.upgrade().is_some_and(|registry| {
-                registry
-                    .lock()
-                    .unwrap()
-                    .observers
-                    .contains_key(&view.terminal.view_id)
-            });
-            let status_wait = if observer {
-                remaining.min(STATUS_REFRESH_INTERVAL)
-            } else {
-                remaining
-            };
-            let reply = match tokio::time::timeout(status_wait, status_reply(view)).await {
-                Ok(reply) => reply,
-                Err(error) if observer => Err(StatusFailure::Unavailable(error.into())),
-                Err(_) => bail!(DRAIN_TIMEOUT_ERROR),
-            };
+            let reply = preissuance_status(view, Some(remaining)).await?;
             let remaining =
                 drain_budget(output.drain_started, now())?.context(DRAIN_TIMEOUT_ERROR)?;
             {
@@ -4934,17 +4939,22 @@ impl DesktopBridge {
                     && !view.closed()
                     && !view.output_only();
                 lease.pending_paste = None;
-                let release_token = if !writable {
-                    let token = lease.token;
-                    control.lease = None;
-                    Some(token)
+                if writable {
+                    view.publish_control(&control);
                 } else {
-                    None
-                };
-                view.publish_control(&control);
-                drop(control);
-                if host_writable && let Some(token) = release_token {
-                    view.release(token).await;
+                    let releasing = host_writable.then(|| Arc::new(()));
+                    let token = view.publish_control_loss(
+                        &mut control,
+                        true,
+                        true,
+                        releasing.as_ref(),
+                        None,
+                    );
+                    drop(control);
+                    if host_writable && let Some(token) = token {
+                        view.release(token).await;
+                    }
+                    drop(releasing);
                 }
                 return PasteResult::Acknowledged { writable };
             }
@@ -6519,6 +6529,7 @@ mod tests {
             ReplacedDuringGrant,
             ReplacedDuringGrantProof,
             Current,
+            PasteExpiry,
             ReleaseStatusGap,
             ReleaseChanged,
             InputRefused,
@@ -6526,6 +6537,7 @@ mod tests {
             InputStatusGap,
             InputChanged,
         }
+        let mut paste_observer: Option<(Arc<View>, PtyPublisher, Arc<Allocation>, Uuid)> = None;
         for scenario in [
             Confirmation::UnacknowledgedGrid,
             Confirmation::ChangedGrid,
@@ -6533,17 +6545,23 @@ mod tests {
             Confirmation::ReplacedDuringProof,
             Confirmation::ReplacedDuringGrant,
             Confirmation::ReplacedDuringGrantProof,
-            Confirmation::Current,
             Confirmation::ReleaseStatusGap,
             Confirmation::ReleaseChanged,
             Confirmation::InputRefused,
             Confirmation::InputRecovering,
             Confirmation::InputStatusGap,
             Confirmation::InputChanged,
+            Confirmation::PasteExpiry,
+            Confirmation::Current,
         ] {
+            let observer = paste_observer.as_ref().map_or(&observer, |(view, ..)| view);
+            let epoch = ResizeEpoch {
+                agent: ipc.agent,
+                owner: Uuid::new_v4(),
+            };
             let (restoration, source) = ipc
                 .bridge
-                .admit_observer_upgrade(&runtime_id, upgrade_from(&observer))
+                .admit_observer_upgrade(&runtime_id, upgrade_from(observer))
                 .unwrap();
             let mode = AttachmentMode::Restore(restoration);
             let allocation = ipc.bridge.reserve(0, None).unwrap();
@@ -6779,6 +6797,15 @@ mod tests {
             assert!(writable.writable && !writable.observer_ready);
             let fresh = writable.paste_incarnation.unwrap();
             assert_ne!(fresh, old_incarnation);
+            if let Some((_, _, _, expired)) = &paste_observer {
+                assert_ne!(fresh, *expired);
+                assert!(
+                    ipc.input(&candidate, *expired, b'x')
+                        .await
+                        .unwrap()
+                        .is_err()
+                );
+            }
             assert!(
                 ipc.input(&candidate, old_incarnation, b'x')
                     .await
@@ -6817,6 +6844,72 @@ mod tests {
                 });
             assert!(matches!(resized.unwrap(), ResizeResult::Busy { .. }));
             result.unwrap();
+            let paste_ack = if scenario == Confirmation::PasteExpiry {
+                let staged = ipc.stage(&candidate, fresh, 1).await;
+                let commit = ipc.invoke(&candidate, fresh, 1, PasteAction::Commit { bytes: 1 });
+                let (peer, request) = ipc.receive().await;
+                assert!(
+                    matches!(request, Request::PasteCommit { binding, bytes: 1 } if binding == staged)
+                );
+                let receipt = Uuid::new_v4();
+                PasteIpc::reply(
+                    peer,
+                    Response::Paste {
+                        paste: PasteResult::Committed { receipt },
+                    },
+                );
+                assert_eq!(commit.await.unwrap(), PasteResult::Committed { receipt });
+                {
+                    let mut control = candidate.control.lock().await;
+                    control.lease.as_mut().unwrap().deadline = Instant::now();
+                    candidate.publish_control(&control);
+                }
+                assert!(!refresh_control_attempt(&candidate, true, Instant::now).await);
+                assert!(ipc.input(&candidate, fresh, b'x').await.unwrap().is_err());
+                let pending = ipc.bridge.read(&wire_id).await.unwrap();
+                assert!(!pending.writable && !pending.observer_ready);
+                assert_eq!(
+                    pending.paste_completion,
+                    Some(PasteCompletion {
+                        incarnation: fresh,
+                        operation: 1
+                    })
+                );
+                assert_eq!(
+                    ipc.invoke(
+                        &candidate,
+                        fresh,
+                        1,
+                        PasteAction::Ack {
+                            receipt: Uuid::nil().to_string()
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                    PasteResult::Stale {}
+                );
+                let ack = ipc.invoke(
+                    &candidate,
+                    fresh,
+                    1,
+                    PasteAction::Ack {
+                        receipt: receipt.to_string(),
+                    },
+                );
+                let (peer, request) = ipc.receive().await;
+                assert!(
+                    matches!(request, Request::PasteAck { binding, receipt: key } if binding == staged && key == receipt)
+                );
+                PasteIpc::reply(
+                    peer,
+                    Response::Paste {
+                        paste: PasteResult::Acknowledged { writable: true },
+                    },
+                );
+                Some(ack)
+            } else {
+                None
+            };
             let failed_input = if matches!(
                 scenario,
                 Confirmation::InputRefused
@@ -6849,16 +6942,18 @@ mod tests {
                 }
                 Some(send)
             } else {
-                let (peer, request) = ipc.receive().await;
-                assert!(
-                    matches!(request, Request::Renew { token: current, .. } if current == token)
-                );
-                PasteIpc::reply(
-                    peer,
-                    Response::Error {
-                        message: "Refused".into(),
-                    },
-                );
+                if paste_ack.is_none() {
+                    let (peer, request) = ipc.receive().await;
+                    assert!(
+                        matches!(request, Request::Renew { token: current, .. } if current == token)
+                    );
+                    PasteIpc::reply(
+                        peer,
+                        Response::Error {
+                            message: "Refused".into(),
+                        },
+                    );
+                }
                 None
             };
             let (release, request) = ipc.receive().await;
@@ -6957,6 +7052,7 @@ mod tests {
                 let gap = ipc.bridge.read(&wire_id).await.unwrap();
                 assert_eq!(gap.data, b"registering");
                 assert!(!gap.closed && !gap.writable && !gap.observer_ready);
+                assert!(gap.paste_completion.is_none());
                 if scenario == Confirmation::InputRecovering {
                     assert_eq!(gap.paste_admission, Some(PasteAdmission::PriorSendUnknown));
                 }
@@ -6965,6 +7061,18 @@ mod tests {
                 assert!(!send.is_finished());
             }
             PasteIpc::reply(release, Response::Accepted {});
+            if let Some(ack) = paste_ack {
+                assert_eq!(
+                    ack.await.unwrap(),
+                    PasteResult::Acknowledged { writable: false }
+                );
+                assert_eq!(
+                    ipc.invoke(&candidate, fresh, 1, PasteAction::Commit { bytes: 1 })
+                        .await
+                        .unwrap(),
+                    PasteResult::Stale {}
+                );
+            }
             if let Some(send) = failed_input {
                 let error = send.await.unwrap().unwrap_err();
                 let expected = match scenario {
@@ -7025,6 +7133,11 @@ mod tests {
                 "Attachment not authorized"
             );
 
+            if scenario == Confirmation::PasteExpiry {
+                paste_observer = Some((candidate, publisher, allocation, fresh));
+                continue;
+            }
+
             candidate.output.lock().await.refresh_at = Instant::now();
             let (read, ()) = tokio::join!(ipc.bridge.read(&wire_id), async {
                 let (peer, request) = ipc.receive().await;
@@ -7037,6 +7150,9 @@ mod tests {
             });
             assert!(read.err().unwrap().to_string().contains("identity changed"));
             assert!(ipc.bridge.read(&wire_id).await.is_err());
+        }
+        if let Some((observer, ..)) = paste_observer {
+            ipc.bridge.detach(&observer.terminal.view_id.to_string());
         }
         ipc.bridge.detach(&observer_id);
         ipc.no_request().await;
@@ -7957,6 +8073,8 @@ mod tests {
         for gap in [
             ObserverGap::BeforeBoundary,
             ObserverGap::AtBoundary,
+            ObserverGap::SilentBeforeBoundary,
+            ObserverGap::SilentAtBoundary,
             ObserverGap::Changed,
             ObserverGap::HistoryChanged,
             ObserverGap::Deadline,
@@ -7983,6 +8101,8 @@ mod tests {
         NoBoundary,
         BeforeBoundary,
         AtBoundary,
+        SilentBeforeBoundary,
+        SilentAtBoundary,
         Changed,
         HistoryChanged,
         Deadline,
@@ -8060,7 +8180,10 @@ mod tests {
         }
         let boundary_first = matches!(
             gap,
-            ObserverGap::AtBoundary | ObserverGap::Changed | ObserverGap::HistoryChanged
+            ObserverGap::AtBoundary
+                | ObserverGap::SilentAtBoundary
+                | ObserverGap::Changed
+                | ObserverGap::HistoryChanged
         );
         if boundary_first {
             observer.output.lock().await.refresh_at = Instant::now() + DRAIN_TIMEOUT;
@@ -8076,6 +8199,10 @@ mod tests {
         }
         assert!(observer.publish(&mut publisher, PtyRead::Bytes(&queued)));
         assert!(observer.publish(&mut publisher, PtyRead::Bytes(b"second")));
+        let silent = matches!(
+            gap,
+            ObserverGap::SilentBeforeBoundary | ObserverGap::SilentAtBoundary
+        );
         let lost_status = async {
             let (peer, request) = ipc.receive().await;
             assert!(
@@ -8083,14 +8210,19 @@ mod tests {
             );
             if gap == ObserverGap::Changed {
                 PasteIpc::reply(peer, Response::TerminalChanged {});
-                return;
+                return None;
             }
-            PasteIpc::reply(
-                peer,
-                Response::Error {
-                    message: "Status unavailable".into(),
-                },
-            );
+            let parked_status = if silent {
+                Some(peer)
+            } else {
+                PasteIpc::reply(
+                    peer,
+                    Response::Error {
+                        message: "Status unavailable".into(),
+                    },
+                );
+                None
+            };
             if pending_grid {
                 let (peer, request) = ipc.receive().await;
                 assert!(matches!(request, Request::ExactHistoryExit {
@@ -8098,7 +8230,11 @@ mod tests {
                 } if actual == *terminal && session_id == expected.session_id
                     && Some(operation_id) == expected.operation_id
                     && Some(workspace_id) == expected.workspace_id
-                    && (1..=DRAIN_TIMEOUT.as_millis() as u64).contains(&budget_ms)));
+                    && (1..=(DRAIN_TIMEOUT / 4).as_millis() as u64).contains(&budget_ms)));
+                if let Some(parked_status) = parked_status {
+                    assert!(parked_status.is_closed());
+                    return Some(peer);
+                }
                 let reply = if gap == ObserverGap::HistoryChanged {
                     Response::TerminalChanged {}
                 } else if boundary_first {
@@ -8116,8 +8252,12 @@ mod tests {
                 };
                 PasteIpc::reply(peer, reply);
             }
+            None
         };
-        let (first, ()) = tokio::join!(ipc.bridge.read(&id), lost_status);
+        let (first, parked_history) = tokio::join!(ipc.bridge.read(&id), lost_status);
+        if silent {
+            assert!(parked_history.unwrap().is_closed());
+        }
         if matches!(gap, ObserverGap::Changed | ObserverGap::HistoryChanged) {
             assert!(
                 first
@@ -8194,7 +8334,10 @@ mod tests {
                 .await
                 .is_err()
         );
-        if gap == ObserverGap::BeforeBoundary {
+        if matches!(
+            gap,
+            ObserverGap::BeforeBoundary | ObserverGap::SilentBeforeBoundary
+        ) {
             // @invariant: The late boundary cannot interrupt output-only reads.
             assert!(observer.publish(&mut publisher, PtyRead::Boundary));
         }
