@@ -58,7 +58,9 @@ test("W3 saved tab migration", () => {
   const rows = new Map([[activeSession, running], [otherSession, other]]);
   const inventory = { agent_pid: 12, runtimes: [activeRuntime, otherRuntime] };
   const exposure = { reference: b, runtimeId: b, sessionId: activeSession, operationId: c, state: "presented" as const };
-  for (const legacy of [record, { ...record, version: 2, exposures: [exposure] }]) {
+  for (const legacy of [record, { ...record, version: 2, exposures: [exposure] },
+    { ...record, version: 3, open: [{ runtimeId: c, sessionId: otherSession }, { runtimeId: a, sessionId: null },
+      { runtimeId: b, sessionId: activeSession }], active: activeSession, exposures: [exposure] }]) {
     let saved = JSON.stringify(legacy);
     const storage = { getItem: () => saved, setItem: (_: string, value: string) => { saved = value; } };
     const store = new PresentationStore(storage);
@@ -67,7 +69,7 @@ test("W3 saved tab migration", () => {
     assert.equal(store.current.fontSize, 18);
     assert.equal(store.current.expanded, true);
     const pending = savedTab(store.current, b);
-    assert.deepEqual(pending, { runtimeId: b, sessionId: null });
+    assert.deepEqual(pending, { runtimeId: b, sessionId: legacy.version === 3 ? activeSession : null });
     assert.equal(verifiedSavedTab(pending, rows, null), undefined);
     assert.equal(verifiedSavedTab(pending, null, inventory), undefined);
     assert.equal(verifiedSavedTab(pending, rows, { ...inventory,
@@ -76,20 +78,31 @@ test("W3 saved tab migration", () => {
 
     for (const id of store.current.views.open) {
       const verified = verifiedSavedTab(savedTab(store.current, id), rows, inventory, store.exposure(id));
-      if (verified) store.remember(verified.runtime);
+      if (verified) store.remember(verified.runtime, verified.identity.provider ?? undefined);
     }
-    const v3 = { ...record, version: 3, open: [{ runtimeId: c, sessionId: otherSession },
-      { runtimeId: a, sessionId: null }, { runtimeId: b, sessionId: activeSession }],
+    const v3 = { ...record, version: 3, open: [{ runtimeId: c, sessionId: otherSession, provider: "codex" },
+      { runtimeId: a, sessionId: null }, { runtimeId: b, sessionId: activeSession, provider: "codex" }],
       active: activeSession, exposures: "exposures" in legacy ? [exposure] : [] };
     assert.deepEqual(JSON.parse(saved), v3);
     const relaunched = new PresentationStore(storage);
     assert.deepEqual(relaunched.current, store.current);
+    const tab = savedTab(relaunched.current, b);
+    assert.equal(tab.provider, "codex");
+    const conflicting = new Map(rows).set(activeSession, { ...running, provider: "claude_code" });
+    assert.equal(verifiedSavedTab(tab, conflicting, inventory), undefined);
+    assert.equal(verifiedSavedTab(tab, rows, inventory)?.identity.provider, "codex");
+    relaunched.remember(activeRuntime, "claude_code");
+    assert.deepEqual(savedTab(relaunched.current, b), tab);
+    assert.deepEqual(JSON.parse(saved), v3);
     assert.equal(verifiedSavedTab(savedTab(relaunched.current, b), new Map([[otherSession,
       { ...running, session_id: otherSession }]]), { ...inventory, runtimes: [
       { ...activeRuntime, session_id: otherSession },
     ] }), undefined);
     assert.deepEqual(parsePresentation({ ...v3, open: [...v3.open, ...v3.open] }), relaunched.current);
     assert.equal(parsePresentation({ ...v3, open: [...v3.open, { runtimeId: b, sessionId: c }] }), undefined);
+    assert.equal(parsePresentation({ ...v3, open: [...v3.open, { ...tab, provider: "claude_code" }] }), undefined);
+    assert.equal(parsePresentation({ ...v3, open: [{ ...tab, provider: "shell" }] }), undefined);
+    assert.equal(parsePresentation({ ...v3, open: [{ ...tab, sessionId: null }] }), undefined);
     assert.equal(parsePresentation({ ...v3, open: [...v3.open, { runtimeId: activeSession, sessionId: otherSession }] }), undefined);
     for (const state of ["closed", "unresolved"]) {
       for (const version of [2, 3]) {
@@ -288,7 +301,7 @@ test("first submit and first recovery write before exposure and suppress both re
     fixture.rejectWrites(true);
     assert.equal(store.close(b), "closed-unsaved");
     assert.deepEqual({ ...store.current.views }, originalViews);
-    assert.deepEqual(fixture.saved().open, [...unresolved(c, a), { runtimeId: b, sessionId: b }]);
+    assert.deepEqual(fixture.saved().open, [...unresolved(c, a), { runtimeId: b, sessionId: b, provider: "codex" }]);
     hostAcknowledgeFails = false;
     const late = await localClient.acknowledgeCreate(exposure.reference);
     assert.equal(store.settle(exposure, late), "ignored");
@@ -377,7 +390,7 @@ test("first exposure retains a newer selection, including an explicit return to 
     store.update(value => ({ ...value, views: { ...value.views, active } }));
     assert.equal(store.expose(created, "submit", true).result, "opened");
     assert.deepEqual(store.current.views, { open: [c, a, b], active });
-    assert.deepEqual(fixture.saved().open, [...unresolved(c, a), { runtimeId: b, sessionId: b }]);
+    assert.deepEqual(fixture.saved().open, [...unresolved(c, a), { runtimeId: b, sessionId: b, provider: "codex" }]);
     assert.equal(fixture.saved().active, active);
   }
   const fixture = presentationFixture();

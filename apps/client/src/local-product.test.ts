@@ -65,15 +65,15 @@ test("History shows Running and refreshes the original unconfirmed Stop", () => 
   };
   const ready = { available: true, status: "running", canStop: true, refreshOperation: undefined };
   const pending = { ...ready, canStop: false, refreshOperation: operation };
+  const unavailable = { ...pending, available: false, status: "unavailable" };
   const stop = { operation, claim: row };
   assert.deepEqual(historyStopPresentation(row, null, true), ready);
-  assert.deepEqual(historyStopPresentation(row, null, true, { current: row, pending: stop }), pending);
+  assert.deepEqual(historyStopPresentation(row, null, true, { current: row, pending: stop }), unavailable);
 
   const refreshed: DesktopSessionHistoryRow = {
     ...row, can_stop: false, stop_operation: { operation, status: "unconfirmed" },
   };
   const otherMutation = { ...operation, mutation_id: "66666666-6666-4666-8666-666666666666" };
-  const unavailable = { ...pending, available: false, status: "unavailable" };
   assert.deepEqual(historyStopPresentation(refreshed, null, true, { current: refreshed, pending: undefined }), pending);
   assert.deepEqual(historyStopPresentation(refreshed, null, false, { current: refreshed, pending: stop }), unavailable);
   assert.deepEqual(historyStopPresentation(refreshed, "History unavailable", true, { current: refreshed, pending: stop }), unavailable);
@@ -702,7 +702,7 @@ test("Recheck observes readiness without reconciling History", async () => {
     assert.equal(writes.length, beforeWrites + 1);
     assert.deepEqual(fixture.savedRecord().open, [
       { ...legacyTab, sessionId: legacyRow.session_id },
-      { runtimeId: exposure.runtimeId, sessionId: exposure.sessionId },
+      { runtimeId: exposure.runtimeId, sessionId: exposure.sessionId, provider: "codex" },
     ]);
     assert.deepEqual(savedTab(fixture.preferences(), legacyRuntime.runtime_id), fixture.savedRecord().open[0]);
     assert.deepEqual(fixture.preferences().views, views);
@@ -1015,9 +1015,9 @@ function managedFixture(provider: ProviderProfile) {
   assert(operation.result === "launched");
   const runtime = { ...operation.runtime, command: provider === "claude_code" ? "claude" : "codex" };
   const managed = { runtime, operation: { ...originalCreate, profile: provider, disposition: { ...operation, runtime } } };
-  const tab = { runtimeId: runtime.runtime_id, sessionId: runtime.session_id };
+  const tab = { runtimeId: runtime.runtime_id, sessionId: runtime.session_id, provider };
   const exposure: CreateExposure = {
-    ...tab, sessionId: runtime.session_id, reference: originalCreate.reference,
+    runtimeId: runtime.runtime_id, sessionId: runtime.session_id, reference: originalCreate.reference,
     operationId: testId(9), state: "presented",
   };
   const other: CreateExposure = {
@@ -1029,6 +1029,49 @@ function managedFixture(provider: ProviderProfile) {
   };
   return { managed, tab, exposure, other, row };
 }
+
+test("Recheck inventory cannot adopt a saved managed tab while lifecycle schedulers are parked", async () => {
+  const { managed, tab, exposure, row } = managedFixture("codex");
+  const { runtimeId, sessionId } = tab;
+  await withProductFixture([row], null, async fixture => {
+    const { host, calls, writes, container } = fixture;
+    const [historyPoll] = fixture.timerIds(5000, true);
+    let releaseOldHistory!: () => void;
+    host.historyWait = new Promise<void>(resolve => { releaseOldHistory = resolve; });
+    await fixture.tick(historyPoll);
+
+    host.readiness = service;
+    let releaseInventory!: (inventory: Inventory) => void;
+    const inventory = { agent_pid: 41, runtimes: [managed.runtime] };
+    host.inventory = () => new Promise<Inventory>(resolve => { releaseInventory = resolve; });
+    const start = calls.length;
+    const before = fixture.snapshot();
+    await fixture.click(recheck);
+    assert.deepEqual(operations(calls.slice(start)), recheckObservations);
+    await act(async () => { releaseInventory(inventory); });
+    await act(async () => { releaseOldHistory(); });
+    assert.deepEqual(operations(calls.slice(start)), recheckObservations);
+    assert.match(container.textContent, /● Підключено/);
+    assert(!container.find(node => node.attributes.has("data-terminal-attached")));
+    assert.deepEqual(fixture.snapshot(), before);
+    assert.deepEqual(writes, []);
+
+    host.inventory = () => inventory;
+    const polls = fixture.timerIds(1000, false);
+    await fixture.tick(polls[polls.length - 1]);
+    assert.deepEqual(operations(calls.slice(start)), [...recheckObservations, { command: "local_inventory" }]);
+    assert.deepEqual(fixture.snapshot(), before);
+
+    host.historyWait = undefined;
+    host.createStatus = () => Promise.reject(Error("Create status unavailable"));
+    await fixture.click("Відкрити Exact managed session");
+    assert.deepEqual(calls.filter(call => call.command === "terminal_attach"),
+      [{ command: "terminal_attach", runtimeId, observer: true }]);
+    assert(container.find(node => node.attributes.has("data-terminal-attached")));
+    assert.deepEqual(savedTab(fixture.preferences(), runtimeId), tab);
+    assert(!calls.some(call => call.command === "terminal_confirm_writer" || call.command === "local_create_session"));
+  }, { tab: { runtimeId, sessionId }, readiness: unavailableAgent, managed, exposures: [exposure] });
+});
 
 for (const provider of ["claude_code", "codex"] as const) {
   for (const state of ["closed", "presented"] as const) {
@@ -1204,6 +1247,74 @@ for (const publication of ["exact", "conflict first", "conflict last", "unavaila
 const typedEof: Chunk = {
   data: [], writable: false, closed: true, status: null, geometry: null, closure: { reason: "eof" },
 };
+
+test("A relaunched managed tab keeps its provider when conflicting History arrives first", async () => {
+  const { managed, tab, exposure, row } = managedFixture("codex");
+  let saved: SavedTab | undefined;
+  await withProductFixture([row], null, async fixture => {
+    saved = savedTab(fixture.preferences(), tab.runtimeId);
+    assert.deepEqual(saved, tab);
+    assert.deepEqual(fixture.calls.filter(call => call.command === "terminal_attach"),
+      [{ command: "terminal_attach", runtimeId: tab.runtimeId, observer: true }]);
+  }, { tab: { runtimeId: tab.runtimeId, sessionId: tab.sessionId }, readiness: service, managed, exposures: [exposure] });
+  assert(saved);
+
+  const conflict = { ...row, provider: "claude_code" as const };
+  await withProductFixture([conflict], null, async fixture => {
+    const { calls, container } = fixture;
+    await fixture.click("Відкрити Exact managed session");
+    assert(!calls.some(call => call.command === "terminal_attach"));
+    assert.deepEqual(savedTab(fixture.preferences(), tab.runtimeId), tab);
+    const [poll] = fixture.timerIds(5000, true);
+    fixture.setCatalog([row]);
+    await fixture.tick(poll);
+    const [observer] = await fixture.renderedTerminals();
+    assert(observer?.opened);
+
+    fixture.setCatalog([conflict]);
+    await fixture.tick(poll);
+    await fixture.deliver(observerView, { data: [66], closed: false, writable: false, status: null, geometry: null });
+    assert.deepEqual(observer.output, [65, 66]);
+    assert.doesNotMatch(container.textContent, /Запросити керування|Ви керуєте/);
+    assert.equal(calls.filter(call => call.command === "terminal_attach").length, 1);
+    assert(!calls.some(call => /^terminal_(confirm_writer|input|resize|paste)/.test(call.command)));
+  }, { tab: saved, readiness: service, managed, exposures: [exposure] });
+});
+
+test("Exact retired managed History reopens the observer when Create status is unavailable", async () => {
+  const { managed, tab, exposure, row } = managedFixture("codex");
+  await withProductFixture([row], null, async fixture => {
+    const { host, calls, container } = fixture;
+    const [, statusPoll] = fixture.timerIds(5000, true);
+    const [original] = await fixture.renderedTerminals();
+    assert(original?.opened);
+    host.readiness = unavailableAgent;
+    await fixture.tick(statusPoll);
+    await fixture.deliver(observerView, { ...typedEof, closure: { reason: "detached" } });
+    assert(original.disposed);
+    host.readiness = service;
+    const before = calls.length;
+    await fixture.click(recheck);
+    assert.deepEqual(operations(calls.slice(before)), recheckObservations);
+    assert(!container.find(node => node.attributes.has("data-terminal-attached")));
+
+    host.createStatus = () => Promise.reject(Error("Create status unavailable"));
+    await fixture.click("Відкрити Exact managed session");
+    assert(calls.some(call => call.command === "local_create_status" && call.reference === exposure.reference));
+    const attach = { command: "terminal_attach", runtimeId: tab.runtimeId, observer: true };
+    assert.deepEqual(calls.filter(call => call.command === "terminal_attach"), [attach, attach]);
+    const [, restored] = await fixture.renderedTerminals();
+    assert(restored?.opened);
+    assert.deepEqual(restored.output, [65]);
+    assert.deepEqual(savedTab(fixture.preferences(), tab.runtimeId), tab);
+    assert(!calls.some(call => /^terminal_(confirm_writer|input|resize|paste)/.test(call.command)));
+
+    await fixture.click(requestControl);
+    assert.equal(calls.filter(call => call.command === "terminal_confirm_writer").length, 1);
+    assert(calls.some(call => call.command === "terminal_attach" && call.observerUpgrade));
+    assert(!calls.some(call => call.command === "local_create_session"));
+  }, { tab, readiness: service, managed, exposures: [exposure] });
+});
 
 for (const degraded of [unavailableAgent, { ...service, catalog_ready: false, issue: "catalog_blocked" }] as const) {
   test(`Recheck of ${degraded.issue} leaves a retired restored W1 View waiting for History`, async () => {
@@ -1486,6 +1597,81 @@ for (const claim of ["competing Runtime", "competing Session", "competing provid
     });
   }
 }
+
+test("A dispatched Stop stays status-only until fresh History corroborates its exact journal", async () => {
+  const { managed, row } = managedFixture("codex");
+  const running = { ...row, can_stop: true };
+  await withProductFixture([running], null, async fixture => {
+    const { host, calls, container } = fixture;
+    const [poll] = fixture.timerIds(5000, true);
+    const rowText = () => container.find(node => node.localName === "div" &&
+      node.attributes.get("class") === "session-row")?.textContent ?? "";
+    const statusOnly = () => {
+      assert.match(rowText(), /Тимчасово недоступна/);
+      assert.match(rowText(), /Оновити стан зупинки/);
+      assert.doesNotMatch(rowText(), /Працює|Процес зупинено|Зупинити процес…/);
+    };
+
+    let releaseStop!: () => void;
+    let operation!: StopIdentity;
+    host.stop = candidate => {
+      operation = candidate;
+      return new Promise(resolve => {
+        releaseStop = () => resolve({ result: "stop", operation, status: "unconfirmed" });
+      });
+    };
+    const menu = container.find(node => node.attributes.get("aria-label") === "Дії сесії «Exact managed session»");
+    assert(menu);
+    await act(async () => { menu.click(); });
+    await fixture.click("Зупинити процес…");
+    let releaseInventory!: (inventory: Inventory) => void;
+    host.inventory = () => new Promise<Inventory>(resolve => { releaseInventory = resolve; });
+    const form = container.find(node => node.localName === "form");
+    assert(form);
+    await act(async () => { form.dispatch("submit"); });
+    assert(!calls.some(call => call.op === "stop"));
+
+    let releaseOldHistory!: () => void;
+    host.historyWait = new Promise<void>(resolve => { releaseOldHistory = resolve; });
+    await fixture.tick(poll);
+    await act(async () => { releaseInventory({ agent_pid: 41, runtimes: [managed.runtime] }); });
+    assert.equal(calls.filter(call => call.op === "stop").length, 1);
+    statusOnly();
+    await act(async () => { releaseOldHistory(); });
+    host.historyWait = undefined;
+    statusOnly();
+    await fixture.tick(poll);
+    statusOnly();
+
+    const journal = { ...row, stop_operation: { operation, status: "unconfirmed" as const } };
+    fixture.setCatalog([{ ...journal, stop_operation: {
+      ...journal.stop_operation, operation: { ...operation, mutation_id: testId(36) },
+    } }]);
+    await fixture.tick(poll);
+    statusOnly();
+    fixture.setCatalog([{ ...journal, observation: "unavailable" }]);
+    await fixture.tick(poll);
+    statusOnly();
+
+    fixture.setCatalog([journal]);
+    await fixture.tick(poll);
+    assert.match(rowText(), /Працює/);
+    assert.match(rowText(), /Оновити стан зупинки/);
+    assert.doesNotMatch(rowText(), /Зупинити процес…|Процес зупинено/);
+    await act(async () => { releaseStop(); });
+    host.stopStatus = candidate => {
+      assert.deepEqual(candidate, operation);
+      return { result: "stop", operation, status: "unconfirmed" };
+    };
+    await fixture.click("Оновити стан зупинки");
+    fixture.setCatalog([{ ...journal, observation: "confirmed_exited", stop_operation: { operation, status: "stopped" } }]);
+    await fixture.tick(poll);
+    assert.match(rowText(), /Процес зупинено/);
+    assert.doesNotMatch(rowText(), /Оновити стан зупинки/);
+    assert.deepEqual(calls.filter(call => call.op === "stop" || call.op === "stop_status").map(call => call.request?.mutation_id),
+      [operation.mutation_id, operation.mutation_id]);
+  }, { tab: null, readiness: service, managed });
+});
 
 test("unresolved Stop preserves its refresh identity until History and inventory are current", async () => {
   const { managed, row } = managedFixture("codex");
