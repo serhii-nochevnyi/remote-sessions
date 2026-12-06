@@ -646,8 +646,7 @@ mod macos {
                     {
                         let eligible = supervisor.refresh(Instant::now());
                         if selected_interface(&eligible, selection).is_none() {
-                            // @security: End this enable attempt before a later refresh can bind
-                            // an interface that was absent when the identity check was reached.
+                            // @security: End this enable attempt before a later refresh can bind an absent interface.
                             let reply = supervisor.owner_reply(
                                 &eligible,
                                 Some(WifiListenerIssue::AddressUnavailable),
