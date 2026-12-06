@@ -2504,7 +2504,7 @@ async fn preissuance_status(
     });
     let wait = match (observer, remaining) {
         (true, Some(time)) => time.min(STATUS_REFRESH_INTERVAL),
-        (true, None) => STATUS_REFRESH_INTERVAL,
+        (true, None) => return Ok(status_reply(view).await),
         (false, Some(time)) => time,
         (false, None) => return Ok(status_reply(view).await),
     };
