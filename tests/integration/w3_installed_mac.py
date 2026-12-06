@@ -87,10 +87,13 @@ def require(condition, reason):
         raise Fail(reason)
 
 
-def field(record, key, *, nullable=False):
+def field(record, key, *, nullable=False, kind=None):
     if not isinstance(record, dict) or key not in record or (record[key] is None and not nullable):
         raise Hold(f"Missing observation field {key}")
-    return record[key]
+    value = record[key]
+    if kind is not None and value is not None and not isinstance(value, kind):
+        raise Hold(f"Invalid observation field {key}")
+    return value
 
 
 def token(value):
@@ -591,44 +594,60 @@ def desktop(run, agent, request):
     return reply["product"]["response"]
 
 
+def history_identifier(row, key, *, nullable=False):
+    value = field(row, key, nullable=nullable, kind=str)
+    if value is not None and not identifier(value):
+        raise Hold(f"Invalid observation field {key}")
+    return value
+
+
 def history_stop(row):
-    if "stop_operation" not in row:
-        raise Hold("Missing observation field stop_operation")
-    stop = row["stop_operation"]
+    stop = field(row, "stop_operation", nullable=True, kind=dict)
     if stop is None:
         return None
-    operation = field(stop, "operation")
-    return {"status": field(stop, "status"), "operation": {
-        key: field(operation, key) for key in ("session_id", "runtime_id", "mutation_id")
-    }}
+    operation = field(stop, "operation", kind=dict)
+    status = field(stop, "status", kind=str)
+    identity = {
+        key: history_identifier(operation, key) for key in ("session_id", "runtime_id", "mutation_id")
+    }
+    return {"status": status, "operation": identity}
 
 
 def history(run, agent):
     rows = {}
+    conflicting_session = False
+    cursors = set()
     cursor = None
     for _ in range(8):
         result = desktop(run, agent, {"op": "history", "cursor": cursor})
-        if result["result"] == "blocked":
+        result_kind = field(result, "result", kind=str)
+        if result_kind == "blocked":
             raise Hold("Typed History page unavailable")
-        require(result["result"] == "history", "Unexpected typed history result")
-        for row in result["rows"]:
-            session = field(row, "session_id")
+        require(result_kind == "history", "Unexpected typed history result")
+        cursor = field(result, "next_cursor", nullable=True, kind=str)
+        page = field(result, "rows", kind=list)
+        if cursor is not None:
+            if not cursor or not page or cursor in cursors:
+                raise Hold("History pagination did not advance")
+            cursors.add(cursor)
+        for row in page:
+            session = field(row, "session_id", kind=str)
             require(identifier(session), "Invalid typed History Session ID")
             evidence = {
                 name: field(row, name, nullable=True) for name in (
-                    "runtime_id", "operation_id", "title_revision",
+                    "operation_id", "title_revision",
                     "source_id", "original_owner", "workspace_id", "provider",
                 )
             }
-            evidence.update({name: field(row, name) for name in ("origin", "observation")})
+            evidence["runtime_id"] = history_identifier(row, "runtime_id", nullable=True)
+            evidence.update({name: field(row, name, kind=str) for name in ("origin", "observation")})
             evidence["title_digest"] = token(field(row, "display_name", nullable=True))
             evidence["stop_operation"] = history_stop(row)
-            if session in rows:
-                require(rows[session] == evidence, "Conflicting duplicate typed History Session")
-            else:
-                rows[session] = evidence
-        cursor = result["next_cursor"]
+            if session in rows and rows[session] != evidence:
+                conflicting_session = True
+            rows[session] = evidence
         if cursor is None:
+            require(not conflicting_session, "Conflicting duplicate typed History Session")
             return rows
     raise Hold("History exceeds the disposable acceptance scope")
 
@@ -1221,6 +1240,21 @@ def live_provider(sample, provider=None):
     return rows[0]
 
 
+def provider_readiness(sample):
+    readiness = field(sample, "readiness", kind=dict)
+    for key in ("result", *PROVIDERS):
+        field(readiness, key, kind=str)
+    return readiness
+
+
+def provider_versions(sample, providers=PROVIDERS):
+    versions = field(sample, "provider_versions", kind=dict)
+    for provider in dict.fromkeys((*providers, *versions)):
+        if not field(versions, provider, kind=str):
+            raise Hold(f"Provider version witness unavailable for {provider}")
+    return versions
+
+
 def w1_catalog_digest(sample):
     schema = field(sample, "catalog_schema")
     require(type(schema) is int and schema == W1_CATALOG_SCHEMA, "Original W1 catalog must use schema 3")
@@ -1298,20 +1332,37 @@ def checked_view(record, capture, row, expected):
     return observed
 
 
+def history_rows(sample, *launches, managed_launch=False):
+    rows = field(sample, "history", kind=dict)
+    claims = {session: history_identifier(candidate, "runtime_id", nullable=True)
+              for session, candidate in rows.items()}
+    # Qualify the original identities before judging claims against the sample.
+    originals = [rows[launch["session"]] for launch in launches if launch["session"] in rows]
+    for observed in originals:
+        field(observed, "runtime_id", kind=str)
+        history_identifier(observed, "operation_id")
+        if managed_launch:
+            history_identifier(observed, "workspace_id")
+            field(observed, "provider", kind=str)
+            field(observed, "origin", kind=str)
+    require(len(originals) == len(launches), "Durable Session history row is absent")
+    for launch, observed in zip(launches, originals):
+        session, runtime = launch["session"], launch["runtime"]
+        require((runtime, launch["operation"]) == (observed["runtime_id"], observed["operation_id"]),
+                "History points to a different Runtime or operation")
+        require(not any(other != session and claimed == runtime for other, claimed in claims.items()),
+                "Competing Session claims the original History Runtime")
+        if managed_launch:
+            require(observed["provider"] == field(launch, "provider"),
+                    "History provider differs from the original launch")
+            require(observed["workspace_id"] == field(launch, "workspace"),
+                    "History workspace differs from the original launch")
+            require(observed["origin"] == "managed", "History origin differs from the original managed launch")
+    return originals
+
+
 def history_row(sample, row, *, managed_launch=False):
-    history_rows = field(sample, "history")
-    require(row["session"] in history_rows, "Durable Session history row is absent")
-    observed = history_rows[row["session"]]
-    runtime, operation = (field(observed, key) for key in ("runtime_id", "operation_id"))
-    if managed_launch:
-        provider, workspace, origin = (field(observed, key) for key in ("provider", "workspace_id", "origin"))
-    require([row["runtime"], row["operation"]] == [runtime, operation],
-            "History points to a different Runtime or operation")
-    if managed_launch:
-        require(provider == field(row, "provider"), "History provider differs from the original launch")
-        require(workspace == field(row, "workspace"), "History workspace differs from the original launch")
-        require(origin == "managed", "History origin differs from the original managed launch")
-    return observed
+    return history_rows(sample, row, managed_launch=managed_launch)[0]
 
 
 def history_title(row):
@@ -1319,14 +1370,13 @@ def history_title(row):
 
 
 def history_liveness(row):
-    observation = field(row, "observation")
+    observation = field(row, "observation", kind=str)
     if observation == "unavailable":
         raise Hold("Required History liveness unavailable")
     return observation
 
 
-def stopped_operation(history, row):
-    stop = history_stop(history)
+def stopped_operation(stop, row):
     require(stop is not None, "Typed History has no Stop operation")
     operation = stop["operation"]
     mutation = operation["mutation_id"]
@@ -1435,13 +1485,13 @@ def validate_events(record, digest, captures, observations):
                     f"Installed agent changed across ordinary relaunch at {event}")
 
     true_fields(gui["setup"], "ordinary", "setup_completed", "enrolled")
-    diagnostics = gui["w1_open"]["diagnostics"]
+    diagnostics = field(gui["w1_open"], "diagnostics", kind=dict)
     for key in DIAGNOSTICS:
-        field(diagnostics, key)
+        field(diagnostics, key, kind=str)
     require(diagnostics == DIAGNOSTICS, "W1 diagnostics did not match the observed session")
+    ready = {"result": "provider_readiness", **dict.fromkeys(PROVIDERS, "ready")}
     for event in ("setup", "before_quit", "relaunch"):
-        readiness = field(samples[event], "readiness")
-        require(readiness == {"result": "provider_readiness", **dict.fromkeys(PROVIDERS, "ready")},
+        require(provider_readiness(samples[event]) == ready,
                 "Typed provider readiness did not confirm both providers")
     true_fields(gui["w1_before_open"], "ordinary")
     w1_relaunch = field(samples["w1_before_open"]["app"], "process")
@@ -1507,6 +1557,9 @@ def validate_events(record, digest, captures, observations):
             "A W1 attachment remained after the unavailable Open")
 
     before_quit = samples["before_quit"]
+    open_events = ("claude_code_open", "codex_open")
+    continuity_events = ("relaunch", "fresh_control", *open_events)
+    versions = {event: provider_versions(samples[event]) for event in ("before_quit", *continuity_events)}
     launched = {}
     last_views = {}
     for provider_name in PROVIDERS:
@@ -1519,8 +1572,6 @@ def validate_events(record, digest, captures, observations):
                 "Provider selection did not occur in the pre-quit app lifetime")
         last_views[provider_name] = checked_view(record, captures[event], launched[provider_name], gui[event]["view"])
         same_runtime(launched[provider_name], live_provider(before_quit, provider_name))
-        version = field(field(before_quit, "provider_versions"), provider_name)
-        require(isinstance(version, str) and bool(version), "Invalid provider version witness")
     claude, codex = (launched[name] for name in PROVIDERS)
     require(claude["workspace"] != codex["workspace"] and claude["session"] != codex["session"]
             and claude["runtime"] != codex["runtime"], "Provider launches did not use distinct workspaces and identities")
@@ -1591,16 +1642,15 @@ def validate_events(record, digest, captures, observations):
         require(managed_launch_set(samples[event]) == baseline_launches,
                 f"Managed launch records changed at {event}")
 
-    open_events = ("claude_code_open", "codex_open")
-    for event in ("relaunch", "fresh_control", *open_events):
+    for event in continuity_events:
         sample = samples[event]
         require(field(sample["app"], "process") == field(samples["relaunch"]["app"], "process"),
                 "Provider history Open did not occur in the observed relaunch")
-        require(field(sample, "tmux") == field(before_quit, "tmux")
-                and field(sample, "provider_versions") == field(before_quit, "provider_versions"),
-                "Dedicated tmux or provider versions changed across relaunch and Open")
         for name in PROVIDERS:
             same_runtime(live_provider(before_quit, name), live_provider(sample, name))
+        require(field(sample, "tmux") == field(before_quit, "tmux")
+                and versions[event] == versions["before_quit"],
+                "Dedicated tmux or provider versions changed across relaunch and Open")
     for name, event in zip(PROVIDERS, open_events):
         true_fields(gui[event], "history_open")
         fresh_view(gui[event], seen)
@@ -1612,10 +1662,9 @@ def validate_events(record, digest, captures, observations):
             prior_clients.extend(live_provider(samples[previous_event], name)["clients"])
         require(client not in prior_clients,
                 "Durable history Open reused a previous attachment")
-        for launch in launched.values():
-            observed = history_row(samples[event], launch, managed_launch=True)
-            require(history_liveness(observed) == "running",
-                    "Durable history Open did not confirm a running Runtime")
+        observed = history_rows(samples[event], claude, codex, managed_launch=True)
+        states = [history_liveness(row) for row in observed]
+        require(states == ["running", "running"], "Durable history Open did not confirm a running Runtime")
 
     true_fields(gui["repair_unavailable"], "unavailable", "unrelated_tmux")
     true_fields(gui["repair"], "registration_verified", "unrelated_tmux")
@@ -1634,10 +1683,10 @@ def validate_events(record, digest, captures, observations):
             "Repair did not produce a new agent process birth and instance")
     require(prior["tmux"] == samples["repair_unavailable"]["tmux"] == repaired["tmux"],
             "Repair changed the dedicated tmux generation")
-    for name in PROVIDERS:
+    prior_history = history_rows(prior, claude, codex, managed_launch=True)
+    repaired_history = history_rows(repaired, claude, codex, managed_launch=True)
+    for name, before_history, after_history in zip(PROVIDERS, prior_history, repaired_history):
         same_runtime(live_provider(prior, name), live_provider(repaired, name))
-        before_history = history_row(prior, launched[name], managed_launch=True)
-        after_history = history_row(repaired, launched[name], managed_launch=True)
         before_state = history_liveness(before_history)
         after_state = history_liveness(after_history)
         require(history_title(before_history) == history_title(after_history) and before_state == after_state == "running",
@@ -1653,39 +1702,42 @@ def validate_events(record, digest, captures, observations):
             "Rename persistence was not observed across app relaunch")
     require(field(history_row(repaired, row, managed_launch=True), "title_digest") != title,
             "Rename did not change the stored title")
-    for event in ("rename", "rename_relaunch"):
-        require(field(history_row(samples[event], row, managed_launch=True), "title_digest") == title
-                == gui["rename_relaunch"]["title_digest"], "Renamed title did not persist")
     peer_title = history_title(history_row(repaired, peer, managed_launch=True))
-    for event in ("rename", "rename_relaunch", "stop", "natural_exit"):
-        require(history_title(history_row(samples[event], peer, managed_launch=True)) == peer_title,
+    renamed_history = {}
+    for event in ("rename", "rename_relaunch"):
+        renamed_history[event], observed_peer = history_rows(samples[event], row, peer, managed_launch=True)
+        require(field(renamed_history[event], "title_digest") == title
+                == gui["rename_relaunch"]["title_digest"], "Renamed title did not persist")
+        require(history_title(observed_peer) == peer_title,
                 f"Peer title or revision changed from Repair at {event}")
     pre_stop = samples["rename_relaunch"]
-    before_stop = history_row(pre_stop, row, managed_launch=True)
+    before_stop = renamed_history["rename_relaunch"]
     require(history_stop(before_stop) is None, "Renamed Runtime already had a Stop operation")
     require(history_liveness(before_stop) == "running",
             "Renamed Runtime was no longer running before Stop")
     check_original_pane(pre_stop, row, running=True)
-    for event in ("stop", "natural_exit"):
-        require(field(history_row(samples[event], row, managed_launch=True), "title_digest") == title,
-                f"Renamed title did not persist at {event}")
     true_fields(gui["stop"], "confirmed", "history_retained")
-    stopped = history_row(samples["stop"], row, managed_launch=True)
-    require(history_liveness(stopped) == "confirmed_exited",
-            "Typed history did not confirm the exact stopped Runtime")
-    operation = stopped_operation(stopped, row)
+    stopped, running_peer = history_rows(samples["stop"], row, peer, managed_launch=True)
+    selected_stop, peer_stop = history_stop(stopped), history_stop(running_peer)
+    stopped_state, peer_state = history_liveness(stopped), history_liveness(running_peer)
+    require(field(stopped, "title_digest") == title, "Renamed title did not persist at stop")
+    require(history_title(running_peer) == peer_title, "Peer title or revision changed from Repair at stop")
+    require(stopped_state == "confirmed_exited", "Typed history did not confirm the exact stopped Runtime")
+    operation = stopped_operation(selected_stop, row)
     check_original_pane(samples["stop"], row, running=False)
     check_original_pane(samples["stop"], peer, running=True)
-    require(history_liveness(history_row(samples["stop"], peer, managed_launch=True)) == "running",
-            "Stop did not preserve the running peer in History")
+    require(peer_state == "running", "Stop did not preserve the running peer in History")
+    require(peer_stop is None, "Running peer had a Stop operation at the selected Stop")
     true_fields(gui["natural_exit"], "confirmed", "history_retained")
-    exited = history_row(samples["natural_exit"], peer, managed_launch=True)
-    retained = history_row(samples["natural_exit"], row, managed_launch=True)
+    retained, exited = history_rows(samples["natural_exit"], row, peer, managed_launch=True)
+    retained_stop, exited_stop = history_stop(retained), history_stop(exited)
+    require(field(retained, "title_digest") == title, "Renamed title did not persist at natural_exit")
+    require(history_title(exited) == peer_title, "Peer title or revision changed from Repair at natural_exit")
     exited_state = history_liveness(exited)
     retained_state = history_liveness(retained)
-    require(exited_state == retained_state == "confirmed_exited" and history_stop(exited) is None,
+    require(exited_state == retained_state == "confirmed_exited" and exited_stop is None,
             "Natural exit or retained Stop history was not confirmed")
-    require(stopped_operation(retained, row) == operation, "Retained Stop mutation changed")
+    require(stopped_operation(retained_stop, row) == operation, "Retained Stop mutation changed")
     for item in launched.values():
         check_original_pane(samples["natural_exit"], item, running=False)
 
@@ -1830,6 +1882,7 @@ def fixture():
         sample(event)["history"][claude["session"]].update(
             observation="confirmed_exited", stop_operation=copy.deepcopy(stop))
     sample("natural_exit")["operations"][codex["runtime"]].pop("pane")
+    sample("natural_exit")["provider_versions"] = {}
     sample("natural_exit")["history"][codex["session"]].update(
         observation="confirmed_exited", stop_operation=None)
     for event, live in (("rename_relaunch", (claude, codex)), ("stop", (codex,)), ("natural_exit", ())):
@@ -2042,10 +2095,41 @@ def _test_history_pagination(record, digest):
             output.assert_any_call("W3 installed evidence: HOLD")
             write.assert_not_called()
 
+    originals = [{"session": row["session_id"], "runtime": row["runtime_id"],
+                  "operation": row["operation_id"], "provider": row["provider"],
+                  "workspace": row["workspace_id"]} for row in rows]
+    for target, peer in (rows, rows[::-1]):
+        competing = {**target, "session_id": str(uuid.uuid4()), "origin": "legacy_managed", "stop_operation": None}
+        for leading, trailing in ((target, competing), (competing, target)):
+            head = {**first, "rows": [leading]}
+            tail = {**last, "rows": [peer, trailing]}
+            with patch(__name__ + ".ipc", side_effect=responses([head, tail])) as transport:
+                try:
+                    history_rows({"history": read_history()}, *originals, managed_launch=True)
+                except Fail as error:
+                    assert str(error) == "Competing Session claims the original History Runtime"
+                    assert transport.call_count == 4
+                else:
+                    raise AssertionError("Accepted competing Runtime claims across complete History pages")
+            with patch(__name__ + ".ipc", side_effect=responses([
+                head, {**tail, "next_cursor": "last"}, blocked,
+            ])):
+                try:
+                    history_rows({"history": read_history()}, *originals, managed_launch=True)
+                except Hold as error:
+                    assert str(error) == "Typed History page unavailable"
+                else:
+                    raise AssertionError("Accepted Runtime claims from incomplete History pages")
+
     for pages, peer, expected, reason in (
         ([{"result": "stop"}], 123, Fail, "Unexpected typed history result"),
         ([blocked], 124, Hold, "Installed agent peer changed during capture"),
-        ([first] * 8, 123, Hold, "History exceeds the disposable acceptance scope"),
+        ([first, {**last, "rows": {}}], 123, Hold, "Invalid observation field rows"),
+        ([first, {"result": "history", "rows": last["rows"]}], 123, Hold, "Missing observation field next_cursor"),
+        ([first, first], 123, Hold, "History pagination did not advance"),
+        ([{**first, "rows": []}, last], 123, Hold, "History pagination did not advance"),
+        ([{**first, "next_cursor": str(page)} for page in range(8)], 123, Hold,
+         "History exceeds the disposable acceptance scope"),
     ):
         with patch(__name__ + ".ipc", side_effect=responses(pages, peer)):
             try:
@@ -2446,6 +2530,26 @@ def _test_history_grading(record, digest, captures, observations):
         sample.pop("history")
         rejects(changed, Hold, "Missing observation field history")
 
+    for event in ("claude_code_open", "codex_open", "repair", "natural_exit"):
+        for session in (renamed, peer):
+            changed, sample = history_at(event)
+            competing = {**sample["history"][session], "origin": "legacy_managed"}
+            sample["history"][str(uuid.uuid4())] = competing
+            rejects(changed, Fail, "Competing Session claims the original History Runtime")
+            competing["runtime_id"] = "unresolved"
+            rejects(changed, Hold, "Invalid observation field runtime_id")
+            competing.pop("runtime_id")
+            rejects(changed, Hold, "Missing observation field runtime_id")
+        changed, sample = history_at(event)
+        rows = sample["history"]
+        rows[str(uuid.uuid4())] = {**rows[renamed], "origin": "legacy_managed"}
+        for key in ("operation_id", "workspace_id"):
+            original = rows[peer].pop(key)
+            rejects(changed, Hold, f"Missing observation field {key}")
+            rows[peer][key] = "unresolved"
+            rejects(changed, Hold, f"Invalid observation field {key}")
+            rows[peer][key] = original
+
     for event, session in (("claude_code_open", peer), ("codex_open", renamed), ("repair", peer)):
         changed, sample = history_at(event)
         sample["history"].pop(session)
@@ -2529,6 +2633,30 @@ def _test_history_grading(record, digest, captures, observations):
         changed, sample = history_at(event)
         sample["history"][renamed].pop("stop_operation")
         rejects(changed, Hold, "Missing observation field stop_operation")
+        sample["history"][renamed]["stop_operation"] = None
+        rejects(changed, Fail, "Typed History has no Stop operation")
+
+    changed, sample = history_at("stop")
+    running_peer = sample["history"][peer]
+    peer_stop = {"status": "stopped", "operation": {
+        "session_id": peer, "runtime_id": running_peer["runtime_id"], "mutation_id": str(uuid.uuid4()),
+    }}
+    running_peer["stop_operation"] = peer_stop
+    rejects(changed, Fail, "Running peer had a Stop operation at the selected Stop")
+    peer_stop["status"] = "unconfirmed"
+    rejects(changed, Fail, "Running peer had a Stop operation at the selected Stop")
+    for journal, keys in ((peer_stop, ("status", "operation")),
+                          (peer_stop["operation"], ("session_id", "runtime_id", "mutation_id"))):
+        for key in keys:
+            original_value = journal.pop(key)
+            rejects(changed, Hold, f"Missing observation field {key}")
+            journal[key] = False
+            rejects(changed, Hold, f"Invalid observation field {key}")
+            journal[key] = original_value
+    peer_stop["operation"]["mutation_id"] = "unresolved"
+    rejects(changed, Hold, "Invalid observation field mutation_id")
+    running_peer.pop("stop_operation")
+    rejects(changed, Hold, "Missing observation field stop_operation")
 
     changed, sample = history_at("w1_refusal")
     sample["history"][original]["observation"] = "running"
@@ -2545,8 +2673,43 @@ def _test_history_grading(record, digest, captures, observations):
         diagnostics = incomplete["events"]["w1_open"]["diagnostics"]
         diagnostics.pop(key)
         rejects(captures, Hold, f"Missing observation field {key}", incomplete)
+        diagnostics[key] = False
+        rejects(captures, Hold, f"Invalid observation field {key}", incomplete)
         diagnostics[key] = "contradictory"
         rejects(captures, Fail, "W1 diagnostics did not match the observed session", incomplete)
+    incomplete = copy.deepcopy(observations)
+    incomplete["events"]["w1_open"]["diagnostics"] = "unavailable"
+    rejects(captures, Hold, "Invalid observation field diagnostics", incomplete)
+
+    for event in ("setup", "before_quit", "relaunch"):
+        for key in ("result", *PROVIDERS):
+            changed, sample = history_at(event)
+            readiness = sample["readiness"]
+            readiness.pop(key)
+            rejects(changed, Hold, f"Missing observation field {key}")
+            readiness[key] = False
+            rejects(changed, Hold, f"Invalid observation field {key}")
+            readiness[key] = "blocked" if key == "result" else "missing"
+            rejects(changed, Fail, "Typed provider readiness did not confirm both providers")
+
+    for event in ("before_quit", "relaunch", "fresh_control", "claude_code_open", "codex_open"):
+        changed, sample = history_at(event)
+        versions = sample.pop("provider_versions")
+        rejects(changed, Hold, "Missing observation field provider_versions")
+        sample["provider_versions"] = versions
+        for name in PROVIDERS:
+            version = versions.pop(name)
+            rejects(changed, Hold, f"Missing observation field {name}")
+            versions[name] = False
+            rejects(changed, Hold, f"Invalid observation field {name}")
+            versions[name] = version
+        versions["codex"] = "9.9.9"
+        rejects(changed, Fail, "Dedicated tmux or provider versions changed across relaunch and Open")
+
+    changed, sample = history_at("claude_code_open")
+    live_provider(sample, "codex").pop("pane")
+    sample["provider_versions"].pop("codex")
+    rejects(changed, Hold, "Missing observation field codex")
 
     for event in ("stop", "natural_exit"):
         changed, sample = history_at(event)
@@ -2720,6 +2883,31 @@ def _test_collector_provenance(directory, producer_path, record, digest, capture
         report, _, _, _ = run(f"changed-live-peer-{key}", 1, live=changed_live)
         assert report["fail"] == [reason]
 
+    for key in ("result", *PROVIDERS):
+        changed_live = copy.deepcopy(final)
+        changed_live["readiness"].pop(key)
+        report, _, _, _ = run(f"live-missing-readiness-{key}", 2, live=changed_live)
+        assert report["hold"] == [f"Missing observation field {key}"]
+    for key in ("readiness", "provider_versions"):
+        changed_live = copy.deepcopy(final)
+        changed_live.pop(key)
+        report, _, _, _ = run(f"live-missing-{key}", 2, live=changed_live)
+        assert report["hold"] == [f"Missing observation field {key}"]
+    changed_live = copy.deepcopy(final)
+    changed_live["readiness"]["codex"] = "missing"
+    report, _, _, _ = run("live-changed-readiness", 1, live=changed_live)
+    assert report["fail"] == ["Current installed app, service or final history differs from the final capture"]
+
+    for row in final["operations"].values():
+        changed_live = copy.deepcopy(final)
+        competing = {**changed_live["history"][row["session"]], "origin": "legacy_managed"}
+        changed_live["history"][str(uuid.uuid4())] = competing
+        report, _, _, _ = run(f"live-competing-{row['provider']}", 1, live=changed_live)
+        assert report["fail"] == ["Competing Session claims the original History Runtime"]
+        competing.pop("runtime_id")
+        report, _, _, _ = run(f"live-incomplete-{row['provider']}", 2, live=changed_live)
+        assert report["hold"] == ["Missing observation field runtime_id"]
+
     for row in final["operations"].values():
         for state, exit_code, outcome, reason in (
             ("unavailable", 2, "hold", "Required History liveness unavailable"),
@@ -2740,6 +2928,24 @@ def _test_collector_provenance(directory, producer_path, record, digest, capture
     operation.pop("mutation_id")
     report, _, _, _ = run("missing-live-stop", 2, live=changed)
     assert report["hold"] == ["Missing observation field mutation_id"]
+
+    changed = copy.deepcopy(captures)
+    running_peer = changed["stop"]["installed"]["history"][peer]
+    running_peer["stop_operation"] = {"status": "unconfirmed", "operation": {
+        "session_id": peer, "runtime_id": running_peer["runtime_id"], "mutation_id": str(uuid.uuid4()),
+    }}
+    report, capture_live, _, _ = run("peer-stop-only-at-selected-stop", 1, samples=changed)
+    assert report["fail"] == ["Running peer had a Stop operation at the selected Stop"]
+    assert capture_live.call_count == len(EVENTS)
+    running_peer["stop_operation"]["operation"].pop("mutation_id")
+    report, _, _, _ = run("incomplete-peer-stop-at-selected-stop", 2, samples=changed)
+    assert report["hold"] == ["Missing observation field mutation_id"]
+
+    changed_live = copy.deepcopy(final)
+    changed_live["history"][renamed]["stop_operation"]["operation"]["mutation_id"] = str(uuid.uuid4())
+    changed_live["history"][peer].pop("stop_operation")
+    report, _, _, _ = run("incomplete-live-peer-stop", 2, live=changed_live)
+    assert report["hold"] == ["Missing observation field stop_operation"]
 
     changed = copy.deepcopy(final)
     original_panes = captures["rename_relaunch"]["installed"]["lifecycle_panes"]
@@ -3442,21 +3648,28 @@ def main():
         live = capture("natural_exit", record, digest, None, record_path=args.build_record)["installed"]
         saved = captures["natural_exit"]["installed"]
         agent_process(field(live, "agent"))
-        for provider in PROVIDERS:
-            row = live_provider(field(captures["before_quit"], "installed"), provider)
+        before_quit = field(captures["before_quit"], "installed")
+        originals = [live_provider(before_quit, provider) for provider in PROVIDERS]
+        live_history = history_rows(live, *originals, managed_launch=True)
+        saved_history = history_rows(saved, *originals, managed_launch=True)
+        for sample in (saved, live):
+            provider_readiness(sample)
+            # Both original panes have exited, so no provider version is required here.
+            provider_versions(sample, providers=())
+        live_stops = [history_stop(row) for row in live_history]
+        saved_stops = [history_stop(row) for row in saved_history]
+        for row, observed, observed_stop, retained_stop in zip(originals, live_history, live_stops, saved_stops):
             check_original_pane(live, row, running=False)
-            observed = history_row(live, row, managed_launch=True)
             history_liveness(observed)
-            retained = history_row(saved, row, managed_launch=True)
             observed_title = history_title(observed)
-            if history_stop(retained) is not None:
-                require(stopped_operation(observed, row) == stopped_operation(retained, row),
+            if retained_stop is not None:
+                require(stopped_operation(observed_stop, row) == stopped_operation(retained_stop, row),
                         "Live Stop mutation changed")
             else:
                 repaired = field(captures["repair"], "installed")
                 require(observed_title == history_title(history_row(repaired, row, managed_launch=True)),
                         "Live peer title or revision changed from Repair")
-                require(history_stop(observed) is None, "Live natural exit acquired a Stop operation")
+                require(observed_stop is None, "Live natural exit acquired a Stop operation")
         require(live == saved, "Current installed app, service or final history differs from the final capture")
         events = [{**captures[event], "collector_run_id": collector_run_id, "gui": {
             name: observations["events"][event][name] for name in GUI_FIELDS.get(event, ())
