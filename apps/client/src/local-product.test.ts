@@ -1001,7 +1001,7 @@ for (const provider of ["claude_code", "codex"] as const) {
   }
 }
 
-for (const publication of ["identical claim", "provider", "conflict", "exit", "unavailable"] as const) {
+for (const publication of ["identical claim", "provider", "conflict", "competing Session", "exit", "missing", "unavailable"] as const) {
   test(`Managed History Open checks ${publication} while native attach is parked`, async () => {
     const { managed, tab, exposure, row } = managedFixture("codex");
     await withProductFixture([row], null, async fixture => {
@@ -1022,7 +1022,9 @@ for (const publication of ["identical claim", "provider", "conflict", "exit", "u
       if (publication === "identical claim") fixture.setCatalog([{ ...row, display_name: "Renamed managed session" }]);
       if (publication === "provider") fixture.setCatalog([{ ...row, provider: "claude_code" }]);
       if (publication === "conflict") fixture.setCatalog([row, { ...row, operation_id: testId(34) }]);
+      if (publication === "competing Session") fixture.setCatalog([row, { ...row, session_id: testId(34) }]);
       if (publication === "exit") fixture.setCatalog([{ ...row, observation: "confirmed_exited", can_stop: false }]);
+      if (publication === "missing") fixture.setCatalog([]);
       if (publication === "unavailable") host.historyFault = "History temporarily unavailable";
       await fixture.tick(poll);
       if (publication === "unavailable") {

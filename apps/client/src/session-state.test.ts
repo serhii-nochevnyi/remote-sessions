@@ -3336,6 +3336,9 @@ for (const stage of ["restore", "Request Control"] as const) {
   for (const [label, pages] of [
     ["later contradictory Session", { last: historyPage({ ...exactW1PageRow, observation: "unavailable", original_owner: null }) }],
     ["later competing Session for the Runtime", { last: historyPage({ ...exactW1PageRow, session_id: secondTab }) }],
+    ["later competing Session claiming the Runtime in its owner", { last: historyPage({
+      ...exactW1PageRow, session_id: secondTab, runtime_id: secondTab,
+    }) }],
     ["later local origin for the Runtime", { last: historyPage({
       ...exactW1PageRow, session_id: secondTab, origin: "managed", source_id: null, original_owner: null,
     }) }],

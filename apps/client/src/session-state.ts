@@ -554,7 +554,9 @@ function localHistoryClaimsW1(row: SessionHistoryRow, binding: TerminalHistorySc
 
 function historyConflicts(row: SessionHistoryRow, binding: TerminalHistoryScope): boolean {
   const { identity, terminal } = binding;
-  if (identity.historySourceId && row.runtime_id === terminal.target.runtime_id && row.session_id !== identity.sessionId) {
+  if (identity.historySourceId && row.session_id !== identity.sessionId &&
+      (row.runtime_id === terminal.target.runtime_id ||
+        row.original_owner?.runtimes.some(runtime => runtime.runtime_id === terminal.target.runtime_id))) {
     return true;
   }
   return row.session_id === identity.sessionId &&
