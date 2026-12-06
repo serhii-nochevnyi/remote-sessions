@@ -304,14 +304,12 @@ async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
             return Err(WireError::Message);
         };
 
-        // Recognition, native pin storage and approval are separate. Any phone remains pending here.
         let _permit = pending.try_acquire().map_err(|_| WireError::Closed)?;
         let clear = PendingFingerprint(fingerprint);
         channel.send(Message::HostHello).await?;
         clear.0.send_replace(Some(channel.fingerprint()));
         channel.send(Message::PairingPending).await?;
 
-        // A live phone may confirm its fingerprint once. PinStored requires a future Mac approval.
         if channel.next_pairing_message().await? != Message::PhoneConfirmed {
             return Err(WireError::Message);
         }

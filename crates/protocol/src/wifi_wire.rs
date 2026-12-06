@@ -1,4 +1,3 @@
-//! W4 v1 native wire. The encrypted application allowlist covers only pairing and liveness.
 
 use crate::wifi_keystore::StaticIdentity;
 use snow::{Builder, HandshakeState, TransportState};
@@ -16,7 +15,6 @@ const TAG_BYTES: usize = 16;
 const MAX_PLAINTEXT: usize = 16_384;
 const MAX_CIPHERTEXT: usize = MAX_PLAINTEXT + TAG_BYTES;
 
-// Reserved bounds for the later managed Runtime protocol.
 pub const MAX_INVENTORY_ROWS: usize = 32;
 pub const MAX_INPUT_BYTES: usize = 4_096;
 pub const MAX_OUTPUT_BYTES: usize = 8_192;
@@ -73,8 +71,6 @@ pub enum Message {
     Pong,
 }
 
-/// The native connection ID is derived from the completed transcript. Pairing statuses carry
-/// that ID inside the authenticated frame and are usable only on its ordered Noise channel.
 const PAIRING_ID_BYTES: usize = 16;
 
 struct Codec {
@@ -131,7 +127,6 @@ impl Codec {
             (_, Message::Pong) => plain.push(7),
             _ => return Err(WireError::Message),
         }
-        // The zero-length capability field advertises no managed Runtime access.
         if matches!(
             message,
             Message::PairingPending | Message::PhoneConfirmed | Message::PinStored
@@ -272,7 +267,6 @@ async fn write_handshake(
     write_frame(stream, &frame[..length], 1, MAX_HANDSHAKE).await
 }
 
-/// Dropping this connection retires the stream and its Noise nonce state together.
 pub struct Channel<S> {
     stream: S,
     codec: Codec,
@@ -350,7 +344,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
         write_frame(&mut self.stream, &frame, TAG_BYTES, MAX_CIPHERTEXT).await
     }
 
-    /// The caller treats errors and cancellation as terminal for this channel.
     pub async fn next_pairing_message(&mut self) -> Result<Message, WireError> {
         loop {
             let deadline = self
@@ -358,7 +351,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
                 .min(self.last_received + IDLE_TIMEOUT);
             let result = timeout_at(deadline, async {
                 let first = tokio::select! {
-                    // A read of one byte is cancellation-safe when the timer wins.
                     biased;
                     _ = sleep_until(self.next_ping) => {
                         self.send(Message::Ping).await?;
@@ -424,8 +416,6 @@ mod tests {
         hex::decode(hex).unwrap()
     }
 
-    // Snow v0.10.3, tests/vectors/cacophony.txt, Noise_XX_25519_ChaChaPoly_BLAKE2s.
-    // Cacophony Noise test vectors, public domain, https://github.com/centromere/cacophony.
     fn cacophony_xx() {
         let prologue = from_hex("4a6f686e2047616c74");
         let init_static =
@@ -473,7 +463,6 @@ mod tests {
         assert_eq!(host.get_handshake_hash(), hash);
         let mut phone = phone.into_transport_mode().unwrap();
         let mut host = host.into_transport_mode().unwrap();
-        // The vector alternates endpoints after the last initiator handshake message.
         for (index, (payload, expected)) in [
             (
                 "4361726c204d656e676572",
@@ -597,11 +586,11 @@ mod tests {
         assert_eq!(host.codec.open(&cipher), Err(WireError::Noise));
 
         for rejected in [
-            &[VERSION, 1, 0, 0][..],       // Missing pin status.
-            &[VERSION, 1, 99, 0, 0][..],   // Unknown pin status.
-            &[VERSION, 1, 1, 0, 0, 0][..], // Trailing bytes.
-            &[VERSION, 4, 0][..],          // Wrong pairing ID.
-            &[VERSION, 32][..],            // Unassigned application kind.
+            &[VERSION, 1, 0, 0][..],
+            &[VERSION, 1, 99, 0, 0][..],
+            &[VERSION, 1, 1, 0, 0, 0][..],
+            &[VERSION, 4, 0][..],
+            &[VERSION, 32][..],
         ] {
             let (mut phone, mut host) = pair().await;
             let mut cipher = [0; 64];

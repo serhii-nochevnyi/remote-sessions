@@ -28,7 +28,6 @@ pub mod wifi {
         Disconnected,
     }
 
-    /// Keep one owner for the active foreground connection. Dropping it closes the stream.
     pub struct PhoneConnection {
         state: watch::Receiver<ConnectionState>,
         updates: watch::Sender<ConnectionState>,
@@ -157,7 +156,6 @@ pub mod wifi {
         };
         drop(identity);
 
-        // Both fresh and previously pinned phones are pending until the Mac has its own peer gate.
         let deadline = channel.approval_deadline();
         let pairing = async {
             let pin = match pin_status(*channel.peer_static()).await {

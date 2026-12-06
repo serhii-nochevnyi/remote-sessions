@@ -1,4 +1,3 @@
-//! Native identity and peer-pin slots. Values are confined to trusted Rust consumers.
 
 use crate::wifi_wire::{PinStatus, noise_builder};
 use zeroize::Zeroizing;
@@ -38,13 +37,11 @@ impl KeyValue {
     }
 }
 
-/// Implementations must preserve Denied versus Missing and never replace an existing value.
 pub trait KeyStore {
     fn read(&self, slot: Slot) -> Result<Option<KeyValue>, KeyStoreError>;
     fn add(&self, slot: Slot, value: &KeyValue) -> Result<Add, KeyStoreError>;
 }
 
-/// Secret identity without Debug, Serialize or a plaintext export API.
 pub struct StaticIdentity(KeyValue);
 
 impl StaticIdentity {
@@ -89,7 +86,6 @@ pub fn host_pin_status(store: &impl KeyStore, host: &[u8; 32]) -> Result<PinStat
     }
 }
 
-/// Call only once native pairing approval for this exact host has been received.
 pub fn store_host_pin(store: &impl KeyStore, host: &[u8; 32]) -> Result<(), KeyStoreError> {
     match store.add(Slot::PinnedHost, &KeyValue::new(*host))? {
         Add::Stored => Ok(()),
@@ -150,7 +146,6 @@ mod apple {
         fn SecKeychainSetUserInteractionAllowed(allowed: u8) -> i32;
     }
 
-    /// Synchronous platform operations. Construct and use within a blocking native job.
     pub struct AppleKeyStore {
         #[cfg(target_os = "macos")]
         login: CFType,
@@ -166,8 +161,6 @@ mod apple {
             let path = CString::new(path.as_os_str().as_bytes())
                 .map_err(|_| KeyStoreError::Unavailable)?;
             let mut login = std::ptr::null();
-            // The installed agent never prompts to unlock a file-based keychain or grant an ACL.
-            // SAFETY: Both calls use the Darwin ABI and the path and out pointer are valid.
             unsafe {
                 check(SecKeychainSetUserInteractionAllowed(0))?;
                 check(SecKeychainOpen(path.as_ptr(), &mut login))?;
@@ -197,7 +190,6 @@ mod apple {
                 _ => return Err(KeyStoreError::InvalidValue),
             };
             let mut query = CFMutableDictionary::new();
-            // SAFETY: Security exports these constants as valid, immortal CFString objects.
             unsafe {
                 let key = |string| CFString::wrap_under_get_rule(string);
                 query.set(key(kSecClass), key(kSecClassGenericPassword).as_CFType());
@@ -236,7 +228,6 @@ mod apple {
         fn read(&self, slot: Slot) -> Result<Option<KeyValue>, KeyStoreError> {
             let mut query = self.query(slot, false)?;
             let mut result = std::ptr::null();
-            // SAFETY: The CF dictionary is live and immutable during this synchronous call.
             let status = unsafe {
                 query.set(
                     CFString::wrap_under_get_rule(kSecReturnData),
@@ -260,7 +251,6 @@ mod apple {
 
         fn add(&self, slot: Slot, value: &KeyValue) -> Result<Add, KeyStoreError> {
             let mut query = self.query(slot, true)?;
-            // SAFETY: SecItemAdd borrows the live dictionary and no result is requested.
             let status = unsafe {
                 query.set(
                     CFString::wrap_under_get_rule(kSecValueData),
@@ -279,7 +269,6 @@ mod apple {
     fn check(status: i32) -> Result<(), KeyStoreError> {
         match status {
             0 => Ok(()),
-            // errSecUserCanceled, errSecAuthFailed, errSecInteractionNotAllowed, errSecMissingEntitlement.
             -128 | -25293 | -25308 | -34018 => Err(KeyStoreError::AccessDenied),
             _ => Err(KeyStoreError::Unavailable),
         }
@@ -289,7 +278,6 @@ mod apple {
         if value.is_null() {
             return Err(KeyStoreError::Unavailable);
         }
-        // SAFETY: The successful SecKeychainOpen or SecItemCopyMatching transferred ownership.
         Ok(unsafe { CFType::wrap_under_create_rule(value) })
     }
 }
