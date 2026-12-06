@@ -183,21 +183,26 @@ impl<P: Platform> Supervisor<P> {
         }
     }
 
-    fn finish_accept<C>(&mut self, result: io::Result<(C, SocketAddr)>, now: Instant) -> bool {
+    fn admit_connection<C>(
+        &mut self,
+        result: io::Result<(C, SocketAddr)>,
+        now: Instant,
+    ) -> Option<C> {
         match result {
-            Ok((_connection, peer)) => {
+            Ok((connection, peer)) => {
                 self.refresh(now);
                 let SocketAddr::V4(peer) = peer else {
-                    return false;
+                    return None;
                 };
                 self.active
                     .as_ref()
-                    .is_some_and(|active| active.interface.contains(*peer.ip()))
+                    .filter(|active| active.interface.contains(*peer.ip()))
+                    .map(|_| connection)
             }
             Err(_) => {
                 self.active = None;
                 self.issue = Some(WifiListenerIssue::ListenerFailed);
-                false
+                None
             }
         }
     }
@@ -539,8 +544,8 @@ mod macos {
                         None => pending().await,
                     }
                 } => {
-                    // @security: Finish each accepted socket in this turn, before any read, write or task.
-                    supervisor.finish_accept(accepted, Instant::now());
+                    // @security: Even admitted sockets close before any read, write or task.
+                    drop(supervisor.admit_connection(accepted, Instant::now()));
                 }
             }
         }
@@ -768,8 +773,10 @@ mod tests {
         let off_link = listener.accept("off-link", Ipv4Addr::new(192, 168, 43, 2));
         let peer = Ipv4Addr::new(192, 168, 42, 2);
         let on_link = listener.accept("on-link", peer);
-        assert!(!supervisor.finish_accept(Ok(off_link), now));
-        assert!(supervisor.finish_accept(Ok(on_link), now));
+        assert!(supervisor.admit_connection(Ok(off_link), now).is_none());
+        let admitted = supervisor.admit_connection(Ok(on_link), now).unwrap();
+        assert_eq!(observations.borrow().closes, ["off-link"]);
+        drop(admitted);
 
         let interface = supervisor.platform.interfaces.pop().unwrap();
         supervisor.revalidate(now + REVALIDATE_INTERVAL);
@@ -803,7 +810,11 @@ mod tests {
             .unwrap()
             .listener
             .accept("stale", peer);
-        assert!(!supervisor.finish_accept(Ok(stale), restored_at));
+        assert!(
+            supervisor
+                .admit_connection(Ok(stale), restored_at)
+                .is_none()
+        );
         assert_eq!(
             observations.borrow().closes,
             ["off-link", "on-link", "listener", "listener", "stale"]

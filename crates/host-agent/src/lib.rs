@@ -1,4 +1,4 @@
-//! Local-only P0 runtime adapter. Network transport is absent; local input requires an exclusive lease.
+//! Runtime access is local-only, and input requires an exclusive lease.
 mod catalog;
 pub mod engine;
 pub mod model;
