@@ -1435,43 +1435,134 @@ mod w1_create_tests {
     }
 
     #[cfg(target_os = "macos")]
-    async fn expired_stop_arm_settles_without_dispatch() {
+    async fn register_stop_fixture(fixture: &Fixture, lane: &CatalogLane) -> Uuid {
+        let response = lane
+            .call(ProductRequest::RegisterWorkspace {
+                locator: fixture.workspace.to_str().unwrap().into(),
+            })
+            .await;
+        let ProductResponse::WorkspaceRegistered { workspace } = response else {
+            panic!("expected a workspace for the Stop fixture, got {response:?}");
+        };
+        workspace.workspace_id
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn create_stop_fixture_runtime(
+        engine: &Engine,
+        lane: &CatalogLane,
+        workspace: Uuid,
+    ) -> model::Runtime {
+        let state = engine
+            .create(
+                lane,
+                Uuid::new_v4(),
+                workspace,
+                model::ProviderProfile::Codex,
+                None,
+            )
+            .await;
+        let CreateState::Confirmed {
+            outcome,
+            current: PaneLiveness::Live,
+            ..
+        } = state
+        else {
+            panic!("expected a live Runtime for the Stop fixture, got {state:?}");
+        };
+        outcome.runtime
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn w3_history_lifecycle_expired_stop_arm_settles_without_dispatch() {
+        for after_commit in [false, true] {
+            expired_stop_arm_settles_without_dispatch(after_commit).await;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn expired_stop_arm_settles_without_dispatch(after_commit: bool) {
         let fixture = stop_fixture();
         let lane = fixture.lane().await;
-        let job = fixture.serve(lane.clone()).await;
-        let workspace = fixture.register().await;
-        let CreateState::Confirmed { outcome, .. } =
-            fixture.call(&create(Uuid::new_v4(), workspace, None)).await
-        else {
-            panic!("fixture did not settle its launch");
-        };
+        let engine = fixture.engine();
+        let repair_fence = engine.stops.active.clone();
+        let workspace = register_stop_fixture(&fixture, &lane).await;
+        let runtime = create_stop_fixture_runtime(&engine, &lane, workspace).await;
         let operation = StopIdentity {
-            session_id: outcome.runtime.session_id,
-            runtime_id: outcome.runtime.runtime_id,
+            session_id: runtime.session_id,
+            runtime_id: runtime.runtime_id,
             mutation_id: Uuid::new_v4(),
         };
-        let (entered, commit) = lane.pause_stop_arm_fixture().await;
-        let submit = desktop(&fixture, stop_request(operation, true));
+        let settlement = if after_commit {
+            Some(lane.pause_stop_commit_fixture().await)
+        } else {
+            None
+        };
+        let (entered, release) = lane.pause_stop_arm_fixture(after_commit).await;
+        let submit = engine.desktop_session(&lane, stop_request(operation, true));
         tokio::pin!(submit);
         tokio::select! {
             result = &mut submit => panic!("Stop returned before its initial write: {result:?}"),
             result = tokio::time::timeout(IO_TIMEOUT, entered) => result.unwrap().unwrap(),
         }
-        // @invariant: Hold the SQLite commit past the worker reply budget.
-        tokio::select! {
-            result = &mut submit => panic!("Stop settled before the catalog worker was released: {result:?}"),
-            () = tokio::time::sleep(IO_TIMEOUT / 2) => {},
+        if after_commit {
+            let db = rusqlite::Connection::open_with_flags(
+                fixture.catalog.join("catalog.sqlite3"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let disposition: String = db
+                .query_row(
+                    "SELECT disposition FROM stop_operations WHERE mutation_id = ?1",
+                    [operation.mutation_id.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(disposition, "armed");
         }
-        commit.send(()).unwrap();
+        // Keep the worker parked until the caller's arm deadline actually
+        // expires, so the test stays ordered regardless of launch timing.
         assert_eq!(
             submit.await,
             DesktopSessionResponse::Blocked {
                 issue: ProductIssue::WorkspaceCheckTimedOut
             }
         );
+        assert!(repair_fence.try_write().is_err());
+        release.send(()).unwrap();
+        if let Some((entered, commit)) = settlement {
+            tokio::time::timeout(IO_TIMEOUT, entered)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(repair_fence.try_write().is_err());
+            commit.send(true).unwrap();
+        }
+        tokio::time::timeout(IO_TIMEOUT, async {
+            loop {
+                let saved = lane
+                    .run(move |db, _| db.stop_record(operation.mutation_id))
+                    .await
+                    .unwrap();
+                if saved.is_some_and(|saved| {
+                    assert_eq!(saved.operation, operation);
+                    saved.witness.is_some()
+                        && saved.disposition == catalog::StopDisposition::Refused
+                }) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("Abandoned Stop did not settle");
+        assert!(repair_fence.try_write().is_ok());
         for submit in [false, true] {
             assert_eq!(
-                desktop(&fixture, stop_request(operation, submit)).await,
+                engine
+                    .desktop_session(&lane, stop_request(operation, submit))
+                    .await,
                 DesktopSessionResponse::Stop {
                     operation,
                     status: StopStatus::Refused
@@ -1480,16 +1571,21 @@ mod w1_create_tests {
         }
         assert!(!fixture.root.join("stop-dispatched").exists());
         assert!(!fixture.root.join("stop-invoked").exists());
-        let rows = session_history(&fixture).await;
+        let DesktopSessionResponse::History {
+            rows,
+            next_cursor: None,
+        } = engine
+            .desktop_session(&lane, DesktopSessionRequest::History { cursor: None })
+            .await
+        else {
+            panic!("expected History after abandonment");
+        };
         assert_eq!(rows[0].observation, HistoryObservation::Running);
         assert!(rows[0].can_stop && rows[0].stop_operation.is_none());
-        stop(job).await;
     }
 
     #[tokio::test]
     async fn w3_history_lifecycle() {
-        #[cfg(target_os = "macos")]
-        expired_stop_arm_settles_without_dispatch().await;
         let fixture = Fixture::new();
         let (_master, _slave, tty) = observation_pty();
         fixture.birth_device(&tty);
@@ -1568,9 +1664,10 @@ mod w1_create_tests {
                 catalog::installed_catalog_identity(&fixture.catalog).unwrap();
             let identity = identity.map(|id| (id.device, id.inode));
             let original_db = fs::read(fixture.catalog.join("catalog.sqlite3")).unwrap();
-            let operations =
+            let (version, operations) =
                 catalog::w1_snapshot(&fixture.catalog, identity, provision, &[runtime.runtime_id])
                     .unwrap();
+            assert_eq!(version, 3);
             assert_eq!(operations.len(), 1);
             assert_eq!(
                 operations[0].launched_identity(),
@@ -1830,8 +1927,6 @@ mod w1_create_tests {
         }
         legacy_history_with_unconfirmed_stop_exit(ExitProjection::History).await;
         history_with_live_legacy_page().await;
-        #[cfg(target_os = "macos")]
-        history_with_admitted_stop().await;
     }
 
     enum ExitProjection {
@@ -2569,10 +2664,22 @@ mod w1_create_tests {
 
     #[cfg(all(target_os = "macos", debug_assertions))]
     #[tokio::test]
-    async fn w3_history_original_w1_agent_turnover_enrollment() {
+    async fn w3_history_lifecycle_queued_w1_enrollment() {
         let original = Fixture::new();
         let (_master, _slave, tty) = observation_pty();
         original.birth_device(&tty);
+        let tmux = TMUX.replacen(
+            "  display-message)\n",
+            r#"  display-message)
+    if test -f move-tmux-on-generation &&
+      test "${6-}" = '#{pid}|#{start_time}|#{@rs_create_generation}'; then
+      rm move-tmux-on-generation
+      mv tmux.sock original-tmux.sock
+    fi
+"#,
+            1,
+        );
+        tests::fixture_program(&original.root.join("tmux"), &tmux);
         let (source, runtimes) = original_w1_agent_fixture(&original, 2).await;
         let catalog_before = fs::read(original.catalog.join("catalog.sqlite3")).unwrap();
         let generation = fs::read(original.root.join("generation")).unwrap();
@@ -2605,36 +2712,98 @@ mod w1_create_tests {
             source.restore(2);
         }
 
-        source.replace_after(0);
-        let release = lane.hold_stop_worker_fixture(1).await;
-        let enrollment = source.enroll(&lane);
-        tokio::pin!(enrollment);
-        tokio::select! {
-            result = &mut enrollment => panic!("Enrollment completed before retention: {result:?}"),
-            result = tokio::time::timeout(IO_TIMEOUT, async {
-                while !lane.fixture_queue_full() {
-                    tokio::task::yield_now().await;
-                }
-            }) => result.expect("Enrollment did not reach the catalog queue"),
+        #[derive(Clone, Copy, Debug)]
+        enum Drift {
+            Agent,
+            CatalogFile,
+            CatalogProof,
+            CatalogVersion,
+            TmuxSocket,
+            TmuxSocketDuringGeneration,
+            TmuxGeneration,
         }
-        source.replace_peer();
-        release.send(()).unwrap();
-        let error = enrollment.await.unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "W1 enrollment blocked (PendingUnavailable)"
-        );
-        source.restore(2);
-        let pinned = source.source();
-        lane.run(move |db, _| {
-            assert_eq!(db.enrolled_w1_count(&pinned)?, 0);
-            for id in session_ids {
-                assert!(db.history_exact(id)?.is_none());
+        let catalog_path = original.catalog.join("catalog.sqlite3");
+        let saved_catalog = original.root.join("original.sqlite3");
+        let tmux_path = original.root.join("tmux.sock");
+        let saved_tmux = original.root.join("original-tmux.sock");
+        for drift in [
+            Drift::Agent,
+            Drift::CatalogFile,
+            Drift::CatalogProof,
+            Drift::CatalogVersion,
+            Drift::TmuxSocket,
+            Drift::TmuxSocketDuringGeneration,
+            Drift::TmuxGeneration,
+        ] {
+            source.replace_after(0);
+            let release = lane.hold_stop_worker_fixture(1).await;
+            let enrollment = source.enroll(&lane);
+            tokio::pin!(enrollment);
+            tokio::select! {
+                result = &mut enrollment => panic!("Enrollment completed before retention: {result:?}"),
+                result = tokio::time::timeout(IO_TIMEOUT, async {
+                    while !lane.fixture_queue_full() {
+                        tokio::task::yield_now().await;
+                    }
+                }) => result.expect("Enrollment did not reach the catalog queue"),
             }
-            Ok(())
-        })
-        .await
-        .unwrap();
+            let mut replacement_tmux = None;
+            match drift {
+                Drift::Agent => source.replace_peer(),
+                Drift::CatalogFile => {
+                    fs::rename(&catalog_path, &saved_catalog).unwrap();
+                    fs::copy(&saved_catalog, &catalog_path).unwrap();
+                }
+                Drift::CatalogProof => {
+                    let db = rusqlite::Connection::open(&catalog_path).unwrap();
+                    assert_eq!(
+                        db.execute("DELETE FROM create_operations", []).unwrap(),
+                        runtimes.len()
+                    );
+                }
+                Drift::CatalogVersion => {
+                    drop(original.lane().await);
+                    original.wait_catalog_released().await;
+                }
+                Drift::TmuxSocket => {
+                    fs::rename(&tmux_path, &saved_tmux).unwrap();
+                    let peer = UnixListener::bind(&tmux_path).unwrap();
+                    fs::set_permissions(&tmux_path, fs::Permissions::from_mode(0o600)).unwrap();
+                    replacement_tmux = Some(peer);
+                }
+                Drift::TmuxSocketDuringGeneration => original.set("move-tmux-on-generation", ""),
+                Drift::TmuxGeneration => original.set("generation", Uuid::new_v4().to_string()),
+            }
+            release.send(()).unwrap();
+            let error = enrollment.await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "W1 enrollment blocked (PendingUnavailable)",
+                "{drift:?}"
+            );
+            match drift {
+                Drift::Agent => source.restore(2),
+                Drift::CatalogFile => fs::rename(&saved_catalog, &catalog_path).unwrap(),
+                Drift::CatalogProof | Drift::CatalogVersion => {
+                    fs::write(&catalog_path, &catalog_before).unwrap()
+                }
+                Drift::TmuxSocket | Drift::TmuxSocketDuringGeneration => {
+                    drop(replacement_tmux);
+                    fs::rename(&saved_tmux, &tmux_path).unwrap();
+                }
+                Drift::TmuxGeneration => original.set("generation", &generation),
+            }
+            let pinned = source.source();
+            lane.run(move |db, _| {
+                assert_eq!(db.enrolled_w1_count(&pinned)?, 0);
+                for id in session_ids {
+                    assert!(db.history_exact(id)?.is_none());
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
 
         assert_eq!(source.enroll(&lane).await.unwrap(), runtimes.len());
         let pinned = source.source();
@@ -2895,7 +3064,88 @@ mod w1_create_tests {
     }
 
     #[cfg(target_os = "macos")]
-    async fn history_with_admitted_stop() {
+    #[tokio::test]
+    async fn w3_history_lifecycle_late_legacy_stop_stamps_refresh_identity() {
+        use tokio::{sync::Notify, time::timeout};
+
+        let fixture = stop_fixture();
+        let (session_id, runtime_id, _) = legacy_fixture(&fixture, 9);
+        let operation = StopIdentity {
+            session_id,
+            runtime_id,
+            mutation_id: Uuid::new_v4(),
+        };
+        let lane = fixture.lane().await;
+        let armed = Arc::new(Notify::new());
+        let proceed = Arc::new(Notify::new());
+        let mut engine = fixture.engine();
+        engine.stop_after_arm = Some((armed.clone(), proceed.clone()));
+        let DesktopSessionResponse::History { rows, .. } = engine
+            .desktop_session(&lane, DesktopSessionRequest::History { cursor: None })
+            .await
+        else {
+            panic!("expected the initial legacy History row");
+        };
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].can_stop);
+        assert!(!fixture.root.join("generation").exists());
+
+        let sampled = Arc::new(Notify::new());
+        let publish = Arc::new(Notify::new());
+        *engine.history_before_publish.get_mut().unwrap() = Some(engine::HistoryPublishPause {
+            observed: sampled.clone(),
+            proceed: publish.clone(),
+        });
+        fixture.set("stop-reply-lost-before-effect", "");
+        let page = engine.desktop_session(
+            &lane,
+            DesktopSessionRequest::History {
+                cursor: Some(Uuid::from_u128(1).simple().to_string()),
+            },
+        );
+        tokio::pin!(page);
+        tokio::select! {
+            result = &mut page => panic!("History published before the barrier: {result:?}"),
+            result = timeout(HISTORY_RESPONSE_LIMIT, sampled.notified()) => result.unwrap(),
+        }
+        let submit = engine.desktop_session(&lane, stop_request(operation, true));
+        tokio::pin!(submit);
+        tokio::select! {
+            result = &mut submit => panic!("Stop returned before its journal was armed: {result:?}"),
+            result = timeout(IO_TIMEOUT, armed.notified()) => result.unwrap(),
+        }
+        assert!(fixture.root.join("generation").exists());
+        publish.notify_one();
+        let DesktopSessionResponse::History {
+            rows,
+            next_cursor: None,
+        } = page.await
+        else {
+            panic!("expected the legacy History row after stamping");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].observation, HistoryObservation::Running);
+        assert!(!rows[0].can_stop);
+        assert_eq!(
+            rows[0].stop_operation,
+            Some(model::HistoryStop {
+                operation,
+                status: model::HistoryStopStatus::Unconfirmed,
+            })
+        );
+        proceed.notify_one();
+        assert_eq!(
+            submit.await,
+            DesktopSessionResponse::Stop {
+                operation,
+                status: StopStatus::Unconfirmed,
+            }
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn w3_history_lifecycle_late_stop_arming_preserves_pagination() {
         use crate::model::HISTORY_PAGE_LIMIT;
         use tokio::{sync::Notify, time::timeout};
 
@@ -2905,20 +3155,17 @@ mod w1_create_tests {
         let mut engine = fixture.engine();
         engine.stop_pre_effect_budget_fixture = Some(IO_TIMEOUT * 2 + HISTORY_RESPONSE_LIMIT * 5);
         engine.stop_after_arm = Some((armed.clone(), proceed.clone()));
+        let sampled = Arc::new(Notify::new());
+        let publish = Arc::new(Notify::new());
+        *engine.history_before_publish.get_mut().unwrap() = Some(engine::HistoryPublishPause {
+            observed: sampled.clone(),
+            proceed: publish.clone(),
+        });
         let lane = fixture.lane().await;
-        let job = fixture.serve_engine(engine, lane.clone()).await;
-        let workspace = fixture.register().await;
+        let workspace = register_stop_fixture(&fixture, &lane).await;
         let mut runtimes = Vec::new();
         for _ in 0..2 {
-            let CreateState::Confirmed {
-                outcome,
-                current: PaneLiveness::Live,
-                ..
-            } = fixture.call(&create(Uuid::new_v4(), workspace, None)).await
-            else {
-                panic!("expected a live managed Runtime for the Stop fixture");
-            };
-            runtimes.push(outcome.runtime);
+            runtimes.push(create_stop_fixture_runtime(&engine, &lane, workspace).await);
         }
         runtimes.sort_by_key(|runtime| runtime.session_id);
         let [busy, healthy] = runtimes.as_slice() else {
@@ -2990,21 +3237,23 @@ mod w1_create_tests {
         let dispatch_log = fixture.root.join("stop-dispatched");
         let stopped = fixture.root.join("stopped");
         fixture.set("stop-reply-lost-before-effect", "");
-        let mut peer = connect_agent(&fixture.root).await.unwrap();
-        let mut frame = serde_json::to_vec(&ProductEnvelope {
-            product: ProductRequest::DesktopSession {
-                request: stop_request(operation, true),
+        let late_page = engine.desktop_session(
+            &lane,
+            DesktopSessionRequest::History {
+                cursor: Some(before.simple().to_string()),
             },
-        })
-        .unwrap();
-        frame.push(b'\n');
-        timeout(IO_TIMEOUT, peer.write_all(&frame))
-            .await
-            .unwrap()
-            .unwrap();
-        timeout(IO_TIMEOUT, armed.notified())
-            .await
-            .expect("Stop did not reach the armed journal barrier");
+        );
+        tokio::pin!(late_page);
+        tokio::select! {
+            result = &mut late_page => panic!("History published before the barrier: {result:?}"),
+            result = timeout(HISTORY_RESPONSE_LIMIT, sampled.notified()) => result.unwrap(),
+        }
+        let submission = engine.desktop_session(&lane, stop_request(operation, true));
+        tokio::pin!(submission);
+        tokio::select! {
+            result = &mut submission => panic!("Stop returned before the armed journal barrier: {result:?}"),
+            result = timeout(IO_TIMEOUT, armed.notified()) => result.unwrap(),
+        }
 
         let journal = || async {
             lane.run(move |db, _| Ok(db.stop_record(operation.mutation_id)?.unwrap()))
@@ -3016,6 +3265,29 @@ mod w1_create_tests {
         assert_eq!(original.disposition, catalog::StopDisposition::Armed);
         assert_eq!(original.witness.as_ref().unwrap().terminal, stop_target);
 
+        publish.notify_one();
+        let DesktopSessionResponse::History { rows, next_cursor } = late_page.await else {
+            panic!("expected the continuation page during late Stop arming");
+        };
+        assert_eq!(
+            rows.iter().map(|row| row.session_id).collect::<Vec<_>>(),
+            order[1..HISTORY_PAGE_LIMIT + 1]
+        );
+        assert_eq!(
+            next_cursor,
+            Some(order[HISTORY_PAGE_LIMIT].simple().to_string())
+        );
+        assert_eq!(rows[0].observation, HistoryObservation::Running);
+        assert!(!rows[0].can_stop);
+        assert_eq!(
+            rows[0].stop_operation,
+            Some(model::HistoryStop {
+                operation,
+                status: model::HistoryStopStatus::Unconfirmed,
+            })
+        );
+        assert_running_history_row(&rows[1], healthy);
+
         let read_page = async |offset: usize| {
             let cursor = offset
                 .checked_sub(1)
@@ -3023,7 +3295,7 @@ mod w1_create_tests {
             let end = (offset + HISTORY_PAGE_LIMIT).min(order.len());
             let response = timeout(
                 HISTORY_RESPONSE_LIMIT,
-                desktop(&fixture, DesktopSessionRequest::History { cursor }),
+                engine.desktop_session(&lane, DesktopSessionRequest::History { cursor }),
             )
             .await
             .unwrap_or_else(|_| panic!("History page at offset {offset} exceeded its budget"));
@@ -3076,26 +3348,25 @@ mod w1_create_tests {
         assert_eq!(during.witness, original.witness);
 
         proceed.notify_one();
-        let reply: ProductEnvelope<ProductResponse> =
-            serde_json::from_slice(&read_frame(&mut peer, RESPONSE_LIMIT).await.unwrap()).unwrap();
         assert_eq!(
-            reply.product,
-            ProductResponse::DesktopSession {
-                response: DesktopSessionResponse::Stop {
-                    operation,
-                    status: StopStatus::Unconfirmed
-                },
+            submission.await,
+            DesktopSessionResponse::Stop {
+                operation,
+                status: StopStatus::Unconfirmed
             }
         );
         assert_eq!(
-            desktop(&fixture, stop_request(operation, false)).await,
+            engine
+                .desktop_session(&lane, stop_request(operation, false))
+                .await,
             DesktopSessionResponse::Stop {
                 operation,
                 status: StopStatus::Unconfirmed
             },
         );
-        let DesktopSessionResponse::History { rows, .. } =
-            desktop(&fixture, DesktopSessionRequest::History { cursor: None }).await
+        let DesktopSessionResponse::History { rows, .. } = engine
+            .desktop_session(&lane, DesktopSessionRequest::History { cursor: None })
+            .await
         else {
             panic!("expected History after the Stop lane was released");
         };
@@ -3111,7 +3382,6 @@ mod w1_create_tests {
             format!("{}\n", busy.tmux_name)
         );
         assert!(!stopped.exists());
-        stop(job).await;
     }
 }
 
@@ -3550,7 +3820,7 @@ fn catalog_directory_with_guard(
 pub mod w1_history {
     use super::*;
     use crate::{
-        catalog::{self, LegacyHistoryProof, Operation, W1Source},
+        catalog::{self, LegacyHistoryProof, Operation, ServerGeneration, W1Source},
         installed::{
             account, agent_connection, nofollow_options, process_identity,
             process_working_directory,
@@ -3953,6 +4223,7 @@ pub mod w1_history {
         scope: Scope,
         tmux_client: PathBuf,
         runtimes: Vec<model::Runtime>,
+        catalog_version: i32,
         operations: Vec<Operation>,
         #[cfg(test)]
         turnover: Option<Arc<AgentTurnover>>,
@@ -3982,7 +4253,7 @@ pub mod w1_history {
                 let _permit = permit;
                 catalog::w1_snapshot(&catalog, identities, provision, &ids)
             });
-            let operations = snapshot
+            let (catalog_version, operations) = snapshot
                 .join_next()
                 .await
                 .context("Original catalog read missing")??
@@ -3992,6 +4263,7 @@ pub mod w1_history {
                 scope,
                 tmux_client,
                 runtimes,
+                catalog_version,
                 operations,
                 #[cfg(test)]
                 turnover: None,
@@ -4000,6 +4272,11 @@ pub mod w1_history {
 
         async fn connection(scope: &Scope, source: &W1Source) -> Result<UnixStream> {
             let peer = agent_connection(&scope.state).await?;
+            Self::verify_agent_peer(scope, source, &peer)?;
+            Ok(peer)
+        }
+
+        fn verify_agent_peer(scope: &Scope, source: &W1Source, peer: &UnixStream) -> Result<()> {
             let helper = scope.state.join("host-agent");
             let expected_executable = helper.as_path();
             #[cfg(test)]
@@ -4007,7 +4284,7 @@ pub mod w1_history {
                 .fixture_agent_executable
                 .as_deref()
                 .unwrap_or(expected_executable);
-            let pid = peer_pid(&peer, scope.uid)?;
+            let pid = peer_pid(peer, scope.uid)?;
             let identity = process_identity(pid)?;
             ensure!(
                 pid == source.agent_pid
@@ -4019,7 +4296,7 @@ pub mod w1_history {
                         == source.agent_socket,
                 "Original W1 peer changed"
             );
-            Ok(peer)
+            Ok(())
         }
 
         fn engine(&self) -> Engine {
@@ -4050,22 +4327,131 @@ pub mod w1_history {
 
         async fn check_tmux_peer(&self, pid: u32) -> Result<()> {
             #[cfg(test)]
-            if self.turnover.is_some() {
+            if self.scope.fixture_agent_executable.is_some() {
+                self.verify_tmux_source(pid)?;
                 return Ok(());
             }
-            let path = self.scope.state.join("tmux.sock");
-            let peer = UnixStream::connect(&path).await?;
+            self.tmux_connection(pid).await?;
+            Ok(())
+        }
+
+        async fn tmux_connection(&self, pid: u32) -> Result<UnixStream> {
+            let peer = UnixStream::connect(self.scope.state.join("tmux.sock")).await?;
+            self.verify_tmux_peer(&peer, pid)?;
+            Ok(peer)
+        }
+
+        fn verify_tmux_peer(&self, peer: &UnixStream, pid: u32) -> Result<()> {
+            let expected_executable = self.tmux_client.as_path();
+            #[cfg(test)]
+            let pid = match &self.scope.fixture_agent_executable {
+                Some(_) => self.source.agent_pid,
+                None => pid,
+            };
+            #[cfg(test)]
+            let expected_executable = match &self.scope.fixture_agent_executable {
+                Some(executable) => executable.as_path(),
+                None => expected_executable,
+            };
             let identity = process_identity(pid)?;
             ensure!(
-                peer_pid(&peer, self.scope.uid)? == pid
+                peer_pid(peer, self.scope.uid)? == pid
                     && identity.birth == self.source.tmux_birth
-                    && identity.executable == self.tmux_client
+                    && identity.executable == expected_executable
                     && tmux_executable(&self.source.tmux, self.scope.uid)?
                         == (self.tmux_client.clone(), self.source.tmux_binary)
-                    && socket(&path, self.scope.uid, &[0o600, 0o700])? == self.source.tmux_socket,
+                    && socket(
+                        &self.scope.state.join("tmux.sock"),
+                        self.scope.uid,
+                        &[0o600, 0o700]
+                    )? == self.source.tmux_socket,
                 "Original W1 tmux peer changed"
             );
             Ok(())
+        }
+
+        fn verify_tmux_source(&self, pid: u32) -> Result<()> {
+            let expected_executable = self.tmux_client.as_path();
+            #[cfg(test)]
+            let (pid, expected_executable) = match &self.scope.fixture_agent_executable {
+                Some(executable) => (self.source.agent_pid, executable.as_path()),
+                None => (pid, expected_executable),
+            };
+            let identity = process_identity(pid)?;
+            ensure!(
+                identity.birth == self.source.tmux_birth
+                    && identity.executable == expected_executable
+                    && tmux_executable(&self.source.tmux, self.scope.uid)?
+                        == (self.tmux_client.clone(), self.source.tmux_binary)
+                    && socket(
+                        &self.scope.state.join("tmux.sock"),
+                        self.scope.uid,
+                        &[0o600, 0o700]
+                    )? == self.source.tmux_socket,
+                "Original W1 tmux source changed"
+            );
+            Ok(())
+        }
+
+        fn recheck_enrollment(
+            &self,
+            runtime: &tokio::runtime::Handle,
+            generation: ServerGeneration,
+            operations: &[Operation],
+        ) -> Result<(rusqlite::Connection, UnixStream, UnixStream)> {
+            let deadline = tokio::time::Instant::now() + ENROLLMENT_PEER_TIMEOUT;
+            let proof = match catalog::revalidate_w1_enrollment(
+                &self.scope.catalog,
+                &self.source,
+                self.catalog_version,
+                operations,
+            ) {
+                Ok(proof) => proof,
+                Err(issue) => {
+                    return Err(anyhow::anyhow!("Original catalog unavailable ({issue:?})"));
+                }
+            };
+            let (agent, tmux) = runtime.block_on(async {
+                tokio::time::timeout_at(deadline, async {
+                    let agent = Self::connection(&self.scope, &self.source).await?;
+                    #[cfg(test)]
+                    let tmux = if self.scope.fixture_agent_executable.is_some() {
+                        self.verify_tmux_source(generation.pid)?;
+                        UnixStream::connect(self.scope.state.join("tmux.sock")).await?
+                    } else {
+                        self.tmux_connection(generation.pid).await?
+                    };
+                    #[cfg(not(test))]
+                    let tmux = self.tmux_connection(generation.pid).await?;
+                    ensure!(
+                        self.engine().generation().await? == generation,
+                        "Original W1 tmux generation changed"
+                    );
+                    // The generation read itself can rotate the dedicated
+                    // tmux socket; re-check the exact source after it.
+                    self.verify_tmux_source(generation.pid)?;
+                    Ok::<_, anyhow::Error>((agent, tmux))
+                })
+                .await?
+            })?;
+            let (catalog, provision) = catalog::installed_catalog_identity(&self.scope.catalog)?;
+            ensure!(
+                catalog.map(|id| (id.device, id.inode)) == self.source.catalog
+                    && provision == self.source.provision,
+                "Original W1 catalog changed"
+            );
+            Self::verify_agent_peer(&self.scope, &self.source, &agent)?;
+            #[cfg(test)]
+            if self.scope.fixture_agent_executable.is_none() {
+                self.verify_tmux_peer(&tmux, generation.pid)?;
+            }
+            #[cfg(not(test))]
+            self.verify_tmux_peer(&tmux, generation.pid)?;
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "W1 enrollment proof expired"
+            );
+            Ok((proof, agent, tmux))
         }
 
         pub(crate) async fn observe_reference(
@@ -4191,6 +4577,7 @@ pub mod w1_history {
         source: W1Source,
         turnover: Arc<AgentTurnover>,
         inventory: tokio::task::JoinHandle<()>,
+        tmux: tokio::task::JoinHandle<()>,
     }
 
     #[cfg(test)]
@@ -4211,6 +4598,9 @@ pub mod w1_history {
             let identity = process_identity(agent_pid).unwrap();
             let (catalog, provision) = catalog::installed_catalog_identity(catalog_dir).unwrap();
             let tmux = directory.join("tmux");
+            let tmux_path = directory.join("tmux.sock");
+            let tmux_listener = UnixListener::bind(&tmux_path).unwrap();
+            fs::set_permissions(&tmux_path, fs::Permissions::from_mode(0o600)).unwrap();
             let source = W1Source {
                 id: "fixture".into(),
                 state: inode(&private_metadata(directory, uid, &[0o700]).unwrap()),
@@ -4219,11 +4609,11 @@ pub mod w1_history {
                 helper: executable(&helper, uid).unwrap(),
                 tmux_binary: executable(&tmux, uid).unwrap(),
                 tmux,
-                tmux_socket: (0, 0),
+                tmux_socket: socket(&tmux_path, uid, &[0o600]).unwrap(),
                 agent_socket: socket(&path, uid, &[0o600]).unwrap(),
                 agent_pid,
                 agent_birth: identity.birth,
-                tmux_birth: 1,
+                tmux_birth: identity.birth,
             };
             let mut reply = serde_json::to_vec(&Response::Runtimes { runtimes }).unwrap();
             reply.push(b'\n');
@@ -4239,6 +4629,21 @@ pub mod w1_history {
                     }
                 }
             });
+            let tmux = tokio::spawn(async move {
+                let mut connections = JoinSet::new();
+                loop {
+                    tokio::select! {
+                        accepted = tmux_listener.accept() => {
+                            let (mut peer, _) = accepted.unwrap();
+                            connections.spawn(async move {
+                                // Keep peer credentials available until the client drops its proof.
+                                let _ = peer.read(&mut [0]).await;
+                            });
+                        }
+                        _ = connections.join_next(), if !connections.is_empty() => {}
+                    }
+                }
+            });
             Self {
                 scope: Scope {
                     uid,
@@ -4250,6 +4655,7 @@ pub mod w1_history {
                 source,
                 turnover: Arc::default(),
                 inventory,
+                tmux,
             }
         }
 
@@ -4308,6 +4714,7 @@ pub mod w1_history {
     impl Drop for LiveSourceFixture {
         fn drop(&mut self) {
             self.inventory.abort();
+            self.tmux.abort();
         }
     }
 
@@ -4344,6 +4751,7 @@ pub mod w1_history {
 
     async fn retain_enrollment(sample: SourceObservation, catalog: &CatalogLane) -> Result<usize> {
         let mut rows = Vec::new();
+        let mut operations = Vec::new();
         for operation in &sample.operations {
             let Some(attempt) = operation.launched_identity() else {
                 continue;
@@ -4358,6 +4766,7 @@ pub mod w1_history {
             let Ok(terminal) = sample.join_live(operation, runtime).await else {
                 continue;
             };
+            operations.push(operation.clone());
             rows.push((
                 SessionHistoryRow {
                     session_id: attempt.session_id,
@@ -4384,21 +4793,23 @@ pub mod w1_history {
             ));
         }
         SourceObservation::connection(&sample.scope, &sample.source).await?;
+        let generation = operations
+            .first()
+            .context("No verified W1 session could be enrolled")?
+            .generation;
+        ensure!(
+            operations
+                .iter()
+                .all(|operation| operation.generation == generation),
+            "W1 catalog operations span multiple tmux generations"
+        );
         let runtime = tokio::runtime::Handle::current();
         let source = sample.source.clone();
         let count = catalog
             .run_enrollment(rows, source, move || {
-                runtime.block_on(async {
-                    timeout(
-                        ENROLLMENT_PEER_TIMEOUT,
-                        SourceObservation::connection(&sample.scope, &sample.source),
-                    )
-                    .await
-                    .ok()
-                    .and_then(|result| result.ok())
-                    .map(|_| ())
-                    .ok_or(model::ProductIssue::PendingUnavailable)
-                })
+                sample
+                    .recheck_enrollment(&runtime, generation, &operations)
+                    .map_err(|_| model::ProductIssue::PendingUnavailable)
             })
             .await
             .map_err(|issue| anyhow::anyhow!("W1 enrollment blocked ({issue:?})"))?;
@@ -4505,7 +4916,7 @@ pub mod w1_history {
     ) -> Result<(PathBuf, PathBuf, TerminalStatus)> {
         let catalog = directory.join("catalog");
         let (identities, provision) = catalog::installed_catalog_identity(&catalog)?;
-        let operations = catalog::w1_snapshot(
+        let (_, operations) = catalog::w1_snapshot(
             &catalog,
             identities.map(|id| (id.device, id.inode)),
             provision,
@@ -5335,6 +5746,11 @@ mod tests {
 
     #[tokio::test]
     async fn w3_installed_catalog_readiness() {
+        installed_catalog_readiness(false).await;
+        installed_catalog_readiness(true).await;
+    }
+
+    async fn installed_catalog_readiness(schema_drift: bool) {
         let temp = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in("/tmp")
@@ -5342,7 +5758,7 @@ mod tests {
         let run = temp.path().canonicalize().unwrap();
         let catalog = run.join("catalog");
         catalog::provision(&catalog).unwrap();
-        let agent = tokio::spawn(serve_with_catalog_directory(
+        let mut agent = tokio::spawn(serve_with_catalog_directory(
             run.clone(),
             "/unused/tmux".into(),
             {
@@ -5356,7 +5772,9 @@ mod tests {
                 product_request(&run, &ProductRequest::CatalogReadiness {}).await,
                 Ok(ProductResponse::Ready {})
             ) {
-                assert!(!agent.is_finished());
+                if agent.is_finished() {
+                    panic!("Catalog readiness agent exited: {:?}", (&mut agent).await);
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -5381,14 +5799,26 @@ mod tests {
         assert_eq!(fs::read(&db).unwrap(), original);
         assert_eq!(fs::metadata(&db).unwrap().modified().unwrap(), modified);
         let moved = catalog.join("retained.sqlite3");
-        fs::rename(&db, &moved).unwrap();
+        let (blocked, retained) = if schema_drift {
+            let inode = fs::metadata(&db).unwrap().ino();
+            let writer = rusqlite::Connection::open(&db).unwrap();
+            writer
+                .execute_batch("ALTER TABLE workspaces ADD COLUMN incompatible TEXT")
+                .unwrap();
+            writer.close().unwrap();
+            assert_eq!(fs::metadata(&db).unwrap().ino(), inode);
+            (ProductIssue::CatalogUnsupported, &db)
+        } else {
+            fs::rename(&db, &moved).unwrap();
+            (ProductIssue::CatalogMissing, &moved)
+        };
+        let before = fs::read(retained).unwrap();
+        let modified = fs::metadata(retained).unwrap().modified().unwrap();
         assert_eq!(
             product_request(&run, &ProductRequest::CatalogReadiness {})
                 .await
                 .unwrap(),
-            ProductResponse::Blocked {
-                issue: ProductIssue::CatalogMissing
-            }
+            ProductResponse::Blocked { issue: blocked }
         );
         assert!(matches!(
             request(&run, &Request::Health {}).await.unwrap(),
@@ -5397,14 +5827,81 @@ mod tests {
                 ..
             }
         ));
-        assert!(!db.exists());
-        assert_eq!(fs::read(moved).unwrap(), original);
+        assert_eq!(db.exists(), schema_drift);
+        assert_eq!(fs::read(retained).unwrap(), before);
+        assert_eq!(
+            fs::metadata(retained).unwrap().modified().unwrap(),
+            modified
+        );
         assert_eq!(
             fs::read(catalog.join("catalog.provision")).unwrap(),
             provision
         );
         agent.abort();
         let _ = agent.await;
+    }
+
+    #[tokio::test]
+    async fn w3_unrecorded_installed_catalog_live_readiness_rejects_in_place_drift() {
+        for change in [
+            "PRAGMA application_id = 0",
+            "PRAGMA user_version = 4",
+            "ALTER TABLE workspaces ADD COLUMN incompatible TEXT",
+        ] {
+            let temp = tempfile::tempdir_in("/tmp").unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let catalog = root.join("catalog");
+            catalog::provision(&catalog).unwrap();
+            let directory = catalog.clone();
+            let lane =
+                CatalogLane::start_fixture(move || Ok(directory), ServiceProfiles::new(None), None)
+                    .await
+                    .unwrap();
+            let engine = Engine::new("/unused/tmux".into(), root.join("tmux.sock"));
+            let creations = Mutex::new(());
+            let frame = serde_json::to_vec(&ProductEnvelope {
+                product: ProductRequest::CatalogReadiness {},
+            })
+            .unwrap();
+            let readiness = || async {
+                let response = dispatch(&frame, &engine, &creations, Some(&lane))
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<ProductEnvelope<ProductResponse>>(&response)
+                    .unwrap()
+                    .product
+            };
+            assert_eq!(readiness().await, ProductResponse::Ready {});
+
+            let db = catalog.join("catalog.sqlite3");
+            let inode = fs::metadata(&db).unwrap().ino();
+            let writer = rusqlite::Connection::open(&db).unwrap();
+            writer.execute_batch(change).unwrap();
+            writer.close().unwrap();
+            assert_eq!(fs::metadata(&db).unwrap().ino(), inode);
+            let snapshot = || {
+                let mut files = fs::read_dir(&catalog)
+                    .unwrap()
+                    .map(|entry| {
+                        let entry = entry.unwrap();
+                        (entry.file_name(), fs::read(entry.path()).unwrap())
+                    })
+                    .collect::<Vec<_>>();
+                files.sort_unstable();
+                files
+            };
+            let before = snapshot();
+            let modified = fs::metadata(&db).unwrap().modified().unwrap();
+            assert_eq!(
+                readiness().await,
+                ProductResponse::Blocked {
+                    issue: ProductIssue::CatalogUnsupported,
+                },
+                "{change}"
+            );
+            assert_eq!(snapshot(), before);
+            assert_eq!(fs::metadata(&db).unwrap().modified().unwrap(), modified);
+        }
     }
 
     pub(super) fn fixture_program(path: &Path, script: &str) {

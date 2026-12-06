@@ -78,11 +78,14 @@ pub struct Engine {
     pub(crate) history_owner_fixture: Option<PathBuf>,
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) history_live_source_fixture: Option<Arc<crate::w1_history::LiveSourceFixture>>,
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) history_before_publish: Mutex<Option<HistoryPublishPause>>,
 }
 
 pub(crate) const HISTORY_PAGE_BUDGET: Duration = Duration::from_millis(2400);
 const HISTORY_DISCOVERY_BUDGET: Duration = Duration::from_millis(450);
 const HISTORY_DISCOVERY_RETENTION_BUDGET: Duration = Duration::from_millis(150);
+const HISTORY_STOP_PUBLICATION_BUDGET: Duration = Duration::from_millis(150);
 const HISTORY_RUNTIME_PROBES: usize = 8;
 const HISTORY_STOP_PROBES: usize = 4;
 const STOP_RECONCILIATION_BUDGET: Duration = Duration::from_millis(850);
@@ -109,6 +112,12 @@ pub(crate) struct StopReplyPause {
     pub(crate) observed: tokio::sync::Notify,
     pub(crate) proceed: tokio::sync::Notify,
     pub(crate) waiting: tokio::sync::Notify,
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) struct HistoryPublishPause {
+    pub(crate) observed: Arc<tokio::sync::Notify>,
+    pub(crate) proceed: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Default)]
@@ -1675,6 +1684,8 @@ impl Engine {
             history_owner_fixture: None,
             #[cfg(all(test, target_os = "macos"))]
             history_live_source_fixture: None,
+            #[cfg(all(test, target_os = "macos"))]
+            history_before_publish: Mutex::new(None),
         }
     }
 
@@ -1989,7 +2000,7 @@ impl Engine {
             .context("invalid tmux generation token")
     }
 
-    async fn generation(&self) -> Result<ServerGeneration> {
+    pub(crate) async fn generation(&self) -> Result<ServerGeneration> {
         match self.sample_generation().await? {
             GenerationSample::Stamped(server) => Ok(server),
             GenerationSample::Unstamped { .. } => anyhow::bail!("tmux generation unavailable"),
@@ -2798,6 +2809,7 @@ impl Engine {
             })
             .collect();
 
+        let probe_deadline = deadline - HISTORY_STOP_PUBLICATION_BUDGET;
         // @invariant: Each borrowed probe updates only its catalog row and is dropped with the request.
         let mut probes: Vec<_> = page
             .rows
@@ -2819,14 +2831,15 @@ impl Engine {
                         &self.history_runtime_probes
                     };
                     if let Ok(_permit) = permits.acquire().await {
-                        self.enrich_history_row(catalog, record, deadline).await;
+                        self.enrich_history_row(catalog, record, probe_deadline)
+                            .await;
                     }
                 })
             })
             .collect();
         tokio::select! {
             biased;
-            _ = tokio::time::sleep_until(deadline) => {}
+            _ = tokio::time::sleep_until(probe_deadline) => {}
             _ = poll_fn(|cx| {
                 probes.retain_mut(|probe| probe.as_mut().poll(cx).is_pending());
                 if probes.is_empty() {
@@ -2838,6 +2851,15 @@ impl Engine {
         }
         drop(probes);
 
+        #[cfg(all(test, target_os = "macos"))]
+        {
+            let pause = self.history_before_publish.lock().unwrap().take();
+            if let Some(pause) = pause {
+                pause.observed.notify_one();
+                let _ = timeout_at(probe_deadline, pause.proceed.notified()).await;
+            }
+        }
+        Self::refresh_history_stops(catalog, &mut page.rows, deadline).await;
         let response = DesktopSessionResponse::History {
             rows: page.rows.into_iter().map(|record| record.row).collect(),
             next_cursor: page.next_cursor,
@@ -2849,6 +2871,49 @@ impl Engine {
             DesktopSessionResponse::Blocked {
                 issue: ProductIssue::CatalogUnavailable,
             }
+        }
+    }
+
+    async fn refresh_history_stops(
+        catalog: &CatalogLane,
+        rows: &mut [HistoryRecord],
+        deadline: AsyncInstant,
+    ) {
+        let mut candidates = Vec::new();
+        let mut sessions = Vec::new();
+        for record in rows {
+            if record.row.runtime_id.is_none() || record.row.origin == HistoryOrigin::EnrolledW1 {
+                continue;
+            }
+            record.row.can_stop = false;
+            sessions.push(record.row.session_id);
+            candidates.push(record);
+        }
+        if sessions.is_empty() || AsyncInstant::now() >= deadline {
+            return;
+        }
+        let Ok(Ok(current)) = timeout_at(
+            deadline,
+            catalog.run(move |db, _| db.history_stop_snapshot(&sessions)),
+        )
+        .await
+        else {
+            return;
+        };
+        for (record, current) in candidates.into_iter().zip(current) {
+            let Some(current) = current.filter(|current| record.same_runtime_proof(current)) else {
+                record.row.observation = HistoryObservation::Unavailable;
+                record.row.stop_operation = None;
+                continue;
+            };
+            record.row.stop_operation = current.row.stop_operation;
+            if current.row.observation == HistoryObservation::ConfirmedExited {
+                record.row.observation = HistoryObservation::ConfirmedExited;
+            }
+            // The final catalog snapshot is the publication point for the
+            // journal. The Stop request acquires the Runtime lane and checks it again.
+            record.row.can_stop = record.row.observation == HistoryObservation::Running
+                && record.row.stop_operation.is_none();
         }
     }
 
@@ -2924,6 +2989,7 @@ impl Engine {
             }
             self.enrich_history_row(catalog, &mut record, deadline)
                 .await;
+            Self::refresh_history_stops(catalog, std::slice::from_mut(&mut record), deadline).await;
             ensure!(
                 AsyncInstant::now() < deadline
                     && record.row.observation == HistoryObservation::ConfirmedExited,
@@ -6756,12 +6822,12 @@ impl Engine {
         if AsyncInstant::now() >= effect_deadline {
             return Err(ProductIssue::PendingUnavailable);
         }
-        match catalog
+        let dispatch = match catalog
             .arm_stop(operation, witness.clone(), admitted, effect_deadline)
-            .await
+            .await?
         {
-            Ok(true) => {}
-            Ok(false) => {
+            Some(dispatch) => dispatch,
+            None => {
                 let disposition = StopDisposition::Conflict;
                 catalog
                     .run_stop(admitted, effect_deadline, move |db| {
@@ -6770,19 +6836,7 @@ impl Engine {
                     .await?;
                 return Ok(disposition.status());
             }
-            Err(issue) => {
-                // @invariant: Only the submitting call can attest that it never launched tmux.
-                if matches!(
-                    catalog
-                        .persist_stop_reply(&saved, StopDisposition::Refused, admitted)
-                        .await,
-                    Ok(true)
-                ) {
-                    return Ok(StopStatus::Refused);
-                }
-                return Err(issue);
-            }
-        }
+        };
 
         let ready = timeout_at(effect_deadline, async {
             #[cfg(all(test, target_os = "macos"))]
@@ -6810,7 +6864,7 @@ impl Engine {
             Ok::<_, anyhow::Error>(())
         })
         .await;
-        let child = if matches!(ready, Ok(Ok(()))) {
+        let launch = if matches!(ready, Ok(Ok(()))) {
             let mut command =
                 self.tmux_command(&["if-shell", "-F", "-t", pane, &guard, &branch, &otherwise]);
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -6819,35 +6873,42 @@ impl Engine {
             if AsyncInstant::now() < effect_deadline
                 && let Ok(child) = command.spawn()
             {
+                dispatch.dispatched();
                 owners.revoke(operation.runtime_id);
-                Some(child)
+                Ok(child)
             } else {
-                None
+                Err(dispatch)
             }
         } else {
-            None
+            Err(dispatch)
         };
-        let disposition = if let Some(child) = child {
-            let Ok(reply) =
-                Self::collect_tmux_output(child.wait_with_output(), TMUX_COMMAND_TIMEOUT).await
-            else {
-                return Ok(StopStatus::Unconfirmed);
-            };
-            #[cfg(all(test, target_os = "macos"))]
-            if let Some(pause) = &self.stop_after_reply {
-                pause.observed.notify_one();
-                pause.proceed.notified().await;
+        let child = match launch {
+            Ok(child) => child,
+            Err(dispatch) => {
+                return Ok(if matches!(dispatch.abandon().await, Ok(true)) {
+                    StopStatus::Refused
+                } else {
+                    StopStatus::Unconfirmed
+                });
             }
-            if reply.trim_end() == printed {
-                Self::settle_stop_lane(lane, &checked);
-                StopDisposition::Witnessed
-            } else if reply.trim_end() == refused {
-                StopDisposition::Refused
-            } else {
-                StopDisposition::Settled
-            }
-        } else {
+        };
+        let Ok(reply) =
+            Self::collect_tmux_output(child.wait_with_output(), TMUX_COMMAND_TIMEOUT).await
+        else {
+            return Ok(StopStatus::Unconfirmed);
+        };
+        #[cfg(all(test, target_os = "macos"))]
+        if let Some(pause) = &self.stop_after_reply {
+            pause.observed.notify_one();
+            pause.proceed.notified().await;
+        }
+        let disposition = if reply.trim_end() == printed {
+            Self::settle_stop_lane(lane, &checked);
+            StopDisposition::Witnessed
+        } else if reply.trim_end() == refused {
             StopDisposition::Refused
+        } else {
+            StopDisposition::Settled
         };
 
         let advance = catalog.persist_stop_reply(&saved, disposition, admitted);
