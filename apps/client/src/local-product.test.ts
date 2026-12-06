@@ -67,33 +67,47 @@ test("History shows Running and refreshes the original unconfirmed Stop", () => 
   const pending = { ...ready, canStop: false, refreshOperation: operation };
   const unavailable = { ...pending, available: false, status: "unavailable" };
   const stop = { operation, claim: row };
+  const evidence = { pending: stop, fresh: true };
   assert.deepEqual(historyStopPresentation(row, null, true), ready);
-  assert.deepEqual(historyStopPresentation(row, null, true, { current: row, pending: stop }), unavailable);
+  assert.deepEqual(historyStopPresentation(row, null, true, { ...evidence, current: row }), unavailable);
 
   const refreshed: DesktopSessionHistoryRow = {
     ...row, can_stop: false, stop_operation: { operation, status: "unconfirmed" },
   };
   const otherMutation = { ...operation, mutation_id: "66666666-6666-4666-8666-666666666666" };
-  assert.deepEqual(historyStopPresentation(refreshed, null, true, { current: refreshed, pending: undefined }), pending);
-  assert.deepEqual(historyStopPresentation(refreshed, null, false, { current: refreshed, pending: stop }), unavailable);
-  assert.deepEqual(historyStopPresentation(refreshed, "History unavailable", true, { current: refreshed, pending: stop }), unavailable);
-  assert.deepEqual(historyStopPresentation(refreshed, null, true, { current: undefined, pending: stop }), unavailable);
-  assert.deepEqual(historyStopPresentation(refreshed, null, true, { current: { ...refreshed, observation: "unavailable" }, pending: stop }), unavailable);
+  assert.deepEqual(historyStopPresentation(refreshed, null, true, { current: refreshed, pending: undefined, fresh: true }), pending);
+  assert.deepEqual(historyStopPresentation(refreshed, null, false, { ...evidence, current: refreshed }), unavailable);
+  assert.deepEqual(historyStopPresentation(refreshed, "History unavailable", true, { ...evidence, current: refreshed }), unavailable);
+  assert.deepEqual(historyStopPresentation(refreshed, null, true, { ...evidence, current: undefined }), unavailable);
+  assert.deepEqual(historyStopPresentation(refreshed, null, true, { ...evidence, current: { ...refreshed, observation: "unavailable" } }), unavailable);
   assert.deepEqual(historyStopPresentation(refreshed, null, true, {
-    current: { ...refreshed, stop_operation: { operation: otherMutation, status: "unconfirmed" } }, pending: stop,
+    ...evidence, current: { ...refreshed, stop_operation: { operation: otherMutation, status: "unconfirmed" } },
   }), unavailable);
-  const settled: DesktopSessionHistoryRow = {
-    ...refreshed, observation: "confirmed_exited", stop_operation: { operation, status: "stopped" },
-  };
-  assert.deepEqual(historyStopPresentation(settled, null, false, { current: settled, pending: stop }),
+  const exited: DesktopSessionHistoryRow = { ...refreshed, observation: "confirmed_exited" };
+  const settled: DesktopSessionHistoryRow = { ...exited, stop_operation: { operation, status: "stopped" } };
+  const exitedPending = { ...unavailable, status: "confirmed_exited" };
+  assert.deepEqual(historyStopPresentation(exited, "History unavailable", false, { ...evidence, current: undefined }), exitedPending);
+  assert.deepEqual(historyStopPresentation(settled, null, false, { ...evidence, current: settled, fresh: false }), exitedPending);
+  assert.deepEqual(historyStopPresentation(settled, null, false, { ...evidence, current: settled }),
     { available: false, status: "stopped", canStop: false, refreshOperation: undefined });
+  for (const replacement of [
+    { session_id: testId(35), stop_operation: null },
+    { runtime_id: testId(35), stop_operation: null },
+    { provider: "claude_code" },
+    { operation_id: testId(35) },
+    { stop_operation: { operation: otherMutation, status: "unconfirmed" } },
+  ] as const) {
+    const conflicting = { ...exited, ...replacement };
+    assert.deepEqual(historyStopPresentation(exited, null, false, { ...evidence, current: conflicting, fresh: false }), unavailable);
+    assert.deepEqual(historyStopPresentation(conflicting, "History unavailable", false, { ...evidence, current: undefined }), unavailable);
+  }
 });
 
 test("the History row renders the presentation and refreshes Stop status only", () => {
   const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
   const row = app.match(/\{group\.rows\.map\(saved => \{([\s\S]*?)\n\s*\}\)\}/)?.[1];
   assert.ok(row);
-  assert.match(row, /const pending = pendingStops\.get\(row\.session_id\);[\s\S]+historyStopPresentation\(row, history\.fault,[\s\S]+\{ current, pending \}\);[\s\S]+const refreshStop = journalOperation && \(pending \?\?/);
+  assert.match(row, /const pending = pendingStops\.get\(row\.session_id\);[\s\S]+historyStopPresentation\(row, history\.fault,[\s\S]+\{ current, pending, fresh \}\);[\s\S]+const refreshStop = journalOperation && \(pending \?\?/);
   assert.match(row, /<small>\{historyProvider\(row\)\}[^\n]*<\/small>\s+<small>\{historyStatus\[status\]\}<\/small>/);
   assert.match(row, /\{canStop && !refreshStop &&\s+<button type="button"[^\n]*\n\s+onClick=\{event => openSessionAction\("stop", row, event\.currentTarget\)\}>[^<]+<\/button>\}/);
   assert.match(row, /\{refreshStop && <div>\s+<p role="status">\{stopUnconfirmed\}<\/p>\s+<button type="button" onClick=\{\(\) => void readStop\(refreshStop, false\)\}>[^<]+<\/button>\s+<\/div>\}/);
@@ -1968,6 +1982,56 @@ test("A dispatched Stop stays status-only until fresh History corroborates its e
     assert.doesNotMatch(rowText(), /Оновити стан зупинки/);
     assert.deepEqual(calls.filter(call => call.op === "stop" || call.op === "stop_status").map(call => call.request?.mutation_id),
       [operation.mutation_id, operation.mutation_id]);
+  }, { tab: null, readiness: service, managed });
+});
+
+test("History retains a confirmed exit and the original Stop status action through a failed refresh", async () => {
+  const { managed, row } = managedFixture("codex");
+  const operation = { session_id: row.session_id, runtime_id: managed.runtime.runtime_id, mutation_id: testId(34) };
+  const exited: DesktopSessionHistoryRow = {
+    ...row, observation: "confirmed_exited", stop_operation: { operation, status: "unconfirmed" },
+  };
+  const refreshStop = "Оновити стан зупинки";
+  await withProductFixture([exited], null, async fixture => {
+    const { host, calls, container } = fixture;
+    const [historyPoll] = fixture.timerIds(5000, true);
+    const rowText = () => container.find(node => node.attributes.get("class") === "session-row" &&
+      node.textContent.includes("Exact managed session"))?.textContent ?? "";
+    const assertExitPending = () => {
+      assert.match(rowText(), /Exact managed session.*Codex.*Завершена/);
+      assert.match(rowText(), /Зупинку процесу не підтверджено/);
+      assert(rowText().includes(refreshStop));
+      assert.doesNotMatch(rowText(), /Тимчасово недоступна|Працює|Процес зупинено|Зупинити процес…/);
+    };
+
+    assertExitPending();
+    host.historyFault = "History temporarily unavailable";
+    await fixture.tick(historyPoll);
+    assert.match(container.textContent, /History temporarily unavailable/);
+    assertExitPending();
+
+    host.stopStatus = candidate => {
+      assert.deepEqual(candidate, operation);
+      return { result: "stop", operation, status: "stopped" };
+    };
+    await fixture.click(refreshStop);
+    assertExitPending();
+    assert.deepEqual(calls.filter(call => call.op === "stop_status").map(call => call.request), [{
+      op: "stop_status", session_id: operation.session_id, expected_runtime_id: operation.runtime_id, mutation_id: operation.mutation_id,
+    }]);
+    assert(!calls.some(call => call.op === "stop"));
+
+    host.historyFault = null;
+    fixture.setCatalog([exited, { ...exited, session_id: testId(35), display_name: "Competing session", stop_operation: null }]);
+    await fixture.click(retryHistory);
+    assert.match(rowText(), /Тимчасово недоступна/);
+    assert.doesNotMatch(rowText(), /Завершена|Процес зупинено/);
+    assert(rowText().includes(refreshStop));
+
+    fixture.setCatalog([{ ...exited, stop_operation: { operation, status: "stopped" } }]);
+    await fixture.tick(historyPoll);
+    assert.match(rowText(), /Процес зупинено/);
+    assert(!rowText().includes(refreshStop));
   }, { tab: null, readiness: service, managed });
 });
 
