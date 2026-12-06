@@ -6,7 +6,7 @@ import { TerminalToolbar } from "./TerminalToolbar";
 import type { FullscreenExitFocus } from "./TerminalToolbar";
 import { CreateSessionDialog } from "./CreateSessionDialog";
 import { SessionTabs } from "./SessionTabs";
-import { beginTerminalReconnect, cancelTerminalReconnect, canRestoreTerminalFocus, explicitTerminalOpen, historyRuntime, historyWorkspaceGroups, inventoryOpen, matchesTerminalHistory, moveView, openView,
+import { beginTerminalReconnect, cancelTerminalReconnect, canRestoreTerminalFocus, explicitTerminalOpen, historyRuntime, historyWorkspaceGroups, inventoryOpen, managedHistoryProviderMismatch, matchesTerminalHistory, moveView, openView,
   confirmTerminalStop, refreshTerminalRecord, requiresTerminalReopen, restoredTerminalPanel, restoreFullscreenExitFocus, sameHistoryClaim, sameRunningHistoryClaim, sameRuntime, savedInventoryRuntime, terminalHistoryRow, terminalPanel,
   updateTerminalRecord, selectW1History, verifiedLabSavedTab, verifiedSavedTab, viewAvailability, w1HistoryInventory } from "./session-state.ts";
 import type { BoundTerminal, HistoryClaim, MountedTerminal, SessionViews, TerminalAttachmentIntent, TerminalBindingState, TerminalFocusTarget, TerminalRecord, W1HistoryIntent } from "./session-state.ts";
@@ -365,6 +365,7 @@ export default function App() {
   const historyConflicts = useRef({ sessions: new Set<string>(), runtimes: new Set<string>() });
   const historyRequest = useRef<object | null>(null);
   const contestedStopViews = useRef(new Set<BoundTerminal>());
+  const providerFencedViews = useRef(new WeakSet<BoundTerminal>());
   const publishHistoryClaims = useCallback((current: ReadonlyMap<string, DesktopSessionHistoryRow> | null) => {
     historyCurrent.current = current;
     const revalidate = (claim: LocalHistoryClaim) => {
@@ -499,15 +500,18 @@ export default function App() {
         // A contested journal cannot settle a View that still has its exact History claim.
         const ambiguousIdentity = (conflicts.has(session) || conflictedRuntimes.has(id)) && loaded.some(row =>
           matchesTerminalHistory(row, binding) && (row.stop_operation || stop?.operation.runtime_id === id));
-        const row = terminalHistoryRow(binding, loaded);
+        const managedHistoryView = binding.openedFromLocalHistory === true && binding.identity.provider != null;
+        // A contradictory provider revokes this View's writer authority for its lifetime.
+        if (managedHistoryView && loaded.some(row => row.provider !== null && managedHistoryProviderMismatch(row, binding))) {
+          providerFencedViews.current.add(binding);
+        }
+        const row = terminalHistoryRow(binding, loaded, managedHistoryView);
         const ambiguousJournal = stop && matchesTerminalHistory(stop.claim, binding) &&
           (!freshStopHistory || sequence <= (stop.dispatchedAfter ?? 0) || !matchesStopHistory(current.get(session), stop));
         const ambiguous = ambiguousIdentity || ambiguousJournal;
         if (ambiguous) contested.add(binding);
         const owner = binding.identity.historySourceId ? row?.original_owner ?? null : inventoryRef.current;
-        const provider = binding.identity.provider;
-        const providerConflict = store.isRestored(id) && row?.origin === "managed" && provider != null &&
-          row.provider !== provider && matchesTerminalHistory({ ...row, provider }, binding);
+        const providerConflict = (managedHistoryView || store.isRestored(id)) && row && managedHistoryProviderMismatch(row, binding);
         const next = refreshTerminalRecord(record, ambiguous ? null : owner, ambiguous || providerConflict ? undefined : row);
         if (next !== record) updateAttachment(id, next);
       }
@@ -595,8 +599,11 @@ export default function App() {
     const selected = selectionRevision.current;
     const restoring = store.isRestored(id);
     const tab = savedTab(store.current, id);
-    const expected = w1 ?? exposure ?? externalRef.current.get(id);
     const historyOpen = localHistoryOpens.current.get(id);
+    const historyBinding = record?.binding?.openedFromLocalHistory ? record.binding : undefined;
+    const baseIdentity = w1 ?? exposure ?? externalRef.current.get(id);
+    const boundProvider = historyBinding?.identity.provider;
+    const expected = baseIdentity && boundProvider !== undefined ? { ...baseIdentity, provider: boundProvider } : baseIdentity;
     const sessionId = historyOpen?.claim.row.session_id ?? (restoring ? tab.sessionId : expected?.sessionId);
     const row = sessionId ? historyCurrent.current?.get(sessionId) : undefined;
     const admission = historyOpen?.admission;
@@ -605,15 +612,17 @@ export default function App() {
     const ready = actionsAvailable && admitted && !conflictedStop;
     const historyReader = record?.binding &&
       (record.binding.openedFromLocalHistory || w1 || (restoring && currentServices.current?.setup !== "lab"));
-    const missingHistoryProof = w1 ? !w1HistoryInventory(row, w1) : !row || !historyRuntime(row, observed);
+    const missingHistoryProof = w1 ? !w1HistoryInventory(row, w1)
+      : !row || !historyRuntime(row, observed) || (boundProvider != null && row.provider === null);
     const retainObservation = Boolean(historyReader && (!ready || missingHistoryProof));
+    const providerFenced = historyBinding && providerFencedViews.current.has(historyBinding);
     const allowManagedRestore = (record?.state === "bound" && record.binding.identity.agentPid === observed?.agent_pid) ||
       (managedRestoreAfterHistory.current === null && record?.state !== "retired") || Boolean(admission && admitted);
     const mounted = restoring
       ? restoredTerminalPanel(views, tab, canObserve ? verifyRestored(id, observed, allowManagedRestore) : undefined,
-        record, selected, observed, ready, Boolean(historyReader), managedRestorations.current.get(id)?.revision)
+        record, selected, observed, ready && !providerFenced, Boolean(historyReader), managedRestorations.current.get(id)?.revision)
       : terminalPanel(views, id, w1 && canObserve ? w1HistoryInventory(row, w1) : observed, expected,
-        record, exposure?.state === "closed", selected, ready && !retainObservation, w1, retainObservation);
+        record, exposure?.state === "closed", selected, ready && !retainObservation && !providerFenced, w1, retainObservation);
     const original = restoring ? managedRestorations.current.get(id)?.claim : undefined;
     if (!record?.binding && row?.runtime_id === id && row.observation === "confirmed_exited" &&
         (!tab.provider || row.provider === tab.provider) &&
@@ -625,9 +634,12 @@ export default function App() {
       }
       return { mode: views.active === id ? "missing" : "inactive" };
     }
-    return mounted.intent && admission
-      ? { ...mounted, intent: { ...mounted.intent, historyAdmission: admission } }
-      : mounted;
+    if (!mounted.intent || !historyOpen) return mounted;
+    const { intent } = mounted;
+    const { row: claim } = historyOpen.claim;
+    const identity = intent.identity.provider === undefined && claim.origin === "managed" && claim.provider
+      ? { ...intent.identity, provider: claim.provider } : intent.identity;
+    return { ...mounted, intent: { ...intent, identity, historyAdmission: historyOpen.admission } };
   }, [actionsReady, store, verifyRestored]);
   const panels = views.open.map(id => {
     const attachment = attachments.get(id);

@@ -612,6 +612,12 @@ export function matchesTerminalHistory(row: HistoryClaim, binding: TerminalHisto
     (identity.provider === undefined || row.provider === identity.provider);
 }
 
+export function managedHistoryProviderMismatch(row: SessionHistoryRow, binding: TerminalHistoryScope): boolean {
+  const { provider } = binding.identity;
+  return row.origin === "managed" && provider != null && row.provider !== provider &&
+    matchesTerminalHistory({ ...row, provider }, binding);
+}
+
 function exactHistoryExit(row: SessionHistoryRow, binding: TerminalHistoryScope): boolean {
   return row.observation === "confirmed_exited" && matchesTerminalHistory(row, binding);
 }
@@ -619,17 +625,23 @@ function exactHistoryExit(row: SessionHistoryRow, binding: TerminalHistoryScope)
 export function terminalHistoryRow<Row extends SessionHistoryRow>(
   binding: TerminalHistoryScope,
   rows: ReadonlyMap<string, Row> | readonly Row[],
+  retainProviderMismatch = false,
 ): Row | undefined {
   let matching: Row | undefined;
   let exit: Row | undefined;
+  let providerMismatch: Row | undefined;
   for (const row of rows.values()) {
-    if (localHistoryClaimsW1(row, binding) || historyConflicts(row, binding)) return row;
+    if (localHistoryClaimsW1(row, binding) || historyConflicts(row, binding)) {
+      if (!retainProviderMismatch || !managedHistoryProviderMismatch(row, binding)) return row;
+      providerMismatch = row;
+      continue;
+    }
     if (row.session_id === binding.identity.sessionId) {
       matching = row;
       if (exactHistoryExit(row, binding)) exit = row;
     }
   }
-  return exit ?? matching;
+  return providerMismatch ?? exit ?? matching;
 }
 
 export function refreshTerminalRecord(record: TerminalRecord, inventory: Inventory | null, history?: SessionHistoryRow): TerminalRecord {
@@ -847,14 +859,18 @@ export async function attachCurrentTerminal(
     if (!active() || !intent || intent.historyAdmission?.current() === false || desiredTerminalMode(intent, undefined, mayRestore()) !== mode ||
         intent.runtime.runtime_id !== runtimeId ||
         (mode === "observer" && !previous && intent.restoredSelection === undefined && !intent.identity.historySourceId) ||
-        (intent.controlFrom && intent.controlFrom !== previous) ||
-        (previous && (!sameSessionIdentity(previous.identity, intent.identity) ||
-          previous.identity.workspaceId !== intent.identity.workspaceId ||
+        (intent.controlFrom && intent.controlFrom !== previous)) return;
+    if (previous) {
+      // A verified History Open can supply the first provider claim for a fresh attachment.
+      const prior = previous.identity;
+      const expected = intent.historyAdmission && prior.provider === undefined && intent.identity.provider !== undefined
+        ? { ...prior, provider: intent.identity.provider } : prior;
+      if (!sameSessionIdentity(expected, intent.identity) || expected.workspaceId !== intent.identity.workspaceId ||
           !matchesPane(intent.runtime, previous.terminal) ||
           (intent.mode === "rollover"
-            ? mode !== "observer" || previous.identity.agentPid === intent.identity.agentPid ||
-              !inventoryMatches(intent.runtime, previous.identity)
-            : !sameInventoryIdentity(previous.identity, intent.identity))))) return;
+            ? mode !== "observer" || expected.agentPid === intent.identity.agentPid || !inventoryMatches(intent.runtime, expected)
+            : expected.agentPid !== intent.identity.agentPid)) return;
+    }
     return intent;
   };
   const entry = current();
