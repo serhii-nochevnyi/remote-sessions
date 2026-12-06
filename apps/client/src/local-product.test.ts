@@ -1491,6 +1491,80 @@ const typedEof: Chunk = {
   data: [], writable: false, closed: true, status: null, geometry: null, closure: { reason: "eof" },
 };
 
+test("History Open binds the selected Create writer to its saved provider", async () => {
+  const { managed, tab, exposure, row } = managedFixture("codex");
+  const replacement = { ...row, provider: "claude_code" } as const;
+  await withProductFixture([row], null, async fixture => {
+    const { calls, container, host } = fixture;
+    const [createTick, inventoryTick] = fixture.timerIds(1000, false);
+    const [historyPoll] = fixture.timerIds(5000, true);
+    const view = testId(40);
+    let confirm!: () => void;
+    host.confirmWriter = () => new Promise<void>(resolve => { confirm = resolve; });
+    await fixture.tick(createTick);
+    assert.deepEqual(fixture.preferences().exposures, [{ ...exposure, state: "unresolved" }]);
+    const [acknowledgeTick] = fixture.timerIds(1000, false).filter(id => id !== inventoryTick);
+    await fixture.tick(acknowledgeTick);
+    assert.deepEqual(fixture.preferences().exposures, [exposure]);
+    assert.deepEqual(fixture.preferences().tabs, [tab]);
+    assert.equal(fixture.preferences().views.active, tab.runtimeId);
+    assert(calls.some(call => call.command === "local_create_status" && call.reference === exposure.reference && call.presented));
+
+    const [renderer] = await fixture.renderedTerminals();
+    assert(renderer?.opened);
+    const terminal = container.find(node => node.attributes.has("data-terminal-attached"));
+    assert(terminal);
+    Object.assign(terminal, { clientWidth: 900, clientHeight: 600 });
+    await act(async () => { confirm(); });
+    await fixture.deliver(view, { data: [66], closed: false, writable: false, status: null, geometry: null });
+    await fixture.deliver(view, writerOutput(fixture, [67], view));
+    assert.match(container.textContent, /Ви керуєте/);
+
+    fixture.setCatalog([replacement]);
+    await fixture.tick(historyPoll);
+    const openLabel = "Відкрити Exact managed session";
+    const openButton = container.find(node => node.attributes.get("aria-label") === openLabel);
+    assert(openButton);
+    openButton.focus();
+    await fixture.click(openLabel);
+    assert.equal(openButton.ownerDocument?.activeElement, openButton);
+
+    fixture.setCatalog([row]);
+    await fixture.tick(historyPoll);
+    const beforeOpen = calls.length;
+    await fixture.click(openLabel);
+    assert.deepEqual(operations(calls.slice(beforeOpen)), [historyCall, { command: "local_inventory" }]);
+    assert.notEqual(openButton.ownerDocument?.activeElement, openButton);
+    assert.deepEqual(await fixture.renderedTerminals(), [renderer]);
+    assert.match(container.textContent, /Ви керуєте/);
+    await act(async () => { renderer.input("x"); });
+    await fixture.click("Збільшити шрифт");
+    for (const frame of fixture.timerIds(0, false)) await fixture.tick(frame);
+    const mutations = () => calls.filter(call => /^terminal_(input|resize|paste)/.test(call.command));
+    const beforeConflict = mutations();
+    assert.deepEqual(beforeConflict.map(call => [call.command, call.viewId]), [["terminal_input", view], ["terminal_resize", view]]);
+
+    fixture.setCatalog([replacement]);
+    await fixture.tick(historyPoll);
+    await fixture.deliver(view, writerOutput(fixture, [68], view));
+    await act(async () => { renderer.input("y"); });
+    await fixture.click("Збільшити шрифт");
+    for (const frame of fixture.timerIds(0, false)) await fixture.tick(frame);
+    assert.deepEqual(mutations(), beforeConflict);
+    assert.match(container.textContent, /режим перегляду/i);
+    assert.doesNotMatch(container.textContent, /Ви керуєте/);
+    assert.equal(renderer.disposed, false);
+    assert(!calls.some(call => call.command === "terminal_detach"));
+
+    await fixture.deliver(view, typedEof);
+    assert.deepEqual(renderer.output, [65, 66, 67, 68]);
+    assert.equal(renderer.disposed, false);
+    assert.deepEqual(calls.filter(call => call.command === "terminal_detach").map(call => call.viewId), [view]);
+    assert.equal(calls.filter(call => call.command === "terminal_attach").length, 1);
+    assert.deepEqual(calls.filter(call => call.command === "terminal_confirm_writer").map(call => call.terminal?.view_id), [view]);
+  }, { tab: null, readiness: service, managed });
+});
+
 test("An admitted managed History View stays read-only after a provider contradiction", async () => {
   const { managed, exposure, row } = managedFixture("codex");
   await withProductFixture([row], null, async fixture => {

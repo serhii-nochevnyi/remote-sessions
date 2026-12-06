@@ -6,7 +6,7 @@ import { TerminalToolbar } from "./TerminalToolbar";
 import type { FullscreenExitFocus } from "./TerminalToolbar";
 import { CreateSessionDialog } from "./CreateSessionDialog";
 import { SessionTabs } from "./SessionTabs";
-import { beginTerminalReconnect, cancelTerminalReconnect, canRestoreTerminalFocus, explicitTerminalOpen, historyRuntime, historyWorkspaceGroups, inventoryOpen, managedHistoryProviderMismatch, matchesTerminalHistory, moveView, openView,
+import { beginTerminalReconnect, bindManagedHistoryProvider, cancelTerminalReconnect, canRestoreTerminalFocus, explicitTerminalOpen, historyRuntime, historyWorkspaceGroups, inventoryOpen, managedHistoryProviderMismatch, matchesTerminalHistory, moveView, openView,
   confirmTerminalStop, refreshTerminalRecord, requiresTerminalReopen, restoredTerminalPanel, restoreFullscreenExitFocus, sameHistoryClaim, sameRunningHistoryClaim, sameRuntime, savedInventoryRuntime, terminalHistoryRow, terminalPanel,
   updateTerminalRecord, selectW1History, verifiedLabSavedTab, verifiedSavedTab, viewAvailability, w1HistoryInventory } from "./session-state.ts";
 import type { BoundTerminal, HistoryClaim, MountedTerminal, SessionViews, TerminalAttachmentIntent, TerminalBindingState, TerminalFocusTarget, TerminalRecord, W1HistoryIntent } from "./session-state.ts";
@@ -1118,6 +1118,11 @@ export default function App() {
     if (store.current.views.active === id && (exposure || externalRef.current.has(id)) &&
         (!fromHistory || (record?.binding && exposure?.state !== "unresolved")) &&
         !requiresTerminalReopen(record?.state) && currentAttachment(id, record?.binding ?? null, record?.attempt ?? 0).mode !== "missing") {
+      if (fromHistory?.origin === "managed") {
+        selectingLocalHistory.current = null;
+        if (!record?.binding || !bindManagedHistoryProvider(record.binding, fromHistory, savedTab(store.current, id).provider)) return;
+        updateAttachment(id, { ...record });
+      }
       focusTerminal();
       return;
     }

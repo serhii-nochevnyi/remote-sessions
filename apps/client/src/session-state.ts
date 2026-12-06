@@ -203,10 +203,10 @@ export function verifiedLabSavedTab(
 }
 
 export interface BoundTerminal {
-  readonly identity: InventoryIdentity;
+  identity: InventoryIdentity;
   readonly terminal: TerminalScope;
   readonly mountKey: string;
-  readonly openedFromLocalHistory?: true;
+  openedFromLocalHistory?: true;
   readonly readOnly?: true;
   readonly restoredControl?: true;
   readonly controlFromViewId?: string;
@@ -630,6 +630,14 @@ export function matchesTerminalHistory(row: HistoryClaim, binding: TerminalHisto
     row.operation_id === identity.operationId && row.workspace_id === identity.workspaceId &&
     row.source_id === (identity.historySourceId ?? null) &&
     (identity.provider === undefined || row.provider === identity.provider);
+}
+
+export function bindManagedHistoryProvider(binding: BoundTerminal, row: HistoryClaim, savedProvider: SavedTab["provider"]): boolean {
+  if (row.origin !== "managed" || !savedProvider || row.provider !== savedProvider || !matchesTerminalHistory(row, binding)) return false;
+  // Keep the binding object owned by the mounted stream when enriching its identity.
+  binding.identity = { ...binding.identity, provider: savedProvider };
+  binding.openedFromLocalHistory = true;
+  return true;
 }
 
 export function managedHistoryProviderMismatch(row: SessionHistoryRow, binding: TerminalHistoryScope): boolean {
@@ -1151,7 +1159,7 @@ export function confirmMountedWriter(
       (confirmed && binding.restoredControl ? mounted.observerControl?.binding === binding :
         intent.controlFrom === restored && (intent.restoredSelection === undefined || restored !== undefined) &&
         intent.restoredSelection === initialIntent?.restoredSelection) &&
-      sameInventoryIdentity(intent.identity, identity) && sameRuntime(intent.runtime, runtime) &&
+      sameInventoryIdentity(intent.identity, binding.identity) && sameRuntime(intent.runtime, runtime) &&
       matchesPane(intent.runtime, terminal);
   };
   let pending = false;
@@ -1192,7 +1200,7 @@ export function confirmMountedWriter(
     recovering();
   }
   function updateEligibility(access: StreamAccess) {
-    if (historyAdmission && !confirmed && access !== "attached") historyWriterLost = true;
+    if (binding.openedFromLocalHistory && !confirmed && access !== "attached") historyWriterLost = true;
     if (access === "draining") {
       armReadDeadline();
       beginDrain(true);
@@ -1234,7 +1242,7 @@ export function confirmMountedWriter(
       scope.setInputEligible(false);
       stream.revokeMutations();
       // The adopted History View already has read custody and its native stream checks the terminal scope.
-      if (access === "draining" || historyAdmission) {
+      if (access === "draining" || binding.openedFromLocalHistory) {
         reportReadOnlyConfirmation(access);
         return;
       }
