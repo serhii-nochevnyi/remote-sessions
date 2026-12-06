@@ -288,14 +288,14 @@ mod macos {
 
     impl Drop for CfOwned {
         fn drop(&mut self) {
-            // SAFETY: CfOwned wraps a non-null result owned via the CF Copy/Create rule.
+            // @security: CfOwned wraps a non-null result owned via the CF Copy/Create rule.
             unsafe { CFRelease(self.0) };
         }
     }
 
     fn active_wifi_interfaces() -> HashMap<String, u32> {
         let mut names = HashMap::new();
-        // SAFETY: Keep the array alive while borrowing its interfaces and BSD names.
+        // @security: Keep the array alive while borrowing its interfaces and BSD names.
         unsafe {
             let Some(interfaces) = CfOwned::new(SCNetworkInterfaceCopyAll()) else {
                 return names;
@@ -334,7 +334,7 @@ mod macos {
     }
 
     fn link_active(name: CfRef) -> bool {
-        // SAFETY: The caller holds the borrowed CFString. Check the property type before use.
+        // @security: The caller holds the borrowed CFString. Check the property type before use.
         unsafe {
             let Some(key) = CfOwned::new(SCDynamicStoreKeyCreateNetworkInterfaceEntity(
                 null(),
@@ -356,7 +356,7 @@ mod macos {
 
     impl Drop for IfAddrs {
         fn drop(&mut self) {
-            // SAFETY: getifaddrs allocated this list, which is owned by this guard.
+            // @security: getifaddrs allocated this list, which is owned by this guard.
             unsafe { libc::freeifaddrs(self.0) };
         }
     }
@@ -365,8 +365,8 @@ mod macos {
         if address.is_null() {
             return None;
         }
-        // Darwin may omit trailing zero bytes and the family in a routing netmask.
-        // SAFETY: getifaddrs supplies sa_len bytes, with a readable length byte.
+        // @security: Darwin may omit trailing zero bytes and the family in a routing netmask.
+        // @security: getifaddrs supplies sa_len bytes, with a readable length byte.
         unsafe {
             let length = usize::from((&raw const (*address).sa_len).read());
             let offset = std::mem::offset_of!(libc::sockaddr_in, sin_addr);
@@ -402,20 +402,20 @@ mod macos {
                 return candidates;
             }
             let mut head = null_mut();
-            // SAFETY: head is writable and is dereferenced only after successful enumeration.
+            // @security: head is writable and is dereferenced only after successful enumeration.
             if unsafe { libc::getifaddrs(&mut head) } != 0 || head.is_null() {
                 return candidates;
             }
             let addresses = IfAddrs(head);
             let mut cursor = addresses.0;
-            // SAFETY: getifaddrs owns a null-terminated list for the lifetime of addresses.
+            // @security: getifaddrs owns a null-terminated list for the lifetime of addresses.
             while let Some(entry) = unsafe { cursor.as_ref() } {
                 cursor = entry.ifa_next;
                 let up = (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_uint;
                 if entry.ifa_flags & up != up || entry.ifa_name.is_null() {
                     continue;
                 }
-                // SAFETY: getifaddrs supplies a null-terminated name.
+                // @security: getifaddrs supplies a null-terminated name.
                 let name = unsafe { CStr::from_ptr(entry.ifa_name) };
                 if let Ok(name) = name.to_str()
                     && let Some(&index) = wifi.get(name)
@@ -441,7 +441,7 @@ mod macos {
         ) -> io::Result<(TcpListener, SocketAddrV4)> {
             let socket = TcpSocket::new_v4()?;
             let index = interface.selection.index;
-            // SAFETY: IP_BOUND_IF takes a four-byte interface index on this live IPv4 socket.
+            // @security: IP_BOUND_IF takes a four-byte interface index on this live IPv4 socket.
             let restricted = unsafe {
                 libc::setsockopt(
                     socket.as_raw_fd(),
@@ -539,7 +539,7 @@ mod macos {
                         None => pending().await,
                     }
                 } => {
-                    // Finish each accepted socket in this turn, before any read, write or task.
+                    // @security: Finish each accepted socket in this turn, before any read, write or task.
                     supervisor.finish_accept(accepted, Instant::now());
                 }
             }

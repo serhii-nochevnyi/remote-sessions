@@ -1,4 +1,4 @@
-//! Local runtime adapter with leased input and an opt-in Wi-Fi listener that closes every connection.
+//! Local-only P0 runtime adapter. Network transport is absent; local input requires an exclusive lease.
 mod catalog;
 pub mod engine;
 pub mod model;
