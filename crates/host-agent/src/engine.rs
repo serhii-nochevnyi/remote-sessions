@@ -1,14 +1,18 @@
 use crate::{
+    StopGuard,
     catalog::{
-        CatalogLane, DiagnosticCreate, Operation, OperationStage, PaneIdentity, ServerGeneration,
-        StoredOutcome,
+        AttemptIdentity, CatalogLane, DiagnosticCreate, HistoryRecord, LegacyHistoryProof,
+        Operation, OperationStage, PaneIdentity, ServerGeneration, StopDisposition, StopRecord,
+        StopWitness, StoredOutcome,
     },
     model::{
-        CommittedGeometry, CreateState, INPUT_CHUNK_LIMIT, INPUT_LEASE_TTL, LaunchOutcome,
-        ObservationState, PASTE_LIMIT, PaneLiveness, PasteAdmission, PasteBinding, PasteResult,
-        ProductIssue, ProviderProfile, ProviderSample, Request, ResizeEpoch, ResizeIntent,
-        ResizeResult, Response, Runtime, RuntimeOrigin, TerminalSize, TerminalStatus,
-        TerminalTarget, TerminalView, parse_name, tmux_name,
+        CommittedGeometry, CreateState, DesktopSessionRequest, DesktopSessionResponse,
+        HistoryObservation, HistoryOrigin, HistoryStop, HistoryStopStatus, INPUT_CHUNK_LIMIT,
+        INPUT_LEASE_TTL, LaunchOutcome, ObservationState, PASTE_LIMIT, PaneLiveness,
+        PasteAdmission, PasteBinding, PasteResult, ProductIssue, ProviderProfile, ProviderSample,
+        Request, ResizeEpoch, ResizeIntent, ResizeResult, Response, Runtime, RuntimeOrigin,
+        SessionHistoryRow, StopIdentity, StopStatus, TerminalSize, TerminalStatus, TerminalTarget,
+        TerminalView, parse_name, tmux_name,
     },
     product_launch::{
         LAUNCH_COMMAND, LaunchGuard, NONCE_ENV, TICKET_ENV, read_setup_fault, workspace_locator,
@@ -18,32 +22,102 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
+    future::{Future, poll_fn},
     os::{
         fd::{AsFd, AsRawFd},
         unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Output, Stdio},
     sync::{Arc, Mutex},
+    task::Poll,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
+    sync::Semaphore,
+    time::{Instant as AsyncInstant, timeout_at},
 };
 use uuid::Uuid;
+
+fn history_time() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .max(1)
+}
 
 pub struct Engine {
     tmux: PathBuf,
     socket: PathBuf,
     agent_epoch: Uuid,
+    pub(crate) stops: crate::StopAdmission,
     ownership: Arc<Mutex<crate::ownership::Ownership>>,
     lanes: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<ResizeLane>>>>,
+    history_runtime_probes: Semaphore,
+    history_stop_probes: Semaphore,
+    #[cfg(target_os = "macos")]
+    history_owner_probes: Semaphore,
     historical_views: Mutex<HashMap<Uuid, IssuedHistoricalView>>,
     #[cfg(debug_assertions)]
     resize_fixture_target: Option<TerminalTarget>,
     #[cfg(test)]
     paste_test: PasteTest,
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) stop_after_arm: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) stop_after_target_proof:
+        Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) stop_pre_effect_budget_fixture: Option<Duration>,
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) stop_after_reply: Option<Arc<StopReplyPause>>,
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) history_owner_fixture: Option<PathBuf>,
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) history_live_source_fixture: Option<Arc<crate::w1_history::LiveSourceFixture>>,
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) history_before_publish: Mutex<Option<HistoryPublishPause>>,
+}
+
+pub(crate) const HISTORY_PAGE_BUDGET: Duration = Duration::from_millis(2400);
+const HISTORY_DISCOVERY_BUDGET: Duration = Duration::from_millis(450);
+const HISTORY_DISCOVERY_RETENTION_BUDGET: Duration = Duration::from_millis(150);
+const HISTORY_STOP_PUBLICATION_BUDGET: Duration = Duration::from_millis(150);
+const HISTORY_RUNTIME_PROBES: usize = 8;
+const HISTORY_STOP_PROBES: usize = 4;
+const STOP_RECONCILIATION_BUDGET: Duration = Duration::from_millis(850);
+const TMUX_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(target_os = "macos")]
+const HISTORY_OWNER_PROBES: usize = 4;
+#[cfg(target_os = "macos")]
+const HISTORY_OWNER_SAMPLE_BUDGET: Duration = Duration::from_millis(1200);
+
+enum StopMode<'a> {
+    Submit(&'a StopGuard),
+    Status,
+}
+
+struct PreparedStop {
+    checked: GeometryReadback,
+    witness: StopWitness,
+    guard: String,
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[derive(Default)]
+pub(crate) struct StopReplyPause {
+    pub(crate) observed: tokio::sync::Notify,
+    pub(crate) proceed: tokio::sync::Notify,
+    pub(crate) waiting: tokio::sync::Notify,
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) struct HistoryPublishPause {
+    pub(crate) observed: Arc<tokio::sync::Notify>,
+    pub(crate) proceed: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Default)]
@@ -680,7 +754,7 @@ fn valid_paste(data: &[u8], expected: usize) -> bool {
 #[cfg(test)]
 #[derive(Default)]
 struct PasteTest {
-    now: Mutex<Option<Instant>>,
+    now: Arc<Mutex<Option<Instant>>>,
     custody_claim: Mutex<Option<Arc<PasteBarrier>>>,
     admission: Mutex<Option<Arc<PasteBarrier>>>,
     sender_fixture: bool,
@@ -961,6 +1035,17 @@ struct Observation {
     runtime: Runtime,
 }
 
+#[derive(Debug)]
+struct UnverifiedPaneEvidence;
+
+impl std::fmt::Display for UnverifiedPaneEvidence {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Managed pane evidence does not establish its launch identity")
+    }
+}
+
+impl std::error::Error for UnverifiedPaneEvidence {}
+
 enum ManagedProvenance {
     Birth(OriginalBirth),
     Historical(HistoricalProof),
@@ -1233,6 +1318,11 @@ fn format_all(predicates: impl IntoIterator<Item = String>) -> String {
 
 fn pane_witness(pane: &str, witness: &str) -> String {
     format!("display-message -p -l -t {pane} {witness}")
+}
+
+fn stop_branch(pane: &str, name: &str, witness: &str) -> String {
+    let printed = pane_witness(pane, witness);
+    format!("{printed} ; kill-session -t ={name}")
 }
 
 fn rejection_witness(pane: &str, witness: &str) -> String {
@@ -1570,13 +1660,32 @@ impl Engine {
             tmux,
             socket,
             agent_epoch: Uuid::new_v4(),
+            stops: crate::StopAdmission::default(),
             ownership: Arc::default(),
             lanes: Mutex::default(),
+            history_runtime_probes: Semaphore::new(HISTORY_RUNTIME_PROBES),
+            history_stop_probes: Semaphore::new(HISTORY_STOP_PROBES),
+            #[cfg(target_os = "macos")]
+            history_owner_probes: Semaphore::new(HISTORY_OWNER_PROBES),
             historical_views: Mutex::default(),
             #[cfg(debug_assertions)]
             resize_fixture_target: None,
             #[cfg(test)]
             paste_test: PasteTest::default(),
+            #[cfg(all(test, target_os = "macos"))]
+            stop_after_arm: None,
+            #[cfg(all(test, target_os = "macos"))]
+            stop_after_target_proof: None,
+            #[cfg(all(test, target_os = "macos"))]
+            stop_pre_effect_budget_fixture: None,
+            #[cfg(all(test, target_os = "macos"))]
+            stop_after_reply: None,
+            #[cfg(all(test, target_os = "macos"))]
+            history_owner_fixture: None,
+            #[cfg(all(test, target_os = "macos"))]
+            history_live_source_fixture: None,
+            #[cfg(all(test, target_os = "macos"))]
+            history_before_publish: Mutex::new(None),
         }
     }
 
@@ -1604,6 +1713,11 @@ impl Engine {
     pub(crate) fn with_fixture_sender(mut self) -> Self {
         self.paste_test.sender_fixture = true;
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_clock(&self) -> Arc<Mutex<Option<Instant>>> {
+        self.paste_test.now.clone()
     }
 
     #[cfg(test)]
@@ -1718,6 +1832,11 @@ impl Engine {
             .clone()
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) async fn hold_runtime_lane_fixture(&self, runtime: Uuid) -> impl Send + use<> {
+        self.lane(runtime).lock_owned().await
+    }
+
     fn existing_lane(&self, runtime: Uuid) -> Option<Arc<tokio::sync::Mutex<ResizeLane>>> {
         self.lanes
             .lock()
@@ -1727,7 +1846,7 @@ impl Engine {
     }
 
     async fn command(&self, args: &[&str]) -> Result<String> {
-        self.bounded_command(args, Duration::from_secs(3)).await
+        self.bounded_command(args, TMUX_COMMAND_TIMEOUT).await
     }
 
     async fn geometry_command(&self, args: &[&str]) -> Result<String> {
@@ -1748,20 +1867,40 @@ impl Engine {
     }
 
     async fn bounded_command(&self, args: &[&str], wait: Duration) -> Result<String> {
+        Self::collect_tmux_output(self.tmux_command(args).output(), wait).await
+    }
+
+    fn tmux_command(&self, args: &[&str]) -> Command {
         // Never start tmux here: its lifetime belongs to a separate launchd job.
-        let output = tokio::time::timeout(
-            wait,
-            Command::new(&self.tmux)
-                .args(["-N", "-S"])
-                .arg(&self.socket)
-                .args(args)
-                .env_remove("TMUX")
-                .stdin(Stdio::null())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .context("tmux command timed out; outcome may be unknown, reconcile before retry")??;
+        let mut command = Command::new(&self.tmux);
+        command
+            .args(["-N", "-S"])
+            .arg(&self.socket)
+            .args(args)
+            .env_remove("TMUX")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        command
+    }
+
+    async fn collect_tmux_output(
+        output: impl Future<Output = std::io::Result<Output>>,
+        wait: Duration,
+    ) -> Result<String> {
+        Self::decode_tmux_output(Self::wait_tmux_output(output, wait).await?)
+    }
+
+    async fn wait_tmux_output(
+        output: impl Future<Output = std::io::Result<Output>>,
+        wait: Duration,
+    ) -> Result<Output> {
+        let output = tokio::time::timeout(wait, output)
+            .await
+            .context("tmux command timed out; outcome may be unknown, reconcile before retry")??;
+        Ok(output)
+    }
+
+    fn decode_tmux_output(output: Output) -> Result<String> {
         ensure!(
             output.status.success(),
             "tmux unavailable or operation failed: {}",
@@ -1861,7 +2000,7 @@ impl Engine {
             .context("invalid tmux generation token")
     }
 
-    async fn generation(&self) -> Result<ServerGeneration> {
+    pub(crate) async fn generation(&self) -> Result<ServerGeneration> {
         match self.sample_generation().await? {
             GenerationSample::Stamped(server) => Ok(server),
             GenerationSample::Unstamped { .. } => anyhow::bail!("tmux generation unavailable"),
@@ -2057,6 +2196,16 @@ impl Engine {
         })
     }
 
+    async fn observe_history_attempt(
+        &self,
+        operation: &Operation,
+        attempt: &AttemptIdentity,
+    ) -> Result<Observation> {
+        let observed = self.observe(operation).await?;
+        ensure!(observed.identity == attempt.pane, UnverifiedPaneEvidence);
+        Ok(observed)
+    }
+
     async fn observe_pane(
         &self,
         name: &str,
@@ -2065,8 +2214,8 @@ impl Engine {
     ) -> Result<PaneEvidence> {
         let session_target = format!("={name}");
         let window_target = format!("{session_target}:0");
-        let output = self
-            .command(&[
+        let output = Self::wait_tmux_output(
+            self.tmux_command(&[
                 "show-environment",
                 "-t",
                 &session_target,
@@ -2079,13 +2228,26 @@ impl Engine {
                 "-F",
                 EVIDENCE_FORMAT,
             ])
-            .await?;
+            .output(),
+            TMUX_COMMAND_TIMEOUT,
+        )
+        .await
+        .context(UnverifiedPaneEvidence)?;
+        // @invariant: Interrupted or partial pane reads cannot authorize Stop absence reconciliation.
+        let unverified_on_error = output.status.code().is_none() || !output.stdout.is_empty();
+        let output = Self::decode_tmux_output(output).map_err(|error| {
+            if unverified_on_error {
+                error.context(UnverifiedPaneEvidence)
+            } else {
+                error
+            }
+        })?;
         let mut lines = output.lines();
         ensure!(
             lines.next() == Some(&format!("{NONCE_ENV}={nonce}")),
-            "missing session launch nonce"
+            UnverifiedPaneEvidence
         );
-        Self::decode_pane_evidence(name, server, nonce, lines)
+        Self::decode_pane_evidence(name, server, nonce, lines).context(UnverifiedPaneEvidence)
     }
 
     fn decode_pane_evidence<'a>(
@@ -2530,6 +2692,866 @@ impl Engine {
             Ok(false) => unknown(None),
             Err(issue) => unknown(issue),
         }
+    }
+
+    pub(crate) async fn desktop_session(
+        &self,
+        catalog: &CatalogLane,
+        request: DesktopSessionRequest,
+    ) -> DesktopSessionResponse {
+        let response = match request {
+            DesktopSessionRequest::ProviderReadiness {} => catalog.provider_readiness().await,
+            DesktopSessionRequest::History { cursor } => {
+                return self.desktop_history(catalog, cursor).await;
+            }
+            DesktopSessionRequest::Rename {
+                session_id,
+                mutation_id,
+                expected_title_revision,
+                display_name,
+            } => {
+                catalog
+                    .run(move |db, _| {
+                        db.rename_session(
+                            session_id,
+                            mutation_id,
+                            expected_title_revision,
+                            display_name,
+                        )
+                    })
+                    .await
+            }
+            DesktopSessionRequest::Stop {
+                session_id,
+                expected_runtime_id,
+                mutation_id,
+            } => {
+                let Some(admitted) = self.stops.admit() else {
+                    return DesktopSessionResponse::Blocked {
+                        issue: ProductIssue::PendingUnavailable,
+                    };
+                };
+                let operation = StopIdentity {
+                    session_id,
+                    runtime_id: expected_runtime_id,
+                    mutation_id,
+                };
+                self.product_stop(catalog, operation, StopMode::Submit(&admitted))
+                    .await
+                    .map(|status| DesktopSessionResponse::Stop { operation, status })
+            }
+            DesktopSessionRequest::StopStatus {
+                session_id,
+                expected_runtime_id,
+                mutation_id,
+            } => {
+                let operation = StopIdentity {
+                    session_id,
+                    runtime_id: expected_runtime_id,
+                    mutation_id,
+                };
+                self.product_stop(catalog, operation, StopMode::Status)
+                    .await
+                    .map(|status| DesktopSessionResponse::Stop { operation, status })
+            }
+        };
+        response.unwrap_or_else(|issue| DesktopSessionResponse::Blocked { issue })
+    }
+
+    async fn desktop_history(
+        &self,
+        catalog: &CatalogLane,
+        cursor: Option<String>,
+    ) -> DesktopSessionResponse {
+        let first = cursor.is_none();
+        let deadline = AsyncInstant::now() + HISTORY_PAGE_BUDGET;
+        let mut page = match timeout_at(
+            deadline,
+            catalog.run(move |db, _| db.history(cursor.as_deref())),
+        )
+        .await
+        {
+            Ok(Ok(page)) => page,
+            Ok(Err(issue)) => return DesktopSessionResponse::Blocked { issue },
+            Err(_) => {
+                return DesktopSessionResponse::Blocked {
+                    issue: ProductIssue::CatalogUnavailable,
+                };
+            }
+        };
+        if first {
+            let discovery_deadline = (AsyncInstant::now() + HISTORY_DISCOVERY_BUDGET).min(deadline);
+            let probe_deadline = discovery_deadline - HISTORY_DISCOVERY_RETENTION_BUDGET;
+            let discovered = self.discover_legacy_history(catalog, probe_deadline).await;
+            if !discovered.is_empty()
+                && let Ok(Ok(updated)) = timeout_at(
+                    discovery_deadline,
+                    catalog.run(move |db, _| {
+                        db.retain_history(discovered)?;
+                        db.history(None)
+                    }),
+                )
+                .await
+            {
+                page = updated;
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        let original_sources: HashMap<_, _> = page
+            .rows
+            .iter()
+            .filter_map(|record| match &record.legacy {
+                Some(LegacyHistoryProof::W1 { source, .. }) => {
+                    Some((source.id.clone(), tokio::sync::OnceCell::new()))
+                }
+                _ => None,
+            })
+            .collect();
+
+        let probe_deadline = deadline - HISTORY_STOP_PUBLICATION_BUDGET;
+        // @invariant: Each borrowed probe updates only its catalog row and is dropped with the request.
+        let mut probes: Vec<_> = page
+            .rows
+            .iter_mut()
+            .filter(|record| record.row.observation != HistoryObservation::ConfirmedExited)
+            .map(|record| {
+                #[cfg(target_os = "macos")]
+                let original_sources = &original_sources;
+                Box::pin(async move {
+                    if let Some(LegacyHistoryProof::W1 { .. }) = &record.legacy {
+                        #[cfg(target_os = "macos")]
+                        self.enrich_original_history_row(catalog, record, original_sources)
+                            .await;
+                        return;
+                    }
+                    let permits = if record.row.stop_operation.is_some() {
+                        &self.history_stop_probes
+                    } else {
+                        &self.history_runtime_probes
+                    };
+                    if let Ok(_permit) = permits.acquire().await {
+                        self.enrich_history_row(catalog, record, probe_deadline)
+                            .await;
+                    }
+                })
+            })
+            .collect();
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(probe_deadline) => {}
+            _ = poll_fn(|cx| {
+                probes.retain_mut(|probe| probe.as_mut().poll(cx).is_pending());
+                if probes.is_empty() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }) => {}
+        }
+        drop(probes);
+
+        #[cfg(all(test, target_os = "macos"))]
+        {
+            let pause = self.history_before_publish.lock().unwrap().take();
+            if let Some(pause) = pause {
+                pause.observed.notify_one();
+                let _ = timeout_at(probe_deadline, pause.proceed.notified()).await;
+            }
+        }
+        Self::refresh_history_stops(catalog, &mut page.rows, deadline).await;
+        #[cfg(target_os = "macos")]
+        {
+            let mut verified_owners = HashMap::new();
+            for record in &mut page.rows {
+                if record.row.original_owner.is_none() {
+                    continue;
+                }
+                let Some(LegacyHistoryProof::W1 { source, .. }) = &record.legacy else {
+                    continue;
+                };
+                let verified = verified_owners
+                    .entry(source.id.as_str())
+                    .or_insert_with(|| {
+                        AsyncInstant::now() < deadline
+                            && original_sources[&source.id]
+                                .get()
+                                .and_then(Option::as_ref)
+                                .is_some_and(|sample| sample.recheck_owner().is_ok())
+                    });
+                if !*verified || AsyncInstant::now() >= deadline {
+                    record.row.observation = HistoryObservation::Unavailable;
+                    record.row.original_owner = None;
+                }
+            }
+        }
+        let response = DesktopSessionResponse::History {
+            rows: page.rows.into_iter().map(|record| record.row).collect(),
+            next_cursor: page.next_cursor,
+        };
+        if serde_json::to_vec(&response).is_ok_and(|bytes| bytes.len() < crate::RESPONSE_LIMIT / 4)
+        {
+            response
+        } else {
+            DesktopSessionResponse::Blocked {
+                issue: ProductIssue::CatalogUnavailable,
+            }
+        }
+    }
+
+    async fn refresh_history_stops(
+        catalog: &CatalogLane,
+        rows: &mut [HistoryRecord],
+        deadline: AsyncInstant,
+    ) {
+        let mut candidates = Vec::new();
+        let mut sessions = Vec::new();
+        for record in rows {
+            if record.row.origin == HistoryOrigin::EnrolledW1 {
+                continue;
+            }
+            let Some(cursor) = record.stop_cursor() else {
+                continue;
+            };
+            record.row.can_stop = false;
+            sessions.push(cursor);
+            candidates.push(record);
+        }
+        if sessions.is_empty() || AsyncInstant::now() >= deadline {
+            Self::withhold_history_liveness(candidates);
+            return;
+        }
+        let Ok(Ok(current)) = timeout_at(
+            deadline,
+            catalog.run(move |db, _| db.history_stop_snapshot(&sessions)),
+        )
+        .await
+        else {
+            Self::withhold_history_liveness(candidates);
+            return;
+        };
+        for (record, (current, intervening_stop)) in candidates.into_iter().zip(current) {
+            let Some(current) = current.filter(|current| record.same_runtime_proof(current)) else {
+                record.row.observation = HistoryObservation::Unavailable;
+                record.row.stop_operation = None;
+                record.stop = None;
+                continue;
+            };
+            record.row.stop_operation = current.row.stop_operation;
+            if current.row.observation == HistoryObservation::ConfirmedExited {
+                record.row.observation = HistoryObservation::ConfirmedExited;
+            } else if intervening_stop || record.stop != current.stop {
+                // Liveness sampled under an older journal cannot corroborate the new Stop.
+                Self::withhold_history_liveness([&mut *record]);
+            }
+            record.stop = current.stop;
+            // The final catalog snapshot is the publication point for the
+            // journal. The Stop request acquires the Runtime lane and checks it again.
+            record.row.can_stop = record.row.observation == HistoryObservation::Running
+                && record.row.stop_operation.is_none();
+        }
+    }
+
+    fn withhold_history_liveness<'a>(rows: impl IntoIterator<Item = &'a mut HistoryRecord>) {
+        for record in rows {
+            if record.row.observation == HistoryObservation::Running {
+                record.row.observation = HistoryObservation::Unavailable;
+            }
+        }
+    }
+
+    pub(crate) async fn enrich_history_row(
+        &self,
+        catalog: &CatalogLane,
+        record: &mut HistoryRecord,
+        deadline: AsyncInstant,
+    ) {
+        if record.row.observation == HistoryObservation::ConfirmedExited
+            || AsyncInstant::now() >= deadline
+        {
+            return;
+        }
+        let _ = timeout_at(
+            deadline,
+            self.observe_history_row(catalog, record, deadline),
+        )
+        .await;
+    }
+
+    async fn exact_history_exit(
+        &self,
+        catalog: Option<&CatalogLane>,
+        terminal: TerminalView,
+        session_id: Uuid,
+        operation_id: Uuid,
+        workspace_id: Uuid,
+        budget: Duration,
+    ) -> Result<Response> {
+        if terminal.agent_epoch != self.agent_epoch {
+            return Ok(Response::TerminalChanged {});
+        }
+        ensure!(
+            !terminal.view_id.is_nil()
+                && !session_id.is_nil()
+                && !operation_id.is_nil()
+                && !workspace_id.is_nil()
+                && terminal.target.process_start > 0
+                && !budget.is_zero(),
+            "Invalid terminal History scope"
+        );
+        let catalog = catalog.context("Terminal History unavailable")?;
+        let deadline = AsyncInstant::now() + budget.min(HISTORY_PAGE_BUDGET);
+        timeout_at(deadline, async {
+            let runtime_id = terminal.target.runtime_id;
+            let mut record = catalog
+                .run(move |db, _| db.managed_history_exact(session_id, runtime_id))
+                .await
+                .map_err(|issue| anyhow::anyhow!("Terminal History unavailable ({issue:?})"))?
+                .context("Terminal History missing or ambiguous")?;
+            let attempt = record
+                .operation
+                .as_ref()
+                .and_then(Operation::launched_identity)
+                .context("Managed terminal attempt unavailable")?;
+            let target = &terminal.target;
+            if attempt.session_id != session_id
+                || attempt.runtime_id != runtime_id
+                || attempt.operation_id != operation_id
+                || attempt.workspace_id != workspace_id
+                || attempt.generation.token != target.generation
+                || attempt.pane.session != target.session
+                || attempt.pane.window != target.window
+                || attempt.pane.pane != target.pane
+                || attempt.pane.pid != target.pid
+                || record
+                    .stop
+                    .as_ref()
+                    .and_then(|stop| stop.witness.as_ref())
+                    .is_some_and(|stop| stop.terminal != *target)
+            {
+                return Ok(Response::TerminalChanged {});
+            }
+            self.enrich_history_row(catalog, &mut record, deadline)
+                .await;
+            Self::refresh_history_stops(catalog, std::slice::from_mut(&mut record), deadline).await;
+            if record
+                .stop
+                .as_ref()
+                .and_then(|stop| stop.witness.as_ref())
+                .is_some_and(|stop| stop.terminal != *target)
+            {
+                return Ok(Response::TerminalChanged {});
+            }
+            ensure!(
+                AsyncInstant::now() < deadline
+                    && record.row.observation == HistoryObservation::ConfirmedExited,
+                "Terminal History exit unconfirmed"
+            );
+            Ok(Response::ExactHistoryExit {
+                terminal,
+                session_id,
+                operation_id,
+                workspace_id,
+                stop_operation: record.row.stop_operation,
+            })
+        })
+        .await
+        .context("Terminal History observation timed out")?
+    }
+
+    async fn observe_history_row(
+        &self,
+        catalog: &CatalogLane,
+        record: &mut HistoryRecord,
+        deadline: AsyncInstant,
+    ) {
+        let pending_stop = record
+            .row
+            .stop_operation
+            .filter(|stop| stop.status == HistoryStopStatus::Unconfirmed);
+        // @invariant: Hold the Runtime lane across pane observation and pending Stop reconciliation.
+        let _stop_lane = if let Some(stop) = pending_stop {
+            let Ok(lane) = self.lane(stop.operation.runtime_id).try_lock_owned() else {
+                return;
+            };
+            Some(lane)
+        } else {
+            None
+        };
+        let managed_live = if let Some(operation) = &record.operation {
+            let Some(attempt) = operation.launched_identity() else {
+                return;
+            };
+            match self.observe_history_attempt(operation, &attempt).await {
+                Ok(observed) if observed.runtime.exited => {
+                    // @invariant: Persist exact Runtime exit before attempting Stop reconciliation.
+                    if self.retain_managed_history_exit(catalog, attempt).await {
+                        record.row.observation = HistoryObservation::ConfirmedExited;
+                        record.row.can_stop = false;
+                    }
+                    return;
+                }
+                Ok(observed) => Some((operation, observed.runtime)),
+                Err(error) if error.is::<UnverifiedPaneEvidence>() => return,
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        if let Some(stop) = pending_stop {
+            let mutation = stop.operation.mutation_id;
+            if let Ok(Some(saved)) = catalog.run(move |db, _| db.stop_record(mutation)).await
+                && saved
+                    .witness
+                    .as_ref()
+                    .is_some_and(|witness| record.has_stop_witness(saved.operation, witness))
+            {
+                let probe_deadline = deadline.min(AsyncInstant::now() + STOP_RECONCILIATION_BUDGET);
+                if saved.disposition.status() == StopStatus::Unconfirmed
+                    && self
+                        .retain_pending_legacy_exit(
+                            catalog,
+                            &mut record.row,
+                            record.legacy.as_ref(),
+                            probe_deadline,
+                        )
+                        .await
+                {
+                    return;
+                }
+                match self
+                    .reconcile_stop_effect(catalog, saved, None, probe_deadline)
+                    .await
+                {
+                    Ok(StopStatus::Stopped) => {
+                        record.row.observation = HistoryObservation::ConfirmedExited;
+                        record.row.can_stop = false;
+                        record.row.stop_operation = Some(HistoryStop {
+                            status: HistoryStopStatus::Stopped,
+                            ..stop
+                        });
+                        return;
+                    }
+                    Ok(StopStatus::NotStopped | StopStatus::Refused) => {
+                        record.row.stop_operation = None;
+                        record.stop = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if record.operation.is_some() && managed_live.is_none() {
+            return;
+        }
+        if record.row.stop_operation.is_none()
+            && let Some((operation, runtime)) = managed_live
+        {
+            if self.history_live_target(operation, &runtime).await.is_ok() {
+                record.row.observation = HistoryObservation::Running;
+                record.row.can_stop = true;
+            }
+            return;
+        }
+        if let Some(stop) = record.row.stop_operation {
+            if let Some(witness) = record.stop.as_ref().and_then(|stop| stop.witness.as_ref())
+                && self
+                    .observe_live_stop_target(catalog, stop.operation, witness)
+                    .await
+                    .is_ok()
+            {
+                record.row.observation = HistoryObservation::Running;
+                record.row.can_stop = false;
+            }
+        } else if let Some(proof @ LegacyHistoryProof::Local { .. }) = &record.legacy {
+            match self
+                .observe_legacy_history(catalog, record.row.session_id, proof, Some(deadline))
+                .await
+            {
+                Ok(false) => {
+                    record.row.observation = HistoryObservation::Running;
+                    record.row.can_stop = true;
+                }
+                Ok(true) => {
+                    Self::retain_history_exit(catalog, &mut record.row, proof.clone()).await
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    async fn retain_pending_legacy_exit(
+        &self,
+        catalog: &CatalogLane,
+        row: &mut SessionHistoryRow,
+        proof: Option<&LegacyHistoryProof>,
+        deadline: AsyncInstant,
+    ) -> bool {
+        let Some(proof @ LegacyHistoryProof::Local { .. }) = proof else {
+            return false;
+        };
+        if !matches!(
+            timeout_at(
+                deadline,
+                self.observe_legacy_history(catalog, row.session_id, proof, Some(deadline)),
+            )
+            .await,
+            Ok(Ok(true))
+        ) {
+            return false;
+        }
+        // @invariant: Exact Runtime exit evidence is independent of the original Stop effect.
+        Self::retain_history_exit(catalog, row, proof.clone()).await;
+        true
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn enrich_original_history_row(
+        &self,
+        catalog: &CatalogLane,
+        record: &mut HistoryRecord,
+        original_sources: &HashMap<
+            String,
+            tokio::sync::OnceCell<Option<crate::w1_history::SourceObservation>>,
+        >,
+    ) {
+        let Some(proof @ LegacyHistoryProof::W1 { source, .. }) = &record.legacy else {
+            return;
+        };
+        let sample = original_sources[&source.id]
+            .get_or_init(|| async {
+                let _permit = self.history_owner_probes.acquire().await.ok()?;
+                tokio::time::timeout(HISTORY_OWNER_SAMPLE_BUDGET, async {
+                    #[cfg(test)]
+                    if let Some(directory) = &self.history_owner_fixture {
+                        return crate::w1_history::observe_source_fixture(directory, source).await;
+                    }
+                    #[cfg(test)]
+                    if let Some(fixture) = &self.history_live_source_fixture {
+                        return fixture.observe(source).await;
+                    }
+                    crate::w1_history::observe_source(source).await
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+            })
+            .await;
+        let Some(sample) = sample else { return };
+        let Ok(_permit) = self.history_owner_probes.acquire().await else {
+            return;
+        };
+        match sample.observe_reference(proof).await {
+            Ok(Some(owner)) => {
+                record.row.observation = HistoryObservation::Running;
+                record.row.original_owner = Some(owner);
+            }
+            Ok(None) => Self::retain_history_exit(catalog, &mut record.row, proof.clone()).await,
+            Err(_) => {}
+        }
+    }
+
+    async fn retain_history_exit(
+        catalog: &CatalogLane,
+        row: &mut SessionHistoryRow,
+        proof: LegacyHistoryProof,
+    ) {
+        let id = row.session_id;
+        if matches!(
+            catalog
+                .run(move |db, _| db.confirm_legacy_exit(id, &proof, history_time()))
+                .await,
+            Ok(true)
+        ) {
+            row.observation = HistoryObservation::ConfirmedExited;
+        }
+    }
+
+    pub(crate) async fn history_live_target(
+        &self,
+        operation: &Operation,
+        runtime: &Runtime,
+    ) -> Result<TerminalTarget> {
+        ensure!(
+            (runtime.session_id, runtime.runtime_id)
+                == (operation.session_id, operation.runtime_id)
+                && runtime.operation_id == Some(operation.id)
+                && runtime.workspace_id == Some(operation.workspace_id)
+                && runtime.tmux_name == operation.target,
+            "History runtime does not match its catalog operation"
+        );
+        let read = self
+            .geometry_for_runtime(runtime, operation.generation)
+            .await?;
+        ensure!(
+            self.verify_terminal_operation(&read.identity(), Some(operation))
+                .await?
+                .is_some(),
+            "Managed history does not have live terminal proof"
+        );
+        Ok(read.target)
+    }
+
+    async fn retain_managed_history_exit(
+        &self,
+        catalog: &CatalogLane,
+        attempt: AttemptIdentity,
+    ) -> bool {
+        self.owners().revoke(attempt.runtime_id);
+        matches!(
+            catalog
+                .run(move |db, _| db.confirm_history_exit(attempt, history_time()))
+                .await,
+            Ok(true)
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn history_retained_exit(
+        &self,
+        operation: &Operation,
+        target: &TerminalTarget,
+    ) -> Result<()> {
+        let attempt = operation
+            .launched_identity()
+            .context("History launch unresolved")?;
+        let observed = self.observe_history_attempt(operation, &attempt).await?;
+        ensure!(
+            observed.runtime.exited
+                && attempt.generation.token == target.generation
+                && attempt.pane.pid == target.pid
+                && attempt.pane.session == target.session
+                && attempt.pane.window == target.window
+                && attempt.pane.pane == target.pane
+                && attempt.runtime_id == target.runtime_id,
+            "History exit target changed"
+        );
+        Ok(())
+    }
+
+    async fn local_history_target(
+        &self,
+        catalog: &CatalogLane,
+        session_id: Uuid,
+        runtime_id: Uuid,
+        pane: &str,
+        previous: Option<&TerminalTarget>,
+        retry_until: Option<AsyncInstant>,
+    ) -> Result<(ServerGeneration, TerminalTarget, bool)> {
+        let records = loop {
+            match Self::runtime_catalog(runtime_id, session_id, catalog).await {
+                Err(ProductIssue::CatalogBusy)
+                    if retry_until.is_some_and(|deadline| AsyncInstant::now() < deadline) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                result => {
+                    break result.map_err(|issue| {
+                        anyhow::anyhow!("History catalog unavailable: {issue:?}")
+                    })?;
+                }
+            }
+        };
+        ensure!(
+            records.managed.is_none() && records.diagnostic.is_none(),
+            "History already has a catalog operation"
+        );
+        let output = self.geometry_output(pane).await?;
+        let fields = Self::geometry_fields(&output)?;
+        let name = tmux_name(session_id, runtime_id);
+        let exited = fields[11] == "1";
+        ensure!(
+            fields[5] == pane
+                && fields[7] == name
+                && fields[10].is_empty()
+                && matches!(fields[11], "0" | "1"),
+            "Legacy history terminal changed"
+        );
+        Self::check_geometry_layout(&fields)?;
+        let scope = fields[..3].join("|");
+        let (pid, start, token) = server_fields(&scope).context("History tmux is unavailable")?;
+        let unstamped = token.is_empty().then_some(ServerGeneration {
+            pid,
+            start,
+            token: Uuid::nil(),
+        });
+        let previous_pid = previous.map(|target| target.pid.to_string());
+        let previous_process = previous_pid
+            .as_deref()
+            .zip(previous.map(|target| target.process_start));
+        let (target, state, generation) =
+            self.geometry_identity(&fields, runtime_id, exited, previous_process, unstamped)?;
+        let current_pid = match state {
+            PaneState::Live => Some(target.pid),
+            PaneState::Exited(pid) => pid,
+        };
+        self.corroborate_legacy(pane, &name, current_pid, exited, &fields[..5].join("|"))
+            .await?;
+        if !exited {
+            ensure!(
+                valid_pane_tty(fields[15])
+                    && self.observed_process_start(target.pid)? == target.process_start,
+                "Legacy history process changed"
+            );
+        }
+        Ok((generation, target, exited))
+    }
+
+    async fn discover_legacy_history(
+        &self,
+        catalog: &CatalogLane,
+        deadline: AsyncInstant,
+    ) -> Vec<(SessionHistoryRow, LegacyHistoryProof)> {
+        if AsyncInstant::now() >= deadline {
+            return Vec::new();
+        }
+        let Ok(Ok(inventory)) =
+            timeout_at(deadline, self.list_runtimes(false, Some(deadline))).await
+        else {
+            return Vec::new();
+        };
+        let mut discovered = Vec::new();
+        let mut probes: Vec<_> = inventory
+            .into_iter()
+            .map(|(runtime, _)| runtime)
+            .filter(|runtime| {
+                !runtime.exited
+                    && runtime.pane_pid.is_some()
+                    && !runtime.session_id.is_nil()
+                    && !runtime.runtime_id.is_nil()
+            })
+            .enumerate()
+            .map(|(index, runtime)| {
+                Box::pin(async move {
+                    let _permit = self.history_runtime_probes.acquire().await.ok()?;
+                    let proof = self
+                        .probe_legacy_history(catalog, runtime, deadline)
+                        .await?;
+                    Some((index, proof))
+                })
+            })
+            .collect();
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => {}
+            _ = poll_fn(|cx| {
+                probes.retain_mut(|probe| match probe.as_mut().poll(cx) {
+                    Poll::Pending => true,
+                    Poll::Ready(proof) => {
+                        discovered.extend(proof);
+                        false
+                    }
+                });
+                if probes.is_empty() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }) => {}
+        }
+        drop(probes);
+        discovered.sort_unstable_by_key(|(index, _)| *index);
+        discovered.into_iter().map(|(_, proof)| proof).collect()
+    }
+
+    async fn probe_legacy_history(
+        &self,
+        catalog: &CatalogLane,
+        runtime: Runtime,
+        deadline: AsyncInstant,
+    ) -> Option<(SessionHistoryRow, LegacyHistoryProof)> {
+        let (generation, terminal, exited) = self
+            .local_history_target(
+                catalog,
+                runtime.session_id,
+                runtime.runtime_id,
+                &runtime.pane_id,
+                None,
+                Some(deadline),
+            )
+            .await
+            .ok()?;
+        if exited || Some(terminal.pid) != runtime.pane_pid {
+            return None;
+        }
+        let row = SessionHistoryRow {
+            session_id: runtime.session_id,
+            runtime_id: Some(runtime.runtime_id),
+            workspace_id: None,
+            workspace_label: None,
+            display_name: None,
+            title_revision: 0,
+            can_stop: false,
+            stop_operation: None,
+            provider: None,
+            operation_id: None,
+            origin: HistoryOrigin::LegacyManaged,
+            observation: HistoryObservation::Running,
+            source_id: None,
+            original_owner: None,
+        };
+        Some((
+            row,
+            LegacyHistoryProof::Local {
+                generation,
+                terminal,
+            },
+        ))
+    }
+
+    async fn observe_legacy_history(
+        &self,
+        catalog: &CatalogLane,
+        session_id: Uuid,
+        proof: &LegacyHistoryProof,
+        retry_until: Option<AsyncInstant>,
+    ) -> Result<bool> {
+        let LegacyHistoryProof::Local {
+            generation,
+            terminal,
+        } = proof
+        else {
+            bail!("Invalid local history proof");
+        };
+        let (current, target, exited) = self
+            .local_history_target(
+                catalog,
+                session_id,
+                terminal.runtime_id,
+                &terminal.pane,
+                Some(terminal),
+                retry_until,
+            )
+            .await?;
+        let mut previous = terminal.clone();
+        let gained_stamp = generation.token.is_nil() && !current.token.is_nil();
+        if gained_stamp {
+            previous.generation = current.token;
+        }
+        ensure!(
+            target == previous
+                && (current == *generation
+                    || (gained_stamp
+                        && current.pid == generation.pid
+                        && current.start == generation.start)),
+            "History terminal process or generation changed"
+        );
+        if gained_stamp && !exited {
+            let previous = proof.clone();
+            let stamped = LegacyHistoryProof::Local {
+                generation: current,
+                terminal: target,
+            };
+            ensure!(
+                matches!(
+                    catalog
+                        .run(move |db, _| db.stamp_legacy_history(session_id, &previous, &stamped))
+                        .await,
+                    Ok(true)
+                ),
+                "History generation could not be retained"
+            );
+        }
+        Ok(exited)
     }
 
     pub(crate) async fn inventory(&self, catalog: Option<&CatalogLane>) -> Result<Vec<Runtime>> {
@@ -3633,11 +4655,11 @@ impl Engine {
         Self::verify_provider_sample(before, &after, sample, device)
     }
 
-    async fn observe_terminal_status(
+    async fn observe_terminal_scope(
         &self,
-        terminal: TerminalView,
+        terminal: &TerminalView,
         catalog: Option<&CatalogLane>,
-    ) -> Result<TerminalStatus, TerminalStatusFailure> {
+    ) -> Result<(GeometryReadback, bool), TerminalStatusFailure> {
         if terminal.agent_epoch != self.agent_epoch {
             return Err(TerminalStatusFailure::Changed);
         }
@@ -3648,8 +4670,17 @@ impl Engine {
             .status_geometry(&terminal.target, None, catalog)
             .await?;
         let tty_matches = self
-            .observe_status_identity(&before.identity(), catalog, Some(&terminal))
+            .observe_status_identity(&before.identity(), catalog, Some(terminal))
             .await?;
+        Ok((before, tty_matches))
+    }
+
+    async fn observe_terminal_status(
+        &self,
+        terminal: TerminalView,
+        catalog: Option<&CatalogLane>,
+    ) -> Result<TerminalStatus, TerminalStatusFailure> {
+        let (before, tty_matches) = self.observe_terminal_scope(&terminal, catalog).await?;
         let measurement = tty_matches.then(|| self.measure_provider(&before));
         let after = self
             .status_geometry(&terminal.target, Some(before.server), catalog)
@@ -5531,8 +6562,30 @@ impl Engine {
         } else {
             self.geometry_for_runtime(&runtime, server).await?
         };
+        let (checked, guard) = self.prepare_stop(&mut lane, read, catalog).await?;
+        let witness = format!("rs-stopped-{}", Uuid::new_v4());
+        let branch = stop_branch(pane, &runtime.tmux_name, &witness);
+        self.owners().revoke(runtime_id);
+        let reply = self
+            .command(&["if-shell", "-F", "-t", pane, &guard, &branch])
+            .await?;
+        ensure!(
+            reply.trim_end() == witness,
+            "Stop target changed or its reply was lost"
+        );
+        Self::settle_stop_lane(&mut lane, &checked);
+        Ok(Response::Stopped { runtime_id })
+    }
+
+    async fn prepare_stop(
+        &self,
+        lane: &mut ResizeLane,
+        read: GeometryReadback,
+        catalog: Option<&CatalogLane>,
+    ) -> Result<(GeometryReadback, String)> {
+        let server = read.server;
         let authorize = async |read: &GeometryReadback, settle| {
-            if catalog.is_none() && runtime.exited && read.diagnostic.is_none() {
+            if catalog.is_none() && read.state != PaneState::Live && read.diagnostic.is_none() {
                 if let Some((nonce, _)) = read.nonce.split_once(':') {
                     self.corroborate_terminal(&read.identity(), nonce).await?;
                     return Ok(None);
@@ -5545,42 +6598,583 @@ impl Engine {
         authorize(&read, true).await?;
         let snapshot = self.read_custody(server).await?;
         authorize(&read, false).await?;
-        let checked = self.prepare_paste_stop(&mut lane, read, &snapshot).await?;
+        let checked = self.prepare_paste_stop(lane, read, &snapshot).await?;
         let birth = authorize(&checked, false).await?;
-        let guard = format_all(
+        let guard = Self::stop_guard(&checked, birth.as_ref());
+        Ok((checked, guard))
+    }
+
+    fn stop_guard(read: &GeometryReadback, birth: Option<&ManagedProvenance>) -> String {
+        format_all(
             [
-                checked.guard(checked.epoch),
-                format_equal(PASTE_LAUNCH_OPTION, checked.launch()),
-                format_equal(PASTE_OPTION, &checked.paste_marker),
+                read.guard(read.epoch),
+                format_equal(PASTE_LAUNCH_OPTION, read.launch()),
+                format_equal(PASTE_OPTION, &read.paste_marker),
                 format_equal("after-if-shell", ""),
                 format_equal("after-kill-session", ""),
             ]
             .into_iter()
-            .chain(birth.as_ref().map(ManagedProvenance::guard)),
-        );
-        let witness = format!("rs-stopped-{}", Uuid::new_v4());
-        let printed = pane_witness(pane, &witness);
-        let branch = format!("{printed} ; kill-session -t ={}", runtime.tmux_name);
-        self.owners().revoke(runtime_id);
-        let reply = self
-            .command(&["if-shell", "-F", "-t", pane, &guard, &branch])
-            .await?;
-        ensure!(
-            reply.trim_end() == witness,
-            "Stop target changed or its reply was lost"
-        );
+            .chain(birth.map(ManagedProvenance::guard)),
+        )
+    }
+
+    fn settle_stop_lane(lane: &mut ResizeLane, checked: &GeometryReadback) {
         if lane
             .pending_paste
             .as_ref()
-            .is_some_and(|pending| pending.scope.original.same_pane(&checked))
+            .is_some_and(|pending| pending.scope.original.same_pane(checked))
         {
             lane.pending_paste = None;
         }
         lane.paste_quarantines
-            .retain(|scope| !scope.original.same_pane(&checked));
+            .retain(|scope| !scope.original.same_pane(checked));
         lane.confirmed = None;
         lane.reconcile = false;
-        Ok(Response::Stopped { runtime_id })
+    }
+
+    async fn product_stop(
+        &self,
+        catalog: &CatalogLane,
+        operation: StopIdentity,
+        mode: StopMode<'_>,
+    ) -> Result<StopStatus, ProductIssue> {
+        let budget = crate::IO_TIMEOUT;
+        #[cfg(all(test, target_os = "macos"))]
+        let budget = self.stop_pre_effect_budget_fixture.unwrap_or(budget);
+        let effect_deadline = AsyncInstant::now() + budget;
+        if operation.session_id.is_nil()
+            || operation.runtime_id.is_nil()
+            || operation.mutation_id.is_nil()
+        {
+            return Err(ProductIssue::InvalidRequest);
+        }
+        let lock = self.lane(operation.runtime_id);
+        let mut lane = timeout_at(effect_deadline, lock.lock())
+            .await
+            .map_err(|_| ProductIssue::PendingUnavailable)?;
+        if AsyncInstant::now() >= effect_deadline {
+            return Err(ProductIssue::PendingUnavailable);
+        }
+        let admitted = match mode {
+            StopMode::Submit(admitted) => Some(admitted),
+            StopMode::Status => None,
+        };
+        if let Some(saved) = timeout_at(
+            effect_deadline,
+            catalog.run(move |db, _| db.stop_record(operation.mutation_id)),
+        )
+        .await
+        .map_err(|_| ProductIssue::WorkspaceCheckTimedOut)??
+        {
+            if saved.operation != operation {
+                return Ok(StopStatus::Conflict);
+            }
+            return self.reconcile_stop(catalog, saved, admitted).await;
+        }
+        let Some(admitted) = admitted else {
+            return Ok(StopStatus::Unconfirmed);
+        };
+        let record = timeout_at(
+            effect_deadline,
+            catalog.run(move |db, _| db.fresh_stop_history(operation.session_id)),
+        )
+        .await
+        .map_err(|_| ProductIssue::WorkspaceCheckTimedOut)??;
+        let record = record.filter(|record| {
+            record.row.runtime_id == Some(operation.runtime_id)
+                && record.row.origin != HistoryOrigin::EnrolledW1
+        });
+        let preparation_deadline =
+            effect_deadline.min(AsyncInstant::now() + Duration::from_secs(3));
+        let disposition = if let Some(record) = record {
+            if record
+                .row
+                .stop_operation
+                .is_some_and(|stop| stop.status == HistoryStopStatus::Unconfirmed)
+            {
+                StopDisposition::Conflict
+            } else if record.row.observation == HistoryObservation::ConfirmedExited {
+                StopDisposition::AlreadyExited
+            } else if let Ok(Ok(prepared)) = timeout_at(
+                preparation_deadline,
+                self.prepare_product_stop(
+                    catalog,
+                    &mut lane,
+                    operation,
+                    &record,
+                    preparation_deadline,
+                ),
+            )
+            .await
+            {
+                return self
+                    .dispatch_product_stop(
+                        catalog,
+                        &mut lane,
+                        operation,
+                        prepared,
+                        effect_deadline,
+                        admitted,
+                    )
+                    .await;
+            } else {
+                StopDisposition::Refused
+            }
+        } else {
+            StopDisposition::Refused
+        };
+        if AsyncInstant::now() >= effect_deadline {
+            return Err(ProductIssue::PendingUnavailable);
+        }
+        let inserted = catalog
+            .run_stop(admitted, effect_deadline, move |db| {
+                db.record_stop(operation, None, disposition)
+            })
+            .await?;
+        Ok(if inserted {
+            disposition.status()
+        } else {
+            StopStatus::Conflict
+        })
+    }
+
+    async fn prepare_product_stop(
+        &self,
+        catalog: &CatalogLane,
+        lane: &mut ResizeLane,
+        operation: StopIdentity,
+        record: &HistoryRecord,
+        deadline: AsyncInstant,
+    ) -> Result<PreparedStop> {
+        ensure!(AsyncInstant::now() < deadline, "Stop preparation expired");
+        let runtime = self.find(operation.runtime_id).await?;
+        ensure!(
+            runtime.session_id == operation.session_id && !runtime.exited,
+            "Stop target changed"
+        );
+        let verified = if let Some(managed) = &record.operation {
+            let attempt = managed
+                .launched_identity()
+                .context("Stop launch unresolved")?;
+            let observed = self.observe(managed).await?;
+            ensure!(
+                !observed.runtime.exited
+                    && observed.runtime.pane_id == runtime.pane_id
+                    && observed.identity == attempt.pane,
+                "Stop pane changed"
+            );
+            let terminal = self.history_live_target(managed, &observed.runtime).await?;
+            StopWitness {
+                agent_epoch: self.agent_epoch,
+                generation: managed.generation,
+                terminal,
+                attempt: Some(attempt),
+            }
+        } else {
+            let proof = record
+                .legacy
+                .as_ref()
+                .context("Stop has no local history proof")?;
+            let LegacyHistoryProof::Local {
+                generation,
+                terminal,
+            } = proof
+            else {
+                bail!("Stop belongs to another host");
+            };
+            ensure!(runtime.pane_id == terminal.pane, "Stop pane changed");
+            let (current, mut sampled, exited) = self
+                .local_history_target(
+                    catalog,
+                    operation.session_id,
+                    operation.runtime_id,
+                    &runtime.pane_id,
+                    Some(terminal),
+                    None,
+                )
+                .await?;
+            let same_generation = current == *generation
+                || (generation.token.is_nil()
+                    && (current.pid, current.start) == (generation.pid, generation.start));
+            sampled.generation = terminal.generation;
+            ensure!(
+                same_generation && sampled == *terminal && !exited,
+                "Stop target changed"
+            );
+            let mut terminal = terminal.clone();
+            let server = if current.token.is_nil() {
+                self.terminal_generation(&runtime, Some(catalog)).await?
+            } else {
+                current
+            };
+            if generation.token.is_nil() {
+                ensure!(
+                    (server.pid, server.start) == (generation.pid, generation.start),
+                    "Stop generation changed"
+                );
+                ensure!(
+                    !self
+                        .observe_legacy_history(catalog, operation.session_id, proof, None)
+                        .await?,
+                    "Stop target exited"
+                );
+                terminal.generation = server.token;
+            } else {
+                ensure!(server == *generation, "Stop generation changed");
+            }
+            StopWitness {
+                agent_epoch: self.agent_epoch,
+                generation: server,
+                terminal,
+                attempt: None,
+            }
+        };
+        let read = self
+            .geometry_for_runtime(&runtime, verified.generation)
+            .await?;
+        ensure!(read.target == verified.terminal, "Stop process changed");
+        ensure!(AsyncInstant::now() < deadline, "Stop preparation expired");
+        let (checked, guard) = self.prepare_stop(lane, read, Some(catalog)).await?;
+        ensure!(
+            checked.target == verified.terminal && checked.state == PaneState::Live,
+            "Stop target changed"
+        );
+        ensure!(AsyncInstant::now() < deadline, "Stop preparation expired");
+        Ok(PreparedStop {
+            checked,
+            witness: verified,
+            guard,
+        })
+    }
+
+    async fn dispatch_product_stop(
+        &self,
+        catalog: &CatalogLane,
+        lane: &mut ResizeLane,
+        operation: StopIdentity,
+        prepared: PreparedStop,
+        effect_deadline: AsyncInstant,
+        admitted: &StopGuard,
+    ) -> Result<StopStatus, ProductIssue> {
+        let PreparedStop {
+            checked,
+            witness,
+            guard,
+        } = prepared;
+        let mut saved = StopRecord {
+            operation,
+            witness: Some(witness.clone()),
+            disposition: StopDisposition::Armed,
+        };
+        let printed = format!("rs-stopped-{}", Uuid::new_v4());
+        let refused = format!("rs-rejected-{printed}");
+        let pane = &witness.terminal.pane;
+        let branch = stop_branch(pane, &checked.name, &printed);
+        let otherwise = rejection_witness(pane, &refused);
+        if AsyncInstant::now() >= effect_deadline {
+            return Err(ProductIssue::PendingUnavailable);
+        }
+        let dispatch = match catalog
+            .arm_stop(operation, witness.clone(), admitted, effect_deadline)
+            .await?
+        {
+            Some(dispatch) => dispatch,
+            None => {
+                let disposition = StopDisposition::Conflict;
+                catalog
+                    .run_stop(admitted, effect_deadline, move |db| {
+                        db.record_stop(operation, None, disposition)
+                    })
+                    .await?;
+                return Ok(disposition.status());
+            }
+        };
+
+        let ready = timeout_at(effect_deadline, async {
+            #[cfg(all(test, target_os = "macos"))]
+            if let Some((armed, proceed)) = &self.stop_after_arm {
+                armed.notify_one();
+                proceed.notified().await;
+            }
+
+            ensure!(
+                AsyncInstant::now() < effect_deadline,
+                "Stop dispatch expired"
+            );
+            let (read, birth) = self
+                .observe_live_stop_target(catalog, operation, &witness)
+                .await?;
+            ensure!(
+                Self::stop_guard(&read, birth.as_ref()) == guard,
+                "Stop guard changed"
+            );
+            #[cfg(all(test, target_os = "macos"))]
+            if let Some((observed, proceed)) = &self.stop_after_target_proof {
+                observed.notify_one();
+                proceed.notified().await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+        let proof = if matches!(ready, Ok(Ok(()))) {
+            let witness = witness.clone();
+            Some(
+                catalog
+                    .run_stop(admitted, effect_deadline, move |db| {
+                        db.stop_dispatch_proof(operation, &witness)
+                    })
+                    .await,
+            )
+        } else {
+            None
+        };
+        let compatibility_issue = match &proof {
+            Some(Err(issue @ (ProductIssue::CatalogUnsafe | ProductIssue::CatalogUnsupported))) => {
+                Some(*issue)
+            }
+            _ => None,
+        };
+        let launch = if let Some(Ok(_catalog_snapshot)) = proof {
+            let mut command =
+                self.tmux_command(&["if-shell", "-F", "-t", pane, &guard, &branch, &otherwise]);
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut owners = self.owners();
+            // @invariant: Check expiry at launch and exact target in the guarded tmux branch.
+            if AsyncInstant::now() < effect_deadline
+                && let Ok(child) = command.spawn()
+            {
+                let settlement = dispatch.dispatched();
+                owners.revoke(operation.runtime_id);
+                Ok((child, settlement))
+            } else {
+                Err(dispatch)
+            }
+        } else {
+            Err(dispatch)
+        };
+        let (child, settlement) = match launch {
+            Ok(dispatched) => dispatched,
+            Err(dispatch) => {
+                let settled = dispatch.abandon().await;
+                if let Some(issue) = compatibility_issue {
+                    return Err(issue);
+                }
+                return Ok(if matches!(settled, Ok(true)) {
+                    StopStatus::Refused
+                } else {
+                    StopStatus::Unconfirmed
+                });
+            }
+        };
+        let Ok(reply) =
+            Self::collect_tmux_output(child.wait_with_output(), TMUX_COMMAND_TIMEOUT).await
+        else {
+            return Ok(StopStatus::Unconfirmed);
+        };
+        #[cfg(all(test, target_os = "macos"))]
+        if let Some(pause) = &self.stop_after_reply {
+            pause.observed.notify_one();
+            pause.proceed.notified().await;
+        }
+        let disposition = if reply.trim_end() == printed {
+            Self::settle_stop_lane(lane, &checked);
+            StopDisposition::Witnessed
+        } else if reply.trim_end() == refused {
+            StopDisposition::Refused
+        } else {
+            StopDisposition::Settled
+        };
+
+        let advance = settlement.wait_for_settlement(disposition);
+        #[cfg(all(test, target_os = "macos"))]
+        let advance = async {
+            tokio::pin!(advance);
+            poll_fn(|cx| {
+                let result = advance.as_mut().poll(cx);
+                if result.is_pending()
+                    && let Some(pause) = &self.stop_after_reply
+                {
+                    pause.waiting.notify_one();
+                }
+                result
+            })
+            .await
+        };
+        if !matches!(advance.await, Ok(true)) {
+            return Ok(StopStatus::Unconfirmed);
+        }
+        saved.disposition = disposition;
+        self.reconcile_stop(catalog, saved, Some(admitted)).await
+    }
+
+    async fn reconcile_stop(
+        &self,
+        catalog: &CatalogLane,
+        saved: StopRecord,
+        admitted: Option<&StopGuard>,
+    ) -> Result<StopStatus, ProductIssue> {
+        let prior = saved.disposition;
+        if prior.status() != StopStatus::Unconfirmed {
+            return Ok(prior.status());
+        }
+        let witness = saved
+            .witness
+            .as_ref()
+            .ok_or(ProductIssue::CatalogUnavailable)?;
+        let operation = saved.operation;
+        let Ok(Some(mut current)) = catalog
+            .run(move |db, _| db.history_exact(operation.session_id))
+            .await
+        else {
+            return Ok(StopStatus::Unconfirmed);
+        };
+        if !current.has_stop_witness(operation, witness)
+            || current.row.observation == HistoryObservation::ConfirmedExited
+        {
+            return Ok(StopStatus::Unconfirmed);
+        }
+        let probe_deadline = AsyncInstant::now() + STOP_RECONCILIATION_BUDGET;
+        // @invariant: The catalog witness binds the observed pane to the exact launch attempt.
+        if let (Some(managed), Some(attempt)) = (&current.operation, &witness.attempt) {
+            match timeout_at(
+                probe_deadline,
+                self.observe_history_attempt(managed, attempt),
+            )
+            .await
+            {
+                Ok(Ok(observed)) if observed.runtime.exited => {
+                    self.retain_managed_history_exit(catalog, attempt.clone())
+                        .await;
+                    return Ok(StopStatus::Unconfirmed);
+                }
+                Ok(Err(error)) if error.is::<UnverifiedPaneEvidence>() => {
+                    return Ok(StopStatus::Unconfirmed);
+                }
+                Err(_) => {
+                    return Ok(StopStatus::Unconfirmed);
+                }
+                Ok(_) => {}
+            }
+        }
+        if self
+            .retain_pending_legacy_exit(
+                catalog,
+                &mut current.row,
+                current.legacy.as_ref(),
+                probe_deadline,
+            )
+            .await
+        {
+            return Ok(StopStatus::Unconfirmed);
+        }
+        self.reconcile_stop_effect(catalog, saved, admitted, probe_deadline)
+            .await
+    }
+
+    async fn reconcile_stop_effect(
+        &self,
+        catalog: &CatalogLane,
+        saved: StopRecord,
+        admitted: Option<&StopGuard>,
+        probe_deadline: AsyncInstant,
+    ) -> Result<StopStatus, ProductIssue> {
+        let prior = saved.disposition;
+        // @invariant: Stop effect reconciliation requires a completed command response.
+        if !matches!(prior, StopDisposition::Witnessed | StopDisposition::Settled) {
+            return Ok(prior.status());
+        }
+        let witness = saved
+            .witness
+            .as_ref()
+            .ok_or(ProductIssue::CatalogUnavailable)?;
+        let operation = saved.operation;
+        let name = tmux_name(operation.session_id, operation.runtime_id);
+        let outcome = timeout_at(probe_deadline, async {
+            if self.stop_target_absent(&name, witness).await? {
+                ensure!(
+                    prior == StopDisposition::Witnessed,
+                    "Stop guard witness unavailable"
+                );
+                return Ok::<_, anyhow::Error>(StopDisposition::Stopped);
+            }
+            self.observe_live_stop_target(catalog, operation, witness)
+                .await?;
+            Ok(StopDisposition::NotStopped)
+        })
+        .await;
+        let Ok(Ok(disposition)) = outcome else {
+            return Ok(StopStatus::Unconfirmed);
+        };
+        let reconciliation = if admitted.is_none() {
+            self.stops.admit()
+        } else {
+            None
+        };
+        let Some(admitted) = admitted.or(reconciliation.as_ref()) else {
+            return Ok(StopStatus::Unconfirmed);
+        };
+        if matches!(
+            catalog
+                .persist_stop_reply(&saved, disposition, admitted)
+                .await,
+            Ok(true)
+        ) {
+            Ok(disposition.status())
+        } else {
+            Ok(StopStatus::Unconfirmed)
+        }
+    }
+
+    async fn observe_live_stop_target(
+        &self,
+        catalog: &CatalogLane,
+        operation: StopIdentity,
+        witness: &StopWitness,
+    ) -> Result<(GeometryReadback, Option<ManagedProvenance>)> {
+        let read = self
+            .geometry(operation.runtime_id, &witness.terminal.pane)
+            .await?;
+        ensure!(
+            read.target == witness.terminal
+                && read.server == witness.generation
+                && read.name == tmux_name(operation.session_id, operation.runtime_id)
+                && read.state == PaneState::Live,
+            "Stop target changed"
+        );
+        let birth = self
+            .authorize_terminal_mutation(&read, Some(catalog), false)
+            .await?;
+        Ok((read, birth))
+    }
+
+    async fn stop_target_absent(&self, name: &str, witness: &StopWitness) -> Result<bool> {
+        let output = self
+            .command(&[
+                "display-message",
+                "-p",
+                GENERATION_FORMAT,
+                ";",
+                "list-sessions",
+                "-F",
+                "#{session_id}|#{session_name}",
+            ])
+            .await?;
+        let mut lines = output.lines();
+        ensure!(
+            lines.next().and_then(generation) == Some(witness.generation),
+            "Stop server changed"
+        );
+        let mut seen = HashSet::new();
+        let mut absent = true;
+        for line in lines {
+            let (id, current) = line.split_once('|').context("Invalid Stop inventory")?;
+            ensure!(
+                canonical_tmux_id(id, '$') && !current.is_empty() && seen.insert(id),
+                "Invalid Stop inventory"
+            );
+            absent &= id != witness.terminal.session && current != name;
+        }
+        Ok(absent)
     }
 
     async fn prove_cli_legacy(&self, runtime: &Runtime) -> Result<()> {
@@ -5967,6 +7561,43 @@ impl Engine {
                     }
                     Err(TerminalStatusFailure::Unavailable(error)) => Err(error),
                 }
+            }
+            Request::TerminalOwnership { terminal, epoch } => {
+                if epoch.agent != self.agent_epoch {
+                    return Ok(Response::TerminalChanged {});
+                }
+                match self.observe_terminal_scope(&terminal, catalog).await {
+                    Ok((read, true)) => {
+                        let held = read.epoch == Some(epoch)
+                            && self.owners().holds_terminal(&terminal, epoch, self.now());
+                        Ok(Response::TerminalOwnership {
+                            terminal,
+                            epoch,
+                            held,
+                        })
+                    }
+                    Err(TerminalStatusFailure::Changed) => Ok(Response::TerminalChanged {}),
+                    Ok((_, false)) | Err(TerminalStatusFailure::Unavailable(_)) => {
+                        bail!("Terminal ownership scope unavailable")
+                    }
+                }
+            }
+            Request::ExactHistoryExit {
+                terminal,
+                session_id,
+                operation_id,
+                workspace_id,
+                budget_ms,
+            } => {
+                self.exact_history_exit(
+                    catalog,
+                    terminal,
+                    session_id,
+                    operation_id,
+                    workspace_id,
+                    Duration::from_millis(budget_ms),
+                )
+                .await
             }
             Request::ResizeTerminal {
                 terminal,

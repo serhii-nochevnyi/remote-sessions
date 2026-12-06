@@ -260,12 +260,7 @@ impl ServiceProfiles {
             return Err(ProductIssue::WorkspaceChanged);
         }
 
-        let executable = self.lookup(profile.executable_name())?;
-        self.verify_entrypoint(&executable, MAX_INTERPRETER_DEPTH)
-            .map_err(|issue| match issue {
-                EntryPointIssue::Invalid => ProductIssue::ProviderNotExecutable,
-                EntryPointIssue::Interpreter => ProductIssue::InterpreterUnavailable,
-            })?;
+        let executable = self.provider_executable(profile)?;
         let metadata = executable
             .metadata()
             .map_err(|_| ProductIssue::ProviderNotExecutable)?;
@@ -280,6 +275,26 @@ impl ServiceProfiles {
             path,
             executable_identity: (metadata.dev(), metadata.ino()),
         })
+    }
+
+    pub(crate) fn readiness(&self, profile: ProviderProfile) -> crate::model::ProviderAvailability {
+        use crate::model::ProviderAvailability::*;
+        match self.provider_executable(profile) {
+            Ok(_) => Ready,
+            Err(ProductIssue::ProviderMissing) => Missing,
+            Err(ProductIssue::InterpreterUnavailable) => InterpreterUnavailable,
+            Err(_) => NotExecutable,
+        }
+    }
+
+    fn provider_executable(&self, profile: ProviderProfile) -> Result<PathBuf, ProductIssue> {
+        let executable = self.lookup(profile.executable_name())?;
+        self.verify_entrypoint(&executable, MAX_INTERPRETER_DEPTH)
+            .map_err(|issue| match issue {
+                EntryPointIssue::Invalid => ProductIssue::ProviderNotExecutable,
+                EntryPointIssue::Interpreter => ProductIssue::InterpreterUnavailable,
+            })?;
+        Ok(executable)
     }
 
     fn lookup(&self, name: &str) -> Result<PathBuf, ProductIssue> {

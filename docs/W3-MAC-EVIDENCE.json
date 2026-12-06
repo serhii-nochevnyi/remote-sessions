@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "outcome": "HOLD",
+  "tested_build": null,
+  "evidence_publication_revision": null,
+  "events": null,
+  "lifecycle": null,
+  "hold": [
+    "No clean candidate build or independently retained producer digest was available for installation.",
+    "The existing installation has no build-bound disposable test record. The sandbox denied the process listing and local socket bind used to corroborate native witnesses. Installed W3 app, helper, launchd and dedicated tmux identities remain unknown.",
+    "The original pre-setup W1 managed launch, same-Runtime Open and unavailable-route refusal remain unobserved.",
+    "The Claude Code and Codex W3-created durable history Opens and the remaining GUI lifecycle observations need a logged-in run with native View status capture.",
+    "The isolated P0 runtime proof stopped at launchctl bootstrap with exit 5 (Input/output error)."
+  ],
+  "fail": [],
+  "separate_acceptance": {
+    "w1": "W1-EVIDENCE.json",
+    "w2": "W2 physical-device feasibility evidence"
+  }
+}

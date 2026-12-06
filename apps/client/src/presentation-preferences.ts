@@ -1,4 +1,4 @@
-import type { CreateStatus, LocalCreate, RuntimeInfo } from "./local-client.ts";
+import type { CreateStatus, LocalCreate, ProviderProfile, RuntimeInfo } from "./local-client.ts";
 import { closeView, openView } from "./session-state.ts";
 import type { SessionViews } from "./session-state.ts";
 
@@ -13,6 +13,13 @@ export interface PresentationPreferences {
   readonly fontSize: number;
   readonly expanded: boolean;
   readonly exposures?: readonly CreateExposure[];
+  readonly tabs?: readonly SavedTab[];
+}
+
+export interface SavedTab {
+  readonly runtimeId: string;
+  readonly sessionId: string | null;
+  readonly provider?: ProviderProfile;
 }
 
 export interface CreateExposure {
@@ -45,19 +52,45 @@ export function parsePresentation(value: unknown): PresentationPreferences | und
   if (!value || typeof value !== "object" || Array.isArray(value)) return;
   const { version, open, active, fontSize, expanded, exposures } = value as Record<string, unknown>;
   if (!((version === 1 && Object.keys(value).length === 5) ||
-        (version === 2 && Object.keys(value).length === 6 && Array.isArray(exposures))) || !Array.isArray(open) ||
+        ((version === 2 || version === 3) && Object.keys(value).length === 6 && Array.isArray(exposures))) || !Array.isArray(open) ||
       typeof fontSize !== "number" || !Number.isInteger(fontSize) || fontSize < MIN_TERMINAL_FONT ||
       fontSize > MAX_TERMINAL_FONT || typeof expanded !== "boolean") return;
 
-  const ids = new Set<string>();
-  for (const id of open) {
-    if (!isUuid(id)) return;
-    const normalized = id.toLowerCase();
-    if (ids.has(normalized)) return;
-    ids.add(normalized);
+  const tabs: SavedTab[] = [];
+  const identities = new Map<string, string>();
+  const runtimes = new Map<string, SavedTab>();
+  for (const entry of open) {
+    let runtimeId: string;
+    let sessionId: string | null = null;
+    let provider: ProviderProfile | undefined;
+    if (version === 3) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry) ||
+          !isUuid(entry.runtimeId) || (entry.sessionId !== null && !isUuid(entry.sessionId))) return;
+      if (Object.prototype.hasOwnProperty.call(entry, "provider")) {
+        if (Object.keys(entry).length !== 3 || entry.sessionId === null ||
+            (entry.provider !== "codex" && entry.provider !== "claude_code")) return;
+        provider = entry.provider;
+      } else if (Object.keys(entry).length !== 2) return;
+      runtimeId = entry.runtimeId.toLowerCase();
+      sessionId = entry.sessionId?.toLowerCase() ?? null;
+    } else {
+      if (!isUuid(entry)) return;
+      runtimeId = entry.toLowerCase();
+    }
+    const identity = sessionId ?? runtimeId;
+    const prior = runtimes.get(runtimeId);
+    if (version === 3 && prior?.sessionId === sessionId && prior.provider === provider) continue;
+    if (identities.has(identity) || runtimes.has(runtimeId)) return;
+    identities.set(identity, runtimeId);
+    const tab = { runtimeId, sessionId, ...(provider ? { provider } : {}) };
+    runtimes.set(runtimeId, tab);
+    if (sessionId !== null) tabs.push(tab);
   }
-  if (active !== null && (typeof active !== "string" || !ids.has(active.toLowerCase()))) return;
-  const preferences = { views: { open: [...ids], active: active === null ? null : active.toLowerCase() }, fontSize, expanded };
+  if (active !== null && (!isUuid(active) || !identities.has(active.toLowerCase()))) return;
+  const preferences = {
+    views: { open: [...runtimes.keys()], active: active === null ? null : identities.get(active.toLowerCase()) ?? null },
+    fontSize, expanded, ...(tabs.length ? { tabs } : {}),
+  };
   if (version === 1 || !Array.isArray(exposures)) return preferences;
   const records: CreateExposure[] = [];
   for (const entry of exposures) {
@@ -73,7 +106,7 @@ export function parsePresentation(value: unknown): PresentationPreferences | und
       record.operationId === exposure.operationId)) return;
     records.push(exposure);
   }
-  return { ...preferences, exposures: records };
+  return version === 3 && !records.length ? preferences : { ...preferences, exposures: records };
 }
 
 function isUuid(value: unknown): value is string {
@@ -92,13 +125,40 @@ function readPresentation(storage?: Pick<Storage, "getItem">): PresentationPrefe
 }
 
 function restore(preferences: PresentationPreferences): PresentationPreferences {
-  const suppressed = new Set(preferences.exposures?.filter(record => record.state !== "presented").map(record => record.runtimeId));
+  const suppressed = new Set(preferences.exposures?.filter(record =>
+    record.state !== "presented" && correlatesTabExposure(preferences, record)).map(record => record.runtimeId));
   const { open, active } = preferences.views;
   if (!open.some(id => suppressed.has(id))) return preferences;
-  return { ...preferences, views: {
-    open: open.filter(id => !suppressed.has(id)),
-    active: active && !suppressed.has(active) ? active : null,
-  } };
+  return withViews(preferences, {
+    open: open.filter(id => !suppressed.has(id)), active: active && !suppressed.has(active) ? active : null,
+  });
+}
+
+export function savedTab(preferences: PresentationPreferences, runtimeId: string): SavedTab {
+  return preferences.tabs?.find(tab => tab.runtimeId === runtimeId) ?? { runtimeId, sessionId: null };
+}
+
+function correlatesTabExposure(preferences: PresentationPreferences, exposure: CreateExposure) {
+  const { sessionId } = savedTab(preferences, exposure.runtimeId);
+  return sessionId === null || sessionId === exposure.sessionId;
+}
+
+function withViews(preferences: PresentationPreferences, views: SessionViews): PresentationPreferences {
+  const { tabs, ...value } = preferences;
+  const retained = tabs?.filter(tab => views.open.includes(tab.runtimeId));
+  return { ...value, views, ...(retained?.length ? { tabs: retained } : {}) };
+}
+
+function rememberTab(preferences: PresentationPreferences, runtimeId: string, sessionId: string,
+  provider?: ProviderProfile): PresentationPreferences {
+  const existing = savedTab(preferences, runtimeId);
+  if ((existing.sessionId !== null && (existing.sessionId !== sessionId || !provider || existing.provider)) ||
+      !preferences.views.open.includes(runtimeId) ||
+      preferences.views.open.some(id => id !== runtimeId && (savedTab(preferences, id).sessionId ?? id) === sessionId)) return preferences;
+  const tab = { runtimeId, sessionId, ...(provider ? { provider } : {}) };
+  const tabs = preferences.tabs ?? [];
+  return { ...preferences, tabs: existing.sessionId === null
+    ? [...tabs, tab] : tabs.map(saved => saved.runtimeId === runtimeId ? tab : saved) };
 }
 
 export function loadPresentation(storage?: Pick<Storage, "getItem">): PresentationPreferences {
@@ -106,11 +166,12 @@ export function loadPresentation(storage?: Pick<Storage, "getItem">): Presentati
 }
 
 export function savePresentation(preferences: PresentationPreferences, storage?: Pick<Storage, "setItem">): boolean {
-  const { views, fontSize, expanded, exposures } = preferences;
+  const { views, fontSize, expanded, exposures = [] } = preferences;
   try {
     (storage ?? window.localStorage).setItem(STORAGE_KEY, JSON.stringify({
-      version: exposures ? 2 : 1, open: views.open, active: views.active, fontSize, expanded,
-      ...(exposures ? { exposures } : {}),
+      version: 3, open: views.open.map(id => savedTab(preferences, id)),
+      active: views.active === null ? null : savedTab(preferences, views.active).sessionId ?? views.active,
+      fontSize, expanded, exposures,
     }));
     return true;
   } catch { return false; }
@@ -130,21 +191,42 @@ export class PresentationStore {
   private readable: boolean;
   private value: PresentationPreferences;
   private readonly storage: PresentationStorage | undefined;
+  private readonly restored = new Set<string>();
 
   constructor(storage?: PresentationStorage) {
     this.storage = storage;
     const saved = readPresentation(storage);
     this.readable = saved !== undefined;
-    this.value = restore(saved ?? defaults());
+    this.value = this.restoreSaved(saved ?? defaults());
   }
 
   get current() { return this.value; }
+
+  private restoreSaved(preferences: PresentationPreferences) {
+    const restored = restore(preferences);
+    for (const id of restored.views.open) this.restored.add(id);
+    return restored;
+  }
+
+  isRestored(id: string) { return this.restored.has(id); }
+
+  remember(runtime: RuntimeInfo, provider?: ProviderProfile) {
+    this.update(value => rememberTab(value, runtime.runtime_id, runtime.session_id, provider));
+  }
+
+  open(runtime: RuntimeInfo, provider?: ProviderProfile) {
+    const id = runtime.runtime_id;
+    this.update(value => {
+      const next = { ...value, views: openView(value.views, id, [id]) };
+      return this.isRestored(id) && !provider ? next : rememberTab(next, id, runtime.session_id, provider);
+    });
+  }
 
   refresh(): boolean {
     const saved = readPresentation(this.storage);
     if (!saved) return false;
     if (!this.readable) {
-      this.value = restore(saved);
+      this.value = this.restoreSaved(saved);
       this.readable = true;
     }
     return true;
@@ -179,6 +261,9 @@ export class PresentationStore {
     if (!this.refresh()) return { result: "storage" };
     const { views, exposures = [] } = this.value;
     const id = runtime.runtime_id;
+    const saved = savedTab(this.value, id);
+    if ((saved.sessionId !== null && saved.sessionId !== runtime.session_id) ||
+        (saved.provider && saved.provider !== operation.profile)) return { result: "conflict" };
     const previous = exposures.find(record => record.runtimeId === id || record.reference === operation.reference ||
       record.operationId === runtime.operation_id);
     if (previous && !matchesExposure(previous, operation, runtime)) return { result: "conflict" };
@@ -189,17 +274,46 @@ export class PresentationStore {
     const nextViews = preserveActive || source === "saved" || (source === "recovery" && views.open.length > 0)
       ? { ...opened, active: views.active } : opened;
     if (previous && previous.state !== "closed" && views.open.includes(id)) {
-      this.update(value => ({ ...value, views: nextViews }));
+      this.update(value => rememberTab({ ...value, views: nextViews }, id, runtime.session_id, operation.profile));
       return { result: "opened", runtime };
     }
     const exposure: CreateExposure = { reference: operation.reference, runtimeId: id,
       operationId: runtime.operation_id, sessionId: runtime.session_id, state: "unresolved" };
     const next = { ...this.value, views: nextViews, exposures: [...exposures.filter(record => record !== previous), exposure] };
-    return this.commit(next) ? { result: "opened", runtime } : { result: "storage" };
+    const remembered = rememberTab(next, id, runtime.session_id, operation.profile);
+    return this.commit(remembered) ? { result: "opened", runtime } : { result: "storage" };
+  }
+
+  reopenSettled(expected: CreateExposure, runtime: RuntimeInfo, provider: ProviderProfile, acknowledgedByStatus = false): ExposureResult {
+    const saved = readPresentation(this.storage);
+    if (!saved) return { result: "storage" };
+    const { exposures = [] } = saved;
+    const id = runtime.runtime_id;
+    const marker = exposures.find(record => record.runtimeId === id);
+    const tabConflicts = (value: PresentationPreferences) => {
+      const tab = savedTab(value, id);
+      return (tab.sessionId !== null && tab.sessionId !== runtime.session_id) ||
+        (tab.provider !== undefined && tab.provider !== provider) ||
+        value.views.open.some(other => other !== id && (savedTab(value, other).sessionId ?? other) === runtime.session_id);
+    };
+    if (!marker || (!acknowledgedByStatus && marker.state === "unresolved") || marker.state !== expected.state || expected.runtimeId !== id ||
+        marker.reference !== expected.reference || marker.sessionId !== expected.sessionId ||
+        marker.operationId !== expected.operationId || marker.sessionId !== runtime.session_id ||
+        marker.operationId !== runtime.operation_id || tabConflicts(saved) || tabConflicts(this.value)) {
+      return { result: "conflict" };
+    }
+    const presented = exposures.map(record => record === marker ? { ...marker, state: "presented" as const } : record);
+    const reopen = (value: PresentationPreferences) => rememberTab({
+      ...value, views: openView(value.views, id, [id]), exposures: presented,
+    }, id, runtime.session_id, provider);
+    if (!savePresentation(reopen(saved), this.storage)) return { result: "storage" };
+    this.value = reopen(this.value);
+    return { result: "opened", runtime };
   }
 
   unsettled() {
-    return this.value.exposures?.filter(record => record.state === "unresolved" && this.value.views.open.includes(record.runtimeId)) ?? [];
+    return this.value.exposures?.filter(record => record.state === "unresolved" &&
+      this.value.views.open.includes(record.runtimeId) && correlatesTabExposure(this.value, record)) ?? [];
   }
 
   settle(expected: CreateExposure, status: CreateStatus): "settled" | "ignored" | "storage" {
@@ -208,6 +322,8 @@ export class PresentationStore {
     const runtime = operation && createdRuntime(operation);
     if (status.issue || status.operations.length !== 1 || !operation?.presented || !runtime ||
         !matchesExposure(expected, operation, runtime)) return "ignored";
+    const { provider } = savedTab(this.value, expected.runtimeId);
+    if (provider && provider !== operation.profile) return "ignored";
     if (!this.refresh()) return "storage";
     const exposures = this.value.exposures?.map(record => record === expected ? { ...record, state: "presented" as const } : record);
     if (!exposures) return "ignored";
@@ -219,12 +335,17 @@ export class PresentationStore {
     const { views, exposures } = this.value;
     const nextViews = closeView(views, id);
     if (nextViews === views) return "closed";
-    const exposure = this.exposure(id);
-    const next = { ...this.value, views: nextViews, ...(exposures && exposure
+    const record = this.exposure(id);
+    const exposure = record && correlatesTabExposure(this.value, record) ? record : undefined;
+    const next = { ...withViews(this.value, nextViews), ...(exposures && exposure
       ? { exposures: exposures.map(record => record === exposure ? { ...record, state: "closed" as const } : record) } : {}) };
-    if (readable && this.commit(next)) return "closed";
+    if (readable && this.commit(next)) {
+      this.restored.delete(id);
+      return "closed";
+    }
     if (exposure?.state !== "unresolved") return "pending";
-    this.value = { ...this.value, views: nextViews };
+    this.value = withViews(this.value, nextViews);
+    this.restored.delete(id);
     return "closed-unsaved";
   }
 }
