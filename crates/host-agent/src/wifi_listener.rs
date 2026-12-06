@@ -1119,7 +1119,6 @@ mod tests {
             phone.disconnect().await;
             retired(&mut supervisor).await;
 
-            // Losing the host pin leaves the Mac's approval record intact.
             keys.0.lock().unwrap().take();
             let inventory_request = Message::PhoneHello(PinStatus::PinnedMatch);
             let (mut unpinned, pin) = raw_channel(start_phone(&mut supervisor, &host), &keys).await;
@@ -1133,8 +1132,6 @@ mod tests {
             );
             retired(&mut supervisor).await;
 
-            // A prior handle cannot approve this fresh transcript. Even after
-            // exact approval, inventory is rejected until the phone stores the pin.
             let (mut unpinned, pin) = raw_channel(start_phone(&mut supervisor, &host), &keys).await;
             expect(&mut unpinned, Message::HostHello).await;
             expect(&mut unpinned, Message::PairingPending).await;
@@ -1209,8 +1206,6 @@ mod tests {
             expect(&mut pinned, Message::HostHello).await;
             assert!(status(&mut supervisor).await.pairing_handle.is_none());
             pinned.send(inventory_request).await.unwrap();
-            // The test-only response stands in for synthetic inventory; the
-            // call count proves the request reached the gated authority.
             expect(&mut pinned, Message::PairingPending).await;
             assert_eq!(inventory_calls.swap(0, Ordering::SeqCst), 1);
 

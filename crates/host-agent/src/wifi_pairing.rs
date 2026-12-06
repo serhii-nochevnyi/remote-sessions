@@ -30,8 +30,6 @@ enum Stage {
 struct LivePeer {
     id: Uuid,
     key: [u8; 32],
-    // The fingerprint comes from this channel's Noise transcript. The wire
-    // codec checks the transcript binding again on PhoneConfirmed and PinStored.
     fingerprint: String,
     expires: Instant,
     stage: Stage,
@@ -133,7 +131,6 @@ impl Pairing {
                 let Some(key) = wifi_peers::revoke(&tx, id)? else {
                     return Ok(false);
                 };
-                // Serialize publication of revocation with every application dispatch.
                 let mut live = pairing.live.lock().unwrap();
                 if cancelled() {
                     return Ok(false);
@@ -239,8 +236,6 @@ impl Pairing {
         let mut live = self.live.lock().unwrap();
         current(&mut live, id, Stage::Authorized).ok_or(WireError::Closed)?;
 
-        // The landed codec has no inventory messages. Exercise authority at
-        // this boundary with an explicit fixture and a reserved test exchange.
         #[cfg(test)]
         if message == Message::PhoneHello(PinStatus::PinnedMatch)
             && let Some(probe) = &self.inventory_probe
@@ -318,8 +313,6 @@ pub(super) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 pairing.finish(id, key).await?;
             }
-            // In the negotiated sequence a second greeting acknowledges
-            // trust. Liveness stays inside Channel, outside app dispatch.
             channel.send(Message::HostHello).await?;
             loop {
                 let message = channel.next_pairing_message().await?;

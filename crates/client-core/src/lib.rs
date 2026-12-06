@@ -334,7 +334,6 @@ pub mod wifi {
                 _ => return Err(WireError::Message),
             }
             task.updates.send_replace(ConnectionState::Connected);
-            // The codec services encrypted liveness while the connection stays open.
             channel.next_pairing_message().await?;
             Err(WireError::Message)
         };
@@ -388,8 +387,6 @@ pub mod wifi {
                 }
             }
         }
-        // Poll on the same encrypted channel. Finish each read before writing
-        // another message so no partial frame is lost to command cancellation.
         loop {
             sleep(PAIRING_POLL).await;
             channel.send(Message::PhoneHello(pin)).await?;
@@ -478,7 +475,6 @@ pub mod wifi {
 
         impl Drop for Owned {
             fn drop(&mut self) {
-                // All non-null references held here are owned under the CF Create rule.
                 unsafe { CFRelease(self.0) };
             }
         }
@@ -501,7 +497,6 @@ pub mod wifi {
         pub(super) fn clear_host_pin() -> Result<(), KeyStoreError> {
             const UTF8: u32 = 0x0800_0100;
             // Keep the strings alive for the borrowed dictionary entries.
-            // Match only the trial's device-local host pin in the app's Keychain.
             let status = unsafe {
                 let service = Owned::new(CFStringCreateWithCString(
                     ptr::null(),

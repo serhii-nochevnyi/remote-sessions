@@ -3970,8 +3970,6 @@ mod tests {
                 HistoryObservation::ConfirmedExited
             );
             if prior_version == 4 {
-                // Reopen the populated catalog from the immediately preceding
-                // schema as well as the older W1 history migration path.
                 drop(db);
                 let before_wifi = connect(&dir).unwrap();
                 before_wifi
