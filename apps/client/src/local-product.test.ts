@@ -65,25 +65,27 @@ test("History shows Running and refreshes the original unconfirmed Stop", () => 
   };
   const ready = { available: true, status: "running", canStop: true, refreshOperation: undefined };
   const pending = { ...ready, canStop: false, refreshOperation: operation };
-  const otherRuntime = { ...operation, runtime_id: "55555555-5555-4555-8555-555555555555" };
+  const stop = { operation, claim: row };
   assert.deepEqual(historyStopPresentation(row, null, true), ready);
-  assert.deepEqual(historyStopPresentation(row, null, true, operation), pending);
-  assert.deepEqual(historyStopPresentation(row, null, true, otherRuntime), ready);
+  assert.deepEqual(historyStopPresentation(row, null, true, { current: row, pending: stop }), pending);
 
   const refreshed: DesktopSessionHistoryRow = {
     ...row, can_stop: false, stop_operation: { operation, status: "unconfirmed" },
   };
   const otherMutation = { ...operation, mutation_id: "66666666-6666-4666-8666-666666666666" };
-  assert.deepEqual(historyStopPresentation(refreshed, null, true, otherMutation), pending);
-  assert.deepEqual(historyStopPresentation(refreshed, null, false), { ...pending, available: false });
-  assert.deepEqual(historyStopPresentation(refreshed, "History unavailable", true),
-    { ...pending, available: false, status: "unavailable" });
-  assert.deepEqual(historyStopPresentation({ ...refreshed, observation: "unavailable" }, null, true),
-    { ...pending, available: false, status: "unavailable" });
+  const unavailable = { ...pending, available: false, status: "unavailable" };
+  assert.deepEqual(historyStopPresentation(refreshed, null, true, { current: refreshed, pending: undefined }), pending);
+  assert.deepEqual(historyStopPresentation(refreshed, null, false, { current: refreshed, pending: stop }), unavailable);
+  assert.deepEqual(historyStopPresentation(refreshed, "History unavailable", true, { current: refreshed, pending: stop }), unavailable);
+  assert.deepEqual(historyStopPresentation(refreshed, null, true, { current: undefined, pending: stop }), unavailable);
+  assert.deepEqual(historyStopPresentation(refreshed, null, true, { current: { ...refreshed, observation: "unavailable" }, pending: stop }), unavailable);
+  assert.deepEqual(historyStopPresentation(refreshed, null, true, {
+    current: { ...refreshed, stop_operation: { operation: otherMutation, status: "unconfirmed" } }, pending: stop,
+  }), unavailable);
   const settled: DesktopSessionHistoryRow = {
     ...refreshed, observation: "confirmed_exited", stop_operation: { operation, status: "stopped" },
   };
-  assert.deepEqual(historyStopPresentation(settled, null, false, operation),
+  assert.deepEqual(historyStopPresentation(settled, null, false, { current: settled, pending: stop }),
     { available: false, status: "stopped", canStop: false, refreshOperation: undefined });
 });
 
@@ -91,7 +93,7 @@ test("the History row renders the presentation and refreshes Stop status only", 
   const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
   const row = app.match(/\{group\.rows\.map\(saved => \{([\s\S]*?)\n\s*\}\)\}/)?.[1];
   assert.ok(row);
-  assert.match(row, /const pending = pendingStops\.get\(row\.session_id\);[\s\S]+historyStopPresentation\(stopRow, history\.fault,[\s\S]+pending\?\.operation\);[\s\S]+const refreshStop = pending \?\?/);
+  assert.match(row, /const pending = pendingStops\.get\(row\.session_id\);[\s\S]+historyStopPresentation\(row, history\.fault,[\s\S]+\{ current, pending \}\);[\s\S]+const refreshStop = journalOperation && \(pending \?\?/);
   assert.match(row, /<small>\{historyProvider\(row\)\}[^\n]*<\/small>\s+<small>\{historyStatus\[status\]\}<\/small>/);
   assert.match(row, /\{canStop && !refreshStop &&\s+<button type="button"[^\n]*\n\s+onClick=\{event => openSessionAction\("stop", row, event\.currentTarget\)\}>[^<]+<\/button>\}/);
   assert.match(row, /\{refreshStop && <div>\s+<p role="status">\{stopUnconfirmed\}<\/p>\s+<button type="button" onClick=\{\(\) => void readStop\(refreshStop, false\)\}>[^<]+<\/button>\s+<\/div>\}/);
@@ -158,9 +160,10 @@ class FixtureElement {
     this.dispatch("click");
   }
 
-  dispatch(type: string) {
+  dispatch(type: string, properties: Record<string, unknown> = {}) {
     const event = new Event(type, { bubbles: true, cancelable: true });
     Object.defineProperty(event, "target", { value: this });
+    for (const [key, value] of Object.entries(properties)) Object.defineProperty(event, key, { value });
     const path: FixtureElement[] = [];
     for (let node: FixtureElement | null = this; node; node = node.parentNode) path.push(node);
     for (const node of [...path].reverse()) node.listeners.get(`${type}:true`)?.(event);
@@ -273,6 +276,12 @@ interface FixtureCall {
   reference?: string;
   presented?: boolean;
   viewId?: string;
+  incarnation?: string;
+  operation?: number;
+  receipt?: string;
+  data?: number[];
+  bytes?: number;
+  offset?: number;
   expected?: { agent_pid: number; session_id: string; operation_id: string; workspace_id: string };
   terminal?: typeof w1Status.terminal;
   request?: { op: string; cursor?: string | null; session_id?: string; expected_runtime_id?: string; mutation_id?: string };
@@ -345,6 +354,8 @@ function productFixture(initialRows: readonly FixtureHistoryRow[], initialFault:
     historyWait: undefined as Promise<void> | undefined,
     attachWait: undefined as Promise<void> | undefined,
     confirmWriter: (): void | Promise<void> => undefined,
+    pasteCommit: (): unknown => { throw Error("No paste commit fixture"); },
+    pasteAck: (): unknown => { throw Error("No paste acknowledgement fixture"); },
     stop: (_operation: StopIdentity): unknown => { throw Error("No Stop fixture"); },
     stopStatus: (_operation: StopIdentity): unknown => { throw Error("No Stop status fixture"); },
     inventory: (): Inventory | Promise<Inventory> => ({
@@ -391,6 +402,9 @@ function productFixture(initialRows: readonly FixtureHistoryRow[], initialFault:
         return host.attachWait?.then(() => reply) ?? reply;
       }
       if (command === "terminal_confirm_writer" && localRuntime) return host.confirmWriter();
+      if (command === "terminal_paste_stage") return { result: "staged" };
+      if (command === "terminal_paste_commit") return host.pasteCommit();
+      if (command === "terminal_paste_ack") return host.pasteAck();
       if (command === "terminal_acknowledge_grid") {
         const status = statuses.get(args.viewId!);
         assert(status);
@@ -1390,14 +1404,16 @@ for (const outcome of ["prior grant", "late grant", "late refusal", "EOF before 
   });
 }
 
-for (const claim of ["competing Runtime", "competing Session"] as const) {
+for (const claim of ["competing Runtime", "competing Session", "competing provider"] as const) {
   for (const conflictFirst of [true, false]) {
     test(`Stop remains unverified during a ${claim} claim (conflict first: ${conflictFirst})`, async () => {
       const { managed, exposure, row } = managedFixture("codex");
       const operation = { session_id: row.session_id, runtime_id: managed.runtime.runtime_id, mutation_id: testId(34) };
       const running = { ...row, stop_operation: { operation, status: "unconfirmed" as const } };
       const stopped = { ...row, observation: "confirmed_exited" as const, stop_operation: { operation, status: "stopped" as const } };
-      const conflict = claim === "competing Runtime" ? { ...row, runtime_id: testId(35) } : { ...row, session_id: testId(35) };
+      const conflict = claim === "competing Runtime" ? { ...row, runtime_id: testId(35) }
+        : claim === "competing Session" ? { ...row, session_id: testId(35) }
+          : { ...row, provider: "claude_code" as const };
       const refreshStop = "Оновити стан зупинки";
       await withProductFixture([running], null, async fixture => {
         const { calls, container, host } = fixture;
@@ -1470,6 +1486,67 @@ for (const claim of ["competing Runtime", "competing Session"] as const) {
     });
   }
 }
+
+test("unresolved Stop preserves its refresh identity until History and inventory are current", async () => {
+  const { managed, row } = managedFixture("codex");
+  const operation = { session_id: row.session_id, runtime_id: managed.runtime.runtime_id, mutation_id: testId(34) };
+  const running = { ...row, stop_operation: { operation, status: "unconfirmed" as const } };
+  const refreshStop = "Оновити стан зупинки";
+  await withProductFixture([running], null, async fixture => {
+    const { host, calls, container } = fixture;
+    const [historyPoll, statusPoll] = fixture.timerIds(5000, true);
+    const rowText = () => container.find(node => node.localName === "div" &&
+      node.attributes.get("class") === "session-row")?.textContent ?? "";
+    const assertPending = (running: boolean) => {
+      assert.match(rowText(), /Зупинку процесу не підтверджено/);
+      assert.match(rowText(), running ? /Працює/ : /Тимчасово недоступна/);
+      if (!running) assert.doesNotMatch(rowText(), /Працює|Процес зупинено|Зупинити процес…/);
+    };
+    assertPending(true);
+    let release!: () => void;
+    host.historyWait = new Promise<void>(resolve => { release = resolve; });
+    await fixture.tick(historyPoll);
+    host.readiness = { ...service, agent_ready: false, issue: "agent_unavailable" };
+    await fixture.tick(statusPoll);
+    assertPending(false);
+
+    host.readiness = service;
+    await fixture.click(recheck);
+    await act(async () => { release(); });
+    host.historyWait = undefined;
+    assertPending(false);
+
+    host.stopStatus = candidate => {
+      assert.deepEqual(candidate, operation);
+      return { result: "stop", operation, status: "unconfirmed" };
+    };
+    fixture.setCatalog([]);
+    await fixture.click(refreshStop);
+    assertPending(false);
+    fixture.setCatalog([{ ...running, provider: "claude_code" }]);
+    await fixture.tick(historyPoll);
+    assertPending(false);
+    await fixture.click(refreshStop);
+    assertPending(false);
+    fixture.setCatalog([running]);
+    await fixture.tick(historyPoll);
+    assertPending(true);
+
+    host.inventory = () => Promise.reject(Error("Agent temporarily unreachable"));
+    const polls = fixture.timerIds(1000, false);
+    await fixture.tick(polls[polls.length - 1]);
+    assertPending(false);
+    host.inventory = () => ({ agent_pid: 42, runtimes: [managed.runtime] });
+    const recoveryPolls = fixture.timerIds(1000, false);
+    await fixture.tick(recoveryPolls[recoveryPolls.length - 1]);
+    assertPending(false);
+    await fixture.tick(historyPoll);
+    assertPending(true);
+    assert.deepEqual(calls.filter(call => call.op === "stop_status").map(call => call.request?.mutation_id),
+      [operation.mutation_id, operation.mutation_id]);
+    assert(!calls.some(call => call.op === "stop"));
+  }, { tab: null, readiness: service, managed });
+});
 
 for (const [request, replacement] of [
   ["stop", { provider: "claude_code" }],
@@ -1621,6 +1698,124 @@ function withRestoredControlFixture(run: (fixture: ReturnType<typeof productFixt
 const requestControl = "Запросити керування";
 const observerView = testId(40);
 const admittedView = testId(41);
+
+test("a retained View acknowledges its committed paste during catalog degradation and can request new control", async () => {
+  await withRestoredControlFixture(async fixture => {
+    const { host, calls, container } = fixture;
+    const { managed } = managedFixture("codex");
+    await fixture.click(requestControl);
+    await fixture.deliver(admittedView, writerOutput(fixture, [66]));
+    assert.match(container.textContent, /Ви керуєте/);
+    const terminal = container.find(node => node.attributes.has("data-terminal-attached"));
+    assert(terminal);
+    let commit!: (reply: unknown) => void;
+    host.pasteCommit = () => new Promise(resolve => { commit = resolve; });
+    host.pasteAck = () => ({ result: "acknowledged", writable: false });
+    const paste = (text: string) => terminal.dispatch("paste", { clipboardData: { getData: () => text } });
+    await act(async () => { paste("original"); });
+    const gesture = { viewId: admittedView, incarnation: testId(44), operation: 1 };
+    assert.deepEqual(calls.filter(call => call.command === "terminal_paste_commit"),
+      [{ command: "terminal_paste_commit", ...gesture, bytes: 8 }]);
+    await act(async () => { paste("queued before the fault"); });
+
+    host.readiness = { ...service, catalog_ready: false, issue: "catalog_blocked" };
+    host.inventory = () => ({ agent_pid: 41, runtimes: [{ ...managed.runtime, operation_id: null, workspace_id: null }] });
+    const [, statusPoll] = fixture.timerIds(5000, true);
+    await fixture.tick(statusPoll);
+    await fixture.deliver(admittedView, { data: [67], writable: false, closed: false, status: null, geometry: null, observer_ready: true });
+    assert.match(container.textContent, /режим перегляду/i);
+    await act(async () => {
+      paste("blocked during the fault");
+      commit({ result: "committed", receipt: testId(48) });
+    });
+    assert.deepEqual(calls.filter(call => /^terminal_(input|paste)/.test(call.command)), [
+      { command: "terminal_paste_stage", ...gesture, offset: 0, data: [...new TextEncoder().encode("original")] },
+      { command: "terminal_paste_commit", ...gesture, bytes: 8 },
+      { command: "terminal_paste_ack", ...gesture, receipt: testId(48) },
+    ]);
+    assert.doesNotMatch(container.textContent, /Ви керуєте|Доставку вставлення не підтверджено/);
+    const [, retained] = await fixture.renderedTerminals();
+    assert(retained?.opened && !retained.disposed);
+    assert.deepEqual(retained.output, [66, 67]);
+
+    host.readiness = service;
+    host.inventory = () => ({ agent_pid: 41, runtimes: [managed.runtime] });
+    await fixture.tick(statusPoll);
+    const polls = fixture.timerIds(1000, false);
+    await fixture.tick(polls[polls.length - 1]);
+    const ready = { data: [], writable: false, closed: false, status: null, geometry: null, observer_ready: true };
+    await fixture.deliver(admittedView, ready);
+    await fixture.deliver(admittedView, ready);
+    await fixture.click(requestControl);
+    assert.deepEqual(calls.filter(call => call.command === "terminal_confirm_writer").map(call => call.terminal?.view_id),
+      [admittedView, testId(42)]);
+    assert.deepEqual(calls.filter(call => call.command === "terminal_paste_ack").map(call => call.viewId), [admittedView]);
+  });
+});
+
+for (const conflictFirst of [true, false]) {
+  for (const mode of ["cold restore", "Request Control"] as const) {
+    test(`Managed ${mode} refuses contradictory provider pages (conflict first: ${conflictFirst})`, async () => {
+      const { managed, tab, exposure, row } = managedFixture("codex");
+      const conflict = { ...row, provider: "claude_code" as const };
+      const cold = mode === "cold restore";
+      await withProductFixture([row, w1Row], null, async fixture => {
+        const { calls, container, host } = fixture;
+        const before = calls.length;
+        let release!: () => void;
+        host.attachWait = new Promise<void>(resolve => { release = resolve; });
+        if (cold) {
+          const tab = container.find(node => node.attributes.get("id") === `tab-${managed.runtime.runtime_id}`);
+          assert(tab);
+          await act(async () => { tab.click(); });
+        } else {
+          await fixture.click(requestControl);
+        }
+        const candidateView = cold ? observerView : admittedView;
+        assert.equal(calls.slice(before).filter(call => call.command === "terminal_attach").length, 1);
+        host.historyPage = 1;
+        fixture.setCatalog(conflictFirst ? [conflict, row] : [row, conflict]);
+        host.attachWait = undefined;
+        await act(async () => { release(); });
+        const candidate = calls.slice(before);
+        assert.deepEqual(candidate.filter(call => call.op === "history").map(call => call.request?.cursor), [null, "0".repeat(32)]);
+        assert.deepEqual(candidate.filter(call => call.command === "terminal_detach" && call.viewId === candidateView).map(call => call.viewId),
+          [candidateView]);
+        assert(!candidate.some(call => /^terminal_(confirm_writer|input|resize|paste)/.test(call.command)));
+        assert(!candidate.some(call => call.command === "terminal_read" && call.viewId === candidateView));
+        if (!cold) {
+          await fixture.deliver(observerView, { data: [66], closed: false, writable: false, status: null, geometry: null });
+          const [observer] = await fixture.renderedTerminals();
+          assert.deepEqual(observer?.output, [65, 66]);
+        }
+      }, { tab: cold ? w1Tab : tab, backgroundTab: cold ? tab : w1Tab, readiness: service, managed, exposures: [exposure] });
+    });
+  }
+}
+
+test("a managed writer confirmation cannot adopt across a missing History revision", async () => {
+  const { managed, tab, exposure, row } = managedFixture("codex");
+  await withProductFixture([row], null, async fixture => {
+    const { host, calls, container } = fixture;
+    let confirm!: () => void;
+    host.confirmWriter = () => new Promise<void>(resolve => { confirm = resolve; });
+    await fixture.click(requestControl);
+    assert.equal(calls.filter(call => call.command === "terminal_confirm_writer").length, 1);
+    fixture.setCatalog([{ ...row, provider: null }]);
+    const [poll] = fixture.timerIds(5000, true);
+    await fixture.tick(poll);
+    const [observer] = await fixture.renderedTerminals();
+    assert(observer?.opened && !observer.disposed);
+    assert.equal(fixture.timerIds(9_000, false, 10_000).length, 1);
+    fixture.setCatalog([row]);
+    await fixture.tick(poll);
+    await act(async () => { confirm(); });
+    assert.doesNotMatch(container.textContent, /Ви керуєте/);
+    assert.deepEqual(calls.filter(call => call.command === "terminal_detach").map(call => call.viewId), [admittedView]);
+    assert(!calls.some(call => call.command === "terminal_read" && call.viewId === admittedView));
+    assert.equal(observer.disposed, false);
+  }, { tab, readiness: service, managed, exposures: [exposure] });
+});
 
 for (const conflictFirst of [true, false]) {
   test(`W1 Request Control refuses a contradictory provider (conflict first: ${conflictFirst})`, async () => {

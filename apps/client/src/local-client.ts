@@ -540,6 +540,7 @@ function parsePasteResult(value: unknown): PasteResult {
 interface TerminalPasteCallbacks {
   stage(gesture: PasteGesture, offset: number, data: number[]): Promise<PasteResult>;
   commit(gesture: PasteGesture, bytes: number): Promise<PasteResult>;
+  canAcknowledge?(view: string): boolean;
   ack(gesture: PasteGesture, receipt: string): Promise<PasteResult>;
   changed(): void;
 }
@@ -864,9 +865,11 @@ export class TerminalViewScope {
             ? result.result : "unknown");
           return;
         }
-        if (!this.owns(viewId) || this.callbacks.inputEligible?.() === false) { issue("unknown"); return; }
-        // @invariant: The exact receipt permits Ack after a read-only sample, even when completion polling lags.
-        if (this.pendingPaste !== gesture) { issue("unknown"); return; }
+        // The committed receipt belongs to this registered View even after its writer is disarmed.
+        if (!this.owns(viewId) || this.pendingPaste !== gesture || paste.canAcknowledge?.(viewId) === false) {
+          issue("unknown");
+          return;
+        }
         const ack = await paste.ack(gesture, result.receipt);
         if (!this.owns(viewId)) {
           if (ack.result !== "acknowledged") issue("unknown");
@@ -874,7 +877,7 @@ export class TerminalViewScope {
         }
         if (ack.result !== "acknowledged") { issue("unknown"); return; }
         this.acknowledgedPaste = gesture;
-        if (ack.writable && this.pendingPaste === gesture
+        if (ack.writable && this.pendingPaste === gesture && this.inputEligible && this.callbacks.inputEligible?.() !== false
           && this.writeGeneration === generation && samePaste(this.completion, gesture)) {
           this.snapshot++;
           this.incarnation = incarnation;

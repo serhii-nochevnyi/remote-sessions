@@ -1,4 +1,6 @@
 import type { DesktopSessionHistoryRow, ProviderReadiness, StopIdentity } from "./local-client.ts";
+import { sameHistoryClaim } from "./session-state.ts";
+import type { HistoryClaim } from "./session-state.ts";
 
 type ServiceIssue = "bundle_unavailable" | "tmux_required" | "state_unsafe" | "setup_incomplete" |
   "label_occupied" | "catalog_blocked" | "tmux_unavailable" | "agent_unavailable" |
@@ -53,17 +55,40 @@ export function sessionDiagnostic(row: DesktopSessionHistoryRow, fault: string |
   return { available, status } as const;
 }
 
+export interface StopClaim {
+  readonly operation: StopIdentity;
+  readonly claim: HistoryClaim;
+}
+
+export function matchesStopHistory(row: DesktopSessionHistoryRow | undefined, { claim, operation }: StopClaim): boolean {
+  if (!row || row.source_id !== null || !sameHistoryClaim(row, claim) ||
+      row.session_id !== operation.session_id || row.runtime_id !== operation.runtime_id) return false;
+  const journal = row.stop_operation?.operation;
+  return !journal || (journal.session_id === operation.session_id && journal.runtime_id === operation.runtime_id &&
+    journal.mutation_id === operation.mutation_id);
+}
+
+interface StopPresentationEvidence {
+  readonly current: DesktopSessionHistoryRow | undefined;
+  readonly pending: StopClaim | undefined;
+}
+
 export function historyStopPresentation(row: DesktopSessionHistoryRow, fault: string | null, verifiedRunning: boolean,
-  pendingStop?: StopIdentity) {
-  const diagnostic = sessionDiagnostic(row, fault, verifiedRunning);
-  const stopped = row.stop_operation?.status === "stopped";
-  const pending = pendingStop && row.source_id === null && pendingStop.session_id === row.session_id &&
-    pendingStop.runtime_id === row.runtime_id ? pendingStop : undefined;
-  const refreshOperation = stopped ? undefined : row.stop_operation?.operation ?? pending;
-  const runningWhileUnconfirmed = !fault && row.observation === "running" && refreshOperation !== undefined;
+  stop?: StopIdentity | StopPresentationEvidence) {
+  const evidence = stop && "current" in stop ? stop : undefined;
+  const journal = row.stop_operation;
+  const original = evidence?.pending ?? (journal?.status === "unconfirmed" ? { operation: journal.operation, claim: row } : undefined);
+  const proof = original && evidence
+    ? (!fault && matchesStopHistory(row, original) && matchesStopHistory(evidence.current, original) ? evidence.current : undefined)
+    : row;
+  const diagnostic = proof ? sessionDiagnostic(proof, fault, verifiedRunning) : { available: false, status: "unavailable" } as const;
+  const stopped = proof?.stop_operation?.status === "stopped";
+  const pending = stop && "mutation_id" in stop && row.source_id === null &&
+    stop.session_id === row.session_id && stop.runtime_id === row.runtime_id ? stop : undefined;
+  const refreshOperation = stopped ? undefined : original?.operation ?? pending;
   return {
     available: diagnostic.available,
-    status: stopped ? "stopped" : runningWhileUnconfirmed ? "running" : diagnostic.status,
+    status: stopped ? "stopped" : diagnostic.status,
     canStop: diagnostic.available && row.can_stop && !refreshOperation,
     refreshOperation,
   } as const;

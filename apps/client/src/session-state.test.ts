@@ -4,7 +4,7 @@ import test from "node:test";
 import type { TestContext } from "node:test";
 import xterm from "@xterm/xterm";
 import { localClient, parseChunk, parseInventory, readSessionHistory, TerminalDelivery, TerminalViewScope } from "./local-client.ts";
-import type { CreateStatus, Inventory, LocalCreate, RuntimeInfo, SessionHistoryRow, TerminalScope, TerminalStatus } from "./local-client.ts";
+import type { CreateStatus, DesktopSessionHistoryRow, Inventory, LocalCreate, RuntimeInfo, SessionHistoryRow, TerminalScope, TerminalStatus } from "./local-client.ts";
 import { PresentationStore, savedTab } from "./presentation-preferences.ts";
 import type { CreateExposure } from "./presentation-preferences.ts";
 import { acceptMountedRenderer, acknowledgeInitialTerminalGrid, adoptCurrentTerminal, attachCurrentTerminal, beginRestoredControl, beginTerminalReconnect, cancelTerminalReconnect,
@@ -347,6 +347,9 @@ function mountedNativeFixture(t: TestContext, row = nativeRuntime, historyContex
         const step = steps.get(command)?.shift();
         if (step) return step(args);
         if (command === "local_inventory") return replyInventory;
+        if (command === "local_session_product" && history) {
+          return { result: "history", rows: [...history.values()].map(nativeHistoryRow), next_cursor: null };
+        }
         if (command === "terminal_detach" || command === "terminal_confirm_writer") return;
         assert.fail(`unexpected native invoke ${command}`);
       },
@@ -2598,6 +2601,47 @@ function restoredFixture(t: TestContext, row = { ...w1History, origin: "managed"
   return { ...fixture, store, beginAttach, thirdTab, historyRow: row };
 }
 
+test("a verified managed saved tab keeps its provider when the other History fields are unchanged", () => {
+  const row: SessionHistoryRow = { ...w1History, origin: "managed", source_id: null, original_owner: null };
+  const tab = { runtimeId, sessionId: nativeRuntime.session_id };
+  const history = (claim: SessionHistoryRow) => new Map([[claim.session_id, claim]]);
+  const sample = inventory(nativeRuntime);
+  const verified = verifiedSavedTab(tab, history(row), sample);
+  assert.equal(verified?.managedClaim, row);
+  assert.equal(verified?.identity.provider, "codex");
+  assert.equal(verifiedSavedTab(tab, history({ ...row, display_name: "New title" }), sample, undefined, row)?.identity.provider, "codex");
+  assert.equal(verifiedSavedTab(tab, history({ ...row, provider: "claude_code" }), sample, undefined, row), undefined);
+  assert.equal(verifiedSavedTab(tab, history({ ...row, provider: null }), sample, undefined, row), undefined);
+});
+
+test("a parked managed attach cannot cross an overtaken History claim revision", { timeout: 5000 }, async () => {
+  const row: DesktopSessionHistoryRow = { ...w1History, origin: "managed", source_id: null, original_owner: null,
+    title_revision: 0, can_stop: false, stop_operation: null };
+  const tab = { runtimeId, sessionId: nativeRuntime.session_id };
+  const views = { open: [runtimeId], active: runtimeId };
+  const sample = inventory(nativeRuntime);
+  const verified = verifiedSavedTab(tab, new Map([[row.session_id, row]]), sample);
+  const reply = nativeAttachment(firstView);
+  const detachments: string[] = [];
+  const proof = deferred<readonly DesktopSessionHistoryRow[]>();
+  const entered = deferred<void>();
+  let revision = {};
+  const connecting = attachCurrentTerminal(runtimeId, null, "observer",
+    () => restoredTerminalPanel(views, tab, verified, undefined, 0, sample, true, false, revision).intent,
+    () => true, () => true, Promise.resolve(), {
+      async attach() { return reply; },
+      async detach(view) { detachments.push(view); },
+      async inventory() { return sample; },
+      async terminalStatus() { return reply.status; },
+      async history() { entered.resolve(); return proof.promise; },
+    });
+  await entered.promise;
+  revision = {};
+  proof.resolve([row]);
+  assert.equal(await connecting, undefined);
+  assert.deepEqual(detachments, [firstView]);
+});
+
 async function observeNativeReadiness(t: TestContext, fixture: MountedFixture,
   mounted: NonNullable<Awaited<ReturnType<MountedFixture["connect"]>>>) {
   const read = fixture.park("terminal_read");
@@ -2648,6 +2692,7 @@ for (const [field, enrolled, conflictFirst, exactExit] of [
   ["runtime_id", false, true], ["runtime_id", false, false],
   ["runtime_id", false, true, true],
   ["operation_id", false, true], ["workspace_id", false, true],
+  ["provider", false, true], ["provider", false, false],
   ["source_id", false, true], ["source_id", true, true], ["original_owner", true, true],
 ] as const) {
   test(`fresh same-Session History retires a ${enrolled ? "W1" : "local"} View with conflicting ${field} (${conflictFirst ? "conflict first" : "conflict last"}${exactExit ? ", exact exit" : ""})`, { timeout: 5000 }, async t => {
@@ -2669,7 +2714,7 @@ for (const [field, enrolled, conflictFirst, exactExit] of [
     const history = fixture.historyRow;
     const conflict = field === "original_owner"
       ? { ...history, original_owner: { ...history.original_owner!, sourceId: secondTab } }
-      : { ...history, [field]: secondTab };
+      : { ...history, [field]: field === "provider" ? "claude_code" : secondTab };
     const exact: SessionHistoryRow = exactExit ? { ...history, observation: "confirmed_exited" } : history;
     const claims = conflictFirst ? [conflict, exact] : [exact, conflict];
     assert.deepEqual(fixture.publishHistory(...claims), { mode: "missing" });
@@ -4131,9 +4176,9 @@ test("the sidebar, saved restore and mounted renderer use the checked production
   assert.match(app, /showCreated\(decision, "user"\)[\s\S]+approveExternal\(latest\)[\s\S]+if \(retry && latestRecord\?\.state === "view-closed"\) reconnectClosedTerminal\(id, latestRecord.binding, latestRecord.attempt\)[\s\S]+if \(retry && latestRecord\?\.state === "retired"\)/);
   assert.match(app, /beginTerminalReconnect\(currentAttachment\(id, binding, attempt\)[\s\S]+onReconnectClosed=\{reconnectClosedTerminal\}/);
   assert.match(app, /const reconnectClosedTerminal = useCallback\([\s\S]+refreshHistory\(\).then\(rows => \{[\s\S]+w1HistoryInventory\(rows\?\.get\(w1.sessionId\), w1\)[\s\S]+reconnectCurrentTerminal\(id, binding, attempt\)/);
-  assert.match(app, /verifiedLabSavedTab\(tab, observed, exposure, externalRef.current.get\(id\)\)[\s\S]+verifiedSavedTab\(tab, historyCurrent.current, observed, exposure\)/);
+  assert.match(app, /verifiedLabSavedTab\(tab, observed, exposure, externalRef.current.get\(id\)\)[\s\S]+verifiedSavedTab\(tab, historyCurrent.current, observed, exposure, restoration\?\.claim\)/);
   assert.match(app, /const panelFor = useCallback\([\s\S]+restoredTerminalPanel\(views, tab, canObserve \? verifyRestored[\s\S]+return panelFor\(id, record\)/);
-  assert.match(app, /historyWorkspaceGroups\(history.rows \?\? \[\]\)[\s\S]+key=\{group.workspaceId \?\? "unavailable"\}[\s\S]+key=\{row.session_id\}[\s\S]+selectHistory\(row.session_id\)/);
+  assert.match(app, /historyWorkspaceGroups\(\[\.\.\.historyBySession.values\(\)\]\)[\s\S]+key=\{group.workspaceId \?\? "unavailable"\}[\s\S]+key=\{row.session_id\}[\s\S]+selectHistory\(row.session_id\)/);
   assert.match(app, /catalogOnlyFault\(currentServices.current\)[\s\S]+terminalPanel\(views, id, w1 && canObserve \? w1HistoryInventory\(row, w1\) : observed/);
   assert.match(app, /if \(!canObserveInventory\) \{\s*publishInventory[\s\S]+\}, \[canObserveInventory, publishInventory\]\)/);
   assert.match(app, /Завантажуємо історію сесій…[\s\S]+Немає відкритих вкладок[\s\S]+Ще немає сесій/);
