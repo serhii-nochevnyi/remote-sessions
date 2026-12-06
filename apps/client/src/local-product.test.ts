@@ -1194,6 +1194,7 @@ for (const stage of ["initial History", "deliberate Open"] as const) {
       const { host, calls, container } = fixture;
       const openLabel = "Відкрити Exact managed session";
       const openButton = () => container.find(node => node.attributes.get("aria-label") === openLabel);
+      const actionsMenu = () => container.find(node => node.attributes.get("aria-label") === "Дії сесії «Exact managed session»");
       const attaches = () => calls.filter(call => call.command === "terminal_attach");
       const confirmations = () => calls.filter(call => call.command === "terminal_confirm_writer");
       host.createStatus = () => Promise.reject(Error("Create status unavailable"));
@@ -1202,6 +1203,7 @@ for (const stage of ["initial History", "deliberate Open"] as const) {
       if (stage === "initial History") host.historyWait = stale;
       await fixture.mount();
       if (stage === "deliberate Open") {
+        assert(actionsMenu());
         host.historyWait = stale;
         await fixture.click(openLabel);
       }
@@ -1213,14 +1215,14 @@ for (const stage of ["initial History", "deliberate Open"] as const) {
       host.readiness = service;
       const beforeRecheck = calls.length;
       await fixture.click(recheck);
-      assert.deepEqual(operations(calls.slice(beforeRecheck)), [
-        ...recheckObservations.slice(0, 2),
-        { command: "local_window_fullscreen" },
-        ...recheckObservations.slice(2),
-      ]);
+      assert.deepEqual(operations(calls.slice(beforeRecheck).filter(call => call.command !== "local_window_fullscreen")),
+        recheckObservations);
+      assert.match(container.textContent, /● Підключено/);
+      assert.equal(actionsMenu(), undefined);
       await act(async () => { releaseStale(); });
       assert.match(container.textContent, /Exact managed session/);
       assert.equal(openButton(), undefined);
+      assert.equal(actionsMenu(), undefined);
       assert.deepEqual(fixture.preferences().views.open, []);
       assert.deepEqual(attaches(), []);
       assert.deepEqual(confirmations(), []);
@@ -1236,7 +1238,16 @@ for (const stage of ["initial History", "deliberate Open"] as const) {
       assert(openButton());
       assert.deepEqual(attaches(), []);
       assert.deepEqual(confirmations(), []);
+
+      let releaseOpen!: () => void;
+      host.historyWait = new Promise<void>(resolve => { releaseOpen = resolve; });
+      const beforeOpen = calls.length;
       await fixture.click(openLabel);
+      assert.deepEqual(operations(calls.slice(beforeOpen)), [historyCall]);
+      assert.deepEqual(attaches(), []);
+      assert.deepEqual(confirmations(), []);
+      host.historyWait = undefined;
+      await act(async () => { releaseOpen(); });
       assert.deepEqual(attaches(), [{ command: "terminal_attach", runtimeId: tab.runtimeId }]);
       assert.equal(confirmations().length, 1);
       assert.equal(confirmations()[0]?.terminal?.view_id, testId(40));

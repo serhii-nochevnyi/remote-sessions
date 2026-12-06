@@ -270,14 +270,26 @@ export default function App() {
   const observedHistorySequence = useRef(0);
   const historyLivenessRevision = useRef<{ initial?: true }>({ initial: true });
   const observedHistoryRevision = useRef<object | null>(null);
+  const historyCurrent = useRef<ReadonlyMap<string, DesktopSessionHistoryRow> | null>(null);
   const historyIsCurrent = useCallback(() => actionsReady() &&
     observedHistoryRevision.current === historyLivenessRevision.current, [actionsReady]);
+  const publishHistoryClaims = useCallback((current: ReadonlyMap<string, DesktopSessionHistoryRow> | null) => {
+    historyCurrent.current = current;
+    if (!current) observedHistoryRevision.current = null;
+    const revalidate = (claim: LocalHistoryClaim) => {
+      if (!sameRunningHistoryClaim(current?.get(claim.row.session_id), claim.row)) claim.invalidated = true;
+    };
+    if (selectingLocalHistory.current) revalidate(selectingLocalHistory.current);
+    for (const { claim } of localHistoryOpens.current.values()) revalidate(claim);
+    for (const restoration of managedRestorations.current.values()) {
+      const row = current?.get(restoration.claim.session_id);
+      if (row?.observation !== "running" || !sameHistoryClaim(row, restoration.claim)) restoration.revision = {};
+    }
+  }, []);
   const advanceHistoryRevision = useCallback(() => {
     historyLivenessRevision.current = {};
-    if (selectingLocalHistory.current) selectingLocalHistory.current.invalidated = true;
-    for (const { claim } of localHistoryOpens.current.values()) claim.invalidated = true;
-    for (const restoration of managedRestorations.current.values()) restoration.revision = {};
-  }, []);
+    publishHistoryClaims(null);
+  }, [publishHistoryClaims]);
   const inspectServices = useCallback(async (action: ServiceAction, mode: "foreground" | "background" | "initial" = "foreground",
     restoration: W1Restoration | null = null) => {
     const background = mode === "background";
@@ -360,24 +372,10 @@ export default function App() {
   const appliedInventory = useRef(0);
   const installed = localDesktop && services?.setup !== "lab";
   const [history, setHistory] = useState<{ rows: readonly DesktopSessionHistoryRow[] | null; fault: string | null }>({ rows: null, fault: null });
-  const historyCurrent = useRef<ReadonlyMap<string, DesktopSessionHistoryRow> | null>(null);
   const historyConflicts = useRef({ sessions: new Set<string>(), runtimes: new Set<string>() });
   const historyRequest = useRef<object | null>(null);
   const contestedStopViews = useRef(new Set<BoundTerminal>());
   const providerFencedViews = useRef(new WeakSet<BoundTerminal>());
-  const publishHistoryClaims = useCallback((current: ReadonlyMap<string, DesktopSessionHistoryRow> | null) => {
-    historyCurrent.current = current;
-    if (!current) observedHistoryRevision.current = null;
-    const revalidate = (claim: LocalHistoryClaim) => {
-      if (!sameRunningHistoryClaim(current?.get(claim.row.session_id), claim.row)) claim.invalidated = true;
-    };
-    if (selectingLocalHistory.current) revalidate(selectingLocalHistory.current);
-    for (const { claim } of localHistoryOpens.current.values()) revalidate(claim);
-    for (const restoration of managedRestorations.current.values()) {
-      const row = current?.get(restoration.claim.session_id);
-      if (row?.observation !== "running" || !sameHistoryClaim(row, restoration.claim)) restoration.revision = {};
-    }
-  }, []);
   const [w1Intents, setW1Intents] = useState<ReadonlyMap<string, W1HistoryIntent>>(() => new Map());
   const w1IntentsRef = useRef(w1Intents);
   const [external, setExternal] = useState<ReadonlyMap<string, { operationId: string | null; sessionId: string }>>(() => new Map());
@@ -498,7 +496,6 @@ export default function App() {
       });
       if (!currentRevision) {
         // A crossed response can update the sidebar without publishing claims for actions or Views.
-        publishHistoryClaims(null);
         publishDisplay(pendingStopsRef.current);
         return null;
       }
@@ -554,7 +551,7 @@ export default function App() {
       return current;
     } catch (error) {
       if (request !== historyRequest.current || inLab()) return null;
-      publishHistoryClaims(null);
+      if (livenessRevision === historyLivenessRevision.current) publishHistoryClaims(null);
       setHistory(previous => ({ ...previous, fault: error instanceof Error ? error.message :
         "Не вдалося завантажити історію сесій. Перевірте локальні служби й повторіть перевірку." }));
       return null;
