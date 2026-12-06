@@ -616,10 +616,11 @@ def history(run, agent):
             require(identifier(session), "Invalid typed History Session ID")
             evidence = {
                 name: row[name] for name in (
-                    "runtime_id", "origin", "operation_id", "observation", "title_revision",
+                    "runtime_id", "operation_id", "title_revision",
                     "source_id", "original_owner", "workspace_id", "provider",
                 )
             }
+            evidence.update({name: field(row, name) for name in ("origin", "observation")})
             evidence["title_digest"] = token(row["display_name"])
             evidence["stop_operation"] = history_stop(row)
             if session in rows:
@@ -642,7 +643,7 @@ def agent_unavailable(run):
         health(run)
     except (FileNotFoundError, ConnectionRefusedError):
         return True
-    except (Hold, OSError, ValueError) as error:
+    except (OSError, ValueError) as error:
         raise Hold("Agent Health could not establish the catalog outage") from error
     return False
 
@@ -2277,6 +2278,11 @@ def test_installed_agent_identity(directory, producer_path, record, digest, firs
             assert stable["readiness"] == readiness and stable["operations"] == {}
             with patch.dict(pages, {"next": {"result": "stop"}}):
                 grade("complete-contradiction", 1, "Unexpected typed history result")
+            for key in ("origin", "observation"):
+                incomplete = copy.deepcopy(last)
+                incomplete["rows"][0].pop(key)
+                with patch.dict(pages, {"next": incomplete}):
+                    grade(f"missing-history-{key}", 2, f"Missing observation field {key}")
 
             before = installed_sample("codex_open", record)
             custody = before["catalog_custody_digest"]
@@ -2309,7 +2315,7 @@ def test_installed_agent_identity(directory, producer_path, record, digest, firs
                     raise AssertionError("Recovery during sampling yielded outage custody")
             assert requests == [("health", None), ("health", None)]
 
-            for incomplete in (Hold("Typed agent response unavailable"), TimeoutError(),
+            for incomplete in (Hold("Typed agent response unavailable"), TimeoutError(), ConnectionResetError(),
                                Fail("Typed health disagrees with the OS peer")):
                 for probes in ([incomplete], [ConnectionRefusedError(), incomplete]):
                     with patch(__name__ + ".health", side_effect=probes) as probe, \
