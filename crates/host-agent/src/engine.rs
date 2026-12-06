@@ -2907,11 +2907,14 @@ impl Engine {
         let mut candidates = Vec::new();
         let mut sessions = Vec::new();
         for record in rows {
-            if record.row.runtime_id.is_none() || record.row.origin == HistoryOrigin::EnrolledW1 {
+            if record.row.origin == HistoryOrigin::EnrolledW1 {
                 continue;
             }
+            let Some(cursor) = record.stop_cursor() else {
+                continue;
+            };
             record.row.can_stop = false;
-            sessions.push(record.row.session_id);
+            sessions.push(cursor);
             candidates.push(record);
         }
         if sessions.is_empty() || AsyncInstant::now() >= deadline {
@@ -2927,19 +2930,21 @@ impl Engine {
             Self::withhold_history_liveness(candidates);
             return;
         };
-        for (record, current) in candidates.into_iter().zip(current) {
+        for (record, (current, intervening_stop)) in candidates.into_iter().zip(current) {
             let Some(current) = current.filter(|current| record.same_runtime_proof(current)) else {
                 record.row.observation = HistoryObservation::Unavailable;
                 record.row.stop_operation = None;
+                record.stop = None;
                 continue;
             };
             record.row.stop_operation = current.row.stop_operation;
             if current.row.observation == HistoryObservation::ConfirmedExited {
                 record.row.observation = HistoryObservation::ConfirmedExited;
-            } else if record.stop != current.stop {
+            } else if intervening_stop || record.stop != current.stop {
                 // Liveness sampled under an older journal cannot corroborate the new Stop.
                 Self::withhold_history_liveness([&mut *record]);
             }
+            record.stop = current.stop;
             // The final catalog snapshot is the publication point for the
             // journal. The Stop request acquires the Runtime lane and checks it again.
             record.row.can_stop = record.row.observation == HistoryObservation::Running
@@ -3029,6 +3034,14 @@ impl Engine {
             self.enrich_history_row(catalog, &mut record, deadline)
                 .await;
             Self::refresh_history_stops(catalog, std::slice::from_mut(&mut record), deadline).await;
+            if record
+                .stop
+                .as_ref()
+                .and_then(|stop| stop.witness.as_ref())
+                .is_some_and(|stop| stop.terminal != *target)
+            {
+                return Ok(Response::TerminalChanged {});
+            }
             ensure!(
                 AsyncInstant::now() < deadline
                     && record.row.observation == HistoryObservation::ConfirmedExited,
@@ -6930,17 +6943,17 @@ impl Engine {
             if AsyncInstant::now() < effect_deadline
                 && let Ok(child) = command.spawn()
             {
-                dispatch.dispatched();
+                let settlement = dispatch.dispatched();
                 owners.revoke(operation.runtime_id);
-                Ok(child)
+                Ok((child, settlement))
             } else {
                 Err(dispatch)
             }
         } else {
             Err(dispatch)
         };
-        let child = match launch {
-            Ok(child) => child,
+        let (child, settlement) = match launch {
+            Ok(dispatched) => dispatched,
             Err(dispatch) => {
                 let settled = dispatch.abandon().await;
                 if let Some(issue) = compatibility_issue {
@@ -6972,7 +6985,7 @@ impl Engine {
             StopDisposition::Settled
         };
 
-        let advance = catalog.persist_stop_reply(&saved, disposition, admitted);
+        let advance = settlement.wait_for_settlement(disposition);
         #[cfg(all(test, target_os = "macos"))]
         let advance = async {
             tokio::pin!(advance);

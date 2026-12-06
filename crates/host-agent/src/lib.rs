@@ -1577,6 +1577,42 @@ mod w1_create_tests {
             (StopDisposition::Witnessed, StopStatus::Stopped)
         };
         assert_eq!(saved.disposition, disposition);
+        if !refuse {
+            // Hold the final exact-absence transition after the guarded reply
+            // is durable. Refresh must settle from that witness without a new Stop.
+            reader.execute_batch("BEGIN DEFERRED").unwrap();
+            assert_eq!(armed(), "witnessed");
+            let (entered, commit) = lane.pause_stop_commit_fixture().await;
+            let refresh = engine.desktop_session(&lane, stop_request(operation, false));
+            tokio::pin!(refresh);
+            tokio::select! {
+                result = &mut refresh => panic!("Stop refresh returned before final settlement: {result:?}"),
+                result = timeout(IO_TIMEOUT, entered) => result.unwrap().unwrap(),
+            }
+            commit.send(true).unwrap();
+            assert_eq!(
+                refresh.await,
+                DesktopSessionResponse::Stop {
+                    operation,
+                    status: StopStatus::Unconfirmed
+                }
+            );
+            assert_eq!(armed(), "witnessed");
+            assert!(engine.stops.active.try_write().is_err());
+            reader.execute_batch("ROLLBACK").unwrap();
+            drop(
+                timeout(IO_TIMEOUT, engine.stops.active.write())
+                    .await
+                    .unwrap(),
+            );
+            let final_record = lane
+                .run(move |db, _| Ok(db.stop_record(operation.mutation_id)?.unwrap()))
+                .await
+                .unwrap();
+            assert_eq!(final_record.operation, operation);
+            assert_eq!(final_record.witness, saved.witness);
+            assert_eq!(final_record.disposition, StopDisposition::Stopped);
+        }
         for submit in [false, true] {
             assert_eq!(
                 engine
@@ -2904,6 +2940,130 @@ mod w1_create_tests {
 
     #[cfg(all(target_os = "macos", debug_assertions))]
     #[tokio::test]
+    async fn w3_history_open_reproves_original_route_at_dispatch_and_return() {
+        use model::{
+            CommittedGeometry, ObservationState, TerminalSize, TerminalStatus, TerminalView,
+        };
+        use tokio::{sync::Notify, time::timeout};
+
+        let original = Fixture::new();
+        let (_master, _slave, tty) = observation_pty();
+        original.birth_device(&tty);
+        let (source, runtimes) = original_w1_agent_fixture(&original, 1).await;
+        let runtime = &runtimes[0];
+        let destination = Fixture::new();
+        let lane = destination.lane().await;
+        assert_eq!(source.enroll(&lane).await.unwrap(), 1);
+        let (session, runtime_id) = (runtime.session_id, runtime.runtime_id);
+        let proof = lane
+            .run(move |db, _| db.w1_history_target(session, runtime_id))
+            .await
+            .unwrap()
+            .unwrap();
+        let catalog::LegacyHistoryProof::W1 { terminal, .. } = &proof else {
+            panic!("expected an original W1 terminal route");
+        };
+        let status = TerminalStatus {
+            terminal: TerminalView {
+                target: terminal.clone(),
+                view_id: Uuid::nil(),
+                agent_epoch: Uuid::new_v4(),
+            },
+            committed: CommittedGeometry {
+                size: TerminalSize {
+                    cols: runtime.width,
+                    rows: runtime.height,
+                },
+                revision: 0,
+                intent: None,
+            },
+            epoch: None,
+            provider: None,
+            observation: ObservationState::Observed,
+        };
+        let replies = source.prepare_open(status.clone());
+        let generation = fs::read(original.root.join("generation")).unwrap();
+        let invocation_count = || replies.requests.load(Ordering::Relaxed);
+        let mut expected_requests = 0;
+        for lose_agent in [true, false] {
+            for during_reply in [false, true] {
+                source.replace_after(0);
+                let admission = Notify::new();
+                let finish_admission = Notify::new();
+                let opening = source.open(proof.clone(), Uuid::new_v4(), async || {
+                    admission.notify_one();
+                    if !during_reply {
+                        finish_admission.notified().await;
+                    }
+                    Ok(())
+                });
+                tokio::pin!(opening);
+                tokio::select! {
+                    result = &mut opening => panic!("W1 Open returned before admission: {result:?}"),
+                    result = timeout(IO_TIMEOUT, admission.notified()) => result.unwrap(),
+                }
+                if during_reply {
+                    tokio::select! {
+                        result = &mut opening => panic!("W1 Open returned before its reply: {result:?}"),
+                        result = timeout(IO_TIMEOUT, replies.received.notified()) => result.unwrap(),
+                    }
+                    expected_requests += 1;
+                }
+                assert_eq!(invocation_count(), expected_requests);
+                if lose_agent {
+                    source.replace_peer();
+                } else {
+                    original.set("generation", Uuid::new_v4().to_string());
+                }
+                if during_reply {
+                    replies.proceed.notify_one();
+                } else {
+                    finish_admission.notify_one();
+                }
+                let refusal = opening.await.unwrap_err();
+                assert_eq!(
+                    refusal.to_string(),
+                    if lose_agent {
+                        "Original W1 peer changed"
+                    } else {
+                        "Original W1 tmux generation changed"
+                    }
+                );
+                assert_eq!(invocation_count(), expected_requests);
+                if lose_agent {
+                    source.restore(1);
+                } else {
+                    original.set("generation", &generation);
+                }
+            }
+        }
+
+        let view_id = Uuid::new_v4();
+        let opening = source.open(proof, view_id, async || Ok(()));
+        tokio::pin!(opening);
+        tokio::select! {
+            result = &mut opening => panic!("W1 Open returned before its stable reply: {result:?}"),
+            result = timeout(IO_TIMEOUT, replies.received.notified()) => result.unwrap(),
+        }
+        replies.proceed.notify_one();
+        let (directory, tmux, observed) = opening.await.unwrap();
+        assert_eq!(directory, original.root);
+        assert_eq!(tmux, original.root.join("tmux"));
+        assert_eq!(
+            observed,
+            TerminalStatus {
+                terminal: TerminalView {
+                    view_id,
+                    ..status.terminal
+                },
+                ..status
+            }
+        );
+        assert_eq!(invocation_count(), expected_requests + 1);
+    }
+
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    #[tokio::test]
     async fn w3_history_lifecycle_queued_w1_enrollment() {
         let original = Fixture::new();
         let (_master, _slave, tty) = observation_pty();
@@ -3153,6 +3313,52 @@ mod w1_create_tests {
         };
         let names = fs::read(original.root.join("names")).unwrap();
         let dead = format!("{}.dead", runtime.tmux_name);
+        let source_before = fs::read(original.catalog.join("catalog.sqlite3")).unwrap();
+        for (change, issue) in [
+            (
+                "ALTER TABLE workspaces ADD COLUMN incompatible TEXT".into(),
+                ProductIssue::CatalogUnsupported,
+            ),
+            (
+                "PRAGMA journal_mode = WAL".into(),
+                ProductIssue::CatalogUnsupported,
+            ),
+            (
+                format!(
+                    "UPDATE catalog_meta SET provision = '{}' WHERE singleton = 1",
+                    Uuid::new_v4()
+                ),
+                ProductIssue::CatalogUnsafe,
+            ),
+        ] {
+            let incompatible = Fixture::new();
+            let incompatible_lane = incompatible.lane().await;
+            let path = incompatible.catalog.join("catalog.sqlite3");
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch(&change).unwrap();
+            db.close().unwrap();
+            let before = fs::read(&path).unwrap();
+            assert_eq!(
+                incompatible_lane
+                    .run_enrollment(
+                        rows.clone(),
+                        source.clone(),
+                        original.catalog.clone(),
+                        expected.clone(),
+                        |_| -> Result<(), ProductIssue> {
+                            panic!("incompatible destination reached original peer reproof")
+                        },
+                    )
+                    .await,
+                Err(issue),
+            );
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(
+                fs::read(original.catalog.join("catalog.sqlite3")).unwrap(),
+                source_before
+            );
+            assert_eq!(observe().unwrap(), expected);
+        }
         for (file, stale, live) in [
             (dead.as_str(), b"1\n".as_slice(), b"0\n".as_slice()),
             ("names", b"".as_slice(), names.as_slice()),
@@ -3187,6 +3393,56 @@ mod w1_create_tests {
             .await
             .unwrap();
         }
+        let tmux_path = original.root.join("tmux");
+        let tmux = fs::read_to_string(&tmux_path).unwrap();
+        let last_birth_line = r#"            "$(cat tty)" "$(option_value "$name.initializer")" "$(option_value "$name.birth")""#;
+        assert_eq!(tmux.matches(last_birth_line).count(), 1);
+        let turnover = tmux.replace(
+            last_birth_line,
+            &format!(
+                "{last_birth_line}\n{}",
+                r#"          if test -f generation-after-birth; then
+            if test -f birth-sampled; then
+              mv generation-after-birth generation
+            else
+              touch birth-sampled
+            fi
+          fi"#,
+            ),
+        );
+        let generation = fs::read(original.root.join("generation")).unwrap();
+        let replacement = Uuid::new_v4().to_string();
+        tests::fixture_program(&tmux_path, &turnover);
+        original.set("generation-after-birth", &replacement);
+        assert_eq!(
+            lane.run_enrollment(
+                rows.clone(),
+                source.clone(),
+                original.catalog.clone(),
+                expected.clone(),
+                retention_check(),
+            )
+            .await,
+            Err(ProductIssue::PendingUnavailable)
+        );
+        assert_eq!(
+            fs::read_to_string(original.root.join("generation")).unwrap(),
+            replacement
+        );
+        assert_eq!(
+            fs::read(original.catalog.join("catalog.sqlite3")).unwrap(),
+            source_before
+        );
+        assert_eq!(observe().unwrap(), expected);
+        lane.run(move |db, _| {
+            assert!(db.history_exact(session_id)?.is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        original.set("generation", generation);
+        tests::fixture_program(&tmux_path, &tmux);
+
         let catalog_path = original.catalog.join("catalog.sqlite3");
         let write_provision = |id| {
             let path = catalog_path.clone();
@@ -3721,15 +3977,65 @@ mod w1_create_tests {
             runtime_id: busy.runtime_id,
             mutation_id: Uuid::new_v4(),
         };
+        let history_request = || DesktopSessionRequest::History {
+            cursor: Some(before.simple().to_string()),
+        };
+        let settled_page = engine.desktop_session(&lane, history_request());
+        tokio::pin!(settled_page);
+        tokio::select! {
+            result = &mut settled_page => panic!("History published before the settlement barrier: {result:?}"),
+            result = timeout(HISTORY_RESPONSE_LIMIT, sampled.notified()) => result.unwrap(),
+        }
+        let intervening = StopIdentity {
+            mutation_id: Uuid::new_v4(),
+            ..operation
+        };
+        let witness = catalog::StopWitness {
+            agent_epoch: Uuid::new_v4(),
+            generation,
+            terminal: stop_target.clone(),
+            attempt: proof.launched_identity(),
+        };
+        lane.run(move |db, _| {
+            use catalog::StopDisposition::{Armed, NotStopped, Settled};
+            assert!(db.record_stop(intervening, Some(witness.clone()), Armed)?);
+            assert!(db.advance_stop(intervening, &witness, Armed, Settled)?);
+            assert!(db.advance_stop(intervening, &witness, Settled, NotStopped)?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        publish.notify_one();
+        let DesktopSessionResponse::History { rows, next_cursor } = settled_page.await else {
+            panic!("expected a continuation page after intervening Stop settlement");
+        };
+        assert_eq!(
+            rows.iter().map(|row| row.session_id).collect::<Vec<_>>(),
+            order[1..HISTORY_PAGE_LIMIT + 1]
+        );
+        assert_eq!(
+            next_cursor,
+            Some(order[HISTORY_PAGE_LIMIT].simple().to_string())
+        );
+        assert_eq!(rows[0].observation, HistoryObservation::Unavailable);
+        assert!(!rows[0].can_stop);
+        assert!(rows[0].stop_operation.is_none());
+        assert_running_history_row(&rows[1], healthy);
+        let DesktopSessionResponse::History { rows, .. } =
+            engine.desktop_session(&lane, history_request()).await
+        else {
+            panic!("expected a fresh History page after Stop settlement");
+        };
+        assert_running_history_row(&rows[0], busy);
+
+        *engine.history_before_publish.lock().unwrap() = Some(engine::HistoryPublishPause {
+            observed: sampled.clone(),
+            proceed: publish.clone(),
+        });
         let dispatch_log = fixture.root.join("stop-dispatched");
         let stopped = fixture.root.join("stopped");
         fixture.set("stop-reply-lost-before-effect", "");
-        let late_page = engine.desktop_session(
-            &lane,
-            DesktopSessionRequest::History {
-                cursor: Some(before.simple().to_string()),
-            },
-        );
+        let late_page = engine.desktop_session(&lane, history_request());
         tokio::pin!(late_page);
         tokio::select! {
             result = &mut late_page => panic!("History published before the barrier: {result:?}"),
@@ -4823,11 +5129,6 @@ pub mod w1_history {
         }
 
         async fn check_tmux_peer(&self, pid: u32) -> Result<()> {
-            #[cfg(test)]
-            if self.scope.fixture_agent_executable.is_some() {
-                self.verify_tmux_source(pid)?;
-                return Ok(());
-            }
             self.tmux_connection(pid).await?;
             Ok(())
         }
@@ -4867,27 +5168,18 @@ pub mod w1_history {
             Ok(())
         }
 
-        fn verify_tmux_source(&self, pid: u32) -> Result<()> {
-            let expected_executable = self.tmux_client.as_path();
-            #[cfg(test)]
-            let (pid, expected_executable) = match &self.scope.fixture_agent_executable {
-                Some(executable) => (self.source.agent_pid, executable.as_path()),
-                None => (pid, expected_executable),
-            };
-            let identity = process_identity(pid)?;
+        async fn recheck_open_route(
+            &self,
+            agent: &UnixStream,
+            generation: ServerGeneration,
+        ) -> Result<()> {
+            let tmux = self.tmux_connection(generation.pid).await?;
             ensure!(
-                identity.birth == self.source.tmux_birth
-                    && identity.executable == expected_executable
-                    && tmux_executable(&self.source.tmux, self.scope.uid)?
-                        == (self.tmux_client.clone(), self.source.tmux_binary)
-                    && socket(
-                        &self.scope.state.join("tmux.sock"),
-                        self.scope.uid,
-                        &[0o600, 0o700]
-                    )? == self.source.tmux_socket,
-                "Original W1 tmux source changed"
+                self.engine().generation().await? == generation,
+                "Original W1 tmux generation changed"
             );
-            Ok(())
+            self.verify_tmux_peer(&tmux, generation.pid)?;
+            Self::verify_agent_peer(&self.scope, &self.source, agent)
         }
 
         fn recheck_enrollment(
@@ -4901,17 +5193,8 @@ pub mod w1_history {
             let (agent, tmux) = runtime.block_on(async {
                 tokio::time::timeout_at(deadline, async {
                     let agent = Self::connection(&self.scope, &self.source).await?;
-                    #[cfg(test)]
-                    let tmux = if self.scope.fixture_agent_executable.is_some() {
-                        self.verify_tmux_source(generation.pid)?;
-                        UnixStream::connect(self.scope.state.join("tmux.sock")).await?
-                    } else {
-                        self.tmux_connection(generation.pid).await?
-                    };
-                    #[cfg(not(test))]
                     let tmux = self.tmux_connection(generation.pid).await?;
                     recheck_enrollment_targets(self.engine(), generation, targets).await?;
-                    self.verify_tmux_source(generation.pid)?;
                     Ok::<_, anyhow::Error>((agent, tmux))
                 })
                 .await?
@@ -4920,11 +5203,6 @@ pub mod w1_history {
                 .verify()
                 .map_err(|issue| anyhow::anyhow!("Original catalog unavailable ({issue:?})"))?;
             Self::verify_agent_peer(&self.scope, &self.source, &agent)?;
-            #[cfg(test)]
-            if self.scope.fixture_agent_executable.is_none() {
-                self.verify_tmux_peer(&tmux, generation.pid)?;
-            }
-            #[cfg(not(test))]
             self.verify_tmux_peer(&tmux, generation.pid)?;
             ensure!(
                 tokio::time::Instant::now() < deadline,
@@ -5024,6 +5302,10 @@ pub mod w1_history {
         while let Some(result) = probes.join_next().await {
             result??;
         }
+        ensure!(
+            engine.generation().await? == generation,
+            "Original W1 tmux generation changed during target reproof"
+        );
         Ok(())
     }
 
@@ -5056,6 +5338,16 @@ pub mod w1_history {
         joins: std::sync::atomic::AtomicUsize,
         replace_at: std::sync::atomic::AtomicUsize,
         replacement: std::sync::Mutex<Option<UnixListener>>,
+        #[cfg(debug_assertions)]
+        open: std::sync::Mutex<Option<Arc<OpenFixture>>>,
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) struct OpenFixture {
+        status: TerminalStatus,
+        pub(crate) requests: std::sync::atomic::AtomicUsize,
+        pub(crate) received: tokio::sync::Notify,
+        pub(crate) proceed: tokio::sync::Notify,
     }
 
     #[cfg(test)]
@@ -5124,6 +5416,8 @@ pub mod w1_history {
             };
             let mut reply = serde_json::to_vec(&Response::Runtimes { runtimes }).unwrap();
             reply.push(b'\n');
+            let turnover = Arc::<AgentTurnover>::default();
+            let agent = turnover.clone();
             let inventory = tokio::spawn(async move {
                 let mut connections = JoinSet::new();
                 loop {
@@ -5131,12 +5425,25 @@ pub mod w1_history {
                         accepted = listener.accept() => {
                             let (mut peer, _) = accepted.unwrap();
                             let reply = reply.clone();
+                            let agent = agent.clone();
                             connections.spawn(async move {
                                 if let Ok(frame) = read_frame(&mut peer, REQUEST_LIMIT).await {
-                                    assert!(matches!(
-                                        serde_json::from_slice::<Request>(&frame).unwrap(),
-                                        Request::List {}
-                                    ));
+                                    let reply = match serde_json::from_slice::<Request>(&frame).unwrap() {
+                                        Request::List {} => reply,
+                                        Request::OpenTerminal { runtime_id, view_id } => {
+                                            let open = agent.open.lock().unwrap().clone().unwrap();
+                                            let mut status = open.status.clone();
+                                            assert_eq!(runtime_id, status.terminal.target.runtime_id);
+                                            status.terminal.view_id = view_id;
+                                            open.requests.fetch_add(1, Ordering::Relaxed);
+                                            open.received.notify_one();
+                                            open.proceed.notified().await;
+                                            let mut reply = serde_json::to_vec(&Response::TerminalOpened { status }).unwrap();
+                                            reply.push(b'\n');
+                                            reply
+                                        }
+                                        request => panic!("unexpected request at the original W1 peer: {request:?}"),
+                                    };
                                     peer.write_all(&reply).await.unwrap();
                                 }
                             });
@@ -5169,7 +5476,7 @@ pub mod w1_history {
                     fixture_agent_executable: Some(identity.executable),
                 },
                 source,
-                turnover: Arc::default(),
+                turnover,
                 inventory,
                 tmux,
             }
@@ -5188,6 +5495,33 @@ pub mod w1_history {
         pub(crate) async fn enroll(&self, catalog: &CatalogLane) -> Result<usize> {
             timeout(ROUTE_TIMEOUT, async {
                 retain_enrollment(self.observe(&self.source).await?, catalog).await
+            })
+            .await?
+        }
+
+        #[cfg(debug_assertions)]
+        pub(crate) fn prepare_open(&self, status: TerminalStatus) -> Arc<OpenFixture> {
+            let open = Arc::new(OpenFixture {
+                status,
+                requests: Default::default(),
+                received: Default::default(),
+                proceed: Default::default(),
+            });
+            *self.turnover.open.lock().unwrap() = Some(open.clone());
+            open
+        }
+
+        #[cfg(debug_assertions)]
+        pub(crate) async fn open(
+            &self,
+            proof: LegacyHistoryProof,
+            view_id: Uuid,
+            before_open: impl AsyncFnOnce() -> Result<()>,
+        ) -> Result<(PathBuf, PathBuf, TerminalStatus)> {
+            let route = Route { proof };
+            timeout(ROUTE_TIMEOUT, async {
+                let sample = self.observe(&self.source).await?;
+                route.open_sample(sample, view_id, before_open).await
             })
             .await?
         }
@@ -5377,28 +5711,40 @@ pub mod w1_history {
             view_id: Uuid,
             before_open: impl AsyncFnOnce() -> Result<()>,
         ) -> Result<(PathBuf, PathBuf, TerminalStatus)> {
-            let LegacyHistoryProof::W1 {
-                source,
-                attempt,
-                terminal,
-                ..
-            } = &self.proof
-            else {
+            let LegacyHistoryProof::W1 { source, .. } = &self.proof else {
                 anyhow::bail!("Unexpected W1 route");
             };
             timeout(ROUTE_TIMEOUT, async {
                 let sample = observe_source(source).await?;
-                ensure!(
-                    sample.observe_reference(&self.proof).await?.is_some(),
-                    "Original W1 terminal is unavailable"
-                );
-                let peer = SourceObservation::connection(&sample.scope, source).await?;
-                before_open().await?;
-                let status = open_verified(peer, attempt.runtime_id, view_id, terminal).await?;
-                sample.check_tmux_peer(attempt.generation.pid).await?;
-                Ok((sample.scope.state, sample.tmux_client, status))
+                self.open_sample(sample, view_id, before_open).await
             })
             .await?
+        }
+
+        async fn open_sample(
+            &self,
+            sample: SourceObservation,
+            view_id: Uuid,
+            before_open: impl AsyncFnOnce() -> Result<()>,
+        ) -> Result<(PathBuf, PathBuf, TerminalStatus)> {
+            let LegacyHistoryProof::W1 {
+                attempt, terminal, ..
+            } = &self.proof
+            else {
+                anyhow::bail!("Unexpected W1 route");
+            };
+            ensure!(
+                sample.observe_reference(&self.proof).await?.is_some(),
+                "Original W1 terminal is unavailable"
+            );
+            let peer = SourceObservation::connection(&sample.scope, &sample.source).await?;
+            before_open().await?;
+            sample.recheck_open_route(&peer, attempt.generation).await?;
+            let status = open_verified(peer, attempt.runtime_id, view_id, terminal).await?;
+            sample
+                .recheck_open_route(&sample.owner_peer, attempt.generation)
+                .await?;
+            Ok((sample.scope.state, sample.tmux_client, status))
         }
     }
 

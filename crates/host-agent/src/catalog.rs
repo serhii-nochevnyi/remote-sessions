@@ -289,6 +289,10 @@ struct CatalogFiles {
 impl CatalogFiles {
     fn inspect(dir: &Path) -> CatalogResult<Self> {
         require_no_sidecars(dir)?;
+        Self::inspect_files(dir)
+    }
+
+    fn inspect_files(dir: &Path) -> CatalogResult<Self> {
         let db = fs::symlink_metadata(dir.join(DB)).map_err(storage_error)?;
         let record = fs::symlink_metadata(dir.join(RECORD)).map_err(storage_error)?;
         Ok(Self {
@@ -298,7 +302,12 @@ impl CatalogFiles {
     }
 
     fn verify_identity(&self, dir: &Path) -> CatalogResult<()> {
-        let current = Self::inspect(dir)?;
+        require_no_sidecars(dir)?;
+        self.verify_file_identities(dir)
+    }
+
+    fn verify_file_identities(&self, dir: &Path) -> CatalogResult<()> {
+        let current = Self::inspect_files(dir)?;
         if self.db != current.db || self.record != current.record {
             return Err(ProductIssue::CatalogUnsafe);
         }
@@ -1079,9 +1088,24 @@ pub(crate) struct HistoryRecord {
     pub operation: Option<Operation>,
     pub legacy: Option<LegacyHistoryProof>,
     pub stop: Option<StopRecord>,
+    stop_high_water: i64,
+}
+
+pub(crate) struct HistoryStopCursor {
+    session: Uuid,
+    runtime: Uuid,
+    high_water: i64,
 }
 
 impl HistoryRecord {
+    pub(crate) fn stop_cursor(&self) -> Option<HistoryStopCursor> {
+        Some(HistoryStopCursor {
+            session: self.row.session_id,
+            runtime: self.row.runtime_id?,
+            high_water: self.stop_high_water,
+        })
+    }
+
     pub(crate) fn same_runtime_proof(&self, current: &Self) -> bool {
         if self.row.session_id != current.row.session_id
             || self.row.runtime_id != current.row.runtime_id
@@ -2028,24 +2052,27 @@ impl Catalog {
         }
         let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)
             .map_err(database_error)?;
-        if (from, to) == (Armed, Refused) {
-            // A proved refusal can settle from the exact journal even when
-            // catalog drift makes the History projection unreadable.
-            let Some(saved) = self.stop_record(operation.mutation_id)?.filter(|saved| {
-                saved.operation == operation && saved.witness.as_ref() == Some(witness)
-            }) else {
-                return Ok(false);
-            };
-            if saved.disposition == Refused {
-                return Ok(true);
-            }
-        } else if !self
-            .history_exact(operation.session_id)?
-            .is_some_and(|record| {
-                record.has_stop_witness(operation, witness)
-                    && (!matches!(to, Stopped | NotStopped)
-                        || record.row.observation != HistoryObservation::ConfirmedExited)
-            })
+        let Some(saved) = Self::read_stop_record(&tx, operation.mutation_id)?.filter(|saved| {
+            saved.operation == operation && saved.witness.as_ref() == Some(witness)
+        }) else {
+            return Ok(false);
+        };
+        if saved.disposition == to {
+            return Ok(true);
+        }
+        if saved.disposition != from {
+            return Ok(false);
+        }
+        // A proved refusal can settle from the exact journal even when
+        // catalog drift makes the History projection unreadable.
+        if (from, to) != (Armed, Refused)
+            && !self
+                .history_exact(operation.session_id)?
+                .is_some_and(|record| {
+                    record.has_stop_witness(operation, witness)
+                        && (!matches!(to, Stopped | NotStopped)
+                            || record.row.observation != HistoryObservation::ConfirmedExited)
+                })
         {
             return Ok(false);
         }
@@ -2078,12 +2105,14 @@ impl Catalog {
     fn history_query(comparison: &str) -> String {
         format!(
             "SELECT s.id, a.id, s.workspace_id, w.locator, s.display_name, a.confirmed_exit,
-                NULL, NULL, NULL, NULL, NULL, s.title_revision
+                NULL, NULL, NULL, NULL, NULL, s.title_revision,
+                (SELECT COALESCE(MAX(rowid), 0) FROM stop_operations)
              FROM sessions s LEFT JOIN runtime_attempts a ON a.session_id = s.id
                 LEFT JOIN workspaces w ON w.id = s.workspace_id WHERE s.id {comparison} ?1
              UNION ALL
              SELECT session_id, runtime_id, workspace_id, NULL, display_name, NULL,
-                workspace_label, profile, proof, confirmed_exit, origin, title_revision
+                workspace_label, profile, proof, confirmed_exit, origin, title_revision,
+                (SELECT COALESCE(MAX(rowid), 0) FROM stop_operations)
              FROM legacy_history WHERE session_id {comparison} ?1
              ORDER BY 1 LIMIT ?2",
         )
@@ -2102,13 +2131,47 @@ impl Catalog {
 
     pub(crate) fn history_stop_snapshot(
         &self,
-        sessions: &[Uuid],
-    ) -> CatalogResult<Vec<Option<HistoryRecord>>> {
-        let _snapshot = self
+        sessions: &[HistoryStopCursor],
+    ) -> CatalogResult<Vec<(Option<HistoryRecord>, bool)>> {
+        let snapshot = self
             .connection
             .unchecked_transaction()
             .map_err(database_error)?;
-        sessions.iter().map(|id| self.history_exact(*id)).collect()
+        validate_read_only_catalog(&snapshot, SCHEMA_VERSION, self.provision_id)?;
+        let mut intervening = snapshot
+            .prepare(
+                "SELECT EXISTS(SELECT 1 FROM stop_operations WHERE rowid > ?1
+             AND session_id = ?2 AND runtime_id = ?3 AND witness IS NOT NULL)",
+            )
+            .map_err(database_error)?;
+        sessions
+            .iter()
+            .map(
+                |&HistoryStopCursor {
+                     session,
+                     runtime,
+                     high_water,
+                 }| {
+                    let current = self.history_exact(session)?;
+                    // An armed Stop can finish and disappear from the active journal
+                    // between samples. Stop rows are retained after settlement.
+                    let intervening_stop = if current
+                        .as_ref()
+                        .is_some_and(|record| record.stop_high_water > high_water)
+                    {
+                        intervening
+                            .query_row(
+                                params![high_water, session.to_string(), runtime.to_string()],
+                                |row| row.get(0),
+                            )
+                            .map_err(database_error)?
+                    } else {
+                        false
+                    };
+                    Ok((current, intervening_stop))
+                },
+            )
+            .collect()
     }
 
     pub(crate) fn managed_history_exact(
@@ -2286,6 +2349,7 @@ impl Catalog {
             operation,
             legacy,
             stop: None,
+            stop_high_water: record.get(12)?,
         };
         if let Some(runtime_id) = runtime_id
             && let Some(stop) = self.connection.query_row(
@@ -2319,10 +2383,7 @@ impl Catalog {
         if observed_at == 0 {
             return Ok(false);
         }
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(database_error)?;
+        let tx = self.begin_history_write()?;
         let current = tx
             .query_row(
                 &format!("{OPERATION_QUERY} WHERE o.key = ?1"),
@@ -2382,18 +2443,18 @@ impl Catalog {
         &mut self,
         rows: Vec<(SessionHistoryRow, LegacyHistoryProof)>,
     ) -> CatalogResult<usize> {
-        self.retain_history_checked(rows, || Ok(()))
+        self.retain_history_checked(rows, |_| Ok(()))
+            .map(|(accepted, ())| accepted)
     }
 
     fn retain_history_checked<T>(
         &mut self,
         rows: Vec<(SessionHistoryRow, LegacyHistoryProof)>,
-        before_commit: impl FnOnce() -> CatalogResult<T>,
-    ) -> CatalogResult<usize> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(database_error)?;
+        before_commit: impl FnOnce(&Self) -> CatalogResult<T>,
+    ) -> CatalogResult<(usize, T)> {
+        #[cfg(all(test, target_os = "macos"))]
+        let pause = self.enrollment_before_commit.take();
+        let tx = self.begin_history_write()?;
         let existing_source: Option<String> = tx
             .query_row(
                 "SELECT proof FROM legacy_history WHERE origin = 'enrolled_w1' LIMIT 1",
@@ -2473,16 +2534,18 @@ impl Catalog {
             ).map_err(database_error)?;
             accepted += 1;
         }
-        let _peers = before_commit()?;
         #[cfg(all(test, target_os = "macos"))]
-        if let Some((entered, release)) = self.enrollment_before_commit.take() {
+        if let Some((entered, release)) = pause {
             let _ = entered.send(());
             if !matches!(release.blocking_recv(), Ok(true)) {
                 return Err(ProductIssue::PendingUnavailable);
             }
         }
+        let proof = before_commit(self)?;
+        // SQLite owns the rollback journal until this transaction ends.
+        self.validate_file_identities()?;
         tx.commit().map_err(database_error)?;
-        Ok(accepted)
+        Ok((accepted, proof))
     }
 
     pub(crate) fn stamp_legacy_history(
@@ -2491,11 +2554,7 @@ impl Catalog {
         old: &LegacyHistoryProof,
         stamped: &LegacyHistoryProof,
     ) -> CatalogResult<bool> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(database_error)?;
-        validate_read_only_catalog(&tx, SCHEMA_VERSION, self.provision_id)?;
+        let tx = self.begin_history_write()?;
         let changed = tx.execute(
             "UPDATE legacy_history SET proof = ?1
              WHERE session_id = ?2 AND proof IN (?3, ?1) AND origin = 'legacy_managed' AND confirmed_exit IS NULL",
@@ -2512,14 +2571,26 @@ impl Catalog {
         now: u64,
     ) -> CatalogResult<bool> {
         let now = i64::try_from(now).map_err(|_| ProductIssue::CatalogUnavailable)?;
-        self.connection
+        let tx = self.begin_history_write()?;
+        let changed = tx
             .execute(
                 "UPDATE legacy_history SET confirmed_exit = COALESCE(confirmed_exit, ?1)
              WHERE session_id = ?2 AND proof = ?3",
                 params![now, id.to_string(), json(proof)?],
             )
-            .map(|changed| changed == 1)
-            .map_err(database_error)
+            .map_err(database_error)?;
+        tx.commit().map_err(database_error)?;
+        Ok(changed == 1)
+    }
+
+    fn begin_history_write(&self) -> CatalogResult<Transaction<'_>> {
+        if catalog_header(&self.connection)?[18..20] != [1, 1] {
+            return Err(ProductIssue::CatalogUnsupported);
+        }
+        let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)
+            .map_err(database_error)?;
+        validate_read_only_catalog(&tx, SCHEMA_VERSION, self.provision_id)?;
+        Ok(tx)
     }
 
     #[cfg(target_os = "macos")]
@@ -2553,8 +2624,14 @@ impl Catalog {
     }
 
     fn validate_files(&self) -> CatalogResult<()> {
+        require_no_sidecars(&self.lock.dir)?;
+        self.validate_file_identities()?;
+        catalog_header(&self.connection).map(drop)
+    }
+
+    fn validate_file_identities(&self) -> CatalogResult<()> {
         self.lock.validate()?;
-        self.files.verify(&self.lock.dir, &self.connection)?;
+        self.files.verify_file_identities(&self.lock.dir)?;
         if self.files.provision_id(&self.lock.dir)? != self.provision_id {
             return Err(ProductIssue::CatalogUnsafe);
         }
@@ -2633,19 +2710,20 @@ pub(crate) struct CatalogLane {
 
 // Only the initial arm creates this token. Losing it before spawn is affirmative
 // evidence that this exact operation never dispatched.
-pub(crate) struct StopDispatch(Option<ArmedStop>);
+pub(crate) struct StopDispatch(Option<StopSettlement>);
 
-struct ArmedStop {
+pub(crate) struct StopSettlement {
     lane: CatalogLane,
     admitted: StopGuard,
     runtime: tokio::runtime::Handle,
     operation: StopIdentity,
     witness: StopWitness,
+    prior: StopDisposition,
 }
 
 impl StopDispatch {
-    pub(crate) fn dispatched(mut self) {
-        drop(self.0.take());
+    pub(crate) fn dispatched(mut self) -> StopSettlement {
+        self.0.take().expect("unconsumed Stop dispatch")
     }
 
     pub(crate) async fn abandon(mut self) -> CatalogResult<bool> {
@@ -2665,8 +2743,11 @@ impl Drop for StopDispatch {
     }
 }
 
-impl ArmedStop {
-    async fn wait_for_settlement(self, disposition: StopDisposition) -> CatalogResult<bool> {
+impl StopSettlement {
+    pub(crate) async fn wait_for_settlement(
+        self,
+        disposition: StopDisposition,
+    ) -> CatalogResult<bool> {
         match tokio::time::timeout(PRODUCT_TIMEOUT, self.settle(disposition)).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(ProductIssue::CatalogUnavailable),
@@ -2682,6 +2763,7 @@ impl ArmedStop {
             runtime,
             operation,
             witness,
+            prior,
         } = self;
         runtime.spawn(async move {
             // The caller can time out while the classified reply or non-dispatch
@@ -2692,12 +2774,7 @@ impl ArmedStop {
                 let guard = admitted.clone();
                 let job: Job = Box::new(move |slot, _| {
                     let result = CatalogLane::with_catalog(slot, |catalog| {
-                        catalog.advance_stop(
-                            operation,
-                            &witness,
-                            StopDisposition::Armed,
-                            disposition,
-                        )
+                        catalog.advance_stop(operation, &witness, prior, disposition)
                     });
                     drop(guard);
                     let _ = finished.send(result);
@@ -2918,14 +2995,16 @@ impl CatalogLane {
             let source_proof =
                 revalidate_w1_enrollment(&directory, &source, expected.0, &expected.1)
                     .map_err(|_| ProductIssue::PendingUnavailable)?;
-            catalog.retain_history_checked(rows, || {
+            let (_, (_peers, count)) = catalog.retain_history_checked(rows, |catalog| {
+                let count = catalog.enrolled_w1_count(&source)?;
                 let peers = recheck(&source_proof)?;
+                source_proof.verify()?;
                 if reply.is_closed() {
                     return Err(ProductIssue::WorkspaceCheckTimedOut);
                 }
-                Ok(peers)
+                Ok((peers, count))
             })?;
-            catalog.enrolled_w1_count(&source)
+            Ok(count)
         })
         .await
     }
@@ -2936,27 +3015,18 @@ impl CatalogLane {
         disposition: StopDisposition,
         admitted: &StopGuard,
     ) -> CatalogResult<bool> {
-        let operation = saved.operation;
-        let witness = saved
-            .witness
-            .clone()
-            .ok_or(ProductIssue::CatalogUnavailable)?;
-        let prior = saved.disposition;
-        if prior == StopDisposition::Armed {
-            return ArmedStop {
-                lane: self.clone(),
-                admitted: admitted.clone(),
-                runtime: tokio::runtime::Handle::current(),
-                operation,
-                witness,
-            }
-            .wait_for_settlement(disposition)
-            .await;
+        StopSettlement {
+            lane: self.clone(),
+            admitted: admitted.clone(),
+            runtime: tokio::runtime::Handle::current(),
+            operation: saved.operation,
+            witness: saved
+                .witness
+                .clone()
+                .ok_or(ProductIssue::CatalogUnavailable)?,
+            prior: saved.disposition,
         }
-        let settlement_deadline = AsyncInstant::now() + PRODUCT_TIMEOUT;
-        self.run_stop(admitted, settlement_deadline, move |catalog| {
-            catalog.advance_stop(operation, &witness, prior, disposition)
-        })
+        .wait_for_settlement(disposition)
         .await
     }
 
@@ -2984,12 +3054,13 @@ impl CatalogLane {
                     cancelled,
                 )?;
                 let dispatch = inserted.then(|| {
-                    StopDispatch(Some(ArmedStop {
+                    StopDispatch(Some(StopSettlement {
                         lane,
                         admitted,
                         runtime,
                         operation,
                         witness,
+                        prior: StopDisposition::Armed,
                     }))
                 });
                 if cancelled() {
