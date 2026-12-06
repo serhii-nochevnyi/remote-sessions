@@ -872,7 +872,6 @@ export async function attachCurrentTerminal(
       const expected = { ...identity, historySourceId, workspaceId, runtimeId };
       const inventory = w1HistoryInventory(terminalHistoryRow({ identity, terminal }, rows), expected);
       if (!inventory) return null;
-      // Every claim for the selected Session must corroborate the original owner.
       for (const row of rows) {
         if (row.session_id !== identity.sessionId) continue;
         const owner = w1HistoryInventory(row, expected);
