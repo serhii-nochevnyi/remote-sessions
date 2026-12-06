@@ -397,6 +397,53 @@ pub fn installed_catalog_identity(
 pub fn validate_unrecorded_installed_catalog(
     dir: &Path,
 ) -> AnyResult<([crate::model::LocalFileIdentity; 3], Uuid)> {
+    lock_unrecorded_installed_catalog(dir)?.revalidate()
+}
+
+#[cfg(target_os = "macos")]
+pub struct UnrecordedInstalledCatalog {
+    lock: CatalogLock,
+    files: CatalogFiles,
+    provision: Uuid,
+    before: fs::Metadata,
+}
+
+#[cfg(target_os = "macos")]
+impl UnrecordedInstalledCatalog {
+    pub fn revalidate(&self) -> AnyResult<([crate::model::LocalFileIdentity; 3], Uuid)> {
+        let validate = || -> CatalogResult<_> {
+            let dir = &self.lock.dir;
+            self.lock.validate()?;
+            self.files.verify(dir)?;
+            let after = fs::symlink_metadata(dir.join(DB)).map_err(storage_error)?;
+            let fingerprint = |meta: &fs::Metadata| {
+                (
+                    meta.len(),
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                    meta.ctime(),
+                    meta.ctime_nsec(),
+                )
+            };
+            if private_file(&after)? != self.files.db
+                || fingerprint(&self.before) != fingerprint(&after)
+                || self.files.provision_id(dir)? != self.provision
+            {
+                return Err(ProductIssue::CatalogUnsafe);
+            }
+            require_no_sidecars(dir)?;
+            Ok((
+                [self.lock.identity, self.files.db, self.files.record]
+                    .map(|(device, inode)| crate::model::LocalFileIdentity { device, inode }),
+                self.provision,
+            ))
+        };
+        validate().map_err(|issue| anyhow::anyhow!("catalog adoption blocked ({issue:?})"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn lock_unrecorded_installed_catalog(dir: &Path) -> AnyResult<UnrecordedInstalledCatalog> {
     let validate = || -> CatalogResult<_> {
         let lock = CatalogLock::open(dir, false, false)?;
         let files = CatalogFiles::inspect(dir)?;
@@ -450,32 +497,17 @@ pub fn validate_unrecorded_installed_catalog(
         }
         snapshot.commit().map_err(database_error)?;
         db.close().map_err(|(_, error)| database_error(error))?;
-        lock.validate()?;
-        files.verify(dir)?;
-        let after = fs::symlink_metadata(&path).map_err(storage_error)?;
-        let fingerprint = |meta: &fs::Metadata| {
-            (
-                meta.len(),
-                meta.mtime(),
-                meta.mtime_nsec(),
-                meta.ctime(),
-                meta.ctime_nsec(),
-            )
-        };
-        if private_file(&after)? != files.db
-            || fingerprint(&before) != fingerprint(&after)
-            || files.provision_id(dir)? != provision
-        {
-            return Err(ProductIssue::CatalogUnsafe);
-        }
-        require_no_sidecars(dir)?;
-        Ok((
-            [lock.identity, files.db, files.record]
-                .map(|(device, inode)| crate::model::LocalFileIdentity { device, inode }),
+        Ok(UnrecordedInstalledCatalog {
+            lock,
+            files,
             provision,
-        ))
+            before,
+        })
     };
-    validate().map_err(|issue| anyhow::anyhow!("catalog adoption blocked ({issue:?})"))
+    let proof =
+        validate().map_err(|issue| anyhow::anyhow!("catalog adoption blocked ({issue:?})"))?;
+    proof.revalidate()?;
+    Ok(proof)
 }
 
 #[cfg(all(target_os = "macos", debug_assertions))]
@@ -1245,6 +1277,8 @@ pub(crate) struct Catalog {
     provision_id: Uuid,
     #[cfg(all(test, target_os = "macos"))]
     stop_before_commit: Option<(oneshot::Sender<()>, oneshot::Receiver<bool>)>,
+    #[cfg(all(test, target_os = "macos"))]
+    stop_before_arm_commit: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
 impl Catalog {
@@ -1321,6 +1355,8 @@ impl Catalog {
             provision_id,
             #[cfg(all(test, target_os = "macos"))]
             stop_before_commit: None,
+            #[cfg(all(test, target_os = "macos"))]
+            stop_before_arm_commit: None,
         })
     }
 
@@ -1742,11 +1778,27 @@ impl Catalog {
     }
 
     pub(crate) fn record_stop(
-        &self,
+        &mut self,
         operation: StopIdentity,
         witness: Option<StopWitness>,
         disposition: StopDisposition,
     ) -> CatalogResult<bool> {
+        self.record_stop_checked(operation, witness, disposition, || false)
+    }
+
+    fn record_stop_checked(
+        &mut self,
+        operation: StopIdentity,
+        witness: Option<StopWitness>,
+        disposition: StopDisposition,
+        cancelled: impl FnOnce() -> bool,
+    ) -> CatalogResult<bool> {
+        #[cfg(all(test, target_os = "macos"))]
+        let pause = if disposition == StopDisposition::Armed {
+            self.stop_before_arm_commit.take()
+        } else {
+            None
+        };
         let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)
             .map_err(database_error)?;
         if let Some(witness) = &witness {
@@ -1757,6 +1809,17 @@ impl Catalog {
                 return Ok(false);
             }
         }
+        #[cfg(all(test, target_os = "macos"))]
+        if let Some((entered, release)) = pause {
+            let _ = entered.send(());
+            let _ = release.blocking_recv();
+        }
+        let abandoned = disposition == StopDisposition::Armed && cancelled();
+        let disposition = if abandoned {
+            StopDisposition::Refused
+        } else {
+            disposition
+        };
         let inserted = tx.execute(
             "INSERT INTO stop_operations (mutation_id, session_id, runtime_id, witness, disposition)
              VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
@@ -1765,7 +1828,12 @@ impl Catalog {
                 disposition.as_sql()],
         ).map_err(database_error)?;
         tx.commit().map_err(database_error)?;
-        Ok(inserted == 1)
+        if abandoned {
+            self.validate_files()?;
+            Err(ProductIssue::WorkspaceCheckTimedOut)
+        } else {
+            Ok(inserted == 1)
+        }
     }
 
     pub(crate) fn advance_stop(
@@ -2116,6 +2184,14 @@ impl Catalog {
         &mut self,
         rows: Vec<(SessionHistoryRow, LegacyHistoryProof)>,
     ) -> CatalogResult<usize> {
+        self.retain_history_checked(rows, || Ok(()))
+    }
+
+    pub(crate) fn retain_history_checked(
+        &mut self,
+        rows: Vec<(SessionHistoryRow, LegacyHistoryProof)>,
+        before_commit: impl FnOnce() -> CatalogResult<()>,
+    ) -> CatalogResult<usize> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2199,6 +2275,7 @@ impl Catalog {
             ).map_err(database_error)?;
             accepted += 1;
         }
+        before_commit()?;
         tx.commit().map_err(database_error)?;
         Ok(accepted)
     }
@@ -2351,6 +2428,21 @@ pub(crate) struct CatalogLane {
 
 impl CatalogLane {
     #[cfg(all(test, target_os = "macos"))]
+    pub(super) async fn pause_stop_arm_fixture(
+        &self,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, running) = oneshot::channel();
+        let (release, held) = oneshot::channel();
+        self.run(move |catalog, _| {
+            catalog.stop_before_arm_commit = Some((entered, held));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        (running, release)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
     pub(super) async fn pause_stop_commit_fixture(
         &self,
     ) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
@@ -2385,6 +2477,11 @@ impl CatalogLane {
             assert!(self.jobs.try_send(Box::new(|_, _| {})).is_ok());
         }
         release
+    }
+
+    #[cfg(all(test, target_os = "macos", debug_assertions))]
+    pub(super) fn fixture_queue_full(&self) -> bool {
+        self.jobs.capacity() == 0
     }
 
     pub(crate) fn start(
@@ -2492,6 +2589,26 @@ impl CatalogLane {
             .await
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn run_enrollment(
+        &self,
+        rows: Vec<(SessionHistoryRow, LegacyHistoryProof)>,
+        source: W1Source,
+        recheck: impl FnOnce() -> CatalogResult<()> + Send + 'static,
+    ) -> CatalogResult<usize> {
+        self.submit(None, move |catalog, _, reply| {
+            catalog.retain_history_checked(rows, || {
+                recheck()?;
+                if reply.is_closed() {
+                    return Err(ProductIssue::WorkspaceCheckTimedOut);
+                }
+                Ok(())
+            })?;
+            catalog.enrolled_w1_count(&source)
+        })
+        .await
+    }
+
     pub(crate) async fn persist_stop_reply(
         &self,
         saved: &StopRecord,
@@ -2507,6 +2624,38 @@ impl CatalogLane {
         let settlement_deadline = AsyncInstant::now() + PRODUCT_TIMEOUT;
         self.run_stop(admitted, settlement_deadline, move |catalog| {
             catalog.advance_stop(operation, &witness, prior, disposition)
+        })
+        .await
+    }
+
+    pub(crate) async fn arm_stop(
+        &self,
+        operation: StopIdentity,
+        witness: StopWitness,
+        admitted: &StopGuard,
+        deadline: AsyncInstant,
+    ) -> CatalogResult<bool> {
+        let deadline = deadline.min(AsyncInstant::now() + PRODUCT_TIMEOUT);
+        self.submit(Some((admitted, deadline)), move |catalog, _, reply| {
+            let cancelled = || reply.is_closed() || AsyncInstant::now() >= deadline;
+            let inserted = catalog.record_stop_checked(
+                operation,
+                Some(witness.clone()),
+                StopDisposition::Armed,
+                cancelled,
+            )?;
+            if inserted && cancelled() {
+                // @invariant: Dispatch never receives permission from an expired initial write.
+                catalog.advance_stop(
+                    operation,
+                    &witness,
+                    StopDisposition::Armed,
+                    StopDisposition::Refused,
+                )?;
+                catalog.validate_files()?;
+                return Err(ProductIssue::WorkspaceCheckTimedOut);
+            }
+            Ok(inserted)
         })
         .await
     }

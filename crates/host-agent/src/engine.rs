@@ -6743,7 +6743,11 @@ impl Engine {
             witness,
             guard,
         } = prepared;
-        let saved = witness.clone();
+        let mut saved = StopRecord {
+            operation,
+            witness: Some(witness.clone()),
+            disposition: StopDisposition::Armed,
+        };
         let printed = format!("rs-stopped-{}", Uuid::new_v4());
         let refused = format!("rs-rejected-{printed}");
         let pane = &witness.terminal.pane;
@@ -6752,19 +6756,32 @@ impl Engine {
         if AsyncInstant::now() >= effect_deadline {
             return Err(ProductIssue::PendingUnavailable);
         }
-        if !catalog
-            .run_stop(admitted, effect_deadline, move |db| {
-                db.record_stop(operation, Some(saved), StopDisposition::Armed)
-            })
-            .await?
+        match catalog
+            .arm_stop(operation, witness.clone(), admitted, effect_deadline)
+            .await
         {
-            let disposition = StopDisposition::Conflict;
-            catalog
-                .run_stop(admitted, effect_deadline, move |db| {
-                    db.record_stop(operation, None, disposition)
-                })
-                .await?;
-            return Ok(disposition.status());
+            Ok(true) => {}
+            Ok(false) => {
+                let disposition = StopDisposition::Conflict;
+                catalog
+                    .run_stop(admitted, effect_deadline, move |db| {
+                        db.record_stop(operation, None, disposition)
+                    })
+                    .await?;
+                return Ok(disposition.status());
+            }
+            Err(issue) => {
+                // @invariant: Only the submitting call can attest that it never launched tmux.
+                if matches!(
+                    catalog
+                        .persist_stop_reply(&saved, StopDisposition::Refused, admitted)
+                        .await,
+                    Ok(true)
+                ) {
+                    return Ok(StopStatus::Refused);
+                }
+                return Err(issue);
+            }
         }
 
         let ready = timeout_at(effect_deadline, async {
@@ -6833,11 +6850,6 @@ impl Engine {
             StopDisposition::Refused
         };
 
-        let mut saved = StopRecord {
-            operation,
-            witness: Some(witness),
-            disposition: StopDisposition::Armed,
-        };
         let advance = catalog.persist_stop_reply(&saved, disposition, admitted);
         #[cfg(all(test, target_os = "macos"))]
         let advance = async {

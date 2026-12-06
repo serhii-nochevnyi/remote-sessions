@@ -1434,8 +1434,62 @@ mod w1_create_tests {
         stop(job).await;
     }
 
+    #[cfg(target_os = "macos")]
+    async fn expired_stop_arm_settles_without_dispatch() {
+        let fixture = stop_fixture();
+        let lane = fixture.lane().await;
+        let job = fixture.serve(lane.clone()).await;
+        let workspace = fixture.register().await;
+        let CreateState::Confirmed { outcome, .. } =
+            fixture.call(&create(Uuid::new_v4(), workspace, None)).await
+        else {
+            panic!("fixture did not settle its launch");
+        };
+        let operation = StopIdentity {
+            session_id: outcome.runtime.session_id,
+            runtime_id: outcome.runtime.runtime_id,
+            mutation_id: Uuid::new_v4(),
+        };
+        let (entered, commit) = lane.pause_stop_arm_fixture().await;
+        let submit = desktop(&fixture, stop_request(operation, true));
+        tokio::pin!(submit);
+        tokio::select! {
+            result = &mut submit => panic!("Stop returned before its initial write: {result:?}"),
+            result = tokio::time::timeout(IO_TIMEOUT, entered) => result.unwrap().unwrap(),
+        }
+        // @invariant: Hold the SQLite commit past the worker reply budget.
+        tokio::select! {
+            result = &mut submit => panic!("Stop settled before the catalog worker was released: {result:?}"),
+            () = tokio::time::sleep(IO_TIMEOUT / 2) => {},
+        }
+        commit.send(()).unwrap();
+        assert_eq!(
+            submit.await,
+            DesktopSessionResponse::Blocked {
+                issue: ProductIssue::WorkspaceCheckTimedOut
+            }
+        );
+        for submit in [false, true] {
+            assert_eq!(
+                desktop(&fixture, stop_request(operation, submit)).await,
+                DesktopSessionResponse::Stop {
+                    operation,
+                    status: StopStatus::Refused
+                }
+            );
+        }
+        assert!(!fixture.root.join("stop-dispatched").exists());
+        assert!(!fixture.root.join("stop-invoked").exists());
+        let rows = session_history(&fixture).await;
+        assert_eq!(rows[0].observation, HistoryObservation::Running);
+        assert!(rows[0].can_stop && rows[0].stop_operation.is_none());
+        stop(job).await;
+    }
+
     #[tokio::test]
     async fn w3_history_lifecycle() {
+        #[cfg(target_os = "macos")]
+        expired_stop_arm_settles_without_dispatch().await;
         let fixture = Fixture::new();
         let (_master, _slave, tty) = observation_pty();
         fixture.birth_device(&tty);
@@ -2551,6 +2605,37 @@ mod w1_create_tests {
             source.restore(2);
         }
 
+        source.replace_after(0);
+        let release = lane.hold_stop_worker_fixture(1).await;
+        let enrollment = source.enroll(&lane);
+        tokio::pin!(enrollment);
+        tokio::select! {
+            result = &mut enrollment => panic!("Enrollment completed before retention: {result:?}"),
+            result = tokio::time::timeout(IO_TIMEOUT, async {
+                while !lane.fixture_queue_full() {
+                    tokio::task::yield_now().await;
+                }
+            }) => result.expect("Enrollment did not reach the catalog queue"),
+        }
+        source.replace_peer();
+        release.send(()).unwrap();
+        let error = enrollment.await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "W1 enrollment blocked (PendingUnavailable)"
+        );
+        source.restore(2);
+        let pinned = source.source();
+        lane.run(move |db, _| {
+            assert_eq!(db.enrolled_w1_count(&pinned)?, 0);
+            for id in session_ids {
+                assert!(db.history_exact(id)?.is_none());
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
         assert_eq!(source.enroll(&lane).await.unwrap(), runtimes.len());
         let pinned = source.source();
         lane.run(move |db, _| {
@@ -3481,6 +3566,7 @@ pub mod w1_history {
     use uuid::Uuid;
 
     const ROUTE_TIMEOUT: Duration = Duration::from_millis(3500);
+    const ENROLLMENT_PEER_TIMEOUT: Duration = Duration::from_millis(250);
     const SOURCE_LIMIT: usize = 64 * 1024;
     const W1_LABEL: &str = "dev.remotesessions.w1.";
     static SOURCE_SNAPSHOTS: Semaphore = Semaphore::const_new(4);
@@ -4086,12 +4172,16 @@ pub mod w1_history {
 
             let joined = self.joins.fetch_add(1, Relaxed) + 1;
             if joined == self.replace_at.load(Relaxed) {
-                let path = directory.join("agent.sock");
-                fs::rename(&path, directory.join("original.sock")).unwrap();
-                let listener = UnixListener::bind(&path).unwrap();
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-                *self.replacement.lock().unwrap() = Some(listener);
+                self.replace_peer(directory);
             }
+        }
+
+        fn replace_peer(&self, directory: &Path) {
+            let path = directory.join("agent.sock");
+            fs::rename(&path, directory.join("original.sock")).unwrap();
+            let listener = UnixListener::bind(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            *self.replacement.lock().unwrap() = Some(listener);
         }
     }
 
@@ -4194,6 +4284,11 @@ pub mod w1_history {
         }
 
         #[cfg(debug_assertions)]
+        pub(crate) fn replace_peer(&self) {
+            self.turnover.replace_peer(&self.scope.state);
+        }
+
+        #[cfg(debug_assertions)]
         pub(crate) fn restore(&self, expected_joins: usize) {
             use std::sync::atomic::Ordering::Relaxed;
 
@@ -4289,11 +4384,21 @@ pub mod w1_history {
             ));
         }
         SourceObservation::connection(&sample.scope, &sample.source).await?;
-        let source = sample.source;
+        let runtime = tokio::runtime::Handle::current();
+        let source = sample.source.clone();
         let count = catalog
-            .run(move |db, _| {
-                db.retain_history(rows)?;
-                db.enrolled_w1_count(&source)
+            .run_enrollment(rows, source, move || {
+                runtime.block_on(async {
+                    timeout(
+                        ENROLLMENT_PEER_TIMEOUT,
+                        SourceObservation::connection(&sample.scope, &sample.source),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|result| result.ok())
+                    .map(|_| ())
+                    .ok_or(model::ProductIssue::PendingUnavailable)
+                })
             })
             .await
             .map_err(|issue| anyhow::anyhow!("W1 enrollment blocked ({issue:?})"))?;
@@ -4734,7 +4839,10 @@ pub mod installed {
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub use crate::catalog::set_catalog_meta_provision_fixture;
-    pub use crate::catalog::{installed_catalog_identity, validate_unrecorded_installed_catalog};
+    pub use crate::catalog::{
+        UnrecordedInstalledCatalog, installed_catalog_identity, lock_unrecorded_installed_catalog,
+        validate_unrecorded_installed_catalog,
+    };
     use crate::model::{
         InstalledAgentIdentity, InstalledAgentMessage, InstalledAgentReply, InstalledAgentRequest,
         LocalFileIdentity,

@@ -1787,13 +1787,13 @@ impl InstalledServices {
     pub(super) async fn check_local_writer_admission(
         &self,
         view: &super::View,
-        agent_pid: u32,
-    ) -> Result<()> {
+        agent_pid: Option<u32>,
+    ) -> Result<FreshAction> {
         let action = self.fresh_action().await.map_err(|issue| {
             anyhow::anyhow!("Installed terminal admission unavailable ({issue:?})")
         })?;
         ensure!(
-            action.instance.agent.pid == agent_pid,
+            agent_pid.is_none_or(|pid| action.instance.agent.pid == pid),
             "Installed terminal agent changed"
         );
         let paths = self.paths()?;
@@ -1803,7 +1803,7 @@ impl InstalledServices {
                 && action.instance.tmux.generation == Some(view.terminal.target.generation),
             "Installed terminal tmux scope changed"
         );
-        Ok(())
+        Ok(action)
     }
 
     pub(crate) async fn fresh_desktop_session(
@@ -2106,7 +2106,7 @@ impl InstalledServices {
                 .await
                 .map_err(|issue| (ServiceIssue::CatalogBlocked, anyhow::anyhow!("{issue:?}")))?;
         }
-        if state.tmux != Job::Absent {
+        let previous_server = if state.tmux != Job::Absent {
             require(
                 has_tmux && record.catalog.is_some(),
                 "No installed tmux definition",
@@ -2120,6 +2120,7 @@ impl InstalledServices {
                 "Dedicated tmux is outside the owned label",
             )
             .map_err(fault(ServiceIssue::LabelOccupied))?;
+            Some(server)
         } else {
             require(
                 !exists(&scope.run().join("tmux.sock"))
@@ -2127,7 +2128,8 @@ impl InstalledServices {
                 "Unexpected dedicated tmux socket",
             )
             .map_err(fault(ServiceIssue::LabelOccupied))?;
-        }
+            None
+        };
 
         let (catalog_path, catalog) = self
             .prepare_catalog(machine, scope, &mut record)
@@ -2150,8 +2152,26 @@ impl InstalledServices {
         provision_definition(scope, AGENT, &record.intent.agent_definition)
             .map_err(fault(ServiceIssue::StateUnsafe))?;
 
-        if state.tmux == Job::Absent {
+        let verify_record = || -> ActionResult {
             verify_catalog()?;
+            self.check_action_record(scope, &record)
+                .map_err(fault(ServiceIssue::StateUnsafe))
+        };
+        let server = if let Some(server) = previous_server {
+            server
+        } else {
+            let current = jobs(machine, scope)
+                .await
+                .map_err(fault(ServiceIssue::LabelOccupied))?;
+            require(
+                current.agent == state.agent
+                    && current.tmux == Job::Absent
+                    && !exists(&scope.run().join("tmux.sock"))
+                        .map_err(fault(ServiceIssue::StateUnsafe))?,
+                "Dedicated tmux vacancy changed",
+            )
+            .map_err(fault(ServiceIssue::LabelOccupied))?;
+            verify_record()?;
             let _attempt = bootstrap(machine, scope, TMUX).await;
             let ready = wait_for(|| async {
                 let server = tmux_server(machine, scope, &record.intent).await?;
@@ -2159,20 +2179,28 @@ impl InstalledServices {
                     jobs(machine, scope).await?.tmux == Job::Loaded(Some(server.pid)),
                     "Dedicated tmux registration unavailable"
                 );
-                Ok(())
+                Ok(server)
             })
             .await;
             if ready.is_err() {
                 diagnose(machine, scope, TMUX).await;
             }
-            ready.map_err(fault(ServiceIssue::TmuxUnavailable))?;
-        }
+            ready.map_err(fault(ServiceIssue::TmuxUnavailable))?
+        };
 
         if state.agent == Job::Absent {
-            require_agent_vacant(machine, scope, &record.intent)
+            check_running_tmux(machine, scope, &record.intent, &server)
+                .await
+                .map_err(fault(ServiceIssue::TmuxUnavailable))?;
+            let current = require_agent_vacant(machine, scope, &record.intent)
                 .await
                 .map_err(fault(ServiceIssue::LabelOccupied))?;
-            verify_catalog()?;
+            require(
+                current.tmux == Job::Loaded(Some(server.pid)),
+                "Dedicated tmux registration changed",
+            )
+            .map_err(fault(ServiceIssue::TmuxUnavailable))?;
+            verify_record()?;
             let _attempt = bootstrap(machine, scope, AGENT).await;
         }
         let ready = wait_for(|| prove_agent(machine, scope, &record.intent)).await;
@@ -2185,23 +2213,37 @@ impl InstalledServices {
         catalog_ready(machine, scope, identity)
             .await
             .map_err(|issue| (ServiceIssue::CatalogBlocked, anyhow::anyhow!("{issue:?}")))?;
-        let server = tmux_server(machine, scope, &record.intent)
-            .await
-            .map_err(fault(ServiceIssue::TmuxUnavailable))?;
         require(
-            jobs(machine, scope)
+            prove_agent(machine, scope, &record.intent)
                 .await
                 .map_err(fault(ServiceIssue::LabelOccupied))?
-                .tmux
-                == Job::Loaded(Some(server.pid)),
-            "Dedicated tmux registration changed",
+                .identity
+                == identity,
+            "Installed agent changed before Setup completion",
         )
         .map_err(fault(ServiceIssue::LabelOccupied))?;
+        let current = check_running_tmux(machine, scope, &record.intent, &server)
+            .await
+            .map_err(fault(ServiceIssue::TmuxUnavailable))?;
+        check_agent_job(machine, &current, identity).map_err(fault(ServiceIssue::LabelOccupied))?;
+        verify_record()?;
         if !record.complete {
-            verify_catalog()?;
             record.complete = true;
             save_record(scope, &record, true).map_err(fault(ServiceIssue::StateUnsafe))?;
         }
+        Ok(())
+    }
+
+    fn check_action_record(&self, scope: &Scope, record: &Record) -> Result<()> {
+        let intent = &record.intent;
+        self.bind(scope, intent)?;
+        check_owned_tmux(scope, intent)?;
+        ensure!(
+            read_record(scope)?.as_ref() == Some(record)
+                && definition_exists(scope, AGENT, &intent.agent_definition)?
+                && definition_exists(scope, TMUX, &intent.tmux_definition)?,
+            "Installed service record or definitions changed"
+        );
         Ok(())
     }
 
@@ -2217,8 +2259,8 @@ impl InstalledServices {
             return Ok((path, expected.clone()));
         }
         let (path, adopted) = unrecorded_catalog(machine, scope, &record.intent).await?;
-        let identity = if let Some(identity) = adopted {
-            identity
+        let proof = if let Some(proof) = adopted {
+            proof
         } else {
             let helper = helper_path(scope, &record.intent.helper.digest);
             let output = machine
@@ -2233,10 +2275,15 @@ impl InstalledServices {
                 )
                 .await?;
             output_text(&output)?;
-            CatalogIdentity::read(&path)?
+            lock_unrecorded_catalog(&path).await?
         };
         require_catalog_vacancy(machine, scope, &record.intent).await?;
-        identity.verify_at(&path)?;
+        ensure!(
+            read_record(scope)?.as_ref() == Some(record),
+            "Setup record changed"
+        );
+        let (files, provision) = proof.revalidate()?;
+        let identity = CatalogIdentity { files, provision };
         record.catalog = Some(identity.clone());
         save_record(scope, record, true)?;
         Ok((path, identity))
@@ -2259,8 +2306,11 @@ impl InstalledServices {
         let intent = &record.intent;
         self.bind(scope, intent)
             .map_err(fault(ServiceIssue::StateUnsafe))?;
+        let catalog_path = machine
+            .catalog_path(scope)
+            .map_err(fault(ServiceIssue::CatalogBlocked))?;
         let catalog =
-            CatalogIdentity::read(&scope.catalog()).map_err(fault(ServiceIssue::CatalogBlocked))?;
+            CatalogIdentity::read(&catalog_path).map_err(fault(ServiceIssue::CatalogBlocked))?;
         require(
             record.catalog.as_ref() == Some(&catalog),
             "Owned catalog changed",
@@ -2288,16 +2338,10 @@ impl InstalledServices {
         .map_err(fault(ServiceIssue::RepairUnverified))?;
 
         let verify_dependencies = || async {
-            ensure!(
-                tmux_server(machine, scope, intent).await? == server,
-                "Dedicated tmux generation changed"
-            );
-            ensure!(
-                jobs(machine, scope).await?.tmux == state.tmux
-                    && definition_exists(scope, TMUX, &intent.tmux_definition)?,
-                "Dedicated tmux registration changed"
-            );
-            catalog.verify_at(&scope.catalog())
+            let current = check_running_tmux(machine, scope, intent, &server).await?;
+            catalog.verify_at(&catalog_path)?;
+            self.check_action_record(scope, &record)?;
+            Ok::<_, anyhow::Error>(current)
         };
 
         let (previous, live) = if state.agent != Job::Absent {
@@ -2320,15 +2364,11 @@ impl InstalledServices {
                 "Installed agent changed before restart",
             )
             .map_err(fault(ServiceIssue::RepairUnverified))?;
-            verify_dependencies()
+            let current = verify_dependencies()
                 .await
                 .map_err(fault(ServiceIssue::RepairUnverified))?;
-            require(
-                definition_exists(scope, AGENT, &intent.agent_definition)
-                    .map_err(fault(ServiceIssue::StateUnsafe))?,
-                "Installed agent definition disappeared before restart",
-            )
-            .map_err(fault(ServiceIssue::RepairUnverified))?;
+            check_agent_job(machine, &current, previous)
+                .map_err(fault(ServiceIssue::RepairUnverified))?;
             match agent.restart().await {
                 Ok(InstalledAgentReply::Restarting { identity }) if identity == previous => {
                     #[cfg(all(test, debug_assertions))]
@@ -2344,8 +2384,21 @@ impl InstalledServices {
             }
             (Some(previous), live)
         } else {
-            require_agent_vacant(machine, scope, intent)
+            verify_dependencies()
                 .await
+                .map_err(fault(ServiceIssue::RepairUnverified))?;
+            let current = require_agent_vacant(machine, scope, intent)
+                .await
+                .map_err(fault(ServiceIssue::RepairUnverified))?;
+            require(
+                current.tmux == state.tmux,
+                "Dedicated tmux registration changed",
+            )
+            .map_err(fault(ServiceIssue::RepairUnverified))?;
+            catalog
+                .verify_at(&catalog_path)
+                .map_err(fault(ServiceIssue::RepairUnverified))?;
+            self.check_action_record(scope, &record)
                 .map_err(fault(ServiceIssue::RepairUnverified))?;
             let _attempt = bootstrap(machine, scope, AGENT).await;
             (None, Vec::new())
@@ -2379,7 +2432,8 @@ impl InstalledServices {
                 prove_agent(machine, scope, intent).await?.identity == replacement,
                 "Installed replacement changed during repair verification"
             );
-            verify_dependencies().await
+            let current = verify_dependencies().await?;
+            check_agent_job(machine, &current, replacement)
         });
         verification
             .await
@@ -2413,6 +2467,37 @@ fn require_vacant(state: &Jobs) -> Result<()> {
     Ok(())
 }
 
+async fn check_running_tmux(
+    machine: &impl Machine,
+    scope: &Scope,
+    intent: &Intent,
+    expected: &TmuxServer,
+) -> Result<Jobs> {
+    ensure!(
+        tmux_server(machine, scope, intent).await? == *expected,
+        "Dedicated tmux generation changed"
+    );
+    let current = jobs(machine, scope).await?;
+    ensure!(
+        current.tmux == Job::Loaded(Some(expected.pid)),
+        "Dedicated tmux registration changed"
+    );
+    Ok(current)
+}
+
+fn check_agent_job(
+    machine: &impl Machine,
+    current: &Jobs,
+    expected: InstalledAgentIdentity,
+) -> Result<()> {
+    ensure!(
+        current.agent == Job::Loaded(Some(expected.pid))
+            && machine.process(expected.pid)?.birth == expected.birth,
+        "Installed agent changed at the service action"
+    );
+    Ok(())
+}
+
 async fn require_catalog_vacancy(
     machine: &impl Machine,
     scope: &Scope,
@@ -2431,33 +2516,43 @@ async fn unrecorded_catalog(
     machine: &impl Machine,
     scope: &Scope,
     intent: &Intent,
-) -> Result<(PathBuf, Option<CatalogIdentity>)> {
+) -> Result<(
+    PathBuf,
+    Option<remote_sessions_host::installed::UnrecordedInstalledCatalog>,
+)> {
     require_catalog_vacancy(machine, scope, intent).await?;
     let path = machine.catalog_path(scope)?;
     let identity = if exists(&path)? {
-        let catalog = path.clone();
-        let (files, provision) = tokio::task::spawn_blocking(move || {
-            remote_sessions_host::installed::validate_unrecorded_installed_catalog(&catalog)
-        })
-        .await??;
-        Some(CatalogIdentity { files, provision })
+        Some(lock_unrecorded_catalog(&path).await?)
     } else {
         None
     };
     Ok((path, identity))
 }
 
+async fn lock_unrecorded_catalog(
+    path: &Path,
+) -> Result<remote_sessions_host::installed::UnrecordedInstalledCatalog> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        remote_sessions_host::installed::lock_unrecorded_installed_catalog(&path)
+    })
+    .await?
+}
+
 async fn require_agent_vacant(
     machine: &impl Machine,
     scope: &Scope,
     intent: &Intent,
-) -> Result<()> {
+) -> Result<Jobs> {
+    let current = jobs(machine, scope).await?;
     ensure!(
-        jobs(machine, scope).await?.agent == Job::Absent
+        current.agent == Job::Absent
             && !exists(&startup_socket(&scope.run(), intent.registration))?,
         "Agent registration absence is ambiguous"
     );
-    health_vacant(scope).await
+    health_vacant(scope).await?;
+    Ok(current)
 }
 
 async fn health_vacant(scope: &Scope) -> Result<()> {
@@ -2631,12 +2726,14 @@ mod tests {
         binary_version: Option<&'static str>,
         withhold_registration_proof: bool,
         fault_catalog_probe: bool,
+        fault_catalog_on_probe: Option<usize>,
         change_service_on_probe: Option<ProbeServiceChange>,
         changed_tmux_generation: Option<Uuid>,
         hide_agent_job: bool,
         clear_catalog_journal_on_probe: Option<PathBuf>,
         replace_catalog_on_probe: Option<PathBuf>,
         replace_catalog_on_job_list: Option<usize>,
+        append_catalog_on_job_list: Option<usize>,
         agent_without_health: bool,
         tmux: Option<Tmux>,
         tmux_job_override: Option<Job>,
@@ -2787,6 +2884,16 @@ mod tests {
                             if *remaining == 0 {
                                 state.replace_catalog_on_job_list = None;
                                 replace_catalog(&scope.catalog())?;
+                            }
+                        }
+                        if let Some(remaining) = &mut state.append_catalog_on_job_list {
+                            *remaining -= 1;
+                            if *remaining == 0 {
+                                state.append_catalog_on_job_list = None;
+                                let mut db = fs::OpenOptions::new()
+                                    .append(true)
+                                    .open(scope.catalog().join("catalog.sqlite3"))?;
+                                std::io::Write::write_all(&mut db, b"changed after validation")?;
                             }
                         }
                         let mut list = "PID\tStatus\tLabel\n".to_owned();
@@ -2977,6 +3084,13 @@ mod tests {
         async fn catalog_probe(&self, stream: &mut UnixStream) -> Result<ProductResponse> {
             let (journal, replacement) = {
                 let mut observed = self.observations.lock().unwrap();
+                if let Some(remaining) = &mut observed.fault_catalog_on_probe {
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        observed.fault_catalog_on_probe = None;
+                        observed.fault_catalog_probe = true;
+                    }
+                }
                 if observed.fault_catalog_probe {
                     return Ok(ProductResponse::Blocked {
                         issue: ProductIssue::CatalogUnavailable,
@@ -3167,7 +3281,9 @@ exec "$tmux" "${{args[@]}}"
 
         fn bridge_for(scope: &Scope, machine: &RecordedMachine) -> DesktopBridge {
             let mut bridge = DesktopBridge::installed(Some(scope.home.join("Resources")));
-            bridge.installed.as_mut().unwrap().fixture = Some(FixtureContext {
+            Arc::get_mut(bridge.installed.as_mut().unwrap())
+                .unwrap()
+                .fixture = Some(FixtureContext {
                 scope: Scope {
                     uid: scope.uid,
                     home: scope.home.clone(),
@@ -3452,6 +3568,7 @@ exec "$tmux" "${{args[@]}}"
             &self,
             runtime: &LiveRuntime,
             tmux_generation: Option<Uuid>,
+            fault_at_probe: Option<usize>,
         ) {
             let bridge = &self.bridge;
             let runtime = runtime.runtime.to_string();
@@ -3493,10 +3610,12 @@ exec "$tmux" "${{args[@]}}"
                 .unwrap();
 
             let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
-            bridge.views.lock().unwrap().paste_fixture = Some(requests);
+            bridge.views.lock().unwrap().writer_requests = Some(requests);
             {
                 let mut observed = self.machine.observations.lock().unwrap();
-                observed.fault_catalog_probe = tmux_generation.is_none();
+                observed.fault_catalog_probe =
+                    tmux_generation.is_none() && fault_at_probe.is_none();
+                observed.fault_catalog_on_probe = fault_at_probe;
                 observed.changed_tmux_generation = tmux_generation;
             }
             let error = bridge
@@ -3537,11 +3656,19 @@ exec "$tmux" "${{args[@]}}"
                     .await
                     .is_err()
             );
+            if fault_at_probe == Some(4) {
+                let acquire: Request = decode(received.try_recv().unwrap().as_bytes()).unwrap();
+                let release: Request = decode(received.try_recv().unwrap().as_bytes()).unwrap();
+                assert!(
+                    matches!(acquire, Request::AcquireTerminal { terminal } if terminal == status.terminal)
+                );
+                assert!(matches!(release, Request::Release { .. }));
+            }
             assert!(matches!(
                 received.try_recv(),
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty)
             ));
-            bridge.views.lock().unwrap().paste_fixture = None;
+            bridge.views.lock().unwrap().writer_requests = None;
 
             assert!(Arc::ptr_eq(
                 &original,
@@ -3816,6 +3943,28 @@ exec "$tmux" "${{args[@]}}"
 
     #[tokio::test]
     async fn w3_installed_setup_tracer() {
+        let changed_bytes = Fixture::new(false);
+        let pending_bytes = stage_incomplete(&changed_bytes).await;
+        let catalog = changed_bytes.scope.catalog();
+        provision_fixture(&catalog).unwrap();
+        let original = CatalogIdentity::read(&catalog).unwrap();
+        changed_bytes
+            .machine
+            .observations
+            .lock()
+            .unwrap()
+            .append_catalog_on_job_list = Some(6);
+        assert_eq!(
+            changed_bytes.bridge.setup_services().await.issue,
+            Some(ServiceIssue::CatalogBlocked)
+        );
+        assert_eq!(CatalogIdentity::read(&catalog).unwrap(), original);
+        assert_eq!(
+            read_record(&changed_bytes.scope).unwrap(),
+            Some(pending_bytes)
+        );
+        assert!(changed_bytes.machine.bootstrap_entries().is_empty());
+
         let interrupted = Fixture::new(false);
         let pending = stage_incomplete(&interrupted).await;
         let catalog = interrupted.scope.catalog();
@@ -4082,8 +4231,8 @@ exec "$tmux" "${{args[@]}}"
         let registration = startup_socket(&fixture.scope.run(), record.intent.registration);
         fs::remove_file(registration).unwrap();
         let health = fixture.scope.run().join("agent.sock");
-        if health.exists() {
-            fs::remove_file(health).unwrap();
+        if let Err(error) = fs::remove_file(&health) {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
         }
     }
 
@@ -4432,6 +4581,26 @@ exec "$tmux" "${{args[@]}}"
             );
             assert_eq!(machine.bootstrap_entries(), bootstraps);
         }
+
+        let absent = Fixture::new(false);
+        let absent_record = absent.setup().await;
+        vacate_agent(&absent, &absent_record).await;
+        let absent_catalog = absent.scope.catalog();
+        provision_fixture(&absent_catalog.with_file_name("replacement-catalog")).unwrap();
+        let before = absent.machine.bootstrap_entries();
+        absent
+            .machine
+            .observations
+            .lock()
+            .unwrap()
+            .replace_catalog_on_job_list = Some(3);
+        assert_eq!(
+            absent.bridge.repair_agent().await.issue,
+            Some(ServiceIssue::RepairUnverified)
+        );
+        assert_eq!(absent.machine.bootstrap_entries(), before);
+        assert_eq!(read_record(&absent.scope).unwrap(), Some(absent_record));
+
         for _ in 0..3 {
             fixture.create_managed().await;
         }
@@ -4469,11 +4638,16 @@ exec "$tmux" "${{args[@]}}"
         );
         Fixture::open(&fixture.bridge, peer).await;
         fixture
-            .reject_writer_after_admission_change(peer, None)
+            .reject_writer_after_admission_change(peer, None, None)
             .await;
         fixture
-            .reject_writer_after_admission_change(peer, Some(Uuid::new_v4()))
+            .reject_writer_after_admission_change(peer, Some(Uuid::new_v4()), None)
             .await;
+        for probe in [2, 3, 4] {
+            fixture
+                .reject_writer_after_admission_change(peer, None, Some(probe))
+                .await;
+        }
         assert_eq!(
             tmux_server(machine, scope, intent).await.unwrap(),
             before_tmux

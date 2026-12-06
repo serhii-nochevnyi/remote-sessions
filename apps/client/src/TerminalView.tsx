@@ -151,12 +151,12 @@ export function TerminalView({ runtimeId, label, fontSize, mounted, previousBind
 
       function report() {
         if (!ownsRenderer) return;
-        if (confirmation?.recovery) {
-          setStatus("Перевіряємо останній вивід · режим перегляду…");
+        if (access() === "draining") {
+          setStatus("Процес завершився · читаємо останній вивід…");
           return;
         }
-        if (current().mode === "draining") {
-          setStatus("Процес завершився · читаємо останній вивід…");
+        if (confirmation?.recovery) {
+          setStatus("Перевіряємо останній вивід · режим перегляду…");
           return;
         }
         if (current().awaitingEvidence) {
