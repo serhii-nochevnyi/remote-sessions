@@ -3817,7 +3817,6 @@ exec "$tmux" "${{args[@]}}"
         let original = CatalogIdentity::read(&catalog).unwrap();
         provision_fixture(&catalog.with_file_name("replacement-catalog")).unwrap();
         let before = fs::read(interrupted.scope.record()).unwrap();
-        // Setup samples the initial jobs and agent registration before two vacancy checks.
         interrupted
             .machine
             .observations
