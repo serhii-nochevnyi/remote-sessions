@@ -2579,6 +2579,7 @@ mod w1_create_tests {
         let (source, runtimes) = original_w1_agent_fixture(&original, 1).await;
         let runtime = &runtimes[0];
         let generation = fs::read(original.root.join("generation")).unwrap();
+        let catalog_before = fs::read(original.catalog.join("catalog.sqlite3")).unwrap();
         let source = Arc::new(source);
 
         let history = Fixture::new();
@@ -2628,6 +2629,8 @@ mod w1_create_tests {
             panic!("expected retained original terminal proof");
         };
         assert_eq!(running.session_id, runtime.session_id);
+        assert_eq!(running.runtime_id, Some(runtime.runtime_id));
+        assert_eq!(running.operation_id, runtime.operation_id);
         assert_eq!(running.origin, model::HistoryOrigin::EnrolledW1);
         assert_eq!(running.observation, HistoryObservation::Running);
         assert_eq!(
@@ -2658,6 +2661,10 @@ mod w1_create_tests {
         assert_eq!(
             fs::read(original.root.join("generation")).unwrap(),
             generation
+        );
+        assert_eq!(
+            fs::read(original.catalog.join("catalog.sqlite3")).unwrap(),
+            catalog_before
         );
         source.restore(1);
         assert_eq!(
