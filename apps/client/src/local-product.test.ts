@@ -714,8 +714,8 @@ test("Recheck observes readiness without reconciling History", async () => {
     assert.match(container.textContent, /● Підключено/);
     assert(container.find(node => node.textContent === "Створити локальну сесію" && node.localName === "button" &&
       !node.attributes.has("disabled")));
-    assert(container.find(node => node.attributes.get("aria-label") === "Відкрити Exact restored session"),
-      "the History row uses the published matching inventory");
+    assert(!container.find(node => node.attributes.get("aria-label") === "Відкрити Exact restored session"),
+      "Recheck inventory cannot make the earlier History current");
     assert.equal(calls.length, beforeClick + 3);
     assert.equal(writes.length, beforeWrites);
     assert.deepEqual(fixture.snapshot(), before);
@@ -736,6 +736,7 @@ test("Recheck observes readiness without reconciling History", async () => {
     const beforePoll = calls.length;
     await fixture.tick(historyPoll);
     assert.deepEqual(operations(calls.slice(beforePoll)), [historyCall]);
+    assert(container.find(node => node.attributes.get("aria-label") === "Відкрити Exact restored session"));
     assert.deepEqual(fixture.catalog(), [legacyRow, pendingExit]);
     assert.equal(writes.length, beforeWrites + 1);
     assert.deepEqual(fixture.savedRecord().open, [
@@ -795,17 +796,26 @@ for (const recovery of ["History poll", "History Open"] as const) {
       const start = calls.length;
       await fixture.click(recheck);
       assert.deepEqual(operations(calls.slice(start)), recheckObservations);
-      await act(async () => { releaseInventory(inventory); });
-      assert.deepEqual(operations(calls.slice(start)), recheckObservations);
+      if (recovery === "History poll") {
+        await act(async () => { releaseInventory(inventory); });
+        assert.deepEqual(operations(calls.slice(start)), recheckObservations);
+      }
       await act(async () => { releaseOldHistory(); });
       assert.deepEqual(operations(calls.slice(start)), recheckObservations);
+      assert.deepEqual(attaches(), []);
+      host.historyWait = undefined;
+      if (recovery === "History Open") {
+        // A fresh History observation enables deliberate Open while diagnostic inventory is pending.
+        await fixture.tick(historyPoll);
+        assert.deepEqual(attaches(), []);
+        await act(async () => { releaseInventory(inventory); });
+      }
       assert.match(container.textContent, /● Підключено/);
       assert.deepEqual(attaches(), []);
       assert.equal(isAttached(), false);
       assert.deepEqual(fixture.snapshot(), before);
       assert.deepEqual(fixture.writes, []);
 
-      host.historyWait = undefined;
       host.inventory = () => inventory;
       if (recovery === "History poll") await fixture.tick(historyPoll);
       else await fixture.click("Відкрити Exact restored session");
@@ -1145,9 +1155,16 @@ test("Recheck inventory cannot adopt a saved managed tab while lifecycle schedul
     const before = fixture.snapshot();
     await fixture.click(recheck);
     assert.deepEqual(operations(calls.slice(start)), recheckObservations);
-    await act(async () => { releaseInventory(inventory); });
     await act(async () => { releaseOldHistory(); });
     assert.deepEqual(operations(calls.slice(start)), recheckObservations);
+    assert(!container.find(node => node.attributes.get("aria-label") === "Відкрити Exact managed session"));
+
+    // The History response can become current before diagnostic inventory settles.
+    // That does not release the saved tab's separate restoration fence.
+    host.historyWait = undefined;
+    await fixture.tick(historyPoll);
+    await act(async () => { releaseInventory(inventory); });
+    assert.deepEqual(operations(calls.slice(start)), [...recheckObservations, historyCall]);
     assert.match(container.textContent, /● Підключено/);
     assert(!container.find(node => node.attributes.has("data-terminal-attached")));
     assert.deepEqual(fixture.snapshot(), before);
@@ -1156,10 +1173,9 @@ test("Recheck inventory cannot adopt a saved managed tab while lifecycle schedul
     host.inventory = () => inventory;
     const polls = fixture.timerIds(1000, false);
     await fixture.tick(polls[polls.length - 1]);
-    assert.deepEqual(operations(calls.slice(start)), [...recheckObservations, { command: "local_inventory" }]);
+    assert.deepEqual(operations(calls.slice(start)), [...recheckObservations, historyCall, { command: "local_inventory" }]);
     assert.deepEqual(fixture.snapshot(), before);
 
-    host.historyWait = undefined;
     host.createStatus = () => Promise.reject(Error("Create status unavailable"));
     await fixture.click("Відкрити Exact managed session");
     assert.deepEqual(calls.filter(call => call.command === "terminal_attach"),
@@ -1169,6 +1185,67 @@ test("Recheck inventory cannot adopt a saved managed tab while lifecycle schedul
     assert(!calls.some(call => call.command === "terminal_confirm_writer" || call.command === "local_create_session"));
   }, { tab: { runtimeId, sessionId }, readiness: unavailableAgent, managed, exposures: [exposure] });
 });
+
+for (const stage of ["initial History", "deliberate Open"] as const) {
+  test(`${stage} crossing service loss and Recheck cannot admit a History writer`, async () => {
+    const { managed, tab, exposure, row } = managedFixture("codex");
+    const fixture = productFixture([row], null, { tab: null, readiness: service, managed, exposures: [exposure] });
+    try {
+      const { host, calls, container } = fixture;
+      const openLabel = "Відкрити Exact managed session";
+      const openButton = () => container.find(node => node.attributes.get("aria-label") === openLabel);
+      const attaches = () => calls.filter(call => call.command === "terminal_attach");
+      const confirmations = () => calls.filter(call => call.command === "terminal_confirm_writer");
+      host.createStatus = () => Promise.reject(Error("Create status unavailable"));
+      let releaseStale!: () => void;
+      const stale = new Promise<void>(resolve => { releaseStale = resolve; });
+      if (stage === "initial History") host.historyWait = stale;
+      await fixture.mount();
+      if (stage === "deliberate Open") {
+        host.historyWait = stale;
+        await fixture.click(openLabel);
+      }
+      assert.equal(calls.filter(call => call.op === "history").length, stage === "initial History" ? 1 : 2);
+      const [historyPoll, statusPoll] = fixture.timerIds(5000, true);
+      host.readiness = unavailableAgent;
+      await fixture.tick(statusPoll);
+      assert.match(container.textContent, /Агент · Недоступний/);
+      host.readiness = service;
+      const beforeRecheck = calls.length;
+      await fixture.click(recheck);
+      assert.deepEqual(operations(calls.slice(beforeRecheck)), [
+        ...recheckObservations.slice(0, 2),
+        { command: "local_window_fullscreen" },
+        ...recheckObservations.slice(2),
+      ]);
+      await act(async () => { releaseStale(); });
+      assert.match(container.textContent, /Exact managed session/);
+      assert.equal(openButton(), undefined);
+      assert.deepEqual(fixture.preferences().views.open, []);
+      assert.deepEqual(attaches(), []);
+      assert.deepEqual(confirmations(), []);
+
+      let releaseFresh!: () => void;
+      host.historyWait = new Promise<void>(resolve => { releaseFresh = resolve; });
+      await fixture.tick(historyPoll);
+      assert.equal(openButton(), undefined);
+      assert.deepEqual(attaches(), []);
+      assert.deepEqual(confirmations(), []);
+      host.historyWait = undefined;
+      await act(async () => { releaseFresh(); });
+      assert(openButton());
+      assert.deepEqual(attaches(), []);
+      assert.deepEqual(confirmations(), []);
+      await fixture.click(openLabel);
+      assert.deepEqual(attaches(), [{ command: "terminal_attach", runtimeId: tab.runtimeId }]);
+      assert.equal(confirmations().length, 1);
+      assert.equal(confirmations()[0]?.terminal?.view_id, testId(40));
+      assert(container.find(node => node.attributes.has("data-terminal-attached")));
+    } finally {
+      await fixture.dispose();
+    }
+  });
+}
 
 for (const provider of ["claude_code", "codex"] as const) {
   for (const state of ["closed", "presented"] as const) {
@@ -1252,7 +1329,7 @@ for (const state of ["presented", "unresolved", "closed"] as const) {
   });
 }
 
-for (const publication of ["identical claim", "provider", "conflict", "competing Session", "exit", "missing", "unavailable"] as const) {
+for (const publication of ["identical claim", "provider", "conflict", "competing Session", "exit", "missing", "unavailable", "service revision"] as const) {
   test(`Managed History Open checks ${publication} while native attach is parked`, async () => {
     const { managed, tab, exposure, row } = managedFixture("codex");
     await withProductFixture([row], null, async fixture => {
@@ -1269,7 +1346,7 @@ for (const publication of ["identical claim", "provider", "conflict", "competing
       assert.deepEqual(fixture.preferences().views.open, [tab.runtimeId]);
       assert.deepEqual(fixture.preferences().exposures, [exposure]);
 
-      const [poll] = fixture.timerIds(5000, true);
+      const [poll, statusPoll] = fixture.timerIds(5000, true);
       if (publication === "identical claim") fixture.setCatalog([{ ...row, display_name: "Renamed managed session" }]);
       if (publication === "provider") fixture.setCatalog([{ ...row, provider: "claude_code" }]);
       if (publication === "conflict") fixture.setCatalog([row, { ...row, operation_id: testId(34) }]);
@@ -1277,6 +1354,12 @@ for (const publication of ["identical claim", "provider", "conflict", "competing
       if (publication === "exit") fixture.setCatalog([{ ...row, observation: "confirmed_exited", can_stop: false }]);
       if (publication === "missing") fixture.setCatalog([]);
       if (publication === "unavailable") host.historyFault = "History temporarily unavailable";
+      if (publication === "service revision") {
+        host.readiness = unavailableAgent;
+        await fixture.tick(statusPoll);
+        host.readiness = service;
+        await fixture.click(recheck);
+      }
       await fixture.tick(poll);
       if (publication === "unavailable") {
         host.historyFault = null;
@@ -1526,7 +1609,7 @@ test("Exact retired managed History reopens the observer when Create status is u
   const { managed, tab, exposure, row } = managedFixture("codex");
   await withProductFixture([row], null, async fixture => {
     const { host, calls, container } = fixture;
-    const [, statusPoll] = fixture.timerIds(5000, true);
+    const [historyPoll, statusPoll] = fixture.timerIds(5000, true);
     const [original] = await fixture.renderedTerminals();
     assert(original?.opened);
     host.readiness = unavailableAgent;
@@ -1540,6 +1623,7 @@ test("Exact retired managed History reopens the observer when Create status is u
     assert(!container.find(node => node.attributes.has("data-terminal-attached")));
 
     host.createStatus = () => Promise.reject(Error("Create status unavailable"));
+    await fixture.tick(historyPoll);
     await fixture.click("Відкрити Exact managed session");
     assert(calls.some(call => call.command === "local_create_status" && call.reference === exposure.reference));
     const attach = { command: "terminal_attach", runtimeId: tab.runtimeId, observer: true };
@@ -2248,11 +2332,13 @@ test("Deliberate W1 History Open works while Recheck inventory is pending", asyn
   const unavailable = { ...service, agent_ready: false, issue: "agent_unavailable" } as const;
   await withProductFixture([w1Row], null, async fixture => {
     const { host, calls, container } = fixture;
+    const [historyPoll] = fixture.timerIds(5000, true);
     host.readiness = service;
     let publish!: (inventory: Inventory) => void;
     const pending = new Promise<Inventory>(resolve => { publish = resolve; });
     host.inventory = () => pending;
     await fixture.click(recheck);
+    await fixture.tick(historyPoll);
     assert(!calls.some(call => call.command === "terminal_attach"));
     await fixture.click("Відкрити Restored W1 session");
     assert(container.find(node => node.attributes.has("data-terminal-attached")));
@@ -2295,7 +2381,7 @@ test("a retained View acknowledges its committed paste during catalog degradatio
 
     host.readiness = { ...service, catalog_ready: false, issue: "catalog_blocked" };
     host.inventory = () => ({ agent_pid: 41, runtimes: [{ ...managed.runtime, operation_id: null, workspace_id: null }] });
-    const [, statusPoll] = fixture.timerIds(5000, true);
+    const [historyPoll, statusPoll] = fixture.timerIds(5000, true);
     await fixture.tick(statusPoll);
     await fixture.deliver(admittedView, { data: [67], writable: false, closed: false, status: null, geometry: null, observer_ready: true });
     assert.match(container.textContent, /режим перегляду/i);
@@ -2318,6 +2404,7 @@ test("a retained View acknowledges its committed paste during catalog degradatio
     await fixture.tick(statusPoll);
     const polls = fixture.timerIds(1000, false);
     await fixture.tick(polls[polls.length - 1]);
+    await fixture.tick(historyPoll);
     const ready = { data: [], writable: false, closed: false, status: null, geometry: null, observer_ready: true };
     await fixture.deliver(admittedView, ready);
     await fixture.deliver(admittedView, ready);
