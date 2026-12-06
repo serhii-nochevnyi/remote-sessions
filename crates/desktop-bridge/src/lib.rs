@@ -4025,17 +4025,21 @@ impl DesktopBridge {
                 #[cfg(not(target_os = "macos"))]
                 Ok(())
             };
-            let admission = tokio::select! {
+            #[cfg(target_os = "macos")]
+            {
+                let admission = tokio::select! {
+                    biased;
+                    _ = observer.retired() => bail!("Terminal observer is no longer current"),
+                    result = corroborate => result?,
+                };
+                source.admission = admission;
+            }
+            #[cfg(not(target_os = "macos"))]
+            tokio::select! {
                 biased;
                 _ = observer.retired() => bail!("Terminal observer is no longer current"),
                 result = corroborate => result?,
             };
-            #[cfg(target_os = "macos")]
-            {
-                source.admission = admission;
-            }
-            #[cfg(not(target_os = "macos"))]
-            let () = admission;
         }
         self.attach_view(
             runtime_id,
