@@ -21,7 +21,7 @@ import tempfile
 import time
 import uuid
 from contextlib import closing, redirect_stdout
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
@@ -710,8 +710,91 @@ def observe_provider(policy, environment, pane_path, pane):
             "pane_process": token([pane[key] for key in ("pid", "birth", "path_digest")])}
 
 
-def operations(catalog, run, tmux, environment=None, *, agent=None, catalog_custody=False):
-    """Read the complete managed operation set and corroborate live managed panes."""
+def managed_pane(tmux, run, server, claim):
+    """Corroborate a managed claim independently of the catalog and inventory."""
+    try:
+        session = history_identifier(claim, "session_id")
+        runtime = history_identifier(claim, "runtime_id")
+        name = f"rs_{uuid.UUID(session).hex}_{uuid.UUID(runtime).hex}"
+        pane_id = text_field(claim, "pane_id")
+        pid = positive_int(claim, "pane_pid")
+        if not re.fullmatch(r"%\d+", pane_id):
+            return None
+        args = ("display-message", "-p", "-t", pane_id,
+                "#{pid}|#{start_time}|#{@rs_create_generation}|#{session_id}|#{window_id}|"
+                "#{pane_id}|#{pane_pid}|#{pane_dead}|#{@rs_create_nonce}|#{session_name}")
+        listing = tmux_command(tmux, run, *args)
+        server_pid, start, generation, sid, wid, pane, pane_pid, dead, stamp, target = listing.split("|")
+        nonce = stamp.split(":", 1)[0]
+        if not (server_pid == str(server["pid"]) and start.isdecimal()
+                and identifier(generation) and uuid.UUID(generation).int != 0
+                and token([int(server_pid), int(start), generation]) == server["generation"]
+                and re.fullmatch(r"\$\d+", sid) and re.fullmatch(r"@\d+", wid)
+                and pane == pane_id and pane_pid == str(pid) and dead == "0" and target == name
+                and identifier(nonce) and uuid.UUID(nonce).int != 0
+                and stamp.split(":") == [nonce, sid, wid, pane, pane_pid]):
+            return None
+        path, witness = process(pid)
+        if positive_int(witness, "pid") != pid or tmux_command(tmux, run, *args) != listing:
+            return None
+        process_identity(witness)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return path, {"runtime_id": runtime, "session_id": session,
+                  "pane": {**witness, "session": sid, "window": wid, "pane": pane},
+                  "generation": server["generation"], "nonce": nonce}
+
+
+def reconcile_managed_inventory(sample):
+    launches = field(sample, "operations", kind=dict)
+    claims = field(sample, "managed_inventory", kind=list)
+    matched = set()
+    uncertain = False
+    for claim in claims:
+        try:
+            runtime = history_identifier(claim, "runtime_id")
+            proof = field(claim, "proof", kind=dict)
+            pane = field(proof, "pane", kind=dict)
+            process_identity(pane)
+            target = {key: text_field(pane, key) for key in ("session", "window", "pane")}
+            target["pid"] = pane["pid"]
+            generation = digest_field(proof, "generation")
+            nonce = history_identifier(proof, "nonce")
+            session = history_identifier(claim, "session_id")
+            if (generation != digest_field(field(sample, "tmux"), "generation")
+                    or history_identifier(proof, "runtime_id") != runtime
+                    or history_identifier(proof, "session_id") != session
+                    or target["pane"] != text_field(claim, "pane_id")
+                    or target["pid"] != positive_int(claim, "pane_pid")):
+                raise Hold("Managed inventory lacks its own live pane proof")
+            require(runtime in launches, "Independently verified extra live managed Runtime")
+            launch = launches[runtime]
+            identity = runtime_identity(launch)
+            catalog_pane = field(launch, "catalog_pane", kind=dict)
+            catalog_target = {key: text_field(catalog_pane, key) for key in ("session", "window", "pane")}
+            catalog_target["pid"] = positive_int(catalog_pane, "pid")
+            operation = history_identifier(claim, "operation_id")
+            workspace = history_identifier(claim, "workspace_id")
+            catalog_nonce = history_identifier(launch, "nonce")
+            require((operation, session, runtime, workspace) ==
+                    (identity["operation"], identity["session"], identity["runtime"], identity["workspace"])
+                    and generation == identity["generation"] and target == catalog_target
+                    and nonce == catalog_nonce,
+                    "Live managed inventory disagrees with the exact catalog launch")
+            if "pane" in launch:
+                require(field(launch, "pane", kind=dict) == pane,
+                        "Managed launch and inventory show different live panes")
+            if runtime in matched:
+                raise Hold("Duplicate live managed inventory claim")
+            matched.add(runtime)
+        except Hold:
+            uncertain = True
+    if uncertain or any("pane" in launch and runtime not in matched for runtime, launch in launches.items()):
+        raise Hold("Live managed inventory could not be reconciled to exact catalog launches")
+
+
+def operations(catalog, run, tmux, server, environment=None, *, agent=None, catalog_custody=False):
+    """Read the complete managed operation set and reconcile all live managed claims."""
     evidence = {}
     if catalog_custody:
         rows, evidence["catalog_custody_digest"] = w3_operation_sample(catalog)
@@ -720,53 +803,69 @@ def operations(catalog, run, tmux, environment=None, *, agent=None, catalog_cust
     request = {"op": "list"}
     if agent is None:
         peer, inventory = ipc(run / "agent.sock", request)
-        require(inventory["result"] == "runtimes" and peer == health(run), "Inventory peer changed")
+        require(peer == health(run), "Inventory peer changed")
     else:
         inventory = installed_ipc(run, agent, request)
-        require(inventory["result"] == "runtimes", "Unexpected typed inventory result")
-    live = {row["runtime_id"]: row for row in inventory["runtimes"] if not row["exited"]}
+    require(field(inventory, "result") == "runtimes", "Unexpected typed inventory result")
+    claims = []
+    paths = {}
+    for row in field(inventory, "runtimes", kind=list):
+        exited = field(row, "exited", kind=bool)
+        origin = field(row, "origin", kind=str)
+        if origin not in ("managed", "legacy"):
+            raise Hold("Live Runtime inventory origin unavailable")
+        if not exited and origin == "managed":
+            claim = {key: row.get(key) for key in (
+                "runtime_id", "session_id", "operation_id", "workspace_id", "pane_id", "pane_pid",
+            )}
+            observed_pane = managed_pane(tmux, run, server, claim)
+            if observed_pane is not None:
+                paths[claim["runtime_id"]], claim["proof"] = observed_pane
+            claims.append(claim)
+    observed = {}
+    for key, op, stage, profile, workspace, session, runtime, policy, generation, outcome, nonce in rows:
+        if stage != "finished":
+            continue
+        launch = json.loads(outcome).get("Launched")
+        if launch is None:
+            continue
+        profile = json.loads(profile)
+        identities = [key, op, workspace, session, runtime]
+        require(all(map(identifier, identities)) and profile in PROVIDERS, "Invalid managed launch identity")
+        require(runtime not in observed, "Duplicate catalog launch for a managed Runtime")
+        item = observed[runtime] = dict(zip(
+            ("key", "operation", "workspace", "session", "runtime"), identities))
+        generation = json.loads(generation)
+        item.update(provider=profile, generation=token([generation["pid"], generation["start"], generation["token"]]),
+                    target_generation=generation["token"], nonce=nonce, catalog_pane=field(launch, "identity"))
+    if catalog_custody:
+        checked_rows, checked_custody = w3_operation_sample(catalog)
+        if checked_custody != evidence["catalog_custody_digest"]:
+            raise Hold("Private W3 catalog changed during inventory sampling")
+    else:
+        checked_rows = operation_rows(catalog)
+    if rows != checked_rows:
+        raise Hold("Managed launch records changed during inventory sampling")
+    reconcile_managed_inventory({"operations": observed, "managed_inventory": claims, "tmux": server})
+
     clients = {}
     for line in tmux_command(tmux, run, "list-clients", "-F",
                              "#{session_id}|#{client_pid}").splitlines():
         target, pid = line.split("|")
         _, client = process(int(pid))
         clients.setdefault(target, []).append(client)
-    observed = {}
     versions = {}
-    for key, op, stage, profile, workspace, session, runtime, policy, generation, outcome, nonce in rows:
-        profile = json.loads(profile)
-        if stage != "finished" or "Launched" not in json.loads(outcome):
-            continue
-        identities = [key, op, workspace, session, runtime]
-        require(all(map(identifier, identities)) and profile in PROVIDERS, "Invalid managed launch identity")
-        item = observed[runtime] = dict(zip(
-            ("key", "operation", "workspace", "session", "runtime"), identities))
-        server = json.loads(generation)
-        item.update(provider=profile, generation=token([server["pid"], server["start"], server["token"]]),
-                    target_generation=server["token"])
-        pane = live.get(runtime)
-        if pane:
-            require(pane["origin"] == "managed" and pane["operation_id"] == op
-                    and pane["session_id"] == session, "Inventory disagrees with managed operation")
-            server_pid, server_start, generation_id, sid, wid, pane_id, pid, dead, stamp = tmux_command(
-                tmux, run, "display-message", "-p", "-t", pane["pane_id"],
-                "#{pid}|#{start_time}|#{@rs_create_generation}|#{session_id}|#{window_id}|"
-                "#{pane_id}|#{pane_pid}|#{pane_dead}|#{@rs_create_nonce}"
-            ).split("|")
-            require(pid.isdecimal() and int(pid) == pane["pane_pid"] and dead == "0"
-                    and pane_id == pane["pane_id"]
-                    and [int(server_pid), int(server_start), generation_id]
-                    == [server["pid"], server["start"], server["token"]]
-                    and stamp.split(":") == [nonce, sid, wid, pane_id, pid],
-                    "Live tmux pane disagrees with managed inventory")
-            pane_path, witness = process(int(pid))
-            item["pane"] = {**witness, "session": sid, "window": wid, "pane": pane_id}
-            item["clients"] = sorted(clients.get(sid, []), key=lambda client: client["pid"])
-            if environment is not None:
-                item["provider_cli"] = observe_provider(json.loads(policy), environment, pane_path, witness)
-                versions[profile] = item["provider_cli"]["version"]
-    return {**evidence, "operation_set": token(rows), "operations": observed, "provider_versions": versions,
-            "client_count": sum(map(len, clients.values()))}
+    policies = {row[6]: row[7] for row in rows}
+    for claim in claims:
+        runtime = claim["runtime_id"]
+        item = observed[runtime]
+        pane = item["pane"] = claim["proof"]["pane"]
+        item["clients"] = sorted(clients.get(pane["session"], []), key=lambda client: client["pid"])
+        if environment is not None:
+            item["provider_cli"] = observe_provider(json.loads(policies[runtime]), environment, paths[runtime], pane)
+            versions[item["provider"]] = item["provider_cli"]["version"]
+    return {**evidence, "operation_set": token(rows), "operations": observed, "managed_inventory": claims,
+            "provider_versions": versions, "client_count": sum(map(len, clients.values()))}
 
 
 def desktop(run, agent, request):
@@ -850,29 +949,47 @@ def agent_unavailable(run):
     return False
 
 
-def repair_outage(run, arm_repair):
+def repair_identity(agent):
+    registration = history_identifier(agent, "registration")
+    if uuid.UUID(registration).int == 0:
+        raise Hold("Repair agent registration unavailable")
+    return {**agent_process(agent), "registration": registration}
+
+
+def repair_outage(run, record, arm_repair):
     deadline = None
+    armed = None
     if arm_repair is not None:
         if agent_unavailable(run):
             raise Hold("Agent was already unavailable before Repair observation")
+        armed = repair_identity(agent_sample(run, record)[0])
         deadline = time.monotonic() + REPAIR_WINDOW_SECONDS
         arm_repair()
+
+    def check_reachable_agent():
+        if armed is not None:
+            current = repair_identity(agent_sample(run, record)[0])
+            if time.monotonic() >= deadline:
+                raise Hold("Missed the verified agent outage bracket")
+            require(current == armed, "Armed agent changed before the catalog outage was verified")
 
     while not agent_unavailable(run):
         remaining = 0 if deadline is None else deadline - time.monotonic()
         if remaining <= 0:
             raise Hold("Missed the verified agent outage bracket")
-        time.sleep(min(REPAIR_POLL_SECONDS, remaining))
+        check_reachable_agent()
+        time.sleep(min(REPAIR_POLL_SECONDS, max(0, deadline - time.monotonic())))
     if deadline is not None and time.monotonic() >= deadline:
         raise Hold("Missed the verified agent outage bracket")
 
     rows, custody = w3_operation_sample(run.parent / "catalog")
     if not agent_unavailable(run):
+        check_reachable_agent()
         raise Hold("Agent recovered during catalog custody sampling")
     if deadline is not None and time.monotonic() >= deadline:
         raise Hold("Missed the verified agent outage bracket")
     return {"operation_set": token(rows), "catalog_custody_digest": custody,
-            "catalog_outage_verified": True}
+            "catalog_outage_verified": True, "armed_agent": armed}
 
 
 def installed_sample(event, record, *, arm_repair=None):
@@ -898,7 +1015,7 @@ def installed_sample(event, record, *, arm_repair=None):
         "macos_build": command("/usr/bin/sw_vers", "-buildVersion"),
     }
     if event == "repair_unavailable":
-        outage = repair_outage(run, arm_repair)
+        outage = repair_outage(run, record, arm_repair)
         require(tmux_identity(tmux_sample(tmux, run)) == tmux_identity(server),
                 "Dedicated tmux changed during the Repair outage capture")
         return {**observed, **outage}
@@ -908,7 +1025,7 @@ def installed_sample(event, record, *, arm_repair=None):
             "Dedicated tmux differs from the registered executable")
     sample = {**observed, "agent": agent, "history": history(run, agent),
               "readiness": desktop(run, agent, {"op": "provider_readiness"}),
-              **operations(run.parent / "catalog", run, tmux, environment, agent=agent,
+              **operations(run.parent / "catalog", run, tmux, server, environment, agent=agent,
                            catalog_custody=event in CATALOG_CUSTODY_EVENTS)}
     if event in ("rename_relaunch", "stop", "natural_exit"):
         sample["lifecycle_panes"] = lifecycle_panes(tmux, run, server)
@@ -940,7 +1057,7 @@ def w1_sample(manifest, event):
             return result
         raise Fail("W1 peer remained reachable during refusal")
     require(health(lab.state) == pid, "W1 health peer changed")
-    return {**result, **operations(lab.catalog, lab.state, tmux)}
+    return {**result, **operations(lab.catalog, lab.state, tmux, result["tmux"])}
 
 
 def selects_native_snapshot(snapshot, selected, app_pid, client_pid, check_control):
@@ -1122,23 +1239,41 @@ def observe_native(record_path, expected, leg, binary, owner, terminal, client_p
     return {**witness, "observer": actual}
 
 
-def native_control(read, status, current):
+def grid_geometry(record, name):
+    grid = field(record, name, kind=dict)
+    size = field(grid, "size", kind=dict)
+    for axis in ("cols", "rows"):
+        if positive_int(size, axis) > 65535:
+            raise Hold(f"Invalid observation field {axis}")
+    revision = field(grid, "revision")
+    if type(revision) is not int or not 0 <= revision < 2**64:
+        raise Hold("Invalid observation field revision")
+    return grid
+
+
+def native_control(read, status, current, observed, *, expected_writable):
     if (field(read, "closed") is not False
             or any(read.get(name) is not None for name in ("geometry", "paste_admission", "paste_completion"))):
         raise Hold("Native View control has not settled")
     terminal = native_terminal(status)
     supplied = [status, current]
-    if "acknowledgement" in read:
-        acknowledgement = field(read, "acknowledgement")
+    writable = field(read, "writable")
+    acknowledgement = field(read, "acknowledgement") if "acknowledgement" in read else None
+    if acknowledgement is not None:
+        supplied.append(acknowledgement)
+    if expected_writable or writable is True:
+        for observation in (*supplied, observed):
+            grid_geometry(observation, "committed")
+        if field(observed, "writable") is True:
+            grid_geometry(observed, "acknowledged_grid")
+    if acknowledgement is not None:
         require(native_terminal(acknowledgement) == terminal,
                 "Native control sample belongs to another View")
-        supplied.append(acknowledgement)
     if any(name not in observation for observation in supplied
            for name in ("epoch", "committed")):
         raise Hold("Missing native control authority metadata")
     require(all(observation[name] == current[name] for observation in supplied
                 for name in ("epoch", "committed")), "Native control claim is stale")
-    writable = field(read, "writable")
     if writable is True and "paste_incarnation" not in read:
         raise Hold("Missing native renderer incarnation")
     incarnation = read.get("paste_incarnation")
@@ -1217,6 +1352,10 @@ def validate_registry(verified, expected, sample, *, expected_writable):
     if any("epoch" not in entry for entry in (observed, claim, authority)):
         raise Hold("Missing native control epoch")
     writable = field(observed, "writable")
+    if expected_writable or writable is True:
+        for entry in (observed, claim, authority):
+            grid_geometry(entry, "committed")
+    acknowledged = grid_geometry(observed, "acknowledged_grid") if writable is True else None
     require(type(writable) is bool and writable is field(claim, "writable")
             and native_terminal(claim) == terminal
             and observed["epoch"] == claim["epoch"] == authority["epoch"]
@@ -1230,7 +1369,7 @@ def validate_registry(verified, expected, sample, *, expected_writable):
         require(not expected_writable, "Lifecycle event requires confirmed writable control")
         return
     require(field(observed, "restored_writer") is True, "Writable View lacks confirmed restored control")
-    require(field(observed, "acknowledged_grid") == observed["committed"],
+    require(acknowledged == observed["committed"],
             "Native grid acknowledgement is stale")
     lease = field(observed, "lease")
     epoch = field(lease, "epoch")
@@ -1359,9 +1498,10 @@ def terminal_samples(run, sample, status_path, *, app, record, record_path, expe
     if pre_quit:
         verified["saved_tabs"] = saved_tabs(field(entry, "saved_tabs"), sample["operations"], runtime)
     if expected_writable is not None:
-        verified["control"] = native_control(field(entry, "read"), status, current)
-        verified["authority"] = {name: current[name] for name in ("epoch", "committed")}
         registry["control"] = field(snapshot, "control")
+        verified["control"] = native_control(field(entry, "read"), status, current, registry["control"],
+                                             expected_writable=expected_writable)
+        verified["authority"] = {name: current[name] for name in ("epoch", "committed")}
         if expected_writable and verified["control"]["writable"]:
             registry["ownership"] = observe_ownership(
                 run, field(sample, "agent"), observed_terminal, verified["control"])
@@ -1791,6 +1931,7 @@ def validate_events(record, digest, captures, observations):
     samples = {event: captures[event]["installed"] for event in EVENTS[1:]}
     if field(samples["repair_unavailable"], "catalog_outage_verified") is not True:
         raise Hold("Catalog custody outage window was not verified")
+    armed = repair_identity(field(samples["repair_unavailable"], "armed_agent", kind=dict))
     apps = {event: process_birth(app_process(sample)) for event, sample in samples.items()}
     servers = {event: tmux_identity(field(sample, "tmux")) for event, sample in samples.items()}
     setup = samples["setup"]
@@ -2001,8 +2142,9 @@ def validate_events(record, digest, captures, observations):
     if not all(map(hex_id, custody)):
         raise Hold("Private W3 catalog identity unavailable")
     require(len(set(custody)) == 1, "Repair changed the original W3 catalog")
-    require(prior["agent"]["birth"] != repaired["agent"]["birth"]
-            and prior["agent"]["instance"] != repaired["agent"]["instance"],
+    recovered = repair_identity(repaired["agent"])
+    require(armed["registration"] == recovered["registration"], "Repair changed the armed agent registration")
+    require(armed["birth"] != recovered["birth"] and armed["instance"] != recovered["instance"],
             "Repair did not produce a new agent process birth and instance")
     require(servers["codex_open"] == servers["repair_unavailable"] == servers["repair"],
             "Repair changed the dedicated tmux generation")
@@ -2068,6 +2210,12 @@ def validate_events(record, digest, captures, observations):
     for item in launched.values():
         check_original_pane(samples["natural_exit"], item, running=False)
 
+    for event in EVENTS:
+        if event in W1_EVENTS and event != "w1_refusal":
+            reconcile_managed_inventory(field(captures[event], "w1"))
+        if event not in ("w1_launch", "repair_unavailable"):
+            reconcile_managed_inventory(samples[event])
+
     return {"w1_pair": pair(original), "w1_additional_provider_starts": 0,
             "w3_pairs": {name: pair(row) for name, row in launched.items()},
             "w3_additional_provider_starts": dict.fromkeys(PROVIDERS, 0)}
@@ -2098,10 +2246,16 @@ def fixture():
     target_generation = uid()
 
     def runtime(provider, index):
+        pane = {"session": f"${index}", "window": f"@{index}", "pane": f"%{index}", "pid": 50 + index}
         return {**{field: uid() for field in ("key", "operation", "workspace", "session", "runtime")},
                 "provider": provider, "generation": generation, "target_generation": target_generation,
-                "pane": {**identity(50 + index), "session": f"${index}", "window": f"@{index}",
-                         "pane": f"%{index}"}, "clients": []}
+                "nonce": uid(), "catalog_pane": pane, "pane": {**identity(pane["pid"]), **pane}, "clients": []}
+
+    def claim(item):
+        ids = {f"{key}_id": item[key] for key in ("runtime", "session")}
+        return {**ids, "operation_id": item["operation"], "workspace_id": item["workspace"],
+                "pane_id": item["pane"]["pane"], "pane_pid": item["pane"]["pid"],
+                "proof": {**ids, **{key: copy.deepcopy(item[key]) for key in ("pane", "generation", "nonce")}}}
 
     def row(runtime, **overrides):
         return {"runtime_id": runtime["runtime"], "operation_id": runtime["operation"],
@@ -2124,10 +2278,12 @@ def fixture():
         "readiness": {"result": "provider_readiness", **dict.fromkeys(PROVIDERS, "ready")},
     }
     w1["clients"] = [identity(70, 9)]
+    w1["generation"] = token("original W1 tmux")
     w1_layout = {"source_digest": token("source"), "run_digest": token("w1 run"),
                  "catalog_schema": 3, "catalog_sha256": token("w1 catalog bytes"),
                  "peer": identity(42),
-                 "tmux": {**layout["tmux"], "generation": token("original W1 tmux")},
+                 "tmux": {**layout["tmux"], "generation": w1["generation"]},
+                 "managed_inventory": [claim(w1)],
                  "operation_set": token("w1 operations"), "operations": {w1["runtime"]: w1}}
     captures = {}
     gui = {}
@@ -2158,6 +2314,7 @@ def fixture():
                 sample["catalog_custody_digest"] = token("original W3 catalog")
             if event == "repair_unavailable":
                 sample["catalog_outage_verified"] = True
+                sample["armed_agent"] = repair_identity(agent)
         if event in GUI_FIELDS:
             gui[event] = dict.fromkeys(GUI_FIELDS[event], True)
             if "view" in gui[event]:
@@ -2228,6 +2385,11 @@ def fixture():
             {**{key: item["pane"][key] for key in ("session", "window", "pane", "pid")}, "dead": False}
             for item in live
         ]
+    for event in EVENTS[1:]:
+        if event != "repair_unavailable":
+            sample(event)["managed_inventory"] = [
+                claim(item) for item in sample(event)["operations"].values() if "pane" in item
+            ]
     for event in REPAIR_EVENTS:
         captures[event]["unrelated_tmux"] = w1_layout["tmux"]
     view_targets = {
@@ -2263,7 +2425,7 @@ def fixture():
                                               for tab in (claude, codex)], "active": codex["session"]}
         if event in EXPECTED_WRITABLE:
             authority = {"epoch": {"agent": agent_epoch, "owner": uid()} if writable else None,
-                         "committed": {"revision": 1}}
+                         "committed": {"size": {"cols": 80, "rows": 24}, "revision": 1, "intent": None}}
             witness["authority"] = authority
             witness["control"] = {"terminal": terminal, **authority, "writable": writable,
                                   "incarnation": uid() if writable else None}
@@ -2735,14 +2897,50 @@ def _test_installed_agent_identity(directory, producer_path, record, digest, fir
 
             def arm():
                 nonlocal active
-                assert requests == [("health", None)]
+                assert requests == [(op, None) for op in ("health", "health", "identify", "registration")]
                 active = None
 
             active = original
             requests.clear()
             armed = capture("repair_unavailable", record, digest, manifest, arm_repair=arm)
-            assert requests == [("health", None)] * 3
-            assert armed["installed"] == unavailable["installed"]
+            assert requests == [(op, None) for op in ("health", "health", "identify", "registration", "health", "health")]
+            assert unavailable["installed"]["armed_agent"] is None
+            assert armed["installed"] == {**unavailable["installed"], "armed_agent": repair_identity(original)}
+
+            active = repaired
+            requests.clear()
+            armed = capture("repair_unavailable", record, digest, manifest, arm_repair=arm)
+            assert armed["installed"]["armed_agent"] == repair_identity(repaired)
+
+            def turn_over():
+                nonlocal active
+                active = repaired
+
+            active = original
+            with patch(__name__ + ".w3_operation_sample") as acquire:
+                try:
+                    capture("repair_unavailable", record, digest, manifest, arm_repair=turn_over)
+                except Fail as error:
+                    assert str(error) == "Armed agent changed before the catalog outage was verified"
+                else:
+                    raise AssertionError("A replacement agent received Repair outage credit")
+                acquire.assert_not_called()
+
+            for unavailable_agent, reason in (
+                (None, "Agent was already unavailable before Repair observation"),
+                ({**original, "omit_identity_field": "instance"}, "Missing observation field instance"),
+            ):
+                active = unavailable_agent
+                alert = Mock()
+                with patch(__name__ + ".w3_operation_sample") as acquire:
+                    try:
+                        capture("repair_unavailable", record, digest, manifest, arm_repair=alert)
+                    except Hold as error:
+                        assert str(error) == reason
+                    else:
+                        raise AssertionError("An unavailable agent armed the Repair observation")
+                    acquire.assert_not_called()
+                    alert.assert_not_called()
 
             active = repaired
             requests.clear()
@@ -2754,7 +2952,7 @@ def _test_installed_agent_identity(directory, producer_path, record, digest, fir
                     assert str(error) == "Missed the verified agent outage bracket"
                 else:
                     raise AssertionError("A missed Repair outage bracket received custody credit")
-            assert requests == [("health", None)] * 2
+            assert requests == [(op, None) for op in ("health", "health", "identify", "registration", "health")]
             acquire.assert_not_called()
             active = None
 
@@ -2847,6 +3045,149 @@ def _test_catalog_custody_grading(record, digest, captures, observations, origin
         for event in events:
             changed[event]["installed"]["catalog_custody_digest"] = replacement
         rejects(changed, Fail, "Repair changed the original W3 catalog")
+
+
+def _test_complete_grading(record, digest, captures, observations):
+    def rejects(changed, expected, reason):
+        try:
+            validate_events(record, digest, changed, observations)
+        except expected as error:
+            assert reason in str(error), str(error)
+        else:
+            raise AssertionError(f"Expected {expected.__name__}: {reason}")
+
+    def fresh_control(changed):
+        return next(iter(changed["fresh_control"]["views"].values()))
+
+    for location in ("authority", "control", "registry"):
+        for key in ("cols", "rows", "revision"):
+            changed = copy.deepcopy(captures)
+            witness = fresh_control(changed)
+            source = witness[location] if location != "registry" else witness["registry"]["control"]
+            grid = source["committed"]
+            (grid if key == "revision" else grid["size"]).pop(key)
+            rejects(changed, Hold, f"Missing observation field {key}")
+    for key in ("cols", "rows", "revision"):
+        for missing in (True, False):
+            changed = copy.deepcopy(captures)
+            grid = fresh_control(changed)["registry"]["control"]["acknowledged_grid"]
+            values = grid if key == "revision" else grid["size"]
+            if missing:
+                values.pop(key)
+                rejects(changed, Hold, f"Missing observation field {key}")
+            else:
+                values[key] += 1
+                rejects(changed, Fail, "Native grid acknowledgement is stale")
+    changed = copy.deepcopy(captures)
+    control = fresh_control(changed)["registry"]["control"]
+    control["committed"]["size"]["rows"] += 1
+    control["acknowledged_grid"] = {"revision": 1}
+    rejects(changed, Hold, "Missing observation field size")
+
+    changed = copy.deepcopy(captures)
+    outage = changed["repair_unavailable"]["installed"]
+    recovered = changed["repair"]["installed"]["agent"]
+    outage["armed_agent"] = {**repair_identity(recovered), "birth": recovered["birth"] + 1,
+                             "instance": str(uuid.uuid4())}
+    validate_events(record, digest, changed, observations)
+    outage["armed_agent"] = repair_identity(recovered)
+    rejects(changed, Fail, "Repair did not produce a new agent process birth and instance")
+    for key in ("registration", "pid", "birth", "instance"):
+        outage["armed_agent"] = repair_identity(recovered)
+        outage["armed_agent"].pop(key)
+        rejects(changed, Hold, f"Missing observation field {key}")
+    outage["armed_agent"] = None
+    rejects(changed, Hold, "Missing observation field armed_agent")
+
+    for event, leg in (("w1_open", "w1"), ("w1_open", "installed"),
+                       ("claude_code_open", "installed"), ("codex_open", "installed")):
+        changed = copy.deepcopy(captures)
+        sample = changed[event][leg]
+        original_claims = sample.pop("managed_inventory")
+        rejects(changed, Hold, "Missing observation field managed_inventory")
+        if original_claims:
+            sample["managed_inventory"] = []
+            rejects(changed, Hold, "Live managed inventory could not be reconciled")
+        sample["managed_inventory"] = original_claims
+        base = captures["w1_open"]["w1"]["managed_inventory"][0]
+        extra = copy.deepcopy(base)
+        extra.update(runtime_id=str(uuid.uuid4()), session_id=str(uuid.uuid4()),
+                     operation_id=None, workspace_id=None, pane_id="%99", pane_pid=99)
+        proof = extra.pop("proof")
+        proof.update(generation=sample["tmux"]["generation"], session_id=extra["session_id"])
+        proof["pane"].update(pane="%99", pid=99)
+        original_claims.append(extra)
+        rejects(changed, Hold, "Live managed inventory could not be reconciled")
+        extra["proof"] = proof
+        rejects(changed, Hold, "Live managed inventory could not be reconciled")
+        proof["runtime_id"] = extra["runtime_id"]
+        rejects(changed, Fail, "Independently verified extra live managed Runtime")
+        if len(original_claims) > 1:
+            # A known Runtime still needs the exact operation, Session and workspace.
+            original_claims.pop()
+            claim = original_claims[0]
+            claim["operation_id"] = str(uuid.uuid4())
+            rejects(changed, Fail, "Live managed inventory disagrees with the exact catalog launch")
+            claim["operation_id"] = None
+            rejects(changed, Hold, "Live managed inventory could not be reconciled")
+
+
+def _test_managed_inventory_sampling(directory):
+    catalog = directory / "inventory-catalog"
+    db, _ = create_w3_catalog_fixture(catalog)
+    key, op, workspace, session, runtime, nonce, generation = (str(uuid.uuid4()) for _ in range(7))
+    server = {"pid": 42, "generation": token([42, 1, generation])}
+    target = {"session": "$1", "window": "@1", "pane": "%1", "pid": 51}
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("INSERT INTO sessions VALUES (?, ?)", (session, workspace))
+        connection.execute("INSERT INTO runtime_attempts VALUES (?, ?, ?, ?, ?)",
+                           (runtime, session, "{}", json.dumps({"pid": 42, "start": 1, "token": generation}), nonce))
+        connection.execute("INSERT INTO create_operations VALUES (?, ?, ?, ?, ?, ?)",
+                           (key, op, "finished", json.dumps("codex"), runtime,
+                            json.dumps({"Launched": {"identity": target}})))
+
+    def inventory_row(runtime, session, pane, pid):
+        return {"runtime_id": runtime, "session_id": session, "operation_id": op, "workspace_id": workspace,
+                "pane_id": pane, "pane_pid": pid, "origin": "managed", "exited": False}
+
+    def pane_listing(runtime, session, target, nonce):
+        sid, wid, pane, pid = (target[name] for name in ("session", "window", "pane", "pid"))
+        name = f"rs_{uuid.UUID(session).hex}_{uuid.UUID(runtime).hex}"
+        return f"42|1|{generation}|{sid}|{wid}|{pane}|{pid}|0|{nonce}:{sid}:{wid}:{pane}:{pid}|{name}"
+
+    original = inventory_row(runtime, session, "%1", 51)
+    extra_runtime, extra_session = str(uuid.uuid4()), str(uuid.uuid4())
+    extra = {**inventory_row(extra_runtime, extra_session, "%2", 52),
+             "operation_id": None, "workspace_id": None}
+    extra_target = {"session": "$2", "window": "@2", "pane": "%2", "pid": 52}
+    panes = {"%1": pane_listing(runtime, session, target, nonce), "%2": ""}
+    inventory = {"result": "runtimes", "runtimes": [original]}
+
+    def tmux_reply(_, __, *args):
+        return panes[args[3]] if args[0] == "display-message" else ""
+
+    with patch(__name__ + ".installed_ipc", return_value=inventory), \
+            patch(__name__ + ".tmux_command", side_effect=tmux_reply), \
+            patch(__name__ + ".process", side_effect=lambda pid: (
+                directory / "provider", {"pid": pid, "ppid": 42, "birth": 1, "path_digest": token(pid)},
+            )):
+        observed = operations(catalog, directory, directory / "tmux", server, agent={})
+        assert observed["operations"][runtime]["catalog_pane"] == target
+        assert observed["managed_inventory"][0]["proof"]["nonce"] == nonce
+        inventory["runtimes"].append(extra)
+        try:
+            operations(catalog, directory, directory / "tmux", server, agent={})
+        except Hold as error:
+            assert str(error) == "Live managed inventory could not be reconciled to exact catalog launches"
+        else:
+            raise AssertionError("An uncorroborated extra claim disappeared from the inventory")
+        panes["%2"] = pane_listing(extra_runtime, extra_session, extra_target, str(uuid.uuid4()))
+        try:
+            operations(catalog, directory, directory / "tmux", server, agent={})
+        except Fail as error:
+            assert str(error) == "Independently verified extra live managed Runtime"
+        else:
+            raise AssertionError("An independent extra Runtime received continuity credit")
 
 
 def _test_history_grading(record, digest, captures, observations):
@@ -3660,12 +4001,14 @@ def self_test():
             directory, path, record, digest, captures["w1_launch"],
         )
         _test_w3_catalog_sampling(directory)
+        _test_managed_inventory_sampling(directory)
     assert validate_events(record, digest, captures, observations)["w3_additional_provider_starts"] == {
         "claude_code": 0, "codex": 0,
     }
     _test_history_pagination(record, digest)
     _test_history_grading(record, digest, captures, observations)
     _test_catalog_custody_grading(record, digest, captures, observations, original_custody, replacement_custody)
+    _test_complete_grading(record, digest, captures, observations)
 
     for event in ("before_quit", "relaunch", "fresh_control"):
         captured = copy.deepcopy(captures[event])
@@ -3924,6 +4267,10 @@ def self_test():
                 rejects(Fail, "did not own the observed tmux client")
             with patch.dict(entry, read={**read, "acknowledgement": {**status, "epoch": None}}):
                 rejects(Fail, "Native control claim is stale")
+            stale = {**status, "committed": {**status["committed"], "revision": 0}}
+            with patch.dict(entry, read={**read, "acknowledgement": stale}), \
+                    patch.dict(snapshot["control"], acknowledged_grid={"revision": 1}):
+                rejects(Hold, "Missing observation field size")
             with patch.dict(entry, read={**read, "paste_incarnation": None}):
                 rejects(Fail, "Invalid native control sample")
             with patch.dict(entry, app={**owner, "birth": owner["birth"] + 1}):
@@ -3932,7 +4279,9 @@ def self_test():
                 rejects(Fail, "control contradicts")
             for key, value, kind, reason in (
                 ("acknowledged_grid", None, Hold, "Missing observation field acknowledged_grid"),
-                ("acknowledged_grid", {"revision": 0}, Fail, "grid acknowledgement is stale"),
+                ("acknowledged_grid", {"revision": 0}, Hold, "Missing observation field size"),
+                ("acknowledged_grid", {**status["committed"], "revision": 0},
+                 Fail, "grid acknowledgement is stale"),
                 ("lease", None, Hold, "Missing observation field lease"),
                 ("restored_writer", False, Fail, "lacks confirmed restored control"),
                 ("lease", {**snapshot["control"]["lease"], "incarnation": str(uuid.uuid4())},
@@ -4098,7 +4447,8 @@ for enrollment and capture. For each event with a View, including before_quit,
 supply the absolute terminal_status path for that event.
 Use a private 0600 file with a one-entry JSON array for the expected selection.
   status          Terminal status for the selected View, including terminal
-                  (view_id, agent_epoch, target), epoch and committed grid.
+                  (view_id, agent_epoch, target), epoch and committed grid
+                  (size.cols, size.rows and revision).
   app, client     Expected app and attachment-client identities, each with
                   pid, ppid, birth (Darwin process start time in microseconds),
                   and path_digest (digest of the UTF-8 Python json.dumps of
@@ -4117,16 +4467,20 @@ and app birth, then attaches system LLDB to that app. It takes one bounded
 snapshot from the native read marker and detaches with the app resuming. Keep
 the selection and control stable until capture returns. The collector reads
 the live registration, verifies client birth and parentage, and checks its
-target with the original host. Fresh control requires a current acknowledged
-grid, epoch and lease incarnation from the same confirmed restored writer.
-Unavailable debugger, registration or acknowledgement evidence leaves HOLD.
-Complete contradictory evidence returns FAIL. Keep terminal data, credentials,
+target with the original host. Fresh control requires matching columns, rows
+and revision in the committed and acknowledged grids, plus the same epoch and
+lease incarnation from the confirmed restored writer. Missing geometry,
+acknowledgement, debugger or registration evidence leaves HOLD. Complete
+contradictory evidence returns FAIL. Keep terminal data, credentials,
 lease tokens and raw debugger output out of evidence.
 Keep the managed catalog readable during Repair so the outage capture can
 compare the operation digest without contacting the unavailable agent.
 The captures read typed health, OS process paths and birth,
 launchd registration, artifact digests, dedicated tmux and the managed
-catalog and pane metadata. The collector retains these samples in memory.
+catalog and pane metadata. Each live managed inventory claim must match an
+exact catalog launch and the independently sampled dedicated tmux pane.
+Uncorroborated claims leave HOLD. Independently verified extra managed
+Runtimes return FAIL. The collector retains these samples in memory.
 Record the GUI fields below as expectations in the private observations file.
 
 w1_launch          In the W1 app create one real provider Session via Create.
@@ -4164,11 +4518,14 @@ repair_unavailable Capture the unavailable agent during Repair, with the
                    original app process, dedicated server and unrelated tmux still live.
                    Submit this request while the agent is reachable. Wait for
                    "Repair observation armed", then click ordinary Repair once.
-                   The collector allows 30 seconds for two positive outage
-                   probes bracketing the catalog read. A missed bracket is HOLD.
+                   The collector verifies registration, PID, birth and instance
+                   before arming and allows 30 seconds for two outage probes
+                   bracketing the catalog read. A missed or unbound bracket is
+                   HOLD. Verified turnover before the bracket closes is FAIL.
 repair             Capture the verified new agent registration and both
                    original live Runtimes after recovery. Keep the app running.
-                   The collector rechecks its PID and birth and both tmux services.
+                   The collector compares the recovered agent to the armed
+                   identity and rechecks the app identity and both tmux services.
 rename             Rename one Session and capture its new title digest.
 rename_relaunch    Quit, relaunch from Finder, and check its saved title.
 stop               Confirm Stop of that Runtime and check its retained history
@@ -4292,6 +4649,7 @@ def main():
                 require(observed_title == history_title(history_row(repaired, row, managed_launch=True)),
                         "Live peer title or revision changed from Repair")
                 require(observed_stop is None, "Live natural exit acquired a Stop operation")
+        reconcile_managed_inventory(live)
         require(live == saved, "Current installed app, service or final history differs from the final capture")
         events = [{**captures[event], "collector_run_id": collector_run_id, "gui": {
             name: observations["events"][event][name] for name in GUI_FIELDS.get(event, ())
