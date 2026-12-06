@@ -1183,10 +1183,13 @@ test("Recheck inventory cannot adopt a saved managed tab while lifecycle schedul
   }, { tab: { runtimeId, sessionId }, readiness: unavailableAgent, managed, exposures: [exposure] });
 });
 
-for (const stage of ["initial History", "deliberate Open"] as const) {
+for (const stage of ["initial History", "paginated initial History", "deliberate Open"] as const) {
   test(`${stage} crossing service loss and Recheck cannot admit a History writer`, async () => {
     const { managed, tab, exposure, row } = managedFixture("codex");
-    const fixture = productFixture([row], null, { tab: null, readiness: service, managed, exposures: [exposure] });
+    const deliberate = stage === "deliberate Open";
+    const paginated = stage === "paginated initial History";
+    const fixture = productFixture(paginated ? [pendingExit, row] : [row], null,
+      { tab: null, readiness: service, managed, exposures: [exposure] });
     try {
       const { host, calls, container } = fixture;
       const openLabel = "Відкрити Exact managed session";
@@ -1197,14 +1200,15 @@ for (const stage of ["initial History", "deliberate Open"] as const) {
       host.createStatus = () => Promise.reject(Error("Create status unavailable"));
       let releaseStale!: () => void;
       const stale = new Promise<void>(resolve => { releaseStale = resolve; });
-      if (stage === "initial History") host.historyWait = stale;
+      if (paginated) host.historyPage = 1;
+      if (!deliberate) host.historyWait = stale;
       await fixture.mount();
-      if (stage === "deliberate Open") {
+      if (deliberate) {
         assert(actionsMenu());
         host.historyWait = stale;
         await fixture.click(openLabel);
       }
-      assert.equal(calls.filter(call => call.op === "history").length, stage === "initial History" ? 1 : 2);
+      assert.equal(calls.filter(call => call.op === "history").length, deliberate ? 2 : 1);
       const [historyPoll, statusPoll] = fixture.timerIds(5000, true);
       host.readiness = unavailableAgent;
       await fixture.tick(statusPoll);
@@ -1216,7 +1220,11 @@ for (const stage of ["initial History", "deliberate Open"] as const) {
         recheckObservations);
       assert.match(container.textContent, /● Підключено/);
       assert.equal(actionsMenu(), undefined);
+      const beforeStaleRelease = calls.length;
+      host.historyWait = undefined;
       await act(async () => { releaseStale(); });
+      assert.deepEqual(calls.slice(beforeStaleRelease).filter(call => call.op === "history").map(call => call.request?.cursor),
+        paginated ? ["0".repeat(32)] : []);
       assert.match(container.textContent, /Exact managed session/);
       assert.equal(openButton(), undefined);
       assert.equal(actionsMenu(), undefined);
@@ -1225,6 +1233,7 @@ for (const stage of ["initial History", "deliberate Open"] as const) {
       assert.deepEqual(confirmations(), []);
 
       let releaseFresh!: () => void;
+      host.historyPage = undefined;
       host.historyWait = new Promise<void>(resolve => { releaseFresh = resolve; });
       await fixture.tick(historyPoll);
       assert.equal(openButton(), undefined);
