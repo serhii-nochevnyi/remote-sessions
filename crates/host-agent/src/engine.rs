@@ -2860,6 +2860,31 @@ impl Engine {
             }
         }
         Self::refresh_history_stops(catalog, &mut page.rows, deadline).await;
+        #[cfg(target_os = "macos")]
+        {
+            let mut verified_owners = HashMap::new();
+            for record in &mut page.rows {
+                if record.row.original_owner.is_none() {
+                    continue;
+                }
+                let Some(LegacyHistoryProof::W1 { source, .. }) = &record.legacy else {
+                    continue;
+                };
+                let verified = verified_owners
+                    .entry(source.id.as_str())
+                    .or_insert_with(|| {
+                        AsyncInstant::now() < deadline
+                            && original_sources[&source.id]
+                                .get()
+                                .and_then(Option::as_ref)
+                                .is_some_and(|sample| sample.recheck_owner().is_ok())
+                    });
+                if !*verified || AsyncInstant::now() >= deadline {
+                    record.row.observation = HistoryObservation::Unavailable;
+                    record.row.original_owner = None;
+                }
+            }
+        }
         let response = DesktopSessionResponse::History {
             rows: page.rows.into_iter().map(|record| record.row).collect(),
             next_cursor: page.next_cursor,
@@ -6624,7 +6649,7 @@ impl Engine {
         };
         let record = timeout_at(
             effect_deadline,
-            catalog.run(move |db, _| db.history_exact(operation.session_id)),
+            catalog.run(move |db, _| db.fresh_stop_history(operation.session_id)),
         )
         .await
         .map_err(|_| ProductIssue::WorkspaceCheckTimedOut)??;
@@ -6864,7 +6889,25 @@ impl Engine {
             Ok::<_, anyhow::Error>(())
         })
         .await;
-        let launch = if matches!(ready, Ok(Ok(()))) {
+        let proof = if matches!(ready, Ok(Ok(()))) {
+            let witness = witness.clone();
+            Some(
+                catalog
+                    .run_stop(admitted, effect_deadline, move |db| {
+                        db.stop_dispatch_proof(operation, &witness)
+                    })
+                    .await,
+            )
+        } else {
+            None
+        };
+        let compatibility_issue = match &proof {
+            Some(Err(issue @ (ProductIssue::CatalogUnsafe | ProductIssue::CatalogUnsupported))) => {
+                Some(*issue)
+            }
+            _ => None,
+        };
+        let launch = if let Some(Ok(_catalog_snapshot)) = proof {
             let mut command =
                 self.tmux_command(&["if-shell", "-F", "-t", pane, &guard, &branch, &otherwise]);
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -6885,7 +6928,11 @@ impl Engine {
         let child = match launch {
             Ok(child) => child,
             Err(dispatch) => {
-                return Ok(if matches!(dispatch.abandon().await, Ok(true)) {
+                let settled = dispatch.abandon().await;
+                if let Some(issue) = compatibility_issue {
+                    return Err(issue);
+                }
+                return Ok(if matches!(settled, Ok(true)) {
                     StopStatus::Refused
                 } else {
                     StopStatus::Unconfirmed
