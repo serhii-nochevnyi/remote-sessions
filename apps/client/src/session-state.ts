@@ -411,6 +411,8 @@ export function mountedTerminal(
   return { mode, key: bound?.mountKey ?? `${id}:${identity.agentPid}`, intent: { mode, identity, runtime } };
 }
 
+type ObservationRetention = false | "same-pane" | "awaiting-history";
+
 export function terminalPanel(
   views: SessionViews,
   id: string,
@@ -421,7 +423,7 @@ export function terminalPanel(
   selection: number,
   ready = true,
   historyObserver?: W1HistoryIntent,
-  retainObservation = false,
+  retainObservation: ObservationRetention = false,
 ): MountedTerminal {
   if (closed || record?.state === "closed" || !views.open.includes(id)) return { mode: "missing" };
   const reconnectFrom = record?.reconnectFrom;
@@ -442,7 +444,9 @@ export function terminalPanel(
       ...(mounted.intent ? { intent: { ...mounted.intent, reconnect: true } } : {}),
     };
   }
-  if (retainObservation && mounted.observation) return { ...mounted, awaitingEvidence: true };
+  if (retainObservation && mounted.observation) {
+    return retainObservation === "awaiting-history" ? { ...mounted, awaitingEvidence: true } : mounted;
+  }
   if (views.active === id) {
     return historyObserver && mounted.intent?.identity.historySourceId === historyObserver.historySourceId
       ? withObserverControl({ ...mounted, intent: { ...mounted.intent, historySelection: selection } }, current, selection) : mounted;
@@ -459,7 +463,7 @@ export function restoredTerminalPanel(
   selection: number,
   observedInventory = verified?.inventory ?? null,
   ready = true,
-  retainObservation = false,
+  retainObservation: ObservationRetention = false,
   historyRevision?: object,
 ): MountedTerminal {
   const id = tab.runtimeId;
@@ -472,7 +476,7 @@ export function restoredTerminalPanel(
       sameSessionIdentity(verified.identity, bound.identity)) ? verified : undefined;
   if (!exact && !bound) return { mode: views.active === id ? "missing" : "inactive" };
   const mounted = terminalPanel(views, id, exact?.inventory ?? observedInventory, exact?.identity ?? bound?.identity,
-    record, false, selection, ready && exact !== undefined, undefined, retainObservation && (!ready || !exact));
+    record, false, selection, ready && exact !== undefined, undefined, (!ready || !exact) && retainObservation);
   if (!mounted.intent) return mounted;
   const intent: TerminalAttachmentIntent = {
     ...mounted.intent, restoredSelection: selection, historyRevision,
@@ -1181,8 +1185,11 @@ export function confirmMountedWriter(
     readDeadlineTimer = setTimeout(() => scope.retire(), Math.max(0, Math.ceil(deadline - performance.now())));
   }
   function reportReadOnlyConfirmation(access: StreamAccess) {
-    if (access !== "observing") armReadDeadline();
-    resetEvidenceTimer();
+    // Missing evidence keeps its current deadline until proof returns or the View starts draining.
+    if (access !== "retaining") {
+      if (access !== "observing") armReadDeadline();
+      resetEvidenceTimer();
+    }
     recovering();
   }
   function updateEligibility(access: StreamAccess) {

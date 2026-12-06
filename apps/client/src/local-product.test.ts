@@ -475,13 +475,22 @@ function productFixture(initialRows: readonly FixtureHistoryRow[], initialFault:
   const container = document.createElement("div");
   document.body.appendChild(container);
 
-  const timers = new Map<number, { callback: () => void; delay: number; repeat: boolean }>();
+  const timers = new Map<number, { callback: () => void; delay: number; repeat: boolean; due: number }>();
+  let timerTime = 0;
   let nextTimer = 0;
   function schedule(repeat: boolean) {
     return (callback: () => void, delay: number) => {
-      timers.set(++nextTimer, { callback, delay, repeat });
+      timers.set(++nextTimer, { callback, delay, repeat, due: timerTime + delay });
       return nextTimer;
     };
+  }
+  async function tick(id: number | undefined) {
+    assert(id !== undefined);
+    const timer = timers.get(id);
+    assert(timer, "the selected lifecycle timer is still scheduled");
+    if (timer.repeat) timer.due = timerTime + timer.delay;
+    else timers.delete(id);
+    await act(async () => { timer.callback(); });
   }
   const globals = {
     window, document, HTMLElement: FixtureElement, navigator: { userAgent: "Macintosh" }, isTauri: true, IS_REACT_ACT_ENVIRONMENT: true,
@@ -590,12 +599,16 @@ function productFixture(initialRows: readonly FixtureHistoryRow[], initialFault:
     timerIds(minimum: number, repeat: boolean, maximum = minimum) {
       return [...timers].filter(([, timer]) => timer.delay >= minimum && timer.delay <= maximum && timer.repeat === repeat).map(([id]) => id);
     },
-    async tick(id: number | undefined) {
-      assert(id !== undefined);
-      const timer = timers.get(id);
-      assert(timer, "the selected lifecycle timer is still scheduled");
-      if (!timer.repeat) timers.delete(id);
-      await act(async () => { timer.callback(); });
+    tick,
+    async advanceTimers(elapsed: number) {
+      const end = timerTime + elapsed;
+      for (;;) {
+        const [next] = [...timers].filter(([, timer]) => timer.due <= end).sort(([, a], [, b]) => a.due - b.due);
+        if (!next) break;
+        timerTime = next[1].due;
+        await tick(next[0]);
+      }
+      timerTime = end;
     },
     async click(label: string) {
       const button = container.find(node => node.localName === "button" &&
@@ -1666,7 +1679,7 @@ for (const outcome of ["prior grant", "late grant", "late refusal", "EOF before 
       const polls = fixture.timerIds(1000, false);
       await fixture.tick(polls[polls.length - 1]);
       assert.equal(renderer.disposed, false);
-      assert.match(container.textContent, /режим перегляду/);
+      assert.match(container.textContent, /Режим перегляду/);
       assert(!calls.some(call => call.command === "terminal_detach"));
       if (outcome === "prior grant" || outcome === "late refusal" || outcome === "EOF before confirmation") {
         host.historyFault = "History temporarily unavailable";
@@ -1725,6 +1738,57 @@ for (const outcome of ["prior grant", "late grant", "late refusal", "EOF before 
     }, { tab: null, readiness: service, managed, exposures: [exposure] });
   });
 }
+
+test("Exact local pane proof keeps the bound History View readable past the evidence deadline", async () => {
+  const { managed, exposure, row } = managedFixture("codex");
+  await withProductFixture([row], null, async fixture => {
+    const { calls, container, host } = fixture;
+    const view = testId(40);
+    let refuse!: () => void;
+    host.confirmWriter = () => new Promise<void>((_resolve, reject) => {
+      refuse = () => reject(Error("Writer confirmation lost its catalog proof"));
+    });
+    host.createStatus = () => Promise.reject(Error("Create status unavailable"));
+    await fixture.click("Відкрити Exact managed session");
+    const [renderer] = await fixture.renderedTerminals();
+    assert(renderer?.opened);
+    assert.deepEqual(renderer.output, [65]);
+    assert.equal(calls.filter(call => call.command === "terminal_confirm_writer").length, 1);
+
+    const degraded = { ...managed.runtime, operation_id: null, workspace_id: null };
+    host.readiness = { ...service, catalog_ready: false, issue: "catalog_blocked" };
+    host.historyFault = "History temporarily unavailable";
+    host.inventory = () => ({ agent_pid: 41, runtimes: [{ ...degraded, pane_pid: null }] });
+    const [, statusPoll] = fixture.timerIds(5000, true);
+    await fixture.tick(statusPoll);
+    await fixture.advanceTimers(1000);
+    assert.equal(fixture.timerIds(10_000, false).length, 1);
+    await act(async () => { refuse(); });
+
+    host.inventory = () => ({ agent_pid: 41, runtimes: [degraded] });
+    await fixture.advanceTimers(1000);
+    await fixture.deliver(view, writerOutput(fixture, [66], view));
+    const before = calls.length;
+    await fixture.advanceTimers(10_001);
+    assert(calls.slice(before).some(call => call.command === "local_service_status"));
+    assert(calls.slice(before).some(call => call.command === "local_inventory"));
+    assert.equal(renderer.disposed, false);
+    const terminal = container.find(node => node.attributes.has("data-terminal-attached"));
+    assert(terminal);
+    Object.assign(terminal, { clientWidth: 900, clientHeight: 600 });
+
+    await fixture.deliver(view, writerOutput(fixture, [67], view));
+    await act(async () => { renderer.input("x"); });
+    await fixture.click("Збільшити шрифт");
+    await fixture.advanceTimers(0);
+    assert.deepEqual(renderer.output, [65, 66, 67]);
+    assert.doesNotMatch(container.textContent, /Запросити керування|Ви керуєте|Перевіряємо стан сесії/);
+    assert(container.find(node => node.textContent === "Перепідключити" && node.attributes.has("disabled")));
+    assert.equal(calls.filter(call => call.command === "terminal_attach").length, 1);
+    assert.equal(calls.filter(call => call.command === "terminal_confirm_writer").length, 1);
+    assert(!calls.some(call => /^terminal_(input|resize|paste|detach)/.test(call.command)));
+  }, { tab: null, readiness: service, managed, exposures: [exposure] });
+});
 
 for (const claim of ["competing Runtime", "competing Session", "competing provider"] as const) {
   for (const conflictFirst of [true, false]) {
