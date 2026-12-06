@@ -212,7 +212,7 @@ impl Pairing {
         if matches!(saved, Ok(true)) {
             return Ok(());
         }
-        // A failed settlement invalidates this exact handle before the caller can continue.
+    // @invariant: A failed settlement invalidates this exact handle before the caller can continue.
         self.retire(id);
         Err(WireError::Closed)
     }
@@ -348,7 +348,7 @@ mod tests {
                 let tx = wifi_peers::transaction(db)?;
                 assert!(wifi_peers::approve(&tx, &APPROVED_KEY)?);
                 wifi_peers::commit(tx)?;
-                // SQL writes succeed, then the deferred constraint fails at commit.
+        // @invariant: SQL writes succeed, then the deferred constraint fails at commit.
                 db.execute_batch(
                     "PRAGMA foreign_keys = ON;
                      CREATE TABLE fixture_parent (id INTEGER PRIMARY KEY);
