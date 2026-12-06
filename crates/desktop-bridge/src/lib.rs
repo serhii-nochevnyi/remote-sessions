@@ -217,7 +217,7 @@ use remote_sessions_host::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::{ErrorKind, Read},
     os::fd::BorrowedFd,
     path::{Path, PathBuf},
@@ -573,12 +573,14 @@ struct Views {
     history_bindings: HashMap<Uuid, TerminalInventoryBinding>,
     output_drains: HashMap<Uuid, Instant>,
     pending_grid_deadlines: HashMap<Uuid, Instant>,
+    issued_observer_acks: HashSet<Uuid>,
     control_releases: HashMap<Uuid, Weak<()>>,
     restored_writers: HashMap<Uuid, RestoredWriter>,
     drains: HashMap<Uuid, EofDrain>,
     notices: VecDeque<ClosureNotice>,
     allocated: Arc<AtomicUsize>,
     paste_holds: HashMap<Uuid, PasteAdmission>,
+    paste_receipts: HashMap<Uuid, CommittedPaste>,
     control_samples: HashMap<Uuid, ControlSample>,
     #[cfg(target_os = "macos")]
     installed: Option<Arc<installed_services::InstalledServices>>,
@@ -1012,6 +1014,12 @@ struct NativePaste {
     receipt: Option<Uuid>,
 }
 
+struct CommittedPaste {
+    gesture: PasteCompletion,
+    binding: PasteBinding,
+    receipt: Uuid,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct PasteCompletion {
     incarnation: Uuid,
@@ -1230,6 +1238,15 @@ impl Output {
                 Err(_) => return Ok(Chunk::closed(closure)),
             }
         }
+    }
+
+    fn retain_acknowledged_output(&mut self) -> GeometryEvent {
+        let Some(GridBarrier::Issued(event)) = self.pending.replace(GridBarrier::HistoricalDrain)
+        else {
+            unreachable!("Observer acknowledgement owns its issued grid");
+        };
+        self.writable = false;
+        event
     }
 }
 
@@ -1589,7 +1606,11 @@ impl View {
                         PAUSE_EOF => return None,
                         PAUSE | CHECK_EXIT
                             if observer_deadline.map_or_else(
-                                || views.history_bindings.contains_key(&id),
+                                || {
+                                    views.history_bindings.contains_key(&id)
+                                        || (views.can_drain_observer(&id)
+                                            && self.drain_revision.load(Ordering::Relaxed) != 0)
+                                },
                                 |deadline| Instant::now() < *deadline,
                             ) =>
                         {
@@ -1611,7 +1632,8 @@ impl View {
         let reason = if matches!(reason, Retirement::Typed(TerminalClosure::GeometryTimeout))
             && self.reader_state.load(Ordering::Acquire) == PAUSE_EOF
             && views.can_drain_observer(&id)
-            && views.pending_grid_deadlines.contains_key(&id)
+            && (views.pending_grid_deadlines.contains_key(&id)
+                || views.issued_observer_acks.contains(&id))
         {
             // The producer recorded EOF while this unissued grid still had time left.
             Retirement::Eof
@@ -1623,7 +1645,8 @@ impl View {
         let reason = match reason {
             Retirement::Typed(
                 closure @ (TerminalClosure::GeometryTimeout | TerminalClosure::Overflow { .. }),
-            ) if self.reader_state.load(Ordering::Acquire) == EXIT_DRAIN
+            ) if (self.reader_state.load(Ordering::Acquire) == EXIT_DRAIN
+                || views.issued_observer_acks.contains(&id))
                 && allocation.is_some() =>
             {
                 Retirement::FinalOutput(closure)
@@ -1658,12 +1681,16 @@ impl View {
         } else {
             views.live.remove(&id)?;
         }
+        if reason.drain_closure().is_none() {
+            views.paste_receipts.remove(&id);
+        }
         views.paste_holds.remove(&id);
         views.control_samples.remove(&id);
         views.observers.remove(&id);
         views.history_bindings.remove(&id);
         views.output_drains.remove(&id);
         views.pending_grid_deadlines.remove(&id);
+        views.issued_observer_acks.remove(&id);
         views.control_releases.remove(&id);
         views.restored_writers.remove(&id);
         #[cfg(target_os = "macos")]
@@ -2266,6 +2293,8 @@ enum ObserverSource {
 struct UpgradeSource {
     observer: Weak<View>,
     owner: Arc<ObserverSource>,
+    #[cfg(target_os = "macos")]
+    admission: Option<Arc<installed_services::FreshAction>>,
 }
 
 impl UpgradeSource {
@@ -2687,6 +2716,14 @@ enum StatusFailure {
     Unavailable(anyhow::Error),
 }
 
+enum IssuedGridDrain<'a> {
+    History(
+        TerminalInventoryBinding,
+        tokio::sync::MutexGuard<'a, Control>,
+    ),
+    Observer,
+}
+
 impl StatusFailure {
     fn into_error(self) -> anyhow::Error {
         match self {
@@ -2781,6 +2818,15 @@ fn arbitrate_status(
             // @invariant: A racing PTY boundary shares the drain deadline.
             view.reader_state.store(EXIT_DRAIN, Ordering::Release);
             view.bound_observer_drain(views, deadline);
+        } else if matches!(reader, PAUSE | PAUSE_EOF | CHECK_EXIT)
+            && view.drain_revision.load(Ordering::Relaxed) != 0
+            && views.can_drain_observer(&id)
+        {
+            // An issued grid still needs its exact renderer acknowledgement.
+            // Keep the boundary and fence mutations if status vanishes first.
+            if reader == PAUSE {
+                view.reader_state.store(CHECK_EXIT, Ordering::Release);
+            }
         } else if !(matches!(reader, PAUSE | PAUSE_EOF | CHECK_EXIT)
             && views.history_bindings.contains_key(&id))
         {
@@ -2836,27 +2882,32 @@ fn drain_budget(started: Option<Instant>, now: Instant) -> Result<Option<Duratio
 async fn confirm_issued_grid_exit(
     view: &View,
     binding: TerminalInventoryBinding,
-    started: Option<Instant>,
-    now: &impl Fn() -> Instant,
-) -> Result<()> {
-    let remaining = drain_budget(started, now())?.context(DRAIN_TIMEOUT_ERROR)?;
-    let budget_ms = remaining.as_millis() as u64;
-    ensure!(budget_ms != 0, DRAIN_TIMEOUT_ERROR);
+    budget: Duration,
+) -> Result<(), StatusFailure> {
+    let (Some(operation_id), Some(workspace_id)) = (binding.operation_id, binding.workspace_id)
+    else {
+        return Err(StatusFailure::Unavailable(anyhow::anyhow!(
+            "Missing exact History identity"
+        )));
+    };
+    let budget_ms = budget.as_millis() as u64;
+    if budget_ms == 0 {
+        return Err(StatusFailure::Unavailable(anyhow::anyhow!(
+            DRAIN_TIMEOUT_ERROR
+        )));
+    }
     let session_id = binding.session_id;
-    let operation_id = binding.operation_id.context("Missing History operation")?;
-    let workspace_id = binding.workspace_id.context("Missing History workspace")?;
-    let reply = view
-        .agent_request(&Request::ExactHistoryExit {
-            terminal: view.terminal.clone(),
-            session_id,
-            operation_id,
-            workspace_id,
-            budget_ms,
-        })
-        .await;
-    drain_budget(started, now())?;
+    let request = Request::ExactHistoryExit {
+        terminal: view.terminal.clone(),
+        session_id,
+        operation_id,
+        workspace_id,
+        budget_ms,
+    };
+    let reply = tokio::time::timeout(budget, view.agent_request(&request))
+        .await
+        .map_err(|error| StatusFailure::Unavailable(error.into()))?;
     classify_history_exit(view, session_id, operation_id, workspace_id, reply)
-        .map_err(StatusFailure::into_error)
 }
 
 fn classify_history_exit(
@@ -2919,8 +2970,8 @@ async fn prepare_unissued_drain(
         && let (Some(operation_id), Some(workspace_id)) =
             (binding.operation_id, binding.workspace_id)
     {
-        let remaining = drain_budget(output.drain_started, now())?.context(DRAIN_TIMEOUT_ERROR)?;
-        let probe_budget = remaining / 4;
+        let probe_budget =
+            (output.drain_started.unwrap() + DRAIN_TIMEOUT).saturating_duration_since(now()) / 4;
         let budget_ms = probe_budget.as_millis() as u64;
         if budget_ms != 0 {
             let request = Request::ExactHistoryExit {
@@ -3320,6 +3371,21 @@ async fn poll_output(
 ) -> Result<Chunk> {
     let mut chunk = Chunk::empty();
     let reading_at = now();
+    if matches!(&output.pending, Some(GridBarrier::HistoricalDrain))
+        && output
+            .drain_started
+            .is_some_and(|start| reading_at >= start + DRAIN_TIMEOUT)
+    {
+        let registry = view.views.upgrade().context("View detached")?;
+        let mut views = registry.lock().unwrap();
+        if view.drain_closure().is_none() {
+            view.retire_locked(
+                &mut views,
+                Retirement::Typed(TerminalClosure::GeometryTimeout),
+            );
+        }
+        return output.drain_final_output(view.drain_closure().context(DRAIN_TIMEOUT_ERROR)?);
+    }
     let remaining = drain_budget(output.drain_started, reading_at)?;
     let historical = matches!(&output.pending, Some(GridBarrier::HistoricalDrain));
     let refresh = if !historical && !view.output_only() && reading_at >= output.refresh_at {
@@ -3411,6 +3477,9 @@ async fn poll_output(
         // A retired observer still owns bytes dequeued before the deadline check.
         chunk.data = std::mem::take(&mut *data.lock().unwrap());
         return Ok(chunk);
+    }
+    if let Some(closure) = view.drain_closure() {
+        return output.drain_final_output(closure);
     }
     let remaining = drain_budget(output.drain_started, now())?;
     match event {
@@ -3912,6 +3981,8 @@ impl DesktopBridge {
             UpgradeSource {
                 observer: Arc::downgrade(observer),
                 owner: registered.clone(),
+                #[cfg(target_os = "macos")]
+                admission: None,
             },
         ))
     }
@@ -3922,11 +3993,21 @@ impl DesktopBridge {
         upgrade: TerminalObserverUpgrade,
     ) -> Result<Attachment> {
         let (restoration, source) = self.admit_observer_upgrade(runtime_id, upgrade)?;
+        #[cfg(target_os = "macos")]
+        let mut source = source;
         if matches!(source.owner.as_ref(), ObserverSource::Local) {
             let observer = source.current(&self.views.lock().unwrap())?;
             let corroborate = async {
                 #[cfg(target_os = "macos")]
-                self.require_local_services().await?;
+                let admission = if let Some(installed) = &self.installed {
+                    Some(Arc::new(
+                        installed
+                            .check_local_writer_admission(&observer, Some(restoration.agent_pid))
+                            .await?,
+                    ))
+                } else {
+                    None
+                };
                 ensure!(
                     self.directory()? == &observer.directory && self.tmux_path()? == &observer.tmux,
                     "Terminal observer owner changed"
@@ -3939,13 +4020,22 @@ impl DesktopBridge {
                 )?)?;
                 source.current(&self.views.lock().unwrap())?;
                 observable_status(&observer).await?;
+                #[cfg(target_os = "macos")]
+                return Ok(admission);
+                #[cfg(not(target_os = "macos"))]
                 Ok(())
             };
-            tokio::select! {
+            let admission = tokio::select! {
                 biased;
                 _ = observer.retired() => bail!("Terminal observer is no longer current"),
                 result = corroborate => result?,
+            };
+            #[cfg(target_os = "macos")]
+            {
+                source.admission = admission;
             }
+            #[cfg(not(target_os = "macos"))]
+            let () = admission;
         }
         self.attach_view(
             runtime_id,
@@ -4307,13 +4397,42 @@ impl DesktopBridge {
                         runtime_id,
                         view_id,
                     )?;
-                    let Response::TerminalOpened { status } = observer
-                        .agent_request(&Request::OpenTerminal {
-                            runtime_id,
-                            view_id,
-                        })
-                        .await?
-                    else {
+                    #[cfg(target_os = "macos")]
+                    let installed_reply = if let Some(installed) = &self.installed {
+                        let admission = source
+                            .admission
+                            .as_deref()
+                            .context("Missing installed observer admission")?;
+                        Some(
+                            installed
+                                .open_local_terminal(admission, runtime_id, view_id, || {
+                                    self.check_generation(generation)?;
+                                    source.current_for_candidate(
+                                        &self.views.lock().unwrap(),
+                                        runtime_id,
+                                        view_id,
+                                    )?;
+                                    Ok(())
+                                })
+                                .await?,
+                        )
+                    } else {
+                        None
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let installed_reply: Option<Response> = None;
+                    let reply = match installed_reply {
+                        Some(reply) => reply,
+                        None => {
+                            observer
+                                .agent_request(&Request::OpenTerminal {
+                                    runtime_id,
+                                    view_id,
+                                })
+                                .await?
+                        }
+                    };
+                    let Response::TerminalOpened { status } = reply else {
                         bail!("Attachment not authorized");
                     };
                     return Ok((observer.directory.clone(), observer.tmux.clone(), status));
@@ -4758,6 +4877,13 @@ impl DesktopBridge {
                     "Terminal boundary already in progress"
                 )));
             };
+            if matches!(output.pending, Some(GridBarrier::Issued(_)))
+                && self.views.lock().unwrap().can_drain_observer(&id)
+            {
+                return pending.finish(Err(anyhow::anyhow!(
+                    "Terminal grid acknowledgement required"
+                )));
+            }
             let mut result = tokio::select! {
                 biased;
                 _ = view.discarded() => Err(detached(id, TerminalCommand::TerminalRead)),
@@ -4977,11 +5103,21 @@ impl DesktopBridge {
             "Terminal renderer acknowledgement is stale or mismatched"
         );
         let retirement_generation = view.drain_revision.load(Ordering::Relaxed);
+        let id = view.terminal.view_id;
+        let drain_observer = {
+            let mut views = self.views.lock().unwrap();
+            let admitted =
+                views.can_drain_observer(&id) && drain_budget(output.drain_started, now()).is_ok();
+            if admitted {
+                views.issued_observer_acks.insert(id);
+            }
+            admitted
+        };
         let redraw = async {
             let remaining =
                 drain_budget(output.drain_started, now())?.context(DRAIN_TIMEOUT_ERROR)?;
             tokio::time::timeout(remaining, async {
-                let unavailable = match status_reply(&view).await {
+                let unavailable = match preissuance_status(&view, Some(remaining)).await? {
                     Ok(current) if !view.output_only() => {
                         match redraw_view(&view, event, current).await {
                             Ok((event, pending)) => return Ok((event, pending, None)),
@@ -4989,46 +5125,67 @@ impl DesktopBridge {
                             Err(error) => return Err(error),
                         }
                     }
+                    Ok(_) if drain_observer => anyhow::anyhow!("Issued grid is in read-only drain"),
                     Ok(_) => bail!("Terminal status conflicts with attachment EOF"),
                     Err(StatusFailure::Changed) => return Err(StatusFailure::Changed.into_error()),
                     Err(StatusFailure::Unavailable(error)) => error,
                 };
                 let binding = {
                     let views = self.views.lock().unwrap();
-                    let Some(binding) = views.history_bindings.get(&view.terminal.view_id) else {
-                        return Err(unavailable);
+                    let Some(binding) = views.history_bindings.get(&id) else {
+                        return if drain_observer {
+                            Ok((event.clone(), None, Some(IssuedGridDrain::Observer)))
+                        } else {
+                            Err(unavailable)
+                        };
                     };
                     match view.reader_state.load(Ordering::Acquire) {
                         PAUSE => view.reader_state.store(CHECK_EXIT, Ordering::Release),
-                        PAUSE_EOF => {}
+                        PAUSE_EOF | CHECK_EXIT => {}
                         _ => return Err(boundary_unavailable()),
                     }
                     *binding
                 };
-                confirm_issued_grid_exit(&view, binding, output.drain_started, &now).await?;
-                Ok((
-                    event.clone(),
-                    None,
-                    Some((binding, view.control.lock().await)),
-                ))
+                let remaining =
+                    drain_budget(output.drain_started, now())?.context(DRAIN_TIMEOUT_ERROR)?;
+                let budget = if drain_observer {
+                    remaining / 4
+                } else {
+                    remaining
+                };
+                let drain = match confirm_issued_grid_exit(&view, binding, budget).await {
+                    Ok(()) => IssuedGridDrain::History(binding, view.control.lock().await),
+                    Err(StatusFailure::Unavailable(_)) if drain_observer => {
+                        IssuedGridDrain::Observer
+                    }
+                    Err(error) => return Err(error.into_error()),
+                };
+                Ok((event.clone(), None, Some(drain)))
             })
             .await
             .context(DRAIN_TIMEOUT_ERROR)?
         };
         let result = tokio::select! {
             biased;
-            _ = view.retired() => Err(detached()),
-            result = redraw => result,
+            _ = view.retired() => None,
+            result = redraw => Some(result),
         };
         let (event, pending, historical) = match result {
-            Ok(completed) => completed,
-            Err(error) => {
+            None if drain_observer && view.drain_closure().is_some() => {
+                return Ok(output.retain_acknowledged_output());
+            }
+            None => return Err(detached()),
+            Some(Ok(completed)) => completed,
+            Some(Err(error)) => {
                 let reason = if error.to_string() == DRAIN_TIMEOUT_ERROR {
                     Retirement::Typed(TerminalClosure::GeometryTimeout)
                 } else {
                     Retirement::Failed
                 };
                 view.retire(reason);
+                if drain_observer && view.drain_closure().is_some() {
+                    return Ok(output.retain_acknowledged_output());
+                }
                 return Err(error);
             }
         };
@@ -5040,12 +5197,19 @@ impl DesktopBridge {
             }
         }
         let mut views = self.views.lock().unwrap();
+        if drain_observer && view.drain_closure().is_some() {
+            return Ok(output.retain_acknowledged_output());
+        }
         let reader = view.reader_state.load(Ordering::Acquire);
-        let boundary_current = if let Some((binding, _)) = &historical {
-            matches!(reader, CHECK_EXIT | PAUSE_EOF)
-                && views.history_bindings.get(&view.terminal.view_id) == Some(binding)
-        } else {
-            reader == PAUSE
+        let boundary_current = match &historical {
+            Some(IssuedGridDrain::History(binding, _)) => {
+                matches!(reader, CHECK_EXIT | PAUSE_EOF)
+                    && views.history_bindings.get(&id) == Some(binding)
+            }
+            Some(IssuedGridDrain::Observer) => {
+                matches!(reader, PAUSE | CHECK_EXIT | PAUSE_EOF) && views.can_drain_observer(&id)
+            }
+            None => reader == PAUSE,
         };
         if !views
             .live
@@ -5062,8 +5226,12 @@ impl DesktopBridge {
                 &mut views,
                 Retirement::Typed(TerminalClosure::GeometryTimeout),
             );
+            if drain_observer && view.drain_closure().is_some() {
+                return Ok(output.retain_acknowledged_output());
+            }
             return Err(error);
         }
+        views.issued_observer_acks.remove(&id);
         if matches!(&pending, Some(GridBarrier::Successor(_))) {
             let deadline = output.drain_started.context(DRAIN_TIMEOUT_ERROR)? + DRAIN_TIMEOUT;
             views
@@ -5082,18 +5250,23 @@ impl DesktopBridge {
         output.applied_revision = acknowledgement.revision;
         output.renderer_id = Some(acknowledgement.renderer_id);
         let terminal = &view.terminal;
-        if let Some((_, mut control)) = historical {
+        if let Some(drain) = historical {
             let deadline = output.drain_started.context(DRAIN_TIMEOUT_ERROR)? + DRAIN_TIMEOUT;
-            control.lease = None;
+            view.reader_state.store(EXIT_DRAIN, Ordering::Release);
+            match drain {
+                IssuedGridDrain::History(_, mut control) => {
+                    control.lease = None;
+                    views.output_drains.insert(id, deadline);
+                }
+                IssuedGridDrain::Observer => view.bound_observer_drain(&mut views, deadline),
+            }
             output.writable = false;
             views.history_bindings.remove(&terminal.view_id);
-            views.output_drains.insert(terminal.view_id, deadline);
             views.paste_holds.remove(&terminal.view_id);
             views.control_samples.remove(&terminal.view_id);
             views.observers.remove(&terminal.view_id);
             views.restored_writers.remove(&terminal.view_id);
             views.forget_writer_candidate(terminal);
-            view.reader_state.store(EXIT_DRAIN, Ordering::Release);
             if reader == PAUSE_EOF {
                 view.retire_locked(&mut views, Retirement::Eof);
             }
@@ -5241,6 +5414,11 @@ impl DesktopBridge {
         operation: u64,
         action: PasteAction,
     ) -> PasteResult {
+        if let PasteAction::Ack { receipt } = action {
+            return self
+                .acknowledge_paste(view_id, incarnation, operation, &receipt)
+                .await;
+        }
         let Ok(incarnation) = Uuid::parse_str(incarnation) else {
             return PasteResult::Invalid {};
         };
@@ -5251,6 +5429,15 @@ impl DesktopBridge {
             return PasteResult::Stale {};
         };
         let mut control = view.control.lock().await;
+        if self
+            .views
+            .lock()
+            .unwrap()
+            .paste_receipts
+            .contains_key(&view.terminal.view_id)
+        {
+            return PasteResult::Stale {};
+        }
         let Some(lease) = control.lease.as_mut().filter(|lease| {
             lease.incarnation == incarnation && !view.closed() && !view.output_only()
         }) else {
@@ -5260,60 +5447,6 @@ impl DesktopBridge {
             incarnation,
             operation,
         };
-        if let PasteAction::Ack { receipt } = action {
-            let Ok(receipt) = Uuid::parse_str(&receipt) else {
-                return PasteResult::Invalid {};
-            };
-            let Some(pending) = lease.pending_paste.as_mut().filter(|pending| {
-                pending.gesture == gesture
-                    && pending.binding.terminal == view.terminal
-                    && pending.binding.token == lease.token
-                    && pending.binding.epoch == lease.epoch
-                    && pending.binding.incarnation == lease.paste_wire_incarnation
-                    && pending.receipt == Some(receipt)
-            }) else {
-                return PasteResult::Stale {};
-            };
-            let binding = pending.binding.clone();
-            pending.receipt = None;
-            let result = view
-                .agent_request(&Request::PasteAck { binding, receipt })
-                .await;
-            if let Ok(Response::Paste {
-                paste:
-                    PasteResult::Acknowledged {
-                        writable: host_writable,
-                    },
-            }) = result
-            {
-                let writable = host_writable
-                    && lease.deadline > Instant::now()
-                    && !view.closed()
-                    && !view.output_only();
-                lease.pending_paste = None;
-                if writable {
-                    view.publish_control(&control);
-                } else {
-                    let releasing = host_writable.then(|| Arc::new(()));
-                    let token = view.publish_control_loss(
-                        &mut control,
-                        true,
-                        true,
-                        releasing.as_ref(),
-                        None,
-                    );
-                    drop(control);
-                    if host_writable && let Some(token) = token {
-                        view.release(token).await;
-                    }
-                    drop(releasing);
-                }
-                return PasteResult::Acknowledged {
-                    writable: writable && view.mutation_grid_ready(),
-                };
-            }
-            return Self::hold_unknown_paste(&view, &mut control);
-        }
         if !lease.writable(Instant::now()) || !view.mutation_grid_ready() {
             return PasteResult::Stale {};
         }
@@ -5366,8 +5499,25 @@ impl DesktopBridge {
                 paste: PasteResult::Committed { receipt },
             }) if committing && !receipt.is_nil() => {
                 lease.input_sequence += 1;
-                lease.pending_paste.as_mut().unwrap().receipt = Some(receipt);
+                let pending = lease.pending_paste.as_mut().unwrap();
+                pending.receipt = Some(receipt);
+                let binding = pending.binding.clone();
                 view.publish_lease(lease);
+                let mut views = self.views.lock().unwrap();
+                let id = view.terminal.view_id;
+                if views
+                    .readable_view(&id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &view))
+                {
+                    views.paste_receipts.insert(
+                        id,
+                        CommittedPaste {
+                            gesture,
+                            binding,
+                            receipt,
+                        },
+                    );
+                }
                 PasteResult::Committed { receipt }
             }
             Ok(Response::Paste {
@@ -5400,6 +5550,116 @@ impl DesktopBridge {
                 }
                 PasteResult::Unavailable {}
             }
+        }
+    }
+
+    pub async fn acknowledge_paste(
+        &self,
+        view_id: &str,
+        incarnation: &str,
+        operation: u64,
+        receipt: &str,
+    ) -> PasteResult {
+        let Ok(incarnation) = Uuid::parse_str(incarnation) else {
+            return PasteResult::Invalid {};
+        };
+        if incarnation.is_nil() || !(1..=(1 << 53) - 1).contains(&operation) {
+            return PasteResult::Invalid {};
+        }
+        self.settle_paste_receipt(
+            view_id,
+            PasteCompletion {
+                incarnation,
+                operation,
+            },
+            receipt,
+        )
+        .await
+    }
+
+    async fn settle_paste_receipt(
+        &self,
+        view_id: &str,
+        gesture: PasteCompletion,
+        receipt: &str,
+    ) -> PasteResult {
+        let Ok(receipt) = Uuid::parse_str(receipt) else {
+            return PasteResult::Invalid {};
+        };
+        let Ok(id) = Uuid::parse_str(view_id) else {
+            return PasteResult::Stale {};
+        };
+        let Some(view) = self.views.lock().unwrap().readable_view(&id).cloned() else {
+            return PasteResult::Stale {};
+        };
+        let mut control = view.control.lock().await;
+        let current_view = |views: &mut Views| {
+            views.expire_eof(id, Instant::now());
+            views
+                .readable_view(&id)
+                .is_some_and(|current| Arc::ptr_eq(current, &view))
+        };
+        let binding = {
+            let mut views = self.views.lock().unwrap();
+            if !current_view(&mut views)
+                || !views.paste_receipts.get(&id).is_some_and(|pending| {
+                    pending.gesture == gesture
+                        && pending.binding.terminal == view.terminal
+                        && pending.receipt == receipt
+                })
+            {
+                return PasteResult::Stale {};
+            }
+            // Consume custody before dispatch. An ambiguous acknowledgement is never replayed.
+            views.paste_receipts.remove(&id).unwrap().binding
+        };
+        let same_lease = control.lease.as_ref().is_some_and(|lease| {
+            lease
+                .pending_paste
+                .as_ref()
+                .is_some_and(|pending| pending.binding == binding)
+        });
+        let current_view = || current_view(&mut self.views.lock().unwrap());
+        let result = view
+            .agent_request(&Request::PasteAck { binding, receipt })
+            .await;
+        let Ok(Response::Paste {
+            paste:
+                PasteResult::Acknowledged {
+                    writable: host_writable,
+                },
+        }) = result
+        else {
+            return if same_lease && current_view() {
+                Self::hold_unknown_paste(&view, &mut control)
+            } else {
+                PasteResult::Unknown {}
+            };
+        };
+        if !same_lease || !current_view() {
+            return PasteResult::Acknowledged { writable: false };
+        }
+        let lease = control.lease.as_mut().unwrap();
+        lease.pending_paste = None;
+        let writable = host_writable
+            && lease.incarnation == gesture.incarnation
+            && lease.deadline > Instant::now()
+            && !view.closed()
+            && !view.output_only();
+        if writable {
+            view.publish_control(&control);
+        } else {
+            let releasing = host_writable.then(|| Arc::new(()));
+            let token =
+                view.publish_control_loss(&mut control, true, true, releasing.as_ref(), None);
+            drop(control);
+            if host_writable && let Some(token) = token {
+                view.release(token).await;
+            }
+            drop(releasing);
+        }
+        PasteResult::Acknowledged {
+            writable: writable && view.mutation_grid_ready(),
         }
     }
 
@@ -8322,6 +8582,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn w1_terminal_paste_receipt_survives_lease_change_and_observer_drain() {
+        let ipc = PasteIpc::new();
+        let allocation = ipc.bridge.reserve(0, None).unwrap();
+        let (view, sender) = ipc.attach_with_slots(Arc::downgrade(&allocation), 4);
+        let (_, epoch, incarnation) = ipc.grant(&view).await;
+        let binding = ipc.stage(&view, incarnation, 1).await;
+        let committing = ipc.invoke(&view, incarnation, 1, PasteAction::Commit { bytes: 1 });
+        let (peer, request) = ipc.receive().await;
+        assert!(
+            matches!(request, Request::PasteCommit { binding: actual, bytes: 1 } if actual == binding)
+        );
+        let receipt = Uuid::new_v4();
+        PasteIpc::reply(
+            peer,
+            Response::Paste {
+                paste: PasteResult::Committed { receipt },
+            },
+        );
+        assert_eq!(
+            committing.await.unwrap(),
+            PasteResult::Committed { receipt }
+        );
+
+        let replacement = Uuid::new_v4();
+        view.control.lock().await.lease = Some(NativeLease::fresh(
+            replacement,
+            epoch,
+            Instant::now() + INPUT_LEASE_TTL,
+        ));
+        let id = view.terminal.view_id.to_string();
+        let (other, _output) = ipc.attach();
+        let receipt = receipt.to_string();
+        let incarnation = incarnation.to_string();
+        assert_eq!(
+            ipc.bridge
+                .acknowledge_paste(
+                    &other.terminal.view_id.to_string(),
+                    &incarnation,
+                    1,
+                    &receipt,
+                )
+                .await,
+            PasteResult::Stale {},
+        );
+        assert_eq!(
+            ipc.bridge
+                .acknowledge_paste(&id, &incarnation, 2, &receipt)
+                .await,
+            PasteResult::Stale {},
+        );
+
+        view.reader_state.store(EXIT_DRAIN, Ordering::Release);
+        let deadline = Instant::now() + DRAIN_TIMEOUT;
+        view.bound_observer_drain(&mut ipc.bridge.views.lock().unwrap(), deadline);
+        assert!(view.publish(&mut PtyPublisher::new(sender), PtyRead::Bytes(b"tail")));
+        let (ack, ()) = tokio::join!(
+            ipc.bridge.acknowledge_paste(&id, &incarnation, 1, &receipt),
+            async {
+                let (peer, request) = ipc.receive().await;
+                assert!(
+                    matches!(request, Request::PasteAck { binding: actual, receipt: token }
+                    if actual == binding && token.to_string() == receipt)
+                );
+                // EOF may arrive during the IPC, preserving the original View's custody.
+                view.retire(Retirement::Eof);
+                PasteIpc::reply(
+                    peer,
+                    Response::Paste {
+                        paste: PasteResult::Acknowledged { writable: true },
+                    },
+                );
+            },
+        );
+        assert_eq!(ack, PasteResult::Acknowledged { writable: false });
+        assert_eq!(
+            view.control.lock().await.lease.as_ref().unwrap().token,
+            replacement
+        );
+        assert_eq!(
+            ipc.bridge
+                .acknowledge_paste(&id, &incarnation, 1, &receipt)
+                .await,
+            PasteResult::Stale {},
+        );
+        assert_eq!(ipc.bridge.read(&id).await.unwrap().data, b"tail");
+        assert_eq!(
+            ipc.bridge.read(&id).await.unwrap().closure,
+            Some(TerminalClosure::Eof)
+        );
+        ipc.no_request().await;
+    }
+
+    #[tokio::test]
     async fn w1_readiness_bridge_uses_typed_ipc_and_omits_locator_from_reply() {
         let root = Path::new("/tmp")
             .canonicalize()
@@ -8479,6 +8832,174 @@ mod tests {
     #[tokio::test]
     async fn w3_issued_grid_observer_drains_delayed_eof() {
         observer_drains_delayed_eof(ObserverGap::NoBoundary).await;
+    }
+
+    #[tokio::test]
+    async fn w3_issued_grid_observer_ack_drains_without_redraw_or_history_proof() {
+        use std::{io::Write, os::unix::net::UnixStream as StdUnixStream};
+
+        for (history, conflict, expire) in [
+            (false, false, false),
+            (true, false, false),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let ipc = PasteIpc::new();
+            let allocation = ipc.bridge.reserve(0, None).unwrap();
+            let (view, sender) = ipc.attach_with_slots(Arc::downgrade(&allocation), 4);
+            let id = view.terminal.view_id;
+            let key = id.to_string();
+            let binding = TerminalInventoryBinding {
+                agent_pid: 12,
+                session_id: Uuid::new_v4(),
+                operation_id: Some(Uuid::new_v4()),
+                workspace_id: Some(Uuid::new_v4()),
+            };
+            {
+                let mut views = ipc.bridge.views.lock().unwrap();
+                views.observers.insert(id, Arc::new(ObserverSource::Local));
+                if history {
+                    views.history_bindings.insert(id, binding);
+                }
+            }
+            let started = Instant::now();
+            let deadline = started + DRAIN_TIMEOUT;
+            let renderer_id = Uuid::new_v4();
+            let event = {
+                let mut output = view.output.lock().await;
+                output.status.committed.revision = 1;
+                let sample = GridSample {
+                    size: output.status.committed.size,
+                    sampled_at_us: 1,
+                };
+                let event = GeometryEvent {
+                    status: output.status.clone(),
+                    bridge_pty: sample,
+                    client: sample,
+                };
+                output.renderer_id = Some(renderer_id);
+                output.drain_started = Some(started);
+                output.pending = Some(GridBarrier::Issued(event.clone()));
+                view.drain_revision.store(1, Ordering::Relaxed);
+                view.reader_state.store(PAUSE, Ordering::Release);
+                event
+            };
+            arm_drain_timeout(&view, deadline, 1);
+            let ack = GridAcknowledgement {
+                renderer_id,
+                epoch: event.status.epoch,
+                revision: 1,
+                size: event.status.committed.size,
+                focused: true,
+            };
+            assert!(
+                ipc.bridge
+                    .acknowledge_grid(
+                        &key,
+                        GridAcknowledgement {
+                            renderer_id: Uuid::new_v4(),
+                            ..ack
+                        }
+                    )
+                    .await
+                    .is_err()
+            );
+            assert_eq!(view.reader_state.load(Ordering::Acquire), PAUSE);
+            if !history {
+                let (status, ()) = tokio::join!(ipc.bridge.status(&key), async {
+                    let (peer, request) = ipc.receive().await;
+                    assert!(
+                        matches!(request, Request::TerminalStatus { terminal } if terminal == view.terminal)
+                    );
+                    drop(peer);
+                });
+                assert!(status.is_err());
+                assert_eq!(view.reader_state.load(Ordering::Acquire), CHECK_EXIT);
+                assert!(ipc.bridge.read(&key).await.is_err());
+                assert!(!view.closed());
+            }
+
+            let mut publisher = PtyPublisher::new(sender);
+            assert!(view.publish(&mut publisher, PtyRead::Bytes(b"admitted")));
+            let (reader, mut writer) = StdUnixStream::pair().unwrap();
+            reader.set_nonblocking(true).unwrap();
+            let active = view.clone();
+            let worker = std::thread::spawn(move || {
+                read_pty(
+                    Box::new(reader),
+                    &active.reader_state,
+                    |event| active.publish(&mut publisher, event),
+                    |reason| active.retire(reason),
+                );
+            });
+            let (result, ()) = tokio::join!(ipc.bridge.acknowledge_grid(&key, ack), async {
+                let (peer, request) = ipc.receive().await;
+                assert!(
+                    matches!(request, Request::TerminalStatus { terminal } if terminal == view.terminal)
+                );
+                if history {
+                    drop(peer);
+                } else {
+                    PasteIpc::reply(
+                        peer,
+                        Response::TerminalStatus {
+                            status: event.status.clone(),
+                        },
+                    );
+                }
+                if history {
+                    let (mut peer, request) = ipc.receive().await;
+                    assert!(matches!(request, Request::ExactHistoryExit {
+                        terminal, session_id, operation_id, workspace_id, ..
+                    } if terminal == view.terminal && session_id == binding.session_id
+                        && Some(operation_id) == binding.operation_id && Some(workspace_id) == binding.workspace_id));
+                    if conflict {
+                        PasteIpc::reply(peer, Response::TerminalChanged {});
+                    } else if expire {
+                        // A silent History probe may use only part of the drain budget.
+                        peer.closed().await;
+                    }
+                }
+            });
+            if conflict {
+                assert!(result.unwrap_err().to_string().contains("identity changed"));
+                assert!(ipc.bridge.read(&key).await.is_err());
+            } else {
+                assert_eq!(result.unwrap().status, event.status);
+                assert!(!view.mutation_grid_ready());
+                assert_eq!(
+                    ipc.bridge.views.lock().unwrap().output_drains[&id],
+                    deadline
+                );
+                assert!(ipc.bridge.acknowledge_grid(&key, ack).await.is_err());
+                let chunk = if expire {
+                    ipc.bridge.read_with_clock(&key, || deadline).await.unwrap()
+                } else {
+                    ipc.bridge.read(&key).await.unwrap()
+                };
+                assert_eq!(chunk.data, b"admitted");
+                assert!(!chunk.closed && !chunk.writable && chunk.geometry.is_none());
+                if !expire {
+                    writer.write_all(b" delayed tail").unwrap();
+                    drop(writer);
+                    let tail = ipc.bridge.read(&key).await.unwrap();
+                    assert_eq!(tail.data, b" delayed tail");
+                    assert!(!tail.writable && tail.geometry.is_none());
+                }
+                let closed = ipc.bridge.read(&key).await.unwrap();
+                assert_eq!(
+                    closed.closure,
+                    Some(if expire {
+                        TerminalClosure::GeometryTimeout
+                    } else {
+                        TerminalClosure::Eof
+                    })
+                );
+                assert!(ipc.bridge.read(&key).await.is_err());
+            }
+            worker.join().unwrap();
+            ipc.no_request().await;
+        }
     }
 
     #[tokio::test]
@@ -8867,6 +9388,8 @@ mod tests {
                     upgrade: Some(UpgradeSource {
                         observer: Arc::downgrade(&observer),
                         owner,
+                        #[cfg(target_os = "macos")]
+                        admission: None,
                     }),
                     committed_grid: initial.committed,
                     acknowledged_grid: None,
@@ -9122,6 +9645,8 @@ mod tests {
                         upgrade: Some(UpgradeSource {
                             observer: Arc::downgrade(&observer),
                             owner,
+                            #[cfg(target_os = "macos")]
+                            admission: None,
                         }),
                         committed_grid: status.committed,
                         acknowledged_grid: Some(status.committed),
@@ -9288,6 +9813,8 @@ mod tests {
                     upgrade: Some(UpgradeSource {
                         observer: Arc::downgrade(&observer),
                         owner,
+                        #[cfg(target_os = "macos")]
+                        admission: None,
                     }),
                     committed_grid: grid,
                     acknowledged_grid: Some(grid),

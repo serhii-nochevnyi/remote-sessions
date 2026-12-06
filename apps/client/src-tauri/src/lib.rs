@@ -921,12 +921,7 @@ mod desktop {
         bridge: State<'_, DesktopBridge>,
     ) -> Result<PasteResult, String> {
         Ok(bridge
-            .paste(
-                &view_id,
-                &incarnation,
-                operation,
-                PasteAction::Ack { receipt },
-            )
+            .acknowledge_paste(&view_id, &incarnation, operation, &receipt)
             .await)
     }
 

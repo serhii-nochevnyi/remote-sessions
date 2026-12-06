@@ -1805,6 +1805,14 @@ impl InstalledServices {
                 if let Err(error) = agent.and(tmux) {
                     eprintln!("Installed service definition: {error:#}");
                 }
+                if observe_repair
+                    && status.tmux_server_ready
+                    && let Some((_, server)) = &server
+                {
+                    let proof = running_tmux_proof(machine, scope, intent, server).await;
+                    status.tmux_server_version = proof.version;
+                    status.tmux_server_ready = proof.qualified.is_ok();
+                }
                 status.setup = SetupState::Blocked;
                 status.issue = Some(ServiceIssue::StateUnsafe);
                 return Ok((status, None));
@@ -1924,27 +1932,19 @@ impl InstalledServices {
                     .await
                     .map(|(_, vacancy)| Some(vacancy)),
             };
-            let server_current = if status.tmux_server_ready {
-                let observed = observe_tmux_server(machine, scope, intent).await;
-                status.tmux_server_version =
-                    observed.as_ref().ok().map(|(version, _)| version.clone());
-                observed
-                    .ok()
-                    .filter(|observed| server.as_ref() == Some(observed))
+            let (current, tmux_current) = if status.tmux_server_ready {
+                let expected = &server.as_ref().expect("Qualified tmux server").1;
+                let proof = running_tmux_proof(machine, scope, intent, expected).await;
+                status.tmux_server_version = proof.version;
+                (proof.jobs, proof.qualified.is_ok())
             } else {
-                None
-            };
-            let current = jobs(machine, scope).await;
-            let tmux_current = match (&server_current, &current) {
-                (Some((_, server)), Ok(current)) => {
-                    current.tmux == Job::Loaded(Some(server.pid))
-                        && server.verify_endpoint(machine, scope, intent).is_ok()
-                }
-                (_, Ok(current)) if !status.tmux_server_ready && state.tmux == Job::Absent => {
-                    current.tmux == Job::Absent
-                        && exists(&scope.run().join("tmux.sock")).is_ok_and(|present| !present)
-                }
-                _ => false,
+                let current = jobs(machine, scope).await;
+                let vacant = state.tmux == Job::Absent
+                    && current
+                        .as_ref()
+                        .is_ok_and(|current| current.tmux == Job::Absent)
+                    && exists(&scope.run().join("tmux.sock")).is_ok_and(|present| !present);
+                (current, vacant)
             };
             status.tmux_server_ready &= tmux_current;
             let registration_current = match (registration, &current, agent) {
@@ -2104,6 +2104,77 @@ impl InstalledServices {
             "Installed terminal tmux scope changed"
         );
         Ok(action)
+    }
+
+    pub(super) async fn open_local_terminal(
+        &self,
+        action: &FreshAction,
+        runtime_id: Uuid,
+        view_id: Uuid,
+        check_observer: impl FnOnce() -> Result<()>,
+    ) -> Result<Response> {
+        async fn open(
+            machine: &impl Machine,
+            scope: &Scope,
+            action: &FreshAction,
+            runtime_id: Uuid,
+            view_id: Uuid,
+            check_observer: impl FnOnce() -> Result<()>,
+        ) -> Result<Response> {
+            let revision = LiveCatalogRevision::read(&action.catalog_path)?;
+            let identity = action.instance.agent.identity;
+            let mut stream = connect_to_instance(machine, scope, identity).await?;
+            catalog_ready(machine, scope, identity)
+                .await
+                .map_err(|issue| {
+                    anyhow::anyhow!("Installed terminal admission unavailable ({issue:?})")
+                })?;
+            action
+                .check_instance(machine, scope)
+                .await
+                .context("Installed terminal registration changed before Open")?;
+            action.check_record(scope)?;
+            revision.verify_at(&action.catalog_path)?;
+            check_observer()?;
+            #[cfg(all(test, debug_assertions))]
+            machine.desktop_mutation_dispatched();
+            exchange_on_connection(
+                &mut stream,
+                &Request::OpenTerminal {
+                    runtime_id,
+                    view_id,
+                },
+            )
+            .await
+        }
+
+        #[cfg(all(test, debug_assertions))]
+        if let Some(fixture) = &self.fixture {
+            return timeout(
+                INVENTORY_TIMEOUT,
+                open(
+                    &fixture.machine,
+                    &fixture.scope,
+                    action,
+                    runtime_id,
+                    view_id,
+                    check_observer,
+                ),
+            )
+            .await?;
+        }
+        timeout(
+            INVENTORY_TIMEOUT,
+            open(
+                &System,
+                &Scope::account()?,
+                action,
+                runtime_id,
+                view_id,
+                check_observer,
+            ),
+        )
+        .await?
     }
 
     pub(crate) async fn fresh_desktop_session(
@@ -2806,19 +2877,57 @@ impl InstalledServices {
         let verification = timeout(RECONNECT_TIMEOUT, async {
             verify_dependencies().await?;
             let identity = replacement.identity;
-            let observed = managed_runtimes(machine, scope, identity, &live).await?;
-            for runtime in live.iter().filter(|runtime| !observed.contains(runtime)) {
-                verify_exited_runtime(machine, scope, identity, runtime).await?;
+            let mut observed = managed_runtimes(machine, scope, identity, &live).await?;
+            let mut exits = Vec::new();
+            loop {
+                for runtime in &live {
+                    if observed.contains(runtime) {
+                        ensure!(
+                            !exits.contains(&runtime),
+                            "An exited Runtime reappeared during Repair"
+                        );
+                    } else if !exits.contains(&runtime) {
+                        verify_exited_runtime(machine, scope, identity, runtime).await?;
+                        exits.push(runtime);
+                    }
+                }
+                // Exact History exit reconciliation may write to the catalog.
+                let revision = LiveCatalogRevision::read(&catalog_path)?;
+                catalog_ready(machine, scope, identity)
+                    .await
+                    .map_err(|issue| anyhow::anyhow!("{issue:?}"))?;
+                observed = managed_runtimes(machine, scope, identity, &live).await?;
+                ensure!(
+                    exits.iter().all(|runtime| !observed.contains(runtime)),
+                    "An exited Runtime reappeared during Repair"
+                );
+                if live
+                    .iter()
+                    .any(|runtime| !observed.contains(runtime) && !exits.contains(&runtime))
+                {
+                    continue;
+                }
+                replacement.reprove(machine, scope, intent).await?;
+                let current = verify_dependencies().await?;
+                replacement.verify(machine, scope, intent, &current)?;
+                revision.verify_at(&catalog_path)?;
+                // A surviving peer may disappear while proving the replacement.
+                // Reconcile it under the same deadline, or refuse a changed birth.
+                let mut missing = false;
+                for runtime in live.iter().filter(|runtime| observed.contains(runtime)) {
+                    match machine.process(runtime.pid) {
+                        Ok(process) => {
+                            ensure!(process.birth == runtime.birth, "A managed runtime changed")
+                        }
+                        Err(_) if process_absent(runtime.pid) => missing = true,
+                        Err(error) => return Err(error),
+                    }
+                }
+                if !missing {
+                    return Ok(());
+                }
+                observed = managed_runtimes(machine, scope, identity, &live).await?;
             }
-            // Exact History exit reconciliation may write to the catalog.
-            let revision = LiveCatalogRevision::read(&catalog_path)?;
-            catalog_ready(machine, scope, identity)
-                .await
-                .map_err(|issue| anyhow::anyhow!("{issue:?}"))?;
-            replacement.reprove(machine, scope, intent).await?;
-            let current = verify_dependencies().await?;
-            replacement.verify(machine, scope, intent, &current)?;
-            revision.verify_at(&catalog_path)
         });
         verification
             .await
@@ -2873,18 +2982,57 @@ async fn verify_running_tmux(
         current.tmux == Job::Loaded(Some(expected.pid)),
         "Dedicated tmux registration changed"
     );
-    ensure!(
-        tmux_server(machine, scope, intent).await? == *expected,
-        "Dedicated tmux generation changed"
-    );
-    // The server command can outlive the fixed job that was sampled before it.
-    let current = jobs(machine, scope).await?;
-    ensure!(
-        current.tmux == Job::Loaded(Some(expected.pid)),
-        "Dedicated tmux registration changed during the server probe"
-    );
-    expected.verify_endpoint(machine, scope, intent)?;
-    Ok(current)
+    let proof = running_tmux_proof(machine, scope, intent, expected).await;
+    proof.qualified?;
+    proof.jobs
+}
+
+struct RunningTmuxProof {
+    jobs: Result<Jobs>,
+    version: Option<String>,
+    qualified: Result<()>,
+}
+
+async fn running_tmux_proof(
+    machine: &impl Machine,
+    scope: &Scope,
+    intent: &Intent,
+    expected: &TmuxServer,
+) -> RunningTmuxProof {
+    let before = observe_tmux_server(machine, scope, intent).await;
+    let current = jobs(machine, scope).await;
+    // Sample generation on both sides of the launchd query. Endpoint checks
+    // alone cannot detect an in-place generation change during that query.
+    let after = observe_tmux_server(machine, scope, intent).await;
+    let version = after
+        .as_ref()
+        .ok()
+        .or(before.as_ref().ok())
+        .map(|(version, _)| version.clone());
+    let qualified = (|| {
+        ensure!(
+            current
+                .as_ref()
+                .is_ok_and(|jobs| jobs.tmux == Job::Loaded(Some(expected.pid))),
+            "Dedicated tmux registration changed"
+        );
+        for observed in [before, after] {
+            let (version, server) = observed?;
+            ensure!(version == TMUX_VERSION, "Expected dedicated tmux 3.8");
+            ensure!(server == *expected, "Dedicated tmux generation changed");
+        }
+        expected.verify_endpoint(machine, scope, intent)?;
+        ensure!(
+            definition_exists(scope, TMUX, &intent.tmux_definition)?,
+            "Missing owned tmux definition"
+        );
+        Ok(())
+    })();
+    RunningTmuxProof {
+        jobs: current,
+        version,
+        qualified,
+    }
 }
 
 async fn require_catalog_vacancy(
@@ -3139,6 +3287,7 @@ mod tests {
         AgentJob,
         TmuxJob,
         RegistrationSocket(PathBuf),
+        TmuxDefinition { conflicting: bool },
     }
 
     #[derive(Default)]
@@ -3149,6 +3298,7 @@ mod tests {
         withhold_registration_proof: bool,
         fault_catalog_probe: bool,
         fault_catalog_on_probe: Option<usize>,
+        remove_pane_on_catalog_probe: Option<(usize, PathBuf, String)>,
         drift_after_catalog_probe: Option<(usize, CatalogProbeDrift)>,
         desktop_mutations: usize,
         change_service_on_probe: Option<ProbeServiceChange>,
@@ -3477,6 +3627,13 @@ mod tests {
                         ServerProbeDrift::RegistrationSocket(socket) => {
                             fs::rename(&socket, socket.with_extension("parked"))?;
                         }
+                        ServerProbeDrift::TmuxDefinition { conflicting } => {
+                            let definition = scope.definition(TMUX);
+                            fs::rename(&definition, definition.with_extension("parked"))?;
+                            if conflicting {
+                                fs::write(&definition, b"unowned definition")?;
+                            }
+                        }
                     }
                 }
             }
@@ -3577,7 +3734,7 @@ mod tests {
         }
 
         async fn catalog_probe(&self, stream: &mut UnixStream) -> Result<ProductResponse> {
-            let (journal, replacement) = {
+            let (journal, replacement, remove_pane) = {
                 let mut observed = self.observations.lock().unwrap();
                 if let Some(remaining) = &mut observed.fault_catalog_on_probe {
                     *remaining -= 1;
@@ -3611,6 +3768,12 @@ mod tests {
                 (
                     observed.clear_catalog_journal_on_probe.take(),
                     observed.replace_catalog_on_probe.take(),
+                    observed
+                        .remove_pane_on_catalog_probe
+                        .take_if(|(remaining, _, _)| {
+                            *remaining -= 1;
+                            *remaining == 0
+                        }),
                 )
             };
             if let Some(journal) = journal {
@@ -3619,6 +3782,16 @@ mod tests {
             let response = catalog_readiness_on(stream).await?;
             if let Some(path) = replacement {
                 replace_catalog(&path)?;
+            }
+            if let Some((_, socket, target)) = remove_pane {
+                let output = Command::new(&self.actual_tmux)
+                    .arg("-N")
+                    .arg("-S")
+                    .arg(socket)
+                    .args(["kill-session", "-t", &target])
+                    .output()
+                    .await?;
+                output_text(&output)?;
             }
             let mut observed = self.observations.lock().unwrap();
             if let Some((_, drift)) =
@@ -5615,6 +5788,194 @@ exec "$tmux" "${{args[@]}}"
             assert!(observed.drift_after_catalog_probe.is_none());
             assert_eq!(observed.restarts, 1);
         }
+    }
+
+    #[tokio::test]
+    async fn w3_installed_recheck_withholds_late_tmux_generation_and_definition_drift() {
+        let fixture = Fixture::new(false);
+        let record = fixture.setup().await;
+        let before = fixture.machine.bootstrap_entries();
+        let definition = fixture.scope.definition(TMUX);
+        let installed = fixture.bridge.installed.as_ref().unwrap();
+
+        fixture
+            .machine
+            .observations
+            .lock()
+            .unwrap()
+            .change_tmux_on_job_list = Some((4, TmuxProofDrift::Generation));
+        let status = fixture.bridge.service_status().await;
+        assert!(status.agent_ready && status.catalog_ready && status.tmux_binary_ready);
+        assert!(!status.tmux_server_ready && !status.ready() && !status.can_repair);
+        {
+            let mut observed = fixture.machine.observations.lock().unwrap();
+            assert!(observed.change_tmux_on_job_list.is_none());
+            observed.changed_tmux_generation = None;
+        }
+        for conflicting in [false, true] {
+            fixture
+                .machine
+                .observations
+                .lock()
+                .unwrap()
+                .drift_after_server_probe =
+                Some((3, ServerProbeDrift::TmuxDefinition { conflicting }));
+            let status = fixture.bridge.service_status().await;
+            assert!(!status.tmux_server_ready && !status.ready() && !status.can_repair);
+            assert_eq!(status.tmux_server_version.as_deref(), Some(TMUX_VERSION));
+            assert_eq!(status.issue, Some(ServiceIssue::StateUnsafe));
+            fs::rename(definition.with_extension("parked"), &definition).unwrap();
+            assert!(fixture.bridge.service_status().await.ready());
+
+            fixture
+                .machine
+                .observations
+                .lock()
+                .unwrap()
+                .drift_after_server_probe =
+                Some((3, ServerProbeDrift::TmuxDefinition { conflicting }));
+            assert_eq!(
+                installed
+                    .repair_owned(&fixture.machine, &fixture.scope)
+                    .await
+                    .unwrap_err()
+                    .0,
+                ServiceIssue::RepairUnverified,
+            );
+            fs::rename(definition.with_extension("parked"), &definition).unwrap();
+        }
+        assert_eq!(fixture.machine.observations.lock().unwrap().restarts, 0);
+        assert_eq!(fixture.machine.bootstrap_entries(), before);
+        assert!(observe_unchanged(&fixture, &record).await.ready());
+    }
+
+    #[tokio::test]
+    async fn w3_installed_agent_repair_reconciles_either_original_peer_after_replacement_probe() {
+        for removed in [0, 1] {
+            let fixture = Fixture::new(false);
+            let record = fixture.setup().await;
+            fixture.create_managed().await;
+            fixture.create_managed().await;
+            let live = fixture.live_runtimes().await.unwrap();
+            assert_eq!(live.len(), 2);
+            let target = &live[removed];
+            let survivor = &live[1 - removed];
+            let before = fixture.machine.bootstrap_entries();
+            fixture
+                .machine
+                .observations
+                .lock()
+                .unwrap()
+                .remove_pane_on_catalog_probe = Some((
+                3,
+                fixture.scope.run().join("tmux.sock"),
+                format!("={}", tmux_name(target.session, target.runtime)),
+            ));
+
+            let installed = fixture.bridge.installed.as_ref().unwrap();
+            let (issue, _) = installed
+                .repair_owned(&fixture.machine, &fixture.scope)
+                .await
+                .unwrap_err();
+            assert_eq!(issue, ServiceIssue::RepairUnverified);
+            {
+                let observed = fixture.machine.observations.lock().unwrap();
+                assert!(observed.remove_pane_on_catalog_probe.is_none());
+                assert_eq!(observed.restarts, 1);
+            }
+            assert_eq!(fixture.machine.bootstrap_entries(), before);
+            assert_eq!(read_record(&fixture.scope).unwrap().as_ref(), Some(&record));
+            assert_eq!(
+                fixture.live_runtimes().await.unwrap().as_slice(),
+                std::slice::from_ref(survivor)
+            );
+            Fixture::open(&fixture.bridge, survivor).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn w3_installed_observer_upgrade_fences_registration_socket_at_open() {
+        use super::super::{TerminalObserverOwner, TerminalObserverUpgrade, TerminalRestoration};
+
+        let fixture = Fixture::new(false);
+        let record = fixture.setup().await;
+        let live = fixture.create_managed().await;
+        let runtime_id = live.runtime.to_string();
+        let observer = fixture.bridge.attach_observer(&runtime_id).await.unwrap();
+        let registration = startup_socket(&fixture.scope.run(), record.intent.registration);
+        let agent_pid = fixture
+            .machine
+            .observations
+            .lock()
+            .unwrap()
+            .agent
+            .unwrap()
+            .pid;
+        let upgrade = || TerminalObserverUpgrade {
+            restoration: TerminalRestoration {
+                previous: observer.status.terminal.clone(),
+                agent_pid,
+                session_id: live.session,
+                operation_id: Some(live.operation),
+            },
+            owner: TerminalObserverOwner::Local,
+        };
+        let before = fixture
+            .machine
+            .observations
+            .lock()
+            .unwrap()
+            .desktop_mutations;
+        fixture
+            .machine
+            .observations
+            .lock()
+            .unwrap()
+            .drift_after_server_probe = Some((
+            5,
+            ServerProbeDrift::RegistrationSocket(registration.clone()),
+        ));
+        let result = fixture
+            .bridge
+            .upgrade_observer(&runtime_id, upgrade())
+            .await;
+        assert!(result.err().unwrap().to_string().contains("registration"));
+        assert_eq!(
+            fixture
+                .machine
+                .observations
+                .lock()
+                .unwrap()
+                .desktop_mutations,
+            before
+        );
+        assert!(!registration.exists());
+        assert_eq!(
+            fixture
+                .bridge
+                .status(&observer.view_id.to_string())
+                .await
+                .unwrap()
+                .terminal,
+            observer.status.terminal
+        );
+
+        fs::rename(registration.with_extension("parked"), &registration).unwrap();
+        let candidate = fixture
+            .bridge
+            .upgrade_observer(&runtime_id, upgrade())
+            .await
+            .unwrap();
+        assert_ne!(candidate.view_id, observer.view_id);
+        assert_eq!(
+            fixture
+                .machine
+                .observations
+                .lock()
+                .unwrap()
+                .desktop_mutations,
+            before + 1
+        );
     }
 
     #[tokio::test]
