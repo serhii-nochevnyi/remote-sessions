@@ -32,9 +32,13 @@ PAIRING_INVOKES = {"scaffold_status"} | PAIRING
 OBSERVATION_INVOKES = PAIRING_INVOKES | OBSERVATION
 CONTROL_INVOKES = OBSERVATION_INVOKES | CONTROL
 HANDLER = re.compile(r"\bgenerate_handler\s*!\s*(?:\[([^]]*)\]|\(([^)]*)\)|\{([^}]*)\})")
+INVOKE = re.compile(r"\.invoke_handler\s*\(")
 COMMAND = re.compile(
     r"#\[tauri::command(?:\([^]]*\))?\]\s*(?:#\[[^]]*\]\s*)*"
     r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)"
+)
+COMMENTS_OR_STRINGS = re.compile(
+    r'(?P<string>"(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/', re.DOTALL
 )
 
 
@@ -48,6 +52,13 @@ def entries(handler):
     return [entry.strip() for entry in arguments.split(",") if entry.strip()]
 
 
+def source_text(path):
+    return COMMENTS_OR_STRINGS.sub(
+        lambda match: match.group("string") or "\n" * match[0].count("\n") + " ",
+        path.read_text(),
+    )
+
+
 def check():
     with (TAURI / "Info.ios.plist").open("rb") as source:
         plist = plistlib.load(source)
@@ -55,8 +66,8 @@ def check():
             "iOS local-network purpose differs from the required string")
 
     module = TAURI / "src/wifi_trial.rs"
-    trial = module.read_text()
-    lib = (TAURI / "src/lib.rs").read_text()
+    trial = source_text(module)
+    lib = source_text(TAURI / "src/lib.rs")
     cfg_ios = r'#\[cfg\(target_os\s*=\s*"ios"\)\]'
     require(re.search(cfg_ios + r"\s*mod wifi_trial\s*;", lib),
             "wifi_trial must be an iOS-only module")
@@ -64,14 +75,27 @@ def check():
     require(len(re.findall(r"\bregister_ios_handler\s*\(", lib)) == 1
             and re.search(cfg_ios + r"\s*" + registration, lib),
             "register_ios_handler must be called only under the iOS cfg")
+    require("scaffold_status" in COMMAND.findall(lib), "scaffold_status must be a Tauri command")
+    scaffold_registration = (
+        r'#\[cfg\(not\(target_os\s*=\s*"ios"\)\)\]\s*'
+        r'#\[cfg\(not\(target_os\s*=\s*"macos"\)\)\]\s*'
+        r"let builder\s*=\s*builder\.invoke_handler\(\s*"
+        r"tauri::generate_handler!\[\s*scaffold_status\s*\]\s*\)\s*;"
+    )
+    require(re.search(scaffold_registration, lib),
+            "the plain scaffold handler must be excluded on iOS and macOS")
 
     builder = re.search(r"^pub\(super\) fn register_ios_handler[^\n]*\{(.*?)^\}",
                         trial, re.MULTILINE | re.DOTALL)
     require(builder, "the iOS builder function is missing")
-    handlers = list(HANDLER.finditer(builder.group(1)))
-    require(len(handlers) == 1
-            and re.search(r"\.invoke_handler\(\s*tauri::generate_handler!", builder.group(1)),
+    body = builder.group(1)
+    handlers = list(HANDLER.finditer(body))
+    require(len(handlers) == 1 and len(INVOKE.findall(body)) == 1,
             "the iOS builder must install exactly one Tauri handler list")
+    handler = handlers[0]
+    require(re.search(INVOKE.pattern + r"\s*tauri::\s*$", body[:handler.start()])
+            and re.fullmatch(r"\s*\)\s*", body[handler.end():]),
+            "the iOS builder must return the installed Tauri handler list")
 
     commands = {name for name in COMMAND.findall(trial) if name.startswith("wifi_phone_")}
     require(PAIRING <= commands, "one or more pairing Tauri commands are missing")
@@ -85,14 +109,14 @@ def check():
 
     registered = [
         "scaffold_status" if entry == "super::scaffold_status" else entry
-        for entry in entries(handlers[0])
+        for entry in entries(handler)
     ]
     require(len(registered) == len(expected) and set(registered) == expected,
             f"unexpected iOS invoke list (missing {sorted(expected - set(registered))}, "
             f"extra {sorted(set(registered) - expected)})")
 
     for path in (TAURI / "src").rglob("*.rs"):
-        source = path.read_text()
+        source = source_text(path)
         for handler in HANDLER.finditer(source):
             if path == module and builder.start(1) <= handler.start() < builder.end(1):
                 continue

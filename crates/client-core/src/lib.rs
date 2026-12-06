@@ -152,14 +152,18 @@ pub mod wifi {
             let cancelled = Arc::new(AtomicBool::new(false));
             let running = cancelled.clone();
             let mut connection = Self::start(move |task| async move {
-                let identity = ios_keys::access(running.clone(), move || {
-                    if reset_pin {
-                        ios_keys::clear_host_pin()?;
-                    }
-                    load_or_create_identity(&AppleKeyStore::new(), Slot::PhoneStatic)
-                })
+                let deadline = Instant::now() + CONNECT_TIMEOUT;
+                let identity = timeout_at(
+                    deadline,
+                    ios_keys::access(running.clone(), deadline, move || {
+                        if reset_pin {
+                            ios_keys::clear_host_pin()?;
+                        }
+                        load_or_create_identity(&AppleKeyStore::new(), Slot::PhoneStatic)
+                    }),
+                )
                 .await;
-                let Ok(identity) = identity else {
+                let Ok(Ok(identity)) = identity else {
                     return ConnectionState::KeyStoreUnavailable;
                 };
                 let stream = match timeout(CONNECT_TIMEOUT, TcpStream::connect(endpoint.0)).await {
@@ -171,13 +175,13 @@ pub mod wifi {
                     stream,
                     identity,
                     task,
-                    move |host| {
-                        ios_keys::access(checking, move || {
+                    move |host, deadline| {
+                        ios_keys::access(checking, deadline, move || {
                             host_pin_status(&AppleKeyStore::new(), &host)
                         })
                     },
-                    move |host| {
-                        ios_keys::access(running, move || {
+                    move |host, deadline| {
+                        ios_keys::access(running, deadline, move || {
                             store_host_pin(&AppleKeyStore::new(), &host)
                         })
                     },
@@ -275,8 +279,8 @@ pub mod wifi {
                     stream,
                     identity,
                     task,
-                    |host| std::future::ready(host_pin_status(&store, &host)),
-                    |host| std::future::ready(store_host_pin(&store, &host)),
+                    |host, _| std::future::ready(host_pin_status(&store, &host)),
+                    |host, _| std::future::ready(store_host_pin(&store, &host)),
                 )
                 .await
             })
@@ -293,8 +297,8 @@ pub mod wifi {
         stream: S,
         identity: StaticIdentity,
         mut task: PhoneTask,
-        pin_status: impl FnOnce([u8; 32]) -> F,
-        persist_pin: impl FnOnce([u8; 32]) -> W,
+        pin_status: impl FnOnce([u8; 32], Instant) -> F,
+        persist_pin: impl FnOnce([u8; 32], Instant) -> W,
     ) -> ConnectionState
     where
         S: AsyncRead + AsyncWrite + Unpin,
@@ -303,16 +307,18 @@ pub mod wifi {
     {
         let mut channel = match Channel::handshake(stream, Role::Phone, &identity).await {
             Ok(channel) => channel,
+            #[cfg(target_os = "ios")]
+            Err(WireError::Io | WireError::Timeout) => return unreachable(),
             Err(error) => return transport_state(error),
         };
         drop(identity);
 
         let host = *channel.peer_static();
-        let pin = match timeout_at(channel.pairing_deadline(), pin_status(host)).await {
+        let deadline = channel.pairing_deadline();
+        let pin = match timeout_at(deadline, pin_status(host, deadline)).await {
             Ok(Ok(pin)) => pin,
             Ok(Err(KeyStoreError::PinMismatch)) => return ConnectionState::HostPinChanged,
-            Ok(Err(_)) => return ConnectionState::KeyStoreUnavailable,
-            Err(_) => return ConnectionState::Reconnect,
+            Ok(Err(_)) | Err(_) => return ConnectionState::KeyStoreUnavailable,
         };
 
         let pairing = async {
@@ -322,10 +328,10 @@ pub mod wifi {
                 Message::PairingPending => {
                     compare_fingerprint(&mut channel, &mut task, pin).await?;
                     task.updates.send_replace(ConnectionState::SavingHostPin);
-                    match timeout_at(channel.pairing_deadline(), persist_pin(host)).await {
+                    let deadline = channel.pairing_deadline();
+                    match timeout_at(deadline, persist_pin(host, deadline)).await {
                         Ok(Ok(())) => {}
-                        Ok(Err(_)) => return Ok(ConnectionState::KeyStoreUnavailable),
-                        Err(_) => return Err(WireError::Timeout),
+                        Ok(Err(_)) | Err(_) => return Ok(ConnectionState::KeyStoreUnavailable),
                     }
                     channel.send(Message::PinStored).await?;
                     expect(&mut channel, Message::HostHello).await?;
@@ -375,10 +381,10 @@ pub mod wifi {
                         continue;
                     }
                     channel.send(Message::PhoneConfirmed).await?;
+                    expect(channel, Message::PairingPending).await?;
                     let state = ConnectionState::AwaitingMacApproval { fingerprint };
                     task.updates.send_replace(state.clone());
                     let _ = confirmation.reply.send(Ok(state));
-                    expect(channel, Message::PairingPending).await?;
                     break;
                 }
                 _ = sleep(PAIRING_POLL) => {
@@ -416,7 +422,7 @@ pub mod wifi {
 
     #[cfg(target_os = "ios")]
     mod ios_keys {
-        use super::KeyStoreError;
+        use super::{Instant, KeyStoreError};
         use std::{
             ffi::{c_char, c_void},
             ptr,
@@ -481,11 +487,13 @@ pub mod wifi {
 
         pub(super) async fn access<T: Send + 'static>(
             cancelled: Arc<AtomicBool>,
+            deadline: Instant,
             operation: impl FnOnce() -> Result<T, KeyStoreError> + Send + 'static,
         ) -> Result<T, KeyStoreError> {
             tokio::task::spawn_blocking(move || {
                 let _guard = KEYCHAIN.lock().map_err(|_| KeyStoreError::Unavailable)?;
-                if cancelled.load(Ordering::Acquire) {
+                // A blocking job can acquire the Keychain lock after its caller times out.
+                if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
                     return Err(KeyStoreError::Unavailable);
                 }
                 operation()
@@ -605,6 +613,40 @@ pub mod wifi {
         }
 
         #[tokio::test(start_paused = true)]
+        async fn phone_confirmation_fails_if_host_closes_before_acknowledgment() {
+            let identity = load_or_create_identity(&FixtureKeys, Slot::HostStatic).unwrap();
+            let (phone_stream, host_stream) = duplex(256);
+            let host = tokio::spawn(async move {
+                let mut host = Channel::handshake(host_stream, Role::Host, &identity)
+                    .await
+                    .unwrap();
+                expect(&mut host, Message::PhoneHello(PinStatus::NeedsHostPin))
+                    .await
+                    .unwrap();
+                host.send(Message::HostHello).await.unwrap();
+                host.send(Message::PairingPending).await.unwrap();
+                expect(&mut host, Message::PhoneConfirmed).await.unwrap();
+            });
+            let phone = PhoneConnection::over_test_stream(phone_stream, FixtureKeys);
+            let mut observed = phone.subscribe();
+            let attempt = match &*observed
+                .wait_for(|state| matches!(state, ConnectionState::PairingPending { .. }))
+                .await
+                .unwrap()
+            {
+                ConnectionState::PairingPending { attempt_id, .. } => attempt_id.clone(),
+                _ => unreachable!(),
+            };
+
+            assert_eq!(
+                phone.confirm_fingerprint(attempt).await,
+                Err(PhoneCommandError::StaleAttempt)
+            );
+            host.await.unwrap();
+            assert_eq!(phone.status(), ConnectionState::Reconnect);
+        }
+
+        #[tokio::test(start_paused = true)]
         async fn failed_pin_write_closes_without_acknowledging_trust() {
             let identity = load_or_create_identity(&FixtureKeys, Slot::HostStatic).unwrap();
             let phone_identity = load_or_create_identity(&FixtureKeys, Slot::PhoneStatic).unwrap();
@@ -631,8 +673,8 @@ pub mod wifi {
                     phone_stream,
                     phone_identity,
                     task,
-                    |_| async { Ok(PinStatus::NeedsHostPin) },
-                    |_| async { Err(KeyStoreError::AccessDenied) },
+                    |_, _| async { Ok(PinStatus::NeedsHostPin) },
+                    |_, _| async { Err(KeyStoreError::AccessDenied) },
                 )
             });
             let mut observed = phone.subscribe();
@@ -659,8 +701,8 @@ pub mod wifi {
                     phone_stream,
                     phone,
                     task,
-                    |_| pending(),
-                    |_| async { unreachable!() },
+                    |_, _| pending(),
+                    |_, _| async { unreachable!() },
                 )
             });
             let mut state = phone.subscribe();
@@ -671,12 +713,12 @@ pub mod wifi {
 
             let state = timeout(
                 Duration::from_secs(31),
-                state.wait_for(|state| *state == ConnectionState::Reconnect),
+                state.wait_for(|state| *state == ConnectionState::KeyStoreUnavailable),
             )
             .await
             .unwrap()
             .unwrap();
-            assert_eq!(*state, ConnectionState::Reconnect);
+            assert_eq!(*state, ConnectionState::KeyStoreUnavailable);
             assert!(established.elapsed() >= Duration::from_secs(30));
         }
     }

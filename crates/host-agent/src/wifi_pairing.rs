@@ -17,6 +17,11 @@ use tokio::{
 };
 use uuid::Uuid;
 
+// The pairing codec has no Runtime messages yet. This exchange exercises the
+// inventory authority only when the production dispatcher admits the peer.
+#[cfg(test)]
+pub(super) const INVENTORY_PROBE_REQUEST: Message = Message::PhoneHello(PinStatus::PinnedMatch);
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Stage {
     Checking,
@@ -148,12 +153,7 @@ impl Pairing {
             .ok_or(WifiListenerIssue::PhoneNotPaired)
     }
 
-    async fn admit(
-        self: &Arc<Self>,
-        id: Uuid,
-        key: [u8; 32],
-        pin: PinStatus,
-    ) -> Result<Stage, WireError> {
+    async fn admit(self: &Arc<Self>, id: Uuid, pin: PinStatus) -> Result<Stage, WireError> {
         let pairing = Arc::clone(self);
         self.store
             .run(move |db, cancelled| {
@@ -162,10 +162,10 @@ impl Pairing {
                 else {
                     return Ok(None);
                 };
-                peer.stage = match wifi_peers::record(db, &key)? {
+                peer.stage = match wifi_peers::record(db, &peer.key)? {
                     Some(true) => return Ok(None),
                     Some(false) if pin == PinStatus::PinnedMatch => {
-                        if !wifi_peers::touch(db, &key)? {
+                        if !wifi_peers::touch(db, &peer.key)? {
                             return Ok(None);
                         }
                         Stage::Authorized
@@ -179,21 +179,24 @@ impl Pairing {
             .ok_or(WireError::Closed)
     }
 
-    async fn finish(self: &Arc<Self>, id: Uuid, key: [u8; 32]) -> Result<(), WireError> {
+    async fn finish(self: &Arc<Self>, id: Uuid) -> Result<(), WireError> {
         let pairing = Arc::clone(self);
         let saved = self
             .store
             .run(move |db, cancelled| {
                 let tx = wifi_peers::transaction(db)?;
-                if !wifi_peers::approve(&tx, &key)? {
-                    return Ok(false);
-                }
                 let mut live = pairing.live.lock().unwrap();
                 let Some(peer) =
                     current(&mut live, id, Stage::AwaitingPin).filter(|_| !cancelled())
                 else {
                     return Ok(false);
                 };
+                if !wifi_peers::approve(&tx, &peer.key)?
+                    || Instant::now() >= peer.expires
+                    || cancelled()
+                {
+                    return Ok(false);
+                }
                 wifi_peers::commit(tx)?;
                 peer.stage = Stage::Authorized;
                 Ok(true)
@@ -237,7 +240,7 @@ impl Pairing {
         current(&mut live, id, Stage::Authorized).ok_or(WireError::Closed)?;
 
         #[cfg(test)]
-        if message == Message::PhoneHello(PinStatus::PinnedMatch)
+        if message == INVENTORY_PROBE_REQUEST
             && let Some(probe) = &self.inventory_probe
         {
             probe();
@@ -296,7 +299,7 @@ pub(super) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
         biased;
         _ = retired => Err(WireError::Closed),
         result = async {
-            let stage = pairing.admit(id, key, pin).await?;
+            let stage = pairing.admit(id, pin).await?;
             channel.send(Message::HostHello).await?;
             if stage != Stage::Authorized {
                 channel.send(Message::PairingPending).await?;
@@ -311,7 +314,7 @@ pub(super) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
                 if channel.next_pairing_message().await? != Message::PinStored {
                     return Err(WireError::Message);
                 }
-                pairing.finish(id, key).await?;
+                pairing.finish(id).await?;
             }
             channel.send(Message::HostHello).await?;
             loop {

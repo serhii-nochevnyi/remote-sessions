@@ -897,6 +897,7 @@ mod tests {
 
     #[tokio::test]
     async fn w4_pairing_catalog_and_revocation() {
+        use crate::wifi_pairing::INVENTORY_PROBE_REQUEST;
         use remote_sessions_core::wifi::{ConnectionState, PhoneCommandError, PhoneConnection};
         use remote_sessions_protocol::{
             wifi_keystore::{
@@ -1070,6 +1071,22 @@ mod tests {
 
             let keys = Keys::default();
             let host = Arc::new(load_or_create_identity(&keys, Slot::HostStatic).unwrap());
+
+            for premature in [INVENTORY_PROBE_REQUEST, Message::PinStored] {
+                let (mut pending, pin) =
+                    raw_channel(start_phone(&mut supervisor, &host), &keys).await;
+                assert_eq!(pin, PinStatus::NeedsHostPin);
+                expect(&mut pending, Message::HostHello).await;
+                expect(&mut pending, Message::PairingPending).await;
+                pending.send(premature).await.unwrap();
+                assert_eq!(pending.next_pairing_message().await, Err(WireError::Closed));
+                retired(&mut supervisor).await;
+                let mac = status(&mut supervisor).await;
+                assert!(mac.pairing_handle.is_none());
+                assert!(mac.paired_phone.is_none());
+                assert_eq!(inventory_calls.load(Ordering::SeqCst), 0);
+            }
+
             let mut phone = PhoneConnection::over_test_stream(
                 start_phone(&mut supervisor, &host),
                 keys.clone(),
@@ -1120,12 +1137,11 @@ mod tests {
             retired(&mut supervisor).await;
 
             keys.0.lock().unwrap().take();
-            let inventory_request = Message::PhoneHello(PinStatus::PinnedMatch);
             let (mut unpinned, pin) = raw_channel(start_phone(&mut supervisor, &host), &keys).await;
             assert_eq!(pin, PinStatus::NeedsHostPin);
             expect(&mut unpinned, Message::HostHello).await;
             expect(&mut unpinned, Message::PairingPending).await;
-            unpinned.send(inventory_request).await.unwrap();
+            unpinned.send(INVENTORY_PROBE_REQUEST).await.unwrap();
             assert_eq!(
                 unpinned.next_pairing_message().await,
                 Err(WireError::Closed)
@@ -1157,13 +1173,47 @@ mod tests {
             );
             unpinned.send(Message::PhoneHello(pin)).await.unwrap();
             expect(&mut unpinned, Message::HostHello).await;
-            unpinned.send(inventory_request).await.unwrap();
+            unpinned.send(INVENTORY_PROBE_REQUEST).await.unwrap();
             assert_eq!(
                 unpinned.next_pairing_message().await,
                 Err(WireError::Closed)
             );
             retired(&mut supervisor).await;
             assert_eq!(inventory_calls.load(Ordering::SeqCst), 0);
+
+            let (mut denied, pin) = raw_channel(start_phone(&mut supervisor, &host), &keys).await;
+            expect(&mut denied, Message::HostHello).await;
+            expect(&mut denied, Message::PairingPending).await;
+            denied.send(Message::PhoneConfirmed).await.unwrap();
+            expect(&mut denied, Message::PairingPending).await;
+            let handle = status(&mut supervisor).await.pairing_handle.unwrap();
+            let fingerprint = denied.fingerprint();
+            assert_eq!(
+                approve(&mut supervisor, handle, fingerprint.clone())
+                    .await
+                    .issue,
+                None
+            );
+            denied.send(Message::PhoneHello(pin)).await.unwrap();
+            expect(&mut denied, Message::HostHello).await;
+            let denial = owner(
+                &mut supervisor,
+                WifiOwnerRequest::Deny {
+                    handle,
+                    fingerprint,
+                },
+                Instant::now(),
+            )
+            .await;
+            assert_eq!(denial.issue, None);
+            assert_eq!(denial.paired_phone, Some(paired));
+            assert!(denial.pairing_handle.is_none());
+            assert!(matches!(
+                denied.send(Message::PinStored).await,
+                Ok(()) | Err(WireError::Io | WireError::Closed)
+            ));
+            assert_eq!(denied.next_pairing_message().await, Err(WireError::Closed));
+            retired(&mut supervisor).await;
 
             let mut phone = PhoneConnection::over_test_stream(
                 start_phone(&mut supervisor, &host),
@@ -1205,7 +1255,7 @@ mod tests {
             expect(&mut pinned, Message::HostHello).await;
             expect(&mut pinned, Message::HostHello).await;
             assert!(status(&mut supervisor).await.pairing_handle.is_none());
-            pinned.send(inventory_request).await.unwrap();
+            pinned.send(INVENTORY_PROBE_REQUEST).await.unwrap();
             expect(&mut pinned, Message::PairingPending).await;
             assert_eq!(inventory_calls.swap(0, Ordering::SeqCst), 1);
 
@@ -1222,7 +1272,7 @@ mod tests {
 
             let (mut revoked, pin) = raw_channel(start_phone(&mut supervisor, &host), &keys).await;
             assert_eq!(pin, PinStatus::PinnedMatch);
-            let attempt = revoked.send(inventory_request).await;
+            let attempt = revoked.send(INVENTORY_PROBE_REQUEST).await;
             assert!(matches!(
                 attempt,
                 Ok(()) | Err(WireError::Io | WireError::Closed)
