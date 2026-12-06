@@ -374,32 +374,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
     pub async fn next_pairing_message(&mut self) -> Result<Message, WireError> {
         loop {
             let deadline = self.pairing_deadline();
-            let result = finish_before(deadline, async {
+            let frame = finish_before(deadline, async {
                 let first = tokio::select! {
                     biased;
-                    _ = sleep_until(self.next_ping) => {
-                        self.send(Message::Ping).await?;
-                        self.next_ping = Instant::now() + HEARTBEAT_INTERVAL;
-                        return Ok(None);
-                    }
+                    _ = sleep_until(self.next_ping) => return Ok(None),
                     first = read_start(&mut self.stream) => first?,
                 };
-                let frame = read_rest(&mut self.stream, first, TAG_BYTES, MAX_CIPHERTEXT).await?;
-                if Instant::now() >= deadline {
-                    return Err(WireError::Timeout);
-                }
-                let message = self.codec.open(&frame)?;
-                self.last_received = Instant::now();
-                match message {
-                    Message::Ping => self.send(Message::Pong).await?,
-                    Message::Pong => {}
-                    other => return Ok(Some(other)),
-                }
-                Ok(None)
+                read_rest(&mut self.stream, first, TAG_BYTES, MAX_CIPHERTEXT)
+                    .await
+                    .map(Some)
             })
             .await?;
-            if let Some(message) = result {
-                return Ok(message);
+
+            let Some(frame) = frame else {
+                self.send(Message::Ping).await?;
+                self.next_ping = Instant::now() + HEARTBEAT_INTERVAL;
+                continue;
+            };
+            let message = self.codec.open(&frame)?;
+            let received_at = Instant::now();
+            if received_at >= deadline {
+                return Err(WireError::Timeout);
+            }
+            // @contract: Authenticated traffic refreshes idle before any reply is written.
+            self.last_received = received_at;
+            match message {
+                Message::Ping => self.send(Message::Pong).await?,
+                Message::Pong => {}
+                other => return Ok(other),
             }
         }
     }
@@ -529,7 +531,9 @@ mod tests {
         }
     }
 
-    async fn pair() -> (
+    async fn pair_with_capacity(
+        capacity: usize,
+    ) -> (
         Channel<tokio::io::DuplexStream>,
         Channel<tokio::io::DuplexStream>,
     ) {
@@ -539,12 +543,57 @@ mod tests {
         }
         let phone = load_or_create_identity(&store, Slot::PhoneStatic).unwrap();
         let host = load_or_create_identity(&store, Slot::HostStatic).unwrap();
-        let (left, right) = tokio::io::duplex(MAX_HANDSHAKE);
+        let (left, right) = tokio::io::duplex(capacity);
         let (phone, host) = tokio::join!(
             Channel::handshake(left, Role::Phone, &phone),
             Channel::handshake(right, Role::Host, &host)
         );
         (phone.unwrap(), host.unwrap())
+    }
+
+    async fn pair() -> (
+        Channel<tokio::io::DuplexStream>,
+        Channel<tokio::io::DuplexStream>,
+    ) {
+        pair_with_capacity(MAX_HANDSHAKE).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_reply_uses_refreshed_idle_deadline() {
+        let (mut phone, mut host) = pair_with_capacity(2 + TAG_BYTES + 2).await;
+        // Fill the host's write buffer so the Pong needs to wait for the phone to read.
+        host.send(Message::Ping).await.unwrap();
+        phone.send(Message::Ping).await.unwrap();
+        host.last_received = Instant::now() - IDLE_TIMEOUT + Duration::from_secs(1);
+
+        let receive = host.next_pairing_message();
+        tokio::pin!(receive);
+        tokio::select! {
+            biased;
+            result = &mut receive => panic!("expected a pending Pong write, got {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+
+        let phone_exchange = async {
+            for expected in [Message::Ping, Message::Pong] {
+                let frame = read_frame(&mut phone.stream, TAG_BYTES, MAX_CIPHERTEXT)
+                    .await
+                    .unwrap();
+                assert_eq!(phone.codec.open(&frame), Ok(expected));
+            }
+            phone
+                .send(Message::PhoneHello(PinStatus::PinnedMatch))
+                .await
+        };
+        let result = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(&mut receive, phone_exchange)
+        })
+        .await;
+        assert_eq!(
+            result.unwrap(),
+            (Ok(Message::PhoneHello(PinStatus::PinnedMatch)), Ok(()))
+        );
     }
 
     #[tokio::test]
