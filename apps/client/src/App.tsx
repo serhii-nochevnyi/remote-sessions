@@ -407,14 +407,15 @@ export default function App() {
   const verifyRestored = useCallback((id: string, observed: Inventory | null, record?: TerminalRecord, explicitOpen = false) => {
     const tab = savedTab(store.current, id);
     const exposure = store.exposure(id);
+    if (currentServices.current?.setup === "lab") {
+      return verifiedLabSavedTab(tab, observed, exposure, externalRef.current.get(id));
+    }
     const restoration = managedRestorations.current.get(id);
     const allowLocalHistory = localRestoreAfterHistory.current === null || explicitOpen ||
       (record?.state === "bound" && record.binding.identity.agentPid === observed?.agent_pid);
-    const verified = currentServices.current?.setup === "lab"
-      ? verifiedLabSavedTab(tab, observed, exposure, externalRef.current.get(id))
-      : allowLocalHistory
-        ? verifiedSavedTab(tab, historyCurrent.current, observed, exposure, restoration?.claim)
-        : verifiedSavedTab(tab, historyCurrent.current, observed, exposure, restoration?.claim, false);
+    const verified = allowLocalHistory
+      ? verifiedSavedTab(tab, historyCurrent.current, observed, exposure, restoration?.claim)
+      : verifiedSavedTab(tab, historyCurrent.current, observed, exposure, restoration?.claim, false);
     if (verified?.managedClaim && record?.state === "retired" && !explicitOpen) return;
     const deferred = recheckRestoration.current;
     if (verified?.inventory.sourceId && deferred?.runtimeId === id && isCurrentRestoration(deferred)) return;
