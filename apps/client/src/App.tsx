@@ -440,7 +440,7 @@ export default function App() {
     const deferred = recheckRestoration.current;
     // @invariant: Only History started for this selection after any required inventory can release it.
     const canReleaseRestoration = deferred && !deferred.awaitingInventory && actionsReady();
-      // @invariant: managed admission waits for an independent History read after the diagnostic inventory settles.
+    // @invariant: Managed admission requires a fresh catalog read after diagnostic inventory settles.
     const managedFence = managedRestoreAfterHistory.current;
     const canReleaseManaged = managedFence !== null && !diagnosticInventory.current &&
       !(serviceRequest.current?.action === "check" && !serviceRequest.current.background);
