@@ -743,6 +743,8 @@ export function explicitClosedReconnect(mounted: MountedTerminal) {
   return mounted.reconnectIntent && !mounted.intent ? mounted.outputOnly : undefined;
 }
 
+type ExplicitOpenDecision = "blocked" | "settled-history" | "acknowledged-history" | "inventory" | LocalCreate;
+
 export function explicitTerminalOpen(
   status: CreateStatus | null,
   runtime: RuntimeInfo,
@@ -751,15 +753,23 @@ export function explicitTerminalOpen(
   state: TerminalBindingState | undefined,
   verifiedHistory?: SessionHistoryRow,
   agentPid?: number,
-): { decision: "blocked" | "settled-history" | "inventory" | LocalCreate; retry: boolean } {
-  let decision: "blocked" | "settled-history" | "inventory" | LocalCreate = "blocked";
+): { decision: ExplicitOpenDecision; retry: boolean } {
+  let decision: ExplicitOpenDecision = "blocked";
   if (state !== "changed" && (!bound || (!inventoryConflicts(runtime, bound.identity, bound) &&
       (runtime.exited || matchesPane(runtime, bound.terminal))))) {
     if (!verifiedHistory || (matchesHistoryRuntime(verifiedHistory, runtime) &&
         (!bound || verifiedHistory.origin !== "managed" || matchesTerminalHistory(verifiedHistory, bound)))) {
       decision = verifiedHistory && !exposure ? "inventory" : inventoryOpen(status, runtime, exposure, "user");
-      if (typeof decision === "object" && verifiedHistory?.origin === "managed" && decision.profile !== verifiedHistory.provider) {
-        return { decision: "blocked", retry: false };
+      if (typeof decision === "object" && verifiedHistory?.origin === "managed") {
+        if (decision.profile !== verifiedHistory.provider) return { decision: "blocked", retry: false };
+        if (decision.presented) {
+          if (status?.operations.length !== 1 || decision.reference !== exposure?.reference ||
+              decision.workspace_id !== verifiedHistory.workspace_id ||
+              decision.disposition.result !== "launched" || decision.disposition.current !== "live") {
+            return { decision: "blocked", retry: false };
+          }
+          decision = "acknowledged-history";
+        }
       }
       if (decision === "blocked" && verifiedHistory?.origin === "managed" && verifiedHistory.provider &&
           (!status || (status.issue && !status.operations.length)) &&

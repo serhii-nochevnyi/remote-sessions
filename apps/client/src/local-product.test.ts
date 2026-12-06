@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import ts from "typescript";
-import { parsePresentation, savedTab } from "./presentation-preferences.ts";
+import { loadPresentation, parsePresentation, savedTab } from "./presentation-preferences.ts";
 import type { CreateExposure, SavedTab } from "./presentation-preferences.ts";
 import test from "node:test";
 import { historyStopPresentation, localDiagnostics, sessionDiagnostic } from "./local-product.ts";
@@ -1194,6 +1194,32 @@ for (const provider of ["claude_code", "codex"] as const) {
       }, { tab: state === "closed" ? tab : null, readiness: service, managed, exposures: [exposure, other] });
     });
   }
+}
+
+for (const state of ["presented", "unresolved", "closed"] as const) {
+  test(`Healthy History Open restores the acknowledged tab immediately from a ${state} exposure`, async () => {
+    const { managed, tab, exposure, other, row } = managedFixture("codex");
+    const acknowledged = { ...managed.operation, presented: true };
+    await withProductFixture([row], null, async fixture => {
+      const { calls, writes } = fixture;
+      assert.deepEqual(loadPresentation().views, { open: [], active: null });
+      const beforeOpen = calls.length;
+      const beforeWrites = writes.length;
+
+      await fixture.click("Відкрити Exact managed session");
+
+      assert.deepEqual(operations(calls.slice(beforeOpen, beforeOpen + 4)), [
+        historyCall, { command: "local_inventory" }, { command: "local_create_status", reference: exposure.reference },
+        { command: "terminal_attach" },
+      ]);
+      assert(!calls.some(call => call.command === "local_create_status" && call.presented));
+      const reloaded = loadPresentation();
+      assert.deepEqual(reloaded.views, { open: [tab.runtimeId], active: tab.runtimeId });
+      assert.deepEqual(reloaded.tabs, [tab]);
+      assert.deepEqual(reloaded.exposures, [exposure, other]);
+      assert.deepEqual(writes.slice(beforeWrites).map(write => JSON.parse(write).exposures), [[exposure, other]]);
+    }, { tab: null, readiness: service, managed: { ...managed, operation: acknowledged }, exposures: [{ ...exposure, state }, other] });
+  });
 }
 
 for (const publication of ["identical claim", "provider", "conflict", "competing Session", "exit", "missing", "unavailable"] as const) {

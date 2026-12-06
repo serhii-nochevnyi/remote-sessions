@@ -284,7 +284,7 @@ export class PresentationStore {
     return this.commit(remembered) ? { result: "opened", runtime } : { result: "storage" };
   }
 
-  reopenSettled(expected: CreateExposure, runtime: RuntimeInfo, provider: ProviderProfile): ExposureResult {
+  reopenSettled(expected: CreateExposure, runtime: RuntimeInfo, provider: ProviderProfile, acknowledgedByStatus = false): ExposureResult {
     const saved = readPresentation(this.storage);
     if (!saved) return { result: "storage" };
     const { exposures = [] } = saved;
@@ -296,7 +296,7 @@ export class PresentationStore {
         (tab.provider !== undefined && tab.provider !== provider) ||
         value.views.open.some(other => other !== id && (savedTab(value, other).sessionId ?? other) === runtime.session_id);
     };
-    if (!marker || marker.state === "unresolved" || marker.state !== expected.state || expected.runtimeId !== id ||
+    if (!marker || (!acknowledgedByStatus && marker.state === "unresolved") || marker.state !== expected.state || expected.runtimeId !== id ||
         marker.reference !== expected.reference || marker.sessionId !== expected.sessionId ||
         marker.operationId !== expected.operationId || marker.sessionId !== runtime.session_id ||
         marker.operationId !== runtime.operation_id || tabConflicts(saved) || tabConflicts(this.value)) {
