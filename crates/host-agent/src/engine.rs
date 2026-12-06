@@ -76,6 +76,8 @@ pub struct Engine {
     pub(crate) stop_after_reply: Option<Arc<StopReplyPause>>,
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) history_owner_fixture: Option<PathBuf>,
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) history_live_source_fixture: Option<Arc<crate::w1_history::LiveSourceFixture>>,
 }
 
 pub(crate) const HISTORY_PAGE_BUDGET: Duration = Duration::from_millis(2400);
@@ -1671,6 +1673,8 @@ impl Engine {
             stop_after_reply: None,
             #[cfg(all(test, target_os = "macos"))]
             history_owner_fixture: None,
+            #[cfg(all(test, target_os = "macos"))]
+            history_live_source_fixture: None,
         }
     }
 
@@ -3102,6 +3106,10 @@ impl Engine {
                     #[cfg(test)]
                     if let Some(directory) = &self.history_owner_fixture {
                         return crate::w1_history::observe_source_fixture(directory, source).await;
+                    }
+                    #[cfg(test)]
+                    if let Some(fixture) = &self.history_live_source_fixture {
+                        return fixture.observe(source).await;
                     }
                     crate::w1_history::observe_source(source).await
                 })
