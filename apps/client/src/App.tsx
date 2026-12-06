@@ -673,10 +673,10 @@ export default function App() {
     if (!mounted.intent || (restoring && !historyOpen) || !needsHistory) return mounted;
     const { intent } = mounted;
     if (!historyOpen) return { ...mounted, intent: { ...intent, historyRevision } };
-    const { row: claim } = historyOpen.claim;
+    const { row: claim, revision } = historyOpen.claim;
     const identity = intent.identity.provider === undefined && claim.origin === "managed" && claim.provider
       ? { ...intent.identity, provider: claim.provider } : intent.identity;
-    return { ...mounted, intent: { ...intent, identity, historyRevision, historyAdmission: historyOpen.admission } };
+    return { ...mounted, intent: { ...intent, identity, historyRevision: revision, historyAdmission: historyOpen.admission } };
   }, [actionsReady, historyIsCurrent, store, verifyRestored]);
   const panels = views.open.map(id => {
     const attachment = attachments.get(id);
@@ -1091,15 +1091,14 @@ export default function App() {
     if (opened) changeDialog(false);
     return opened;
   }
-  async function select(id: string, fromHistory?: SessionHistoryRow) {
-    const observation = historyCurrent.current;
-    const claim = fromHistory && observation ? { row: fromHistory, revision: observation.revision, invalidated: false } : null;
-    if (fromHistory ? !claim || !historyIsCurrent() : !actionsReady()) return;
-    cancelTerminalFocusRestore();
-    const selection = advanceSelection();
-    selectingLocalHistory.current = claim;
+  async function select(id: string, claim?: LocalHistoryClaim) {
+    const fromHistory = claim?.row;
     const claimIsCurrent = () => !claim || (!claim.invalidated && historyIsCurrent() &&
       claim.revision === historyLivenessRevision.current);
+    if (!actionsReady() || !claimIsCurrent()) return;
+    cancelTerminalFocusRestore();
+    const selection = advanceSelection();
+    selectingLocalHistory.current = claim ?? null;
     const sample = fromHistory ? ++inventorySequence.current : 0;
     const sampled = fromHistory ? await localClient.inventory().catch(() => null) : inventoryRef.current;
     if (!actionsReady() || selection !== selectionRevision.current || !claimIsCurrent()) return;
@@ -1205,18 +1204,19 @@ export default function App() {
   }
   async function selectHistory(selected: SessionHistoryRow) {
     const { session_id: sessionId } = selected;
-    const observation = historyCurrent.current;
-    if (!observation || !historyIsCurrent() || !sameRunningHistoryClaim(observation.rows.get(sessionId), selected)) return;
+    const revision = renderedHistory?.revision;
+    if (revision !== historyLivenessRevision.current || !historyIsCurrent() ||
+        !sameRunningHistoryClaim(historyCurrent.current?.rows.get(sessionId), selected)) return;
     cancelTerminalFocusRestore();
     const selection = advanceSelection();
     const current = await refreshHistory("explicit");
-    if (!historyIsCurrent() || observation.revision !== historyLivenessRevision.current || selection !== selectionRevision.current) return;
+    if (!historyIsCurrent() || revision !== historyLivenessRevision.current || selection !== selectionRevision.current) return;
     const row = current?.get(sessionId);
     if (!row?.runtime_id || !sameRunningHistoryClaim(row, selected) ||
         !sameRunningHistoryClaim(historyCurrent.current?.rows.get(sessionId), row)) return;
     const id = row.runtime_id;
     if (row.origin !== "enrolled_w1") {
-      await select(id, row);
+      await select(id, { row, revision, invalidated: false });
       return;
     }
     const { intent } = selectW1History(row);
@@ -1485,6 +1485,7 @@ export default function App() {
     {diagnostics.actions.repair && <button disabled={serviceAction !== null || createOpen} onClick={() => recoverServices("repair")}>Відновити агент</button>}
   </div>;
   const groups = historyWorkspaceGroups([...historyBySession.values()]);
+  const renderedHistory = historyCurrent.current;
   const freshHistory = historyIsCurrent();
   return <div ref={app} className={`app${localDesktop ? " desktop" : ""}${activeId ? " has-session" : ""}${expanded && activeId && !showServicePanel ? " expanded" : ""}`}
     onPointerDownCapture={event => {
@@ -1538,9 +1539,8 @@ export default function App() {
               const row = historyBySession.get(saved.session_id);
               if (!row) return null;
               const pending = pendingStops.get(row.session_id);
-              const observation = historyCurrent.current;
-              const current = observation?.rows.get(row.session_id);
-              const fresh = freshHistory && observation !== null && observation.sequence > (pending?.dispatchedAfter ?? 0);
+              const current = renderedHistory?.rows.get(row.session_id);
+              const fresh = freshHistory && renderedHistory !== null && renderedHistory.sequence > (pending?.dispatchedAfter ?? 0);
               const restoration = recheckRestoration.current;
               const retired = restoration?.record?.state === "retired" && restoration.sessionId === row.session_id &&
                 isCurrentRestoration(restoration);

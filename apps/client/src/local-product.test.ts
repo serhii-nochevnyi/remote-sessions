@@ -1183,10 +1183,11 @@ test("Recheck inventory cannot adopt a saved managed tab while lifecycle schedul
   }, { tab: { runtimeId, sessionId }, readiness: unavailableAgent, managed, exposures: [exposure] });
 });
 
-for (const stage of ["initial History", "paginated initial History", "deliberate Open"] as const) {
+for (const stage of ["initial History", "paginated initial History", "deliberate Open History", "deliberate Open inventory"] as const) {
   test(`${stage} crossing service loss and Recheck cannot admit a History writer`, async () => {
     const { managed, tab, exposure, row } = managedFixture("codex");
-    const deliberate = stage === "deliberate Open";
+    const inventoryStage = stage === "deliberate Open inventory";
+    const deliberate = inventoryStage || stage === "deliberate Open History";
     const paginated = stage === "paginated initial History";
     const fixture = productFixture(paginated ? [pendingExit, row] : [row], null,
       { tab: null, readiness: service, managed, exposures: [exposure] });
@@ -1205,8 +1206,20 @@ for (const stage of ["initial History", "paginated initial History", "deliberate
       await fixture.mount();
       if (deliberate) {
         assert(actionsMenu());
-        host.historyWait = stale;
+        if (inventoryStage) {
+          const inventory = host.inventory;
+          host.inventory = () => {
+            host.inventory = inventory;
+            const sampled = inventory();
+            return stale.then(() => sampled);
+          };
+        } else {
+          host.historyWait = stale;
+        }
+        const beforeOpen = calls.length;
         await fixture.click(openLabel);
+        assert.deepEqual(operations(calls.slice(beforeOpen)), inventoryStage
+          ? [historyCall, { command: "local_inventory" }] : [historyCall]);
       }
       assert.equal(calls.filter(call => call.op === "history").length, deliberate ? 2 : 1);
       const [historyPoll, statusPoll] = fixture.timerIds(5000, true);
@@ -1222,7 +1235,7 @@ for (const stage of ["initial History", "paginated initial History", "deliberate
       assert.equal(actionsMenu(), undefined);
       const beforeStaleRelease = calls.length;
       host.historyWait = undefined;
-      await act(async () => { releaseStale(); });
+      if (!inventoryStage) await act(async () => { releaseStale(); });
       assert.deepEqual(calls.slice(beforeStaleRelease).filter(call => call.op === "history").map(call => call.request?.cursor),
         paginated ? ["0".repeat(32)] : []);
       assert.match(container.textContent, /Exact managed session/);
@@ -1242,6 +1255,8 @@ for (const stage of ["initial History", "paginated initial History", "deliberate
       host.historyWait = undefined;
       await act(async () => { releaseFresh(); });
       assert(openButton());
+      if (inventoryStage) await act(async () => { releaseStale(); });
+      assert.deepEqual(fixture.preferences().views.open, []);
       assert.deepEqual(attaches(), []);
       assert.deepEqual(confirmations(), []);
 
