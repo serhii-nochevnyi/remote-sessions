@@ -1462,6 +1462,36 @@ test("A relaunched managed tab keeps its provider when conflicting History arriv
   }, { tab: saved, readiness: service, managed, exposures: [exposure] });
 });
 
+test("A relaunched provider-bearing lab tab restores one readable observer", async () => {
+  const { managed, tab, exposure } = managedFixture("codex");
+  const acknowledged = { ...managed.operation, presented: true };
+  await withProductFixture([], "Installed History is unavailable in the lab", async fixture => {
+    const { calls, container } = fixture;
+    // Keep the fixture's lifecycle timers parked throughout the restored read.
+    const reloaded = loadPresentation();
+    assert.deepEqual(reloaded.views, { open: [tab.runtimeId], active: tab.runtimeId });
+    assert.deepEqual(reloaded.tabs, [tab]);
+    assert.deepEqual(reloaded.exposures, [exposure]);
+
+    const [observer] = await fixture.renderedTerminals();
+    assert(observer?.opened && !observer.disposed);
+    assert(container.find(node => node.attributes.has("data-terminal-attached")));
+    assert.deepEqual(observer.output, [65]);
+    await fixture.deliver(observerView, { data: [66], closed: false, writable: false, status: null, geometry: null });
+    await act(async () => { observer.input("x"); });
+    assert.deepEqual(observer.output, [65, 66]);
+    assert.equal(observer.disposed, false);
+
+    const attaches = calls.filter(call => call.command === "terminal_attach");
+    assert.deepEqual(attaches, [{ command: "terminal_attach", runtimeId: tab.runtimeId, observer: true }]);
+    const adopted = calls.slice(calls.indexOf(attaches[0]!));
+    assert(adopted.some(call => call.command === "terminal_status" && call.viewId === observerView));
+    assert(!adopted.some(call => call.op === "history"));
+    assert(!calls.some(call => /^terminal_(confirm_writer|input|resize|paste|detach)/.test(call.command)));
+    assert(!calls.some(call => call.command === "local_create_status" && call.presented));
+  }, { tab, readiness: { ...service, setup: "lab" }, managed: { ...managed, operation: acknowledged }, exposures: [exposure] });
+});
+
 test("Exact retired managed History reopens the observer when Create status is unavailable", async () => {
   const { managed, tab, exposure, row } = managedFixture("codex");
   await withProductFixture([row], null, async fixture => {
