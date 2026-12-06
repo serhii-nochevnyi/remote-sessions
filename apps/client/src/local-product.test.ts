@@ -282,6 +282,7 @@ interface FixtureCall {
   data?: number[];
   bytes?: number;
   offset?: number;
+  size?: typeof w1Size;
   expected?: { agent_pid: number; session_id: string; operation_id: string; workspace_id: string };
   terminal?: typeof w1Status.terminal;
   request?: { op: string; cursor?: string | null; session_id?: string; expected_runtime_id?: string; mutation_id?: string };
@@ -402,6 +403,10 @@ function productFixture(initialRows: readonly FixtureHistoryRow[], initialFault:
         return host.attachWait?.then(() => reply) ?? reply;
       }
       if (command === "terminal_confirm_writer" && localRuntime) return host.confirmWriter();
+      if (command === "terminal_input") return;
+      if (command === "terminal_resize") {
+        return { result: "busy", terminal: statuses.get(args.viewId!)?.terminal, size: args.size };
+      }
       if (command === "terminal_paste_stage") return { result: "staged" };
       if (command === "terminal_paste_commit") return host.pasteCommit();
       if (command === "terminal_paste_ack") return host.pasteAck();
@@ -482,7 +487,7 @@ function productFixture(initialRows: readonly FixtureHistoryRow[], initialFault:
     window, document, HTMLElement: FixtureElement, navigator: { userAgent: "Macintosh" }, isTauri: true, IS_REACT_ACT_ENVIRONMENT: true,
     setTimeout: schedule(false), setInterval: schedule(true),
     clearTimeout: (id: number) => timers.delete(id), clearInterval: (id: number) => timers.delete(id),
-    requestAnimationFrame: schedule(false), cancelAnimationFrame: (id: number) => timers.delete(id),
+    requestAnimationFrame: (callback: () => void) => schedule(false)(callback, 0), cancelAnimationFrame: (id: number) => timers.delete(id),
     ResizeObserver: class { observe() {} disconnect() {} },
   };
   const restore = Object.entries(globals).map(([key, value]) => {
@@ -507,6 +512,9 @@ function productFixture(initialRows: readonly FixtureHistoryRow[], initialFault:
       disposed = false;
       output = [];
       parser = { registerCsiHandler: register, registerDcsHandler: register, registerOscHandler: register };
+      _core = { coreService: { triggerDataEvent() {} } };
+      onBinary = register;
+      input(data) { this._core.coreService.triggerDataEvent(data, true); }
       loadAddon() {}
       open() { this.opened = true; }
       focus() {}
@@ -514,7 +522,7 @@ function productFixture(initialRows: readonly FixtureHistoryRow[], initialFault:
       write(data, done) { this.output.push(...data); done(); }
       dispose() { this.disposed = true; }
     }
-    export class FitAddon {}
+    export class FitAddon { proposeDimensions() { return { cols: 90, rows: 30 }; } }
   `)}#${mountNumber}`;
   const emptyModule = "data:text/javascript,export {}";
   const hooks = registerHooks({
@@ -550,7 +558,7 @@ function productFixture(initialRows: readonly FixtureHistoryRow[], initialFault:
   });
   const root = createRoot(container as unknown as HTMLElement);
   const renderedTerminals = async (): Promise<readonly {
-    opened: boolean; disposed: boolean; output: readonly number[];
+    opened: boolean; disposed: boolean; output: readonly number[]; input(data: string): void;
   }[]> => (await import(renderer)).renderers;
   return {
     host, calls, writes, attachWrites, container, renderedTerminals,
@@ -1247,6 +1255,94 @@ for (const publication of ["exact", "conflict first", "conflict last", "unavaila
 const typedEof: Chunk = {
   data: [], writable: false, closed: true, status: null, geometry: null, closure: { reason: "eof" },
 };
+
+test("An admitted managed History View stays read-only after a provider contradiction", async () => {
+  const { managed, exposure, row } = managedFixture("codex");
+  await withProductFixture([row], null, async fixture => {
+    const { calls, container, host } = fixture;
+    const view = testId(40);
+    host.createStatus = () => Promise.reject(Error("Create status unavailable"));
+    let confirm!: () => void;
+    host.confirmWriter = () => new Promise<void>(resolve => { confirm = resolve; });
+    await fixture.click("Відкрити Exact managed session");
+    const [renderer] = await fixture.renderedTerminals();
+    assert(renderer?.opened);
+    const terminal = container.find(node => node.attributes.has("data-terminal-attached"));
+    assert(terminal);
+    Object.assign(terminal, { clientWidth: 900, clientHeight: 600 });
+    assert.deepEqual(calls.filter(call => call.command === "terminal_confirm_writer").map(call => call.terminal?.view_id), [view]);
+    await act(async () => { confirm(); });
+    await fixture.deliver(view, { data: [66], closed: false, writable: false, status: null, geometry: null });
+    await fixture.deliver(view, writerOutput(fixture, [67], view));
+    assert.match(container.textContent, /Ви керуєте/);
+    await act(async () => { renderer.input("x"); });
+    for (const frame of fixture.timerIds(0, false)) await fixture.tick(frame);
+    const mutations = () => calls.filter(call => /^terminal_(input|resize|paste)/.test(call.command));
+    assert.deepEqual(mutations().map(call => [call.command, call.viewId]), [
+      ["terminal_input", view], ["terminal_resize", view],
+    ]);
+
+    const before = mutations();
+    const [historyPoll] = fixture.timerIds(5000, true);
+    fixture.setCatalog([{ ...row, provider: "claude_code" }]);
+    await fixture.tick(historyPoll);
+    await fixture.deliver(view, writerOutput(fixture, [68], view));
+    await act(async () => { renderer.input("y"); });
+    await fixture.click("Збільшити шрифт");
+    for (const frame of fixture.timerIds(0, false)) await fixture.tick(frame);
+    assert.deepEqual(mutations(), before);
+    assert.match(container.textContent, /режим перегляду/i);
+    assert.equal(renderer.disposed, false);
+    assert.deepEqual(renderer.output, [65, 66, 67, 68]);
+
+    fixture.setCatalog([row]);
+    await fixture.tick(historyPoll);
+    await fixture.deliver(view, writerOutput(fixture, [69], view));
+    await act(async () => { renderer.input("z"); });
+    await fixture.click("Збільшити шрифт");
+    for (const frame of fixture.timerIds(0, false)) await fixture.tick(frame);
+    assert.deepEqual(mutations(), before);
+    assert.match(container.textContent, /режим перегляду/i);
+    assert.doesNotMatch(container.textContent, /Ви керуєте/);
+    assert.deepEqual(renderer.output, [65, 66, 67, 68, 69]);
+    assert(!calls.some(call => call.command === "terminal_detach"));
+    const close = container.find(node => node.attributes.get("aria-label")?.startsWith("Закрити вкладку ") === true);
+    assert(close);
+    await act(async () => { close.click(); });
+    assert.deepEqual(calls.filter(call => call.command === "terminal_detach").map(call => call.viewId), [view]);
+  }, { tab: null, readiness: service, managed, exposures: [exposure] });
+});
+
+test("A provider contradiction during writer confirmation preserves the exact History reader", async () => {
+  const { managed, exposure, row } = managedFixture("codex");
+  await withProductFixture([row], null, async fixture => {
+    const { calls, container, host } = fixture;
+    const view = testId(40);
+    host.createStatus = () => Promise.reject(Error("Create status unavailable"));
+    let confirm!: () => void;
+    host.confirmWriter = () => new Promise<void>(resolve => { confirm = resolve; });
+    await fixture.click("Відкрити Exact managed session");
+    const [renderer] = await fixture.renderedTerminals();
+    assert(renderer?.opened);
+    assert.deepEqual(calls.filter(call => call.command === "terminal_confirm_writer").map(call => call.terminal?.view_id), [view]);
+
+    fixture.setCatalog([{ ...row, provider: "claude_code" }]);
+    await fixture.tick(fixture.timerIds(5000, true)[0]);
+    await act(async () => { confirm(); });
+    await fixture.deliver(view, writerOutput(fixture, [66], view));
+    await act(async () => { renderer.input("x"); });
+    assert.deepEqual(renderer.output, [65, 66]);
+    assert.match(container.textContent, /режим перегляду/i);
+    assert.doesNotMatch(container.textContent, /Ви керуєте/);
+    assert.deepEqual(fixture.timerIds(9_000, false, 10_000), []);
+    assert(!calls.some(call => /^terminal_(input|resize|paste|detach)/.test(call.command)));
+
+    const close = container.find(node => node.attributes.get("aria-label")?.startsWith("Закрити вкладку ") === true);
+    assert(close);
+    await act(async () => { close.click(); });
+    assert.deepEqual(calls.filter(call => call.command === "terminal_detach").map(call => call.viewId), [view]);
+  }, { tab: null, readiness: service, managed, exposures: [exposure] });
+});
 
 test("A relaunched managed tab keeps its provider when conflicting History arrives first", async () => {
   const { managed, tab, exposure, row } = managedFixture("codex");
@@ -2031,8 +2127,8 @@ for (const conflictFirst of [true, false]) {
   });
 }
 
-function writerOutput(fixture: ReturnType<typeof productFixture>, data: number[]): Chunk {
-  const status = fixture.terminalStatus(admittedView);
+function writerOutput(fixture: ReturnType<typeof productFixture>, data: number[], view = admittedView): Chunk {
+  const status = fixture.terminalStatus(view);
   return {
     data, writable: true, closed: false, geometry: null, paste_incarnation: testId(44),
     status: { ...status, epoch: { agent: status.terminal.agent_epoch, owner: testId(45) } },
