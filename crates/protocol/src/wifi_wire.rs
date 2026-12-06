@@ -536,6 +536,7 @@ mod tests {
         );
         let (mut phone, mut host) = pair().await;
         assert_eq!(phone.fingerprint(), host.fingerprint());
+        assert_ne!(phone.peer_static(), host.peer_static());
         assert_eq!(phone.fingerprint().len(), 19);
         use hex::FromHex;
         assert_eq!(
