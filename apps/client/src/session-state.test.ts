@@ -4178,7 +4178,7 @@ test("the sidebar, saved restore and mounted renderer use the checked production
   assert.match(app, /const reconnectClosedTerminal = useCallback\([\s\S]+refreshHistory\(\).then\(rows => \{[\s\S]+w1HistoryInventory\(rows\?\.get\(w1.sessionId\), w1\)[\s\S]+reconnectCurrentTerminal\(id, binding, attempt\)/);
   assert.match(app, /verifiedLabSavedTab\(tab, observed, exposure, externalRef\.current\.get\(id\)\)[\s\S]+verifiedSavedTab\(tab, (?:historyCurrent\.current\?\.rows \?\? null|historyRows), observed, exposure, restoration\?\.claim\)/);
   assert.match(app, /const panelFor = useCallback\([\s\S]+restoredTerminalPanel\(views, tab, canObserve \? verifyRestored[\s\S]+return panelFor\(id, record\)/);
-  assert.match(app, /historyWorkspaceGroups\(\[\.\.\.historyBySession\.values\(\)\]\)[\s\S]+key=\{group\.workspaceId \?\? "unavailable"\}[\s\S]+key=\{row\.session_id\}[\s\S]+selectHistory\(row(?:\.session_id)?\)/);
+  assert.match(app, /historyWorkspaceGroups\(\[\.\.\.historyBySession\.values\(\)\]\)[\s\S]+key=\{group\.workspaceId \?\? "unavailable"\}[\s\S]+key=\{row\.session_id\}[\s\S]+renderedHistory\?\.revision === history\.revision[\s\S]+selectHistory\(row, renderedHistory\.revision\)/);
   assert.match(app, /catalogOnlyFault\(currentServices.current\)[\s\S]+terminalPanel\(views, id, w1 && canObserve \? w1HistoryInventory\(row, w1\) : observed/);
   assert.match(app, /if \(!canObserveInventory\) \{\s*publishInventory[\s\S]+\}, \[canObserveInventory, publishInventory\]\)/);
   assert.match(app, /Завантажуємо історію сесій…[\s\S]+Немає відкритих вкладок[\s\S]+Ще немає сесій/);

@@ -1246,15 +1246,20 @@ for (const stage of ["initial History", "paginated initial History", "deliberate
       assert.deepEqual(confirmations(), []);
 
       let releaseFresh!: () => void;
+      const freshTitle = "Renamed managed session";
+      const freshOpenLabel = `Відкрити ${freshTitle}`;
+      fixture.setCatalog([{ ...row, display_name: freshTitle, title_revision: row.title_revision + 1 }]);
       host.historyPage = undefined;
       host.historyWait = new Promise<void>(resolve => { releaseFresh = resolve; });
       await fixture.tick(historyPoll);
       assert.equal(openButton(), undefined);
+      assert.doesNotMatch(container.textContent, /Renamed managed session/);
       assert.deepEqual(attaches(), []);
       assert.deepEqual(confirmations(), []);
       host.historyWait = undefined;
       await act(async () => { releaseFresh(); });
-      assert(openButton());
+      assert.equal(openButton(), undefined);
+      assert(container.find(node => node.attributes.get("aria-label") === freshOpenLabel));
       if (inventoryStage) await act(async () => { releaseStale(); });
       assert.deepEqual(fixture.preferences().views.open, []);
       assert.deepEqual(attaches(), []);
@@ -1263,7 +1268,7 @@ for (const stage of ["initial History", "paginated initial History", "deliberate
       let releaseOpen!: () => void;
       host.historyWait = new Promise<void>(resolve => { releaseOpen = resolve; });
       const beforeOpen = calls.length;
-      await fixture.click(openLabel);
+      await fixture.click(freshOpenLabel);
       assert.deepEqual(operations(calls.slice(beforeOpen)), [historyCall]);
       assert.deepEqual(attaches(), []);
       assert.deepEqual(confirmations(), []);
@@ -1831,9 +1836,13 @@ for (const outcome of ["prior grant", "late grant", "late refusal", "EOF before 
       if (outcome === "late grant") {
         host.readiness = service;
         host.inventory = () => ({ agent_pid: 41, runtimes: [managed.runtime] });
-        await fixture.tick(statusPoll);
+        await fixture.click(recheck);
         const timers = fixture.timerIds(1000, false);
         await fixture.tick(timers[timers.length - 1]);
+        const openLabel = "Відкрити Exact managed session";
+        assert(!container.find(node => node.attributes.get("aria-label") === openLabel));
+        await fixture.tick(historyPoll);
+        assert(container.find(node => node.attributes.get("aria-label") === openLabel));
       }
       assert.equal(renderer.disposed, false);
       if (outcome !== "prior grant" && outcome !== "EOF before confirmation") await act(async () => { settle(); });
@@ -1843,6 +1852,7 @@ for (const outcome of ["prior grant", "late grant", "late refusal", "EOF before 
       });
       assert.deepEqual(renderer.output, [65, 66]);
       assert.doesNotMatch(container.textContent, /Ви керуєте/);
+      assert.deepEqual(calls.filter(call => call.command === "terminal_confirm_writer").map(call => call.terminal?.view_id), [view]);
 
       if (outcome === "replacement pane") {
         host.inventory = () => ({ agent_pid: 41, runtimes: [{ ...degraded, pane_pid: 64 }] });

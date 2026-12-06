@@ -375,7 +375,11 @@ export default function App() {
   const inventorySequence = useRef(0);
   const appliedInventory = useRef(0);
   const installed = localDesktop && services?.setup !== "lab";
-  const [history, setHistory] = useState<{ rows: readonly DesktopSessionHistoryRow[] | null; fault: string | null }>({ rows: null, fault: null });
+  const [history, setHistory] = useState<{
+    rows: readonly DesktopSessionHistoryRow[] | null;
+    fault: string | null;
+    revision: object | null;
+  }>({ rows: null, fault: null, revision: null });
   const historyConflicts = useRef({ sessions: new Set<string>(), runtimes: new Set<string>() });
   const historyRequest = useRef<object | null>(null);
   const contestedStopViews = useRef(new Set<BoundTerminal>());
@@ -497,7 +501,7 @@ export default function App() {
               (row.observation === "running" && fresh))) continue;
           displayRows.set(session_id, { ...(row ?? prior), observation: "confirmed_exited", can_stop: false });
         }
-        return { rows: [...displayRows.values()], fault: null };
+        return { rows: [...displayRows.values()], fault: null, revision: livenessRevision };
       });
       if (!currentRevision) {
         publishDisplay(pendingStopsRef.current);
@@ -1202,9 +1206,8 @@ export default function App() {
     if (retry && latestRecord?.state === "view-closed") reconnectClosedTerminal(id, latestRecord.binding, latestRecord.attempt);
     if (retry && latestRecord?.state === "retired") updateAttachment(id, { ...latestRecord, attempt: selection });
   }
-  async function selectHistory(selected: SessionHistoryRow) {
+  async function selectHistory(selected: SessionHistoryRow, revision: object) {
     const { session_id: sessionId } = selected;
-    const revision = renderedHistory?.revision;
     if (revision !== historyLivenessRevision.current || !historyIsCurrent() ||
         !sameRunningHistoryClaim(historyCurrent.current?.rows.get(sessionId), selected)) return;
     cancelTerminalFocusRestore();
@@ -1554,8 +1557,9 @@ export default function App() {
                 <div style={{ minWidth: 0 }}><strong>{historyTitle(row)}</strong>
                   <small>{historyProvider(row)} · {row.workspace_label ?? unknownWorkspace}</small>
                   <small>{historyStatus[status]}</small>
-                  {canCreate && freshHistory && available && sameRunningHistoryClaim(current, row) &&
-                    <button aria-label={`Відкрити ${historyTitle(row)}`} onClick={() => void selectHistory(row)}>Відкрити</button>}
+                  {canCreate && freshHistory && available && renderedHistory?.revision === history.revision &&
+                    sameRunningHistoryClaim(current, row) &&
+                    <button aria-label={`Відкрити ${historyTitle(row)}`} onClick={() => void selectHistory(row, renderedHistory.revision)}>Відкрити</button>}
                   {canCreate && !history.fault && current && <details open={menuOpen} onKeyDown={event => {
                     if (event.key === "Escape" && menuOpen) {
                       event.preventDefault();
