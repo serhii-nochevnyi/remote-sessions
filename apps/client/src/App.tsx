@@ -88,6 +88,7 @@ const stopUnconfirmed = "Зупинку процесу не підтвердже
 interface PendingStop extends StopClaim {
   readonly claim: DesktopSessionHistoryRow;
   readonly binding?: BoundTerminal;
+  readonly dispatchedAfter?: number;
 }
 
 function SessionActionDialog({ action, onDismiss, onRename, onStop }: {
@@ -263,6 +264,9 @@ export default function App() {
   const selectingLocalHistory = useRef<LocalHistoryClaim | null>(null);
   const localHistoryOpens = useRef(new Map<string, LocalHistoryOpen>());
   const managedRestorations = useRef(new Map<string, ManagedRestoration>());
+  const managedRestoreAfterHistory = useRef<number | null>(null);
+  const historySequence = useRef(0);
+  const observedHistorySequence = useRef(0);
   const historyLivenessRevision = useRef(0);
   const observedHistoryRevision = useRef(-1);
   const stopHistoryIsCurrent = useCallback(() => actionsReady() &&
@@ -399,17 +403,14 @@ export default function App() {
     if (record ? record.state !== "retired" || !record.binding.identity.historySourceId : row && row.origin !== "enrolled_w1") return null;
     return { runtimeId: id, sessionId: tab.sessionId, selection, record, awaitingInventory: !record && awaitMissingInventory };
   }, [store]);
-  const verifyRestored = useCallback((id: string, observed: Inventory | null) => {
+  const verifyRestored = useCallback((id: string, observed: Inventory | null, allowManaged = true) => {
     const tab = savedTab(store.current, id);
     const exposure = store.exposure(id);
     const restoration = managedRestorations.current.get(id);
     const verified = currentServices.current?.setup === "lab"
       ? verifiedLabSavedTab(tab, observed, exposure, externalRef.current.get(id))
       : verifiedSavedTab(tab, historyCurrent.current, observed, exposure, restoration?.claim);
-    if (!restoration && verified?.managedClaim) {
-      // Keep the first verified claim for this saved tab across missing or contradictory History.
-      managedRestorations.current.set(id, { claim: verified.managedClaim, revision: {} });
-    }
+    if (verified?.managedClaim && !allowManaged) return;
     const deferred = recheckRestoration.current;
     if (verified?.inventory.sourceId && deferred?.runtimeId === id && isCurrentRestoration(deferred)) return;
     return verified;
@@ -423,7 +424,13 @@ export default function App() {
       if (!store.isRestored(id)) continue;
       const tab = savedTab(before, id);
       const verified = verifyRestored(id, inventoryRef.current);
-      if (verified && tab.sessionId === null) store.remember(verified.runtime);
+      if (!verified || (verified.managedClaim && managedRestoreAfterHistory.current !== null)) continue;
+      if (verified.managedClaim && !managedRestorations.current.has(id)) {
+        managedRestorations.current.set(id, { claim: verified.managedClaim, revision: {} });
+      }
+      if (tab.sessionId === null || (!tab.provider && verified.identity.provider)) {
+        store.remember(verified.runtime, verified.identity.provider ?? undefined);
+      }
     }
     if (store.current !== before) setPreferences(store.current);
   }, [actionsReady, store, verifyRestored]);
@@ -433,7 +440,12 @@ export default function App() {
     const deferred = recheckRestoration.current;
     // @invariant: Only History started for this selection after any required inventory can release it.
     const canReleaseRestoration = deferred && !deferred.awaitingInventory && actionsReady();
+    // Managed admission waits for an independent History read after the diagnostic inventory settles.
+    const managedFence = managedRestoreAfterHistory.current;
+    const canReleaseManaged = managedFence !== null && !diagnosticInventory.current &&
+      !(serviceRequest.current?.action === "check" && !serviceRequest.current.background);
     const livenessRevision = historyLivenessRevision.current;
+    const sequence = ++historySequence.current;
     const request = {};
     historyRequest.current = request;
     try {
@@ -462,8 +474,12 @@ export default function App() {
         : row.origin === "enrolled_w1" ? { ...row, ...selectW1History(row).row } : row);
       const current = new Map(rows.filter(row => !conflicts.has(row.session_id)).map(row => [row.session_id, row]));
       publishHistoryClaims(current);
+      observedHistorySequence.current = sequence;
       observedHistoryRevision.current = livenessRevision;
       const freshStopHistory = stopHistoryIsCurrent();
+      if (freshStopHistory && canReleaseManaged && managedRestoreAfterHistory.current === managedFence) {
+        managedRestoreAfterHistory.current = null;
+      }
 
       const pending = new Map(pendingStopsRef.current);
       for (const [id, row] of current) {
@@ -471,7 +487,8 @@ export default function App() {
         if (!journal) continue;
         const original = pending.get(id);
         if (journal.status === "unconfirmed" && !original) pending.set(id, { operation: journal.operation, claim: row });
-        if (journal.status === "stopped" && original && freshStopHistory && matchesStopHistory(row, original)) pending.delete(id);
+        if (journal.status === "stopped" && original && freshStopHistory &&
+            sequence > (original.dispatchedAfter ?? 0) && matchesStopHistory(row, original)) pending.delete(id);
       }
       const contested = new Set<BoundTerminal>();
       for (const [id, record] of attachmentsRef.current) {
@@ -484,11 +501,14 @@ export default function App() {
           matchesTerminalHistory(row, binding) && (row.stop_operation || stop?.operation.runtime_id === id));
         const row = terminalHistoryRow(binding, loaded);
         const ambiguousJournal = stop && matchesTerminalHistory(stop.claim, binding) &&
-          (!freshStopHistory || !matchesStopHistory(current.get(session), stop));
+          (!freshStopHistory || sequence <= (stop.dispatchedAfter ?? 0) || !matchesStopHistory(current.get(session), stop));
         const ambiguous = ambiguousIdentity || ambiguousJournal;
         if (ambiguous) contested.add(binding);
         const owner = binding.identity.historySourceId ? row?.original_owner ?? null : inventoryRef.current;
-        const next = refreshTerminalRecord(record, ambiguous ? null : owner, ambiguous ? undefined : row);
+        const provider = binding.identity.provider;
+        const providerConflict = store.isRestored(id) && row?.origin === "managed" && provider != null &&
+          row.provider !== provider && matchesTerminalHistory({ ...row, provider }, binding);
+        const next = refreshTerminalRecord(record, ambiguous ? null : owner, ambiguous || providerConflict ? undefined : row);
         if (next !== record) updateAttachment(id, next);
       }
       contestedStopViews.current = contested;
@@ -587,13 +607,16 @@ export default function App() {
       (record.binding.openedFromLocalHistory || w1 || (restoring && currentServices.current?.setup !== "lab"));
     const missingHistoryProof = w1 ? !w1HistoryInventory(row, w1) : !row || !historyRuntime(row, observed);
     const retainObservation = Boolean(historyReader && (!ready || missingHistoryProof));
+    const allowManagedRestore = (record?.state === "bound" && record.binding.identity.agentPid === observed?.agent_pid) ||
+      (managedRestoreAfterHistory.current === null && record?.state !== "retired") || Boolean(admission && admitted);
     const mounted = restoring
-      ? restoredTerminalPanel(views, tab, canObserve ? verifyRestored(id, observed) : undefined,
+      ? restoredTerminalPanel(views, tab, canObserve ? verifyRestored(id, observed, allowManagedRestore) : undefined,
         record, selected, observed, ready, Boolean(historyReader), managedRestorations.current.get(id)?.revision)
       : terminalPanel(views, id, w1 && canObserve ? w1HistoryInventory(row, w1) : observed, expected,
         record, exposure?.state === "closed", selected, ready && !retainObservation, w1, retainObservation);
     const original = restoring ? managedRestorations.current.get(id)?.claim : undefined;
     if (!record?.binding && row?.runtime_id === id && row.observation === "confirmed_exited" &&
+        (!tab.provider || row.provider === tab.provider) &&
         (!original || sameHistoryClaim(row, original)) && !mounted.outputOnly) return { mode: "exited" };
     if (!admitted) {
       if (mounted.observation) return { ...mounted, awaitingEvidence: true };
@@ -621,7 +644,10 @@ export default function App() {
     if (mode === "draining" || mode === "completed" || mode === "exited") return "exited";
     if (mounted?.awaitingEvidence) return "missing";
     if (store.isRestored(id)) {
-      return mode === "observe" || (canCreate && verifyRestored(id, inventory)) ? "live"
+      const verified = canCreate && verifyRestored(id, inventory);
+      const canRestore = verified && (!verified.managedClaim ||
+        (managedRestoreAfterHistory.current === null && attachments.get(id)?.state !== "retired"));
+      return mode === "observe" || mounted?.intent || canRestore ? "live"
         : (installed ? history.rows === null && !history.fault : !online) ? "offline" : "missing";
     }
     const w1 = w1Intents.get(id);
@@ -692,7 +718,7 @@ export default function App() {
     }
     return true;
   }, [store, currentAttachment, deferW1Restoration, updateAttachment]);
-  const publishInventory = useCallback((sample: number, inventory: Inventory | null, origin: "lifecycle" | "recheck" = "lifecycle") => {
+  const publishInventory = useCallback((sample: number, inventory: Inventory | null) => {
     if (sample < appliedInventory.current) return false;
     appliedInventory.current = sample;
     const previous = inventoryRef.current;
@@ -732,10 +758,9 @@ export default function App() {
       }
       setRuntimes(inventory.runtimes);
       setAgentPid(inventory.agent_pid);
-      if (origin === "lifecycle") migrateSavedTabs();
     }
     return true;
-  }, [migrateSavedTabs, store, updateAttachment]);
+  }, [store, updateAttachment]);
   useEffect(() => {
     if (!canObserveInventory) {
       publishInventory(++inventorySequence.current, null);
@@ -755,12 +780,11 @@ export default function App() {
       const sample = ++inventorySequence.current;
       try {
         const inventory = await localClient.inventory();
-        const published = current() && (diagnostic
-          ? publishInventory(sample, inventory, "recheck")
-          : publishInventory(sample, inventory));
+        const published = current() && publishInventory(sample, inventory);
         if (published) {
           if (restoration && isCurrentRestoration(restoration)) restoration.awaitingInventory = false;
           if (diagnostic) diagnosticInventory.current = null;
+          else migrateSavedTabs();
           setMessage("Mac підключено");
         }
       } catch (error) {
@@ -772,7 +796,7 @@ export default function App() {
     }
     void refresh();
     return () => { disposed = true; clearTimeout(timer); };
-  }, [canObserveInventory, inventoryRecheck, isCurrentRestoration, publishInventory]);
+  }, [canObserveInventory, inventoryRecheck, isCurrentRestoration, migrateSavedTabs, publishInventory]);
   const focusTerminal = useCallback(() => {
     cancelTerminalFocusRestore();
     (panel.current?.querySelector<HTMLTextAreaElement>(".xterm-helper-textarea") ?? panel.current)?.focus();
@@ -1050,7 +1074,11 @@ export default function App() {
     if (!latest || current?.agent_pid !== sampled?.agent_pid || !sameRuntime(latest, runtime)) return;
     if (fromHistory) {
       const row = historyCurrent.current?.get(fromHistory.session_id);
+      const tab = savedTab(store.current, id);
+      const original = managedRestorations.current.get(id)?.claim;
       if (!row || !sameRunningHistoryClaim(row, fromHistory) ||
+          (tab.provider !== undefined && tab.provider !== row.provider) ||
+          (original && !sameHistoryClaim(row, original)) ||
           historyRuntime(fromHistory, current) !== latest || historyRuntime(row, current) !== latest) return;
     }
     if (!store.refresh()) {
@@ -1096,11 +1124,11 @@ export default function App() {
       }
     } else {
       if (decision === "settled-history") {
-        if (!exposure || exposure !== store.exposure(id)) {
+        if (!exposure || exposure !== store.exposure(id) || !fromHistory?.provider) {
           restorePreviousOpen();
           return;
         }
-        const result = store.reopenSettled(exposure, latest);
+        const result = store.reopenSettled(exposure, latest, fromHistory.provider);
         if (result.result !== "opened") {
           restorePreviousOpen();
           setNotice(result.result === "storage" ? "Не вдалося зберегти вкладку. Повторіть відкриття з попередніх спроб."
@@ -1109,7 +1137,7 @@ export default function App() {
         }
         setCloseFault(current => current?.runtimeId === id ? null : current);
       } else {
-        store.open(latest);
+        store.open(latest, fromHistory?.origin === "managed" ? fromHistory.provider ?? undefined : undefined);
       }
       approveExternal(latest);
       if (latestRecord?.state === "closed") updateAttachment(id, null);
@@ -1135,6 +1163,8 @@ export default function App() {
     const { intent } = selectW1History(row);
     const observed = intent && w1HistoryInventory(row, intent)?.runtimes[0];
     if (!intent || !observed || !store.refresh()) return;
+    const tab = savedTab(store.current, id);
+    if (tab.provider && tab.provider !== intent.provider) return;
     const record = attachmentsRef.current.get(id);
     if (record?.state === "changed" || (record?.binding && !matchesTerminalHistory(row, record.binding))) return;
     const next = new Map(w1IntentsRef.current).set(id, intent);
@@ -1142,7 +1172,7 @@ export default function App() {
     setW1Intents(next);
     if (record?.state === "closed") updateAttachment(id, null);
     focusRuntime.current = id;
-    store.open(observed);
+    store.open(observed, intent.provider ?? undefined);
     setPreferences(store.current);
     if (record?.state === "view-closed") reconnectCurrentTerminal(id, record.binding, record.attempt);
     if (record?.state === "retired") updateAttachment(id, { ...record, attempt: selection });
@@ -1177,6 +1207,8 @@ export default function App() {
     const selection = advanceSelection();
     recheckRestoration.current = deferW1Restoration(id, selection);
     setViews(value => openView(value, id, value.open));
+    if (installed && store.isRestored(id) && managedRestoreAfterHistory.current !== null &&
+        !recheckRestoration.current) void refreshHistory("explicit");
   }
   function title(id: string) {
     const sessionId = sessionForView(id);
@@ -1283,8 +1315,9 @@ export default function App() {
       tab.title = tab.textContent ?? "";
     });
   });
-  async function readStop(stop: PendingStop, submit: boolean) {
+  async function readStop(original: PendingStop, submit: boolean) {
     if (submit && !actionsReady()) return;
+    const stop = submit ? { ...original, dispatchedAfter: historySequence.current } : original;
     const { operation, binding } = stop;
     const { session_id, runtime_id, mutation_id } = operation;
     const pending = pendingStopsRef.current.get(session_id);
@@ -1378,6 +1411,7 @@ export default function App() {
   function recoverServices(action: "check" | "repair") {
     if (serviceRequest.current && !serviceRequest.current.background) return;
     if (action === "repair" && (!recoveryActions(currentServices.current).repair || createDialogActive.current)) return;
+    if (action === "check" && installed) managedRestoreAfterHistory.current = historySequence.current;
     const id = store.current.views.active;
     const deferred = recheckRestoration.current;
     const restoration = deferred?.record && isCurrentRestoration(deferred) ? deferred
@@ -1445,7 +1479,8 @@ export default function App() {
               const row = historyBySession.get(saved.session_id);
               if (!row) return null;
               const pending = pendingStops.get(row.session_id);
-              const current = currentStopHistory?.get(row.session_id);
+              const current = observedHistorySequence.current > (pending?.dispatchedAfter ?? 0)
+                ? currentStopHistory?.get(row.session_id) : undefined;
               const restoration = recheckRestoration.current;
               const retired = restoration?.record?.state === "retired" && restoration.sessionId === row.session_id &&
                 isCurrentRestoration(restoration);

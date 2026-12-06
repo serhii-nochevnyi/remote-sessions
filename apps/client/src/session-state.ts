@@ -157,6 +157,7 @@ export function verifiedSavedTab(
   const [row] = matches;
   if (matches.length !== 1 || !row || (original && !sameHistoryClaim(row, original)) ||
       (row.origin === "managed" && !row.provider) || (tab.sessionId !== null && row.session_id !== tab.sessionId) ||
+      (tab.provider !== undefined && row.provider !== tab.provider) ||
       (exposure && (exposure.state !== "presented" || exposure.runtimeId !== tab.runtimeId || row.session_id !== exposure.sessionId ||
         row.operation_id !== exposure.operationId))) return;
   const w1 = selectW1History(row).intent;
@@ -452,7 +453,8 @@ export function restoredTerminalPanel(
   const id = tab.runtimeId;
   if (!views.open.includes(id)) return { mode: "inactive" };
   const bound = record?.binding;
-  if (bound && (tab.sessionId !== bound.identity.sessionId || id !== bound.terminal.target.runtime_id)) return { mode: "missing" };
+  if (bound && (tab.sessionId !== bound.identity.sessionId || id !== bound.terminal.target.runtime_id ||
+      (tab.provider !== undefined && tab.provider !== bound.identity.provider))) return { mode: "missing" };
   const exact = verified && tab.sessionId === verified.identity.sessionId && id === verified.runtime.runtime_id &&
     (!(bound?.identity.historySourceId || bound?.identity.provider !== undefined) ||
       sameSessionIdentity(verified.identity, bound.identity)) ? verified : undefined;
@@ -739,8 +741,12 @@ export function explicitTerminalOpen(
   let decision: "blocked" | "settled-history" | "inventory" | LocalCreate = "blocked";
   if (state !== "changed" && (!bound || (!inventoryConflicts(runtime, bound.identity, bound) &&
       (runtime.exited || matchesPane(runtime, bound.terminal))))) {
-    if (!verifiedHistory || matchesHistoryRuntime(verifiedHistory, runtime)) {
+    if (!verifiedHistory || (matchesHistoryRuntime(verifiedHistory, runtime) &&
+        (!bound || verifiedHistory.origin !== "managed" || matchesTerminalHistory(verifiedHistory, bound)))) {
       decision = verifiedHistory && !exposure ? "inventory" : inventoryOpen(status, runtime, exposure, "user");
+      if (typeof decision === "object" && verifiedHistory?.origin === "managed" && decision.profile !== verifiedHistory.provider) {
+        return { decision: "blocked", retry: false };
+      }
       if (decision === "blocked" && verifiedHistory?.origin === "managed" && verifiedHistory.provider &&
           (!status || (status.issue && !status.operations.length)) &&
           exposure && exposure.state !== "unresolved" && exposure.runtimeId === runtime.runtime_id &&
