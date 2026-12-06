@@ -72,6 +72,7 @@ interface StopPresentationEvidence {
   readonly current: DesktopSessionHistoryRow | undefined;
   readonly pending: StopClaim | undefined;
   readonly fresh: boolean;
+  readonly inventoryOmitsTarget: boolean;
 }
 
 export function historyStopPresentation(row: DesktopSessionHistoryRow, fault: string | null, verifiedRunning: boolean,
@@ -92,11 +93,12 @@ export function historyStopPresentation(row: DesktopSessionHistoryRow, fault: st
   const diagnosticRow = retainedExit && proof?.observation !== "running" ? row : proof;
   const diagnostic = diagnosticRow ? sessionDiagnostic(diagnosticRow, fault, verifiedRunning)
     : { available: false, status: "unavailable" } as const;
+  const runningWithoutInventory = evidence?.inventoryOmitsTarget && original && proof?.observation === "running";
   const stopped = proof?.stop_operation?.status === "stopped";
   const refreshOperation = stopped ? undefined : original?.operation ?? pending;
   return {
     available: diagnostic.available,
-    status: stopped ? "stopped" : diagnostic.status,
+    status: stopped ? "stopped" : runningWithoutInventory ? "running" : diagnostic.status,
     canStop: diagnostic.available && row.can_stop && !refreshOperation,
     refreshOperation,
   } as const;

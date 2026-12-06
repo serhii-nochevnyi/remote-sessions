@@ -1549,12 +1549,14 @@ export default function App() {
               const pending = pendingStops.get(row.session_id);
               const current = renderedHistory?.rows.get(row.session_id);
               const fresh = freshHistory && renderedHistory !== null && renderedHistory.sequence > (pending?.dispatchedAfter ?? 0);
+              const inventoryOmitsTarget = Boolean(inventory && pending && !inventory.runtimes.some(runtime =>
+                runtime.runtime_id === pending.operation.runtime_id || runtime.session_id === pending.operation.session_id));
               const restoration = recheckRestoration.current;
               const retired = restoration?.record?.state === "retired" && restoration.sessionId === row.session_id &&
                 isCurrentRestoration(restoration);
               const { available, status, canStop, refreshOperation: journalOperation } = historyStopPresentation(row, history.fault,
                 row.origin === "enrolled_w1" ? !retired && Boolean(selectW1History(row).intent) : Boolean(historyRuntime(row, inventory)),
-                { current, pending, fresh });
+                { current, pending, fresh, inventoryOmitsTarget });
               const refreshStop = journalOperation && (pending ?? { operation: journalOperation, claim: row });
               const menuOpen = menuSession === row.session_id;
               return <div className="session-row" key={row.session_id} aria-current={(menuSession ?? activeSessionId) === row.session_id ? "true" : undefined}>
