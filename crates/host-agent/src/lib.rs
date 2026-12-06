@@ -3958,7 +3958,6 @@ pub mod w1_history {
         async fn check_tmux_peer(&self, pid: u32) -> Result<()> {
             #[cfg(test)]
             if self.turnover.is_some() {
-                // This fixture uses the scripted tmux client without a tmux server process.
                 return Ok(());
             }
             let path = self.scope.state.join("tmux.sock");
@@ -4134,7 +4133,6 @@ pub mod w1_history {
             let inventory = tokio::spawn(async move {
                 loop {
                     let (mut peer, _) = listener.accept().await.unwrap();
-                    // Proof-only connections close without making a request.
                     if let Ok(frame) = read_frame(&mut peer, REQUEST_LIMIT).await {
                         assert!(matches!(
                             serde_json::from_slice::<Request>(&frame).unwrap(),
@@ -4283,7 +4281,6 @@ pub mod w1_history {
                 },
             ));
         }
-        // A successful earlier join does not authorize retaining rows after peer turnover.
         SourceObservation::connection(&sample.scope, &sample.source).await?;
         let source = sample.source;
         let count = catalog
