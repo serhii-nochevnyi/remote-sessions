@@ -7,9 +7,9 @@ import type { FullscreenExitFocus } from "./TerminalToolbar";
 import { CreateSessionDialog } from "./CreateSessionDialog";
 import { SessionTabs } from "./SessionTabs";
 import { beginTerminalReconnect, cancelTerminalReconnect, canRestoreTerminalFocus, explicitTerminalOpen, historyRuntime, historyWorkspaceGroups, inventoryOpen, moveView, openView,
-  confirmTerminalStop, refreshTerminalRecord, requiresTerminalReopen, restoredTerminalPanel, restoreFullscreenExitFocus, sameRuntime, savedInventoryRuntime, terminalHistoryRow, terminalPanel,
+  confirmTerminalStop, refreshTerminalRecord, requiresTerminalReopen, restoredTerminalPanel, restoreFullscreenExitFocus, sameRunningHistoryClaim, sameRuntime, savedInventoryRuntime, terminalHistoryRow, terminalPanel,
   updateTerminalRecord, selectW1History, verifiedLabSavedTab, verifiedSavedTab, viewAvailability, w1HistoryInventory } from "./session-state.ts";
-import type { BoundTerminal, MountedTerminal, SessionViews, TerminalBindingState, TerminalFocusTarget, TerminalRecord, W1HistoryIntent } from "./session-state.ts";
+import type { BoundTerminal, MountedTerminal, SessionViews, TerminalAttachmentIntent, TerminalBindingState, TerminalFocusTarget, TerminalRecord, W1HistoryIntent } from "./session-state.ts";
 import { createdRuntime, PresentationStore, savedTab, zoomFont, zoomShortcut } from "./presentation-preferences.ts";
 import type { ZoomAction } from "./presentation-preferences.ts";
 import { localClient, runtimeTitle, TerminalDelivery, validSessionTitle, workspaceIssueText } from "./local-client";
@@ -199,6 +199,17 @@ interface RecheckRestoration {
   inventoryPublished: boolean;
 }
 
+interface ManagedHistoryClaim {
+  readonly row: SessionHistoryRow;
+  invalidated: boolean;
+}
+
+interface ManagedHistoryOpen {
+  readonly claim: ManagedHistoryClaim;
+  readonly admission: NonNullable<TerminalAttachmentIntent["historyAdmission"]>;
+  selection: number;
+}
+
 function PanelTerminal(props: Omit<ComponentProps<typeof TerminalView>, "delivery" | "detached">) {
   const [delivery] = useState(() => new TerminalDelivery());
   const detached = useRef(Promise.resolve());
@@ -311,6 +322,16 @@ export default function App() {
   const [history, setHistory] = useState<{ rows: readonly DesktopSessionHistoryRow[] | null; fault: string | null }>({ rows: null, fault: null });
   const historyCurrent = useRef<ReadonlyMap<string, DesktopSessionHistoryRow> | null>(null);
   const historyRequest = useRef<object | null>(null);
+  const selectingManagedHistory = useRef<ManagedHistoryClaim | null>(null);
+  const managedHistoryOpens = useRef(new Map<string, ManagedHistoryOpen>());
+  const publishHistoryClaims = useCallback((current: ReadonlyMap<string, DesktopSessionHistoryRow> | null) => {
+    historyCurrent.current = current;
+    const revalidate = (claim: ManagedHistoryClaim) => {
+      if (!sameRunningHistoryClaim(current?.get(claim.row.session_id), claim.row)) claim.invalidated = true;
+    };
+    if (selectingManagedHistory.current) revalidate(selectingManagedHistory.current);
+    for (const { claim } of managedHistoryOpens.current.values()) revalidate(claim);
+  }, []);
   const [w1Intents, setW1Intents] = useState<ReadonlyMap<string, W1HistoryIntent>>(() => new Map());
   const w1IntentsRef = useRef(w1Intents);
   const [external, setExternal] = useState<ReadonlyMap<string, { operationId: string | null; sessionId: string }>>(() => new Map());
@@ -372,18 +393,24 @@ export default function App() {
       }
       const display = new Map<string, DesktopSessionHistoryRow>();
       const conflicts = new Set<string>();
-      const localRuntimes = new Set(loaded.filter(row => row.origin !== "enrolled_w1").map(row => row.runtime_id));
-      const enrolledRuntimes = new Set(loaded.filter(row => row.origin === "enrolled_w1").map(row => row.runtime_id));
+      const runtimeClaims = new Map<string, string>();
       for (const row of loaded) {
-        const opposite = row.origin === "enrolled_w1" ? localRuntimes : enrolledRuntimes;
-        if (display.has(row.session_id) || (row.runtime_id && opposite.has(row.runtime_id))) conflicts.add(row.session_id);
+        if (display.has(row.session_id)) conflicts.add(row.session_id);
+        if (row.runtime_id) {
+          const competing = runtimeClaims.get(row.runtime_id);
+          if (competing && competing !== row.session_id) {
+            conflicts.add(competing);
+            conflicts.add(row.session_id);
+          }
+          runtimeClaims.set(row.runtime_id, row.session_id);
+        }
         display.set(row.session_id, row);
       }
       const rows = [...display.values()].map(row => conflicts.has(row.session_id)
         ? { ...row, observation: "unavailable" as const, original_owner: null, can_stop: false }
         : row.origin === "enrolled_w1" ? { ...row, ...selectW1History(row).row } : row);
       const current = new Map(rows.filter(row => !conflicts.has(row.session_id)).map(row => [row.session_id, row]));
-      historyCurrent.current = current;
+      publishHistoryClaims(current);
       if (afterRecheck && deferred && isCurrentRestoration(deferred) && actionsReady()) {
         const tab = savedTab(store.current, deferred.runtimeId);
         const verified = verifiedSavedTab(tab, current, inventoryRef.current, store.exposure(deferred.runtimeId));
@@ -409,14 +436,14 @@ export default function App() {
       return current;
     } catch (error) {
       if (request !== historyRequest.current || inLab()) return null;
-      historyCurrent.current = null;
+      publishHistoryClaims(null);
       setHistory(previous => ({ ...previous, fault: error instanceof Error ? error.message :
         "Не вдалося завантажити історію сесій. Перевірте локальні служби й повторіть перевірку." }));
       return null;
     } finally {
       if (request === historyRequest.current) historyRequest.current = null;
     }
-  }, [actionsReady, isCurrentRestoration, migrateSavedTabs, store, updateAttachment]);
+  }, [actionsReady, isCurrentRestoration, migrateSavedTabs, publishHistoryClaims, store, updateAttachment]);
   useEffect(() => {
     if (!localDesktop) return;
     void refreshHistory();
@@ -424,11 +451,12 @@ export default function App() {
     return () => {
       clearInterval(timer);
       historyRequest.current = null;
-      historyCurrent.current = null;
+      publishHistoryClaims(null);
     };
-  }, [localDesktop, refreshHistory]);
+  }, [localDesktop, publishHistoryClaims, refreshHistory]);
   const advanceSelection = useCallback(() => {
     const selection = ++selectionRevision.current;
+    selectingManagedHistory.current = null;
     setMenuSession(null);
     actionCurrent.current = null;
     setSessionAction(null);
@@ -474,14 +502,24 @@ export default function App() {
     const restoring = store.isRestored(id);
     const tab = savedTab(store.current, id);
     const expected = w1 ?? exposure ?? externalRef.current.get(id);
-    const sessionId = restoring ? tab.sessionId : expected?.sessionId;
+    const managedOpen = managedHistoryOpens.current.get(id);
+    const sessionId = managedOpen?.claim.row.session_id ?? (restoring ? tab.sessionId : expected?.sessionId);
     const row = sessionId ? historyCurrent.current?.get(sessionId) : undefined;
     const mounted = restoring
       ? restoredTerminalPanel(views, tab, canObserve ? verifyRestored(id, observed) : undefined, record, selected, observed, ready)
       : terminalPanel(views, id, w1 && canObserve ? w1HistoryInventory(row, w1) : observed, expected,
         record, exposure?.state === "closed", selected, ready, w1);
     if (!record?.binding && row?.runtime_id === id && row.observation === "confirmed_exited" && !mounted.outputOnly) return { mode: "exited" };
-    return mounted;
+    if (!managedOpen) return mounted;
+    if (!managedOpen.admission.current()) {
+      if (mounted.outputOnly && !mounted.reconnectFrom) {
+        return { mode: mounted.mode, key: mounted.outputOnly.mountKey, outputOnly: mounted.outputOnly };
+      }
+      return { mode: views.active === id ? "missing" : "inactive" };
+    }
+    return mounted.intent
+      ? { ...mounted, intent: { ...mounted.intent, historyAdmission: managedOpen.admission } }
+      : mounted;
   }, [actionsReady, store, verifyRestored]);
   const panels = views.open.map(id => {
     const attachment = attachments.get(id);
@@ -536,7 +574,9 @@ export default function App() {
   const reconnectCurrentTerminal = useCallback((id: string, binding: BoundTerminal, attempt: number) => {
     const next = beginTerminalReconnect(currentAttachment(id, binding, attempt), binding, selectionRevision.current + 1);
     if (!next) return;
-    advanceSelection();
+    const managedOpen = managedHistoryOpens.current.get(id);
+    const selection = advanceSelection();
+    if (managedOpen) managedOpen.selection = selection;
     updateAttachment(id, next);
   }, [advanceSelection, currentAttachment, updateAttachment]);
   const reconnectClosedTerminal = useCallback((id: string, binding: BoundTerminal, attempt: number) => {
@@ -871,14 +911,16 @@ export default function App() {
     if (!actionsReady()) return;
     cancelTerminalFocusRestore();
     const selection = advanceSelection();
+    const claim = fromHistory?.origin === "managed" ? { row: fromHistory, invalidated: false } : null;
+    selectingManagedHistory.current = claim;
     const sample = fromHistory ? ++inventorySequence.current : 0;
     const sampled = fromHistory ? await localClient.inventory().catch(() => null) : inventoryRef.current;
-    if (!actionsReady() || selection !== selectionRevision.current) return;
+    if (!actionsReady() || selection !== selectionRevision.current || claim?.invalidated) return;
     if (fromHistory && !publishInventory(sample, sampled)) return;
     const runtime = sampled?.runtimes.find(entry => entry.runtime_id === id);
     if (fromHistory) {
       const row = historyCurrent.current?.get(fromHistory.session_id);
-      if (!row || !runtime || historyRuntime(row, sampled) !== runtime) return;
+      if (!row || !sameRunningHistoryClaim(row, fromHistory) || !runtime || historyRuntime(row, sampled) !== runtime) return;
     }
     if (!runtime) return;
     const exposure = store.exposure(id);
@@ -890,13 +932,13 @@ export default function App() {
     }
     const status = canCreate && (exposure || (!fromHistory && runtime.origin !== "legacy"))
       ? await localClient.createStatus(exposure?.reference).catch(() => null) : null;
-    if (!actionsReady() || selection !== selectionRevision.current) return;
+    if (!actionsReady() || selection !== selectionRevision.current || claim?.invalidated) return;
     const current = inventoryRef.current;
     const latest = current?.runtimes.find(entry => entry.runtime_id === id);
     if (!latest || current?.agent_pid !== sampled?.agent_pid || !sameRuntime(latest, runtime)) return;
     if (fromHistory) {
       const row = historyCurrent.current?.get(fromHistory.session_id);
-      if (!row || row.origin !== fromHistory.origin || row.provider !== fromHistory.provider ||
+      if (!row || !sameRunningHistoryClaim(row, fromHistory) ||
           historyRuntime(fromHistory, current) !== latest || historyRuntime(row, current) !== latest) return;
     }
     if (!store.refresh()) {
@@ -910,13 +952,45 @@ export default function App() {
       setNotice("Не вдалося підтвердити цей термінал. Оновіть запис створення.");
       return;
     }
+    const previousOpen = managedHistoryOpens.current.get(id);
+    if (claim) {
+      const attempt: ManagedHistoryOpen = {
+        claim, selection,
+        admission: {
+          current() {
+            const observed = inventoryRef.current;
+            const runtime = historyRuntime(claim.row, observed);
+            return !claim.invalidated && managedHistoryOpens.current.get(id) === attempt &&
+              attempt.selection === selectionRevision.current && observed?.agent_pid === current?.agent_pid &&
+              runtime !== undefined && sameRuntime(runtime, latest) &&
+              sameRunningHistoryClaim(historyCurrent.current?.get(claim.row.session_id), claim.row);
+          },
+          complete() {
+            if (managedHistoryOpens.current.get(id) === attempt) managedHistoryOpens.current.delete(id);
+          },
+        },
+      };
+      managedHistoryOpens.current.set(id, attempt);
+      selectingManagedHistory.current = null;
+    }
+    const restorePreviousOpen = () => {
+      if (previousOpen) managedHistoryOpens.current.set(id, previousOpen);
+      else managedHistoryOpens.current.delete(id);
+    };
     if (decision !== "inventory" && decision !== "settled-history") {
-      if (!showCreated(decision, "user")) return;
+      if (!showCreated(decision, "user")) {
+        restorePreviousOpen();
+        return;
+      }
     } else {
       if (decision === "settled-history") {
-        if (!exposure || exposure !== store.exposure(id)) return;
+        if (!exposure || exposure !== store.exposure(id)) {
+          restorePreviousOpen();
+          return;
+        }
         const result = store.reopenSettled(exposure, latest);
         if (result.result !== "opened") {
+          restorePreviousOpen();
           setNotice(result.result === "storage" ? "Не вдалося зберегти вкладку. Повторіть відкриття з попередніх спроб."
             : "Не вдалося підтвердити цей термінал. Оновіть запис створення.");
           return;
@@ -968,6 +1042,7 @@ export default function App() {
     advanceSelection();
     if (focusRuntime.current === id) focusRuntime.current = null;
     const result = store.close(id);
+    managedHistoryOpens.current.delete(id);
     if (w1IntentsRef.current.has(id)) {
       const next = new Map(w1IntentsRef.current);
       next.delete(id);

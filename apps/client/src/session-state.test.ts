@@ -2559,6 +2559,14 @@ const w1History: SessionHistoryRow = {
   original_owner: { ...inventory(nativeRuntime, 62), sourceId: leasedHistorySource },
 };
 
+function nativeHistoryRow(row: SessionHistoryRow) {
+  const { source_id, session_id, runtime_id, operation_id, workspace_id } = row;
+  return { ...row, can_stop: false, stop_operation: null, title_revision: 0,
+    original_owner: row.original_owner && { source_id, session_id, runtime_id, operation_id, workspace_id,
+      agent_pid: row.original_owner.agent_pid, pane_id: nativeRuntime.pane_id, pane_pid: nativeRuntime.pane_pid,
+      width: nativeRuntime.width, height: nativeRuntime.height } };
+}
+
 function restoredFixture(t: TestContext, row = { ...w1History, origin: "managed", source_id: null, original_owner: null } as SessionHistoryRow,
   fromHistory = false) {
   const thirdTab = fixtureId(40);
@@ -2566,25 +2574,25 @@ function restoredFixture(t: TestContext, row = { ...w1History, origin: "managed"
   const store = new PresentationStore({ getItem: () => saved, setItem: (_, value) => { saved = value; } });
   const history = new Map([[row.session_id, row]]);
   const fixture = mountedNativeFixture(t, nativeRuntime, { history, ...(fromHistory ? {} : { store }) });
-  function corroborateOwner() {
-    if (!row.original_owner) return;
-    const owner = fixture.park("local_session_product");
-    const { source_id, session_id, runtime_id, operation_id, workspace_id } = row;
-    owner.resolve({ result: "history", next_cursor: null, rows: [{
-      ...row, can_stop: false, stop_operation: null, title_revision: 0,
-      original_owner: { source_id, session_id, runtime_id, operation_id, workspace_id,
-        agent_pid: row.original_owner.agent_pid, pane_id: nativeRuntime.pane_id, pane_pid: nativeRuntime.pane_pid,
-        width: nativeRuntime.width, height: nativeRuntime.height },
-    }] });
-  }
-  async function beginAttach(mode: AttachmentMode, sample: ReturnType<typeof nativeAttachment>, request?: RestoredControl) {
+  async function beginAttach(mode: AttachmentMode, sample: ReturnType<typeof nativeAttachment>, request?: RestoredControl,
+    pages?: { first?: ReturnType<typeof nativeHistoryRow>; last: unknown }) {
     const attach = fixture.park("terminal_attach");
     const status = fixture.park("terminal_status");
     const connected = fixture.connect(mode, request);
     const args = await attach.entered;
-    corroborateOwner();
+    const first = row.original_owner && fixture.park("local_session_product");
+    const last = first && pages && fixture.park("local_session_product");
+    const cursor = "0".repeat(32);
     attach.resolve(sample);
+    if (first) {
+      assert.deepEqual(await first.entered, { request: { op: "history", cursor: null } });
+      first.resolve({ result: "history", next_cursor: last ? cursor : null, rows: [pages?.first ?? nativeHistoryRow(row)] });
+    }
     assert.deepEqual(await status.entered, { viewId: sample.view_id });
+    if (last) {
+      assert.deepEqual(await last.entered, { request: { op: "history", cursor } });
+      last.resolve(pages?.last);
+    }
     return { connected, args, status };
   }
   return { ...fixture, store, beginAttach, thirdTab, historyRow: row };
@@ -3317,6 +3325,57 @@ async function runningObserver(t: TestContext, fixture: ReturnType<typeof restor
   return { observer, pending, stream, request };
 }
 
+const exactW1PageRow = nativeHistoryRow(w1History);
+const historyPage = (...rows: ReturnType<typeof nativeHistoryRow>[]) =>
+  ({ result: "history", next_cursor: null, rows });
+const completeW1Continuation = historyPage(exactW1PageRow, nativeHistoryRow({
+  ...w1History, session_id: secondTab, runtime_id: null, observation: "unavailable", original_owner: null,
+}));
+
+for (const stage of ["restore", "Request Control"] as const) {
+  for (const [label, pages] of [
+    ["later contradictory Session", { last: historyPage({ ...exactW1PageRow, observation: "unavailable", original_owner: null }) }],
+    ["later competing Session for the Runtime", { last: historyPage({ ...exactW1PageRow, session_id: secondTab }) }],
+    ["later competing Session claiming the Runtime in its owner", { last: historyPage({
+      ...exactW1PageRow, session_id: secondTab, runtime_id: secondTab,
+    }) }],
+    ["later local origin for the Runtime", { last: historyPage({
+      ...exactW1PageRow, session_id: secondTab, origin: "managed", source_id: null, original_owner: null,
+    }) }],
+    ["earlier competing Session for the Runtime", {
+      first: { ...exactW1PageRow, session_id: secondTab }, last: historyPage(exactW1PageRow),
+    }],
+    ["outer Runtime", { last: historyPage({ ...exactW1PageRow, runtime_id: secondTab }) }],
+    ["outer operation", { last: historyPage({ ...exactW1PageRow, operation_id: secondTab }) }],
+    ["outer workspace", { last: historyPage({ ...exactW1PageRow, workspace_id: secondTab }) }],
+    ["exact exit", { last: historyPage({ ...exactW1PageRow, observation: "confirmed_exited", original_owner: null }) }],
+    ["blocked continuation", { last: { result: "blocked", issue: "catalog_busy" } }],
+    ["invalid continuation", { last: { ...historyPage(exactW1PageRow), next_cursor: "0".repeat(32) } }],
+  ] as const) {
+    test(`W1 ${stage} rejects ${label} in fresh History`, { timeout: 5000 }, async t => {
+      const fixture = restoredFixture(t, w1History);
+      const retained = stage === "Request Control" ? await runningObserver(t, fixture) : undefined;
+      if (!retained) await fixture.publish(nativeRuntime);
+      const sample = nativeAttachment(firstView);
+      const opening = await fixture.beginAttach(retained ? "ordinary" : "observer", sample, retained?.request, pages);
+      opening.status.resolve(sample.status);
+      assert.equal(await opening.connected, undefined);
+      assert.equal(fixture.binding(), retained?.observer.binding ?? null);
+      assert.deepEqual(fixture.counts("terminal_detach"), [{ viewId: firstView, failure: undefined }]);
+      assert.deepEqual(fixture.counts("terminal_confirm_writer"), []);
+      assert.deepEqual(mutatingCommands(fixture), []);
+      if (retained) {
+        assert.equal(retained.observer.scope.active, true);
+        assert.equal(retained.observer.scope.canWrite, false);
+        await attemptMutations(retained.observer);
+        assert.deepEqual(mutatingCommands(fixture), []);
+        retained.pending.resolve(nativeClosure({ reason: "eof" }));
+        await retained.stream;
+      }
+    });
+  }
+}
+
 test("readiness loss during the candidate grid ACK settles control and permits a fresh grant", { timeout: 5000 }, async t => {
   const fixture = restoredFixture(t);
   const { observer, pending, stream, request } = await runningObserver(t, fixture);
@@ -3730,7 +3789,7 @@ test("W3 restored control requires a fresh grant", { timeout: 5000 }, async t =>
   const fixture = restoredFixture(t, w1History);
   await fixture.publish(nativeRuntime);
   const sample = nativeAttachment(observedView);
-  const opening = await fixture.beginAttach("observer", sample);
+  const opening = await fixture.beginAttach("observer", sample, undefined, { last: completeW1Continuation });
   const route = { runtimeId, observer: true, historyTarget: { session_id: nativeRuntime.session_id } };
   assert.deepEqual(opening.args, route);
   opening.status.resolve(sample.status);
@@ -3795,7 +3854,7 @@ test("W3 restored control requires a fresh grant", { timeout: 5000 }, async t =>
   await observeNativeReadiness(t, fixture, nextObserver);
   assert.equal(fixture.requestControl(), true);
   const fresh = nativeAttachment(finalView);
-  const granting = await fixture.beginAttach("ordinary", fresh);
+  const granting = await fixture.beginAttach("ordinary", fresh, undefined, { last: completeW1Continuation });
   assert.deepEqual(granting.args, upgradeFrom(nextObserver.binding));
   granting.status.resolve(fresh.status);
   const controller = await granting.connected;
