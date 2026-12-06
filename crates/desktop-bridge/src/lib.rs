@@ -588,6 +588,8 @@ struct Views {
     attachment_probes: HashMap<Uuid, Weak<AttachmentProbeState>>,
     #[cfg(test)]
     paste_fixture: Option<mpsc::UnboundedSender<PasteFixtureFrame>>,
+    #[cfg(test)]
+    client_grid_fixture: Option<(Uuid, String)>,
     #[cfg(all(test, target_os = "macos", debug_assertions))]
     writer_requests: Option<mpsc::UnboundedSender<String>>,
 }
@@ -1318,10 +1320,15 @@ impl View {
     }
 
     fn acknowledged_grid_is_current(&self, views: &Views, expected: CommittedGeometry) -> bool {
+        let id = self.terminal.view_id;
         self.reader_state.load(Ordering::Acquire) == RESUME
             && views
+                .live
+                .get(&id)
+                .is_some_and(|view| std::ptr::eq(view.as_ref(), self))
+            && views
                 .restored_writers
-                .get(&self.terminal.view_id)
+                .get(&id)
                 .is_some_and(|writer| writer.acknowledged_grid == Some(expected))
     }
 
@@ -2459,8 +2466,7 @@ impl Views {
         snapshot: &RestoredWriter,
     ) -> Result<Arc<View>> {
         let id = view.terminal.view_id;
-        let registered = self
-            .restored_writers
+        self.restored_writers
             .get(&id)
             .filter(|writer| writer.upgrade.is_some())
             .context("Terminal candidate cannot confirm writer control")?;
@@ -2492,10 +2498,9 @@ impl Views {
         }
         self.writer_candidate(&view.terminal, expected)?;
         ensure!(
-            snapshot.acknowledged_grid.is_some_and(|grid| {
-                registered.acknowledged_grid == Some(grid)
-                    && view.reader_state.load(Ordering::Acquire) == RESUME
-            }),
+            snapshot
+                .acknowledged_grid
+                .is_some_and(|grid| view.acknowledged_grid_is_current(self, grid)),
             "Terminal grid acknowledgement changed"
         );
         observer
@@ -2957,10 +2962,21 @@ async fn view_command(view: &View, args: &[&str]) -> Result<String> {
 
 async fn client_grid(view: &View) -> Result<GridSample> {
     let target = &view.terminal.target;
-    let rows = view_command(view, &[
-        "list-clients", "-t", &target.session, "-F",
-        "#{client_pid}|#{client_tty}|#{session_id}|#{window_id}|#{pane_id}|#{@rs_create_generation}|#{client_flags}|#{client_width}|#{client_height}",
-    ]).await?;
+    #[cfg(test)]
+    let fixture_rows = view.views.upgrade().and_then(|registry| {
+        let views = registry.lock().unwrap();
+        let (id, rows) = views.client_grid_fixture.as_ref()?;
+        (*id == view.terminal.view_id).then(|| rows.clone())
+    });
+    #[cfg(not(test))]
+    let fixture_rows = None;
+    let rows = match fixture_rows {
+        Some(rows) => rows,
+        None => view_command(view, &[
+            "list-clients", "-t", &target.session, "-F",
+            "#{client_pid}|#{client_tty}|#{session_id}|#{window_id}|#{pane_id}|#{@rs_create_generation}|#{client_flags}|#{client_width}|#{client_height}",
+        ]).await?,
+    };
     let pid = view.client_pid.to_string();
     let generation = target.generation.to_string();
     let mut grid = None;
@@ -5003,9 +5019,7 @@ impl DesktopBridge {
             }
             return Ok(event);
         }
-        if let Some(writer) = views.restored_writers.get_mut(&terminal.view_id)
-            && writer.acknowledged_grid.is_some()
-        {
+        if let Some(writer) = views.restored_writers.get_mut(&terminal.view_id) {
             writer.acknowledged_grid = Some(event.status.committed);
         }
         Ok(event)
@@ -8456,46 +8470,29 @@ mod tests {
 
     #[tokio::test]
     async fn w3_issued_grid_observer_client_loss_resumes_the_paused_reader() {
-        use std::{
-            io::Write,
-            os::unix::{fs::PermissionsExt, net::UnixStream as StdUnixStream},
-        };
+        use std::{io::Write, os::unix::net::UnixStream as StdUnixStream};
 
         for conflict in [false, true] {
             let ipc = PasteIpc::new();
             let allocation = ipc.bridge.reserve(0, None).unwrap();
-            let root = std::env::temp_dir().join(format!("rs-grid-{}", Uuid::new_v4().simple()));
-            DirBuilder::new().mode(0o700).create(&root).unwrap();
-            let fixture = Fixture(root);
-            let tmux = fixture.0.join("tmux");
-            let reply = if conflict {
-                format!(
-                    "printf '%s\\n' '12|/fixture/tty|$0|@0|%1|{}|ignore-size|100|30'",
-                    ipc.target.generation
-                )
-            } else {
-                ":".into()
-            };
-            fs::write(
-                &tmux,
-                format!("#!/bin/sh\n[ \"$4\" = list-clients ] || exit 2\n{reply}\n"),
-            )
-            .unwrap();
-            fs::set_permissions(&tmux, fs::Permissions::from_mode(0o700)).unwrap();
-            let (view, sender) = ipc.attach_with_tmux(
-                Arc::downgrade(&allocation),
-                4,
-                &tmux,
-                Path::new("/fixture/tty"),
-            );
+            let (view, sender) = ipc.attach_with_slots(Arc::downgrade(&allocation), 4);
             let id = view.terminal.view_id;
             let key = id.to_string();
-            ipc.bridge
-                .views
-                .lock()
-                .unwrap()
-                .observers
-                .insert(id, Arc::new(ObserverSource::Local));
+            let rows = if conflict {
+                format!(
+                    "{}|{}|$0|@0|%1|{}|ignore-size|100|30",
+                    view.client_pid,
+                    view.tty.display(),
+                    ipc.target.generation,
+                )
+            } else {
+                String::new()
+            };
+            {
+                let mut views = ipc.bridge.views.lock().unwrap();
+                views.client_grid_fixture = Some((id, rows));
+                views.observers.insert(id, Arc::new(ObserverSource::Local));
+            }
             let mut status = {
                 let mut output = view.output.lock().await;
                 output.refresh_at = Instant::now();
@@ -8563,7 +8560,8 @@ mod tests {
                 PasteIpc::reply(peer, Response::TerminalStatus { status });
             });
             if conflict {
-                assert!(read.err().unwrap().to_string().contains("identity changed"));
+                let error = read.err().expect("Conflicting attachment was admitted");
+                assert!(error.is::<AttachmentIdentityChanged>(), "{error:#}");
                 assert!(view.closed());
                 drop(writer);
                 assert!(ipc.bridge.read(&key).await.is_err());
@@ -8602,7 +8600,7 @@ mod tests {
         let fixture = Fixture(root);
         let tmux = fixture.0.join("tmux");
         fs::write(&tmux, format!(
-            "#!/bin/sh\ncase \"$4\" in\nlist-clients) printf '%s\\n' '12|/fixture/tty|$0|@0|%0|{}|ignore-size|101|30' ;;\nrefresh-client) : ;;\n*) exit 2 ;;\nesac\n",
+            "#!/bin/sh\ncase \"$4\" in\nlist-clients) read -r cols < \"${{0%/*}}/cols\"; printf '%s%s%s\\n' '12|/fixture/tty|$0|@0|%0|{}|ignore-size|' \"$cols\" '|30' ;;\nrefresh-client) : ;;\n*) exit 2 ;;\nesac\n",
             ipc.target.generation,
         )).unwrap();
         fs::set_permissions(&tmux, fs::Permissions::from_mode(0o700)).unwrap();
@@ -8616,11 +8614,8 @@ mod tests {
         let id = terminal.view_id;
         let key = id.to_string();
         let renderer_id = Uuid::new_v4();
-        let initial = {
-            let mut output = candidate.output.lock().await;
-            output.renderer_id = Some(renderer_id);
-            output.status.clone()
-        };
+        let mut initial = candidate.output.lock().await.status.clone();
+        initial.committed.revision += 1;
         let pair = native_pty_system()
             .openpty(pty_size(initial.committed.size))
             .unwrap();
@@ -8653,12 +8648,60 @@ mod tests {
                         observer: Arc::downgrade(&observer),
                         owner,
                     }),
-                    acknowledged_grid: Some(initial.committed),
+                    acknowledged_grid: None,
                     confirming: false,
                     confirmed: false,
                 },
             );
         }
+        let settle = async |status: &TerminalStatus| {
+            fs::write(
+                fixture.0.join("cols"),
+                format!("{}\n", status.committed.size.cols),
+            )
+            .unwrap();
+            let started = Instant::now();
+            {
+                let mut output = candidate.output.lock().await;
+                let mut views = ipc.bridge.views.lock().unwrap();
+                output.pending = Some(GridBarrier::Successor(status.clone()));
+                output.drain_started = Some(started);
+                candidate.reader_state.store(PAUSE, Ordering::Release);
+                views
+                    .pending_grid_deadlines
+                    .insert(id, started + DRAIN_TIMEOUT);
+            }
+            let reply_status = async || {
+                let (peer, request) = ipc.receive().await;
+                assert!(
+                    matches!(request, Request::TerminalStatus { terminal: view } if view == *terminal)
+                );
+                PasteIpc::reply(
+                    peer,
+                    Response::TerminalStatus {
+                        status: status.clone(),
+                    },
+                );
+            };
+            let (issued, ()) = tokio::join!(ipc.bridge.read(&key), reply_status());
+            assert_eq!(issued.unwrap().geometry.unwrap().status, *status);
+            let (ack, ()) = tokio::join!(
+                ipc.bridge.acknowledge_grid(
+                    &key,
+                    GridAcknowledgement {
+                        renderer_id,
+                        epoch: status.epoch,
+                        revision: status.committed.revision,
+                        size: status.committed.size,
+                        focused: false,
+                    }
+                ),
+                reply_status(),
+            );
+            assert_eq!(ack.unwrap().status, *status);
+            assert_eq!(candidate.reader_state.load(Ordering::Acquire), RESUME);
+        };
+        settle(&initial).await;
         let epoch = ResizeEpoch {
             agent: ipc.agent,
             owner: Uuid::new_v4(),
@@ -8694,46 +8737,7 @@ mod tests {
             successor.committed.revision += 1;
             successor.committed.size.cols += 1;
             successor.epoch = Some(epoch);
-            let started = Instant::now();
-            {
-                let mut output = candidate.output.lock().await;
-                let mut views = ipc.bridge.views.lock().unwrap();
-                output.pending = Some(GridBarrier::Successor(successor.clone()));
-                output.drain_started = Some(started);
-                candidate.reader_state.store(PAUSE, Ordering::Release);
-                views
-                    .pending_grid_deadlines
-                    .insert(id, started + DRAIN_TIMEOUT);
-            }
-            let reply_status = async || {
-                let (peer, request) = ipc.receive().await;
-                assert!(
-                    matches!(request, Request::TerminalStatus { terminal: view } if view == *terminal)
-                );
-                PasteIpc::reply(
-                    peer,
-                    Response::TerminalStatus {
-                        status: successor.clone(),
-                    },
-                );
-            };
-            let (issued, ()) = tokio::join!(ipc.bridge.read(&key), reply_status());
-            assert_eq!(issued.unwrap().geometry.unwrap().status, successor);
-            let (ack, ()) = tokio::join!(
-                ipc.bridge.acknowledge_grid(
-                    &key,
-                    GridAcknowledgement {
-                        renderer_id,
-                        epoch: successor.epoch,
-                        revision: successor.committed.revision,
-                        size: successor.committed.size,
-                        focused: false,
-                    }
-                ),
-                reply_status(),
-            );
-            assert_eq!(ack.unwrap().status, successor);
-            assert_eq!(candidate.reader_state.load(Ordering::Acquire), RESUME);
+            settle(&successor).await;
             finish.send(()).unwrap();
             ipc.release(token).await;
         });
