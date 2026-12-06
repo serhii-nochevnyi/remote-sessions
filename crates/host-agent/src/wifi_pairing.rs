@@ -75,6 +75,13 @@ impl Pairing {
         self.live.lock().unwrap().take();
     }
 
+    fn retire(&self, id: Uuid) {
+        let mut live = self.live.lock().unwrap();
+        if live.as_ref().is_some_and(|peer| peer.id == id) {
+            live.take();
+        }
+    }
+
     pub(super) fn status(&self) -> PairingStatus {
         let live = self.live.lock().unwrap();
         let Some(peer) = live.as_ref().filter(|peer| {
@@ -201,9 +208,13 @@ impl Pairing {
                 peer.stage = Stage::Authorized;
                 Ok(true)
             })
-            .await
-            .map_err(|_| WireError::Closed)?;
-        saved.then_some(()).ok_or(WireError::Closed)
+            .await;
+        if matches!(saved, Ok(true)) {
+            return Ok(());
+        }
+        // A failed settlement invalidates this exact handle before the caller can continue.
+        self.retire(id);
+        Err(WireError::Closed)
     }
 
     fn pairing_reply(
@@ -260,10 +271,7 @@ struct Retire(Arc<Pairing>, Uuid);
 
 impl Drop for Retire {
     fn drop(&mut self) {
-        let mut live = self.0.live.lock().unwrap();
-        if live.as_ref().is_some_and(|peer| peer.id == self.1) {
-            live.take();
-        }
+        self.0.retire(self.1);
     }
 }
 
@@ -323,5 +331,73 @@ pub(super) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
                 channel.send(reply).await?;
             }
         } => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn failed_pin_commit_retires_handle_and_preserves_approval() {
+        const APPROVED_KEY: [u8; 32] = [1; 32];
+        let store = WifiPeerStore::memory();
+        let approved = store
+            .run(|db, _| {
+                let tx = wifi_peers::transaction(db)?;
+                assert!(wifi_peers::approve(&tx, &APPROVED_KEY)?);
+                wifi_peers::commit(tx)?;
+                // SQL writes succeed, then the deferred constraint fails at commit.
+                db.execute_batch(
+                    "PRAGMA foreign_keys = ON;
+                     CREATE TABLE fixture_parent (id INTEGER PRIMARY KEY);
+                     CREATE TABLE fixture_child (
+                         parent_id INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED
+                     );
+                     CREATE TRIGGER fixture_fail_wifi_commit AFTER INSERT ON wifi_peers BEGIN
+                         INSERT INTO fixture_child VALUES (1);
+                     END;",
+                )
+                .unwrap();
+                wifi_peers::active(db)
+            })
+            .await
+            .unwrap();
+        assert!(approved.is_some());
+
+        let pairing = Arc::new(Pairing::new(store));
+        let (cancel, mut retired) = oneshot::channel();
+        let id = Uuid::new_v4();
+        let key = [2; 32];
+        *pairing.live.lock().unwrap() = Some(LivePeer {
+            id,
+            key,
+            fingerprint: "fixture fingerprint".into(),
+            expires: Instant::now() + Duration::from_secs(60),
+            stage: Stage::AwaitingPin,
+            _cancel_on_remove: cancel,
+        });
+
+        assert_eq!(pairing.finish(id).await, Err(WireError::Closed));
+        assert!(pairing.status().handle.is_none());
+        assert_eq!(
+            retired.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        assert_eq!(
+            pairing.dispatch(id, INVENTORY_PROBE_REQUEST),
+            Err(WireError::Closed)
+        );
+        assert_eq!(pairing.finish(id).await, Err(WireError::Closed));
+        assert_eq!(pairing.paired_phone().await.unwrap(), approved);
+        assert_eq!(
+            pairing
+                .store
+                .run(move |db, _| wifi_peers::record(db, &key))
+                .await
+                .unwrap(),
+            None
+        );
     }
 }
