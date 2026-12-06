@@ -805,7 +805,6 @@ for (const recovery of ["History poll", "History Open"] as const) {
       assert.deepEqual(attaches(), []);
       host.historyWait = undefined;
       if (recovery === "History Open") {
-        // A fresh History observation enables deliberate Open while diagnostic inventory is pending.
         await fixture.tick(historyPoll);
         assert.deepEqual(attaches(), []);
         await act(async () => { releaseInventory(inventory); });
@@ -1159,8 +1158,6 @@ test("Recheck inventory cannot adopt a saved managed tab while lifecycle schedul
     assert.deepEqual(operations(calls.slice(start)), recheckObservations);
     assert(!container.find(node => node.attributes.get("aria-label") === "Відкрити Exact managed session"));
 
-    // The History response can become current before diagnostic inventory settles.
-    // That does not release the saved tab's separate restoration fence.
     host.historyWait = undefined;
     await fixture.tick(historyPoll);
     await act(async () => { releaseInventory(inventory); });

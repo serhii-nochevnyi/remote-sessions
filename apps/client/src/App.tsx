@@ -495,7 +495,6 @@ export default function App() {
         return { rows: [...displayRows.values()], fault: null };
       });
       if (!currentRevision) {
-        // A crossed response can update the sidebar without publishing claims for actions or Views.
         publishDisplay(pendingStopsRef.current);
         return null;
       }
