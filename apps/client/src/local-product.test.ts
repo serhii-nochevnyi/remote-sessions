@@ -346,7 +346,7 @@ function productFixture(initialRows: readonly FixtureHistoryRow[], initialFault:
   function invoke(command: string, args: Omit<FixtureCall, "command" | "op">) {
     const { reference, presented, request } = args;
     calls.push({ command, ...args, ...(request ? { op: request.op } : {}) });
-    if (command === "local_service_status") return host.readiness;
+    if (command === "local_service_status" || command === "local_repair_agent") return host.readiness;
     if (command === "local_window_fullscreen") return false;
     if (command === "local_inventory") return host.inventory();
     if (terminalFixture) {
@@ -788,6 +788,28 @@ test("A superseded Recheck inventory cannot release the current W1 restoration",
   }, { tab: w1Tab, readiness: service });
 });
 
+test("Repair releases a deferred W1 tab after fresh inventory and History", async () => {
+  await withProductFixture([unavailableW1Owner], null, async fixture => {
+    const { host, calls } = fixture;
+    await fixture.click(recheck);
+    const [historyPoll] = fixture.timerIds(5000, true);
+    const attaches = () => calls.filter(call => call.command === "terminal_attach");
+    let publish!: (sample: Inventory) => void;
+    const inventory = new Promise<Inventory>(resolve => { publish = resolve; });
+    host.readiness = service;
+    host.inventory = () => inventory;
+    await fixture.click("Відновити агент");
+    fixture.setCatalog([w1Row]);
+    await fixture.tick(historyPoll);
+    assert.deepEqual(attaches(), []);
+    await act(async () => { publish({ agent_pid: 45, runtimes: [] }); });
+    assert.deepEqual(attaches(), []);
+    await fixture.tick(historyPoll);
+    assert.deepEqual(attaches(), [w1ObserverAttach]);
+    assert(!calls.some(call => call.command === "terminal_confirm_writer"));
+  }, { tab: w1Tab, readiness: unavailableAgent });
+});
+
 test("History started after an older Recheck cannot release a newer W1 restoration", async () => {
   await withProductFixture([unavailableW1Owner], null, async fixture => {
     const { host, calls } = fixture;
@@ -1065,6 +1087,49 @@ for (const publication of ["identical claim", "provider", "conflict", "competing
   });
 }
 
+for (const outcome of ["confirmed", "refused", "after EOF"] as const) {
+  test(`Managed History drains its bound View with writer confirmation ${outcome}`, async () => {
+    const { managed, exposure, row } = managedFixture("codex");
+    await withProductFixture([row], null, async fixture => {
+      const { calls, container, host } = fixture;
+      const view = testId(40);
+      let confirm!: () => void;
+      let refuse!: (error: Error) => void;
+      host.confirmWriter = () => new Promise<void>((resolve, reject) => {
+        confirm = resolve;
+        refuse = reject;
+      });
+      host.createStatus = () => Promise.reject(Error("Create status unavailable"));
+      await fixture.click("Відкрити Exact managed session");
+      const [renderer] = await fixture.renderedTerminals();
+      assert(renderer?.opened);
+      assert.deepEqual(renderer.output, [65]);
+
+      fixture.setCatalog([{ ...row, observation: "confirmed_exited", can_stop: false }]);
+      await fixture.tick(fixture.timerIds(5000, true)[0]);
+      assert.match(container.textContent, /читаємо останній вивід/);
+      if (outcome === "confirmed") await act(async () => { confirm(); });
+      if (outcome === "refused") await act(async () => { refuse(Error("Runtime exited")); });
+      assert.equal(renderer.disposed, false);
+
+      for (const byte of [66, 67]) {
+        await fixture.deliver(view, {
+          data: [byte], writable: false, closed: false, status: null, geometry: null,
+        });
+      }
+      await fixture.deliver(view, {
+        data: [], writable: false, closed: true, status: null, geometry: null, closure: { reason: "eof" },
+      });
+      assert.deepEqual(calls.filter(call => call.command === "terminal_detach").map(call => call.viewId), [view]);
+      if (outcome === "after EOF") await act(async () => { confirm(); });
+      assert.deepEqual(renderer.output, [65, 66, 67]);
+      assert.equal(renderer.disposed, false);
+      assert.equal(calls.filter(call => call.command === "terminal_attach").length, 1);
+      assert(!calls.some(call => /^terminal_(input|resize|paste)/.test(call.command)));
+    }, { tab: null, readiness: service, managed, exposures: [exposure] });
+  });
+}
+
 for (const failure of ["unresolved", "conflict", "changed marker", "changed inventory", "storage"] as const) {
   test(`Settled History Open refuses ${failure}`, async () => {
     const { managed, exposure, other, row } = managedFixture("codex");
@@ -1224,7 +1289,7 @@ for (const action of ["close", "select"] as const) {
   });
 }
 
-for (const change of ["selection", "identity", "stream"] as const) {
+for (const change of ["selection", "identity", "competing History claim", "stream"] as const) {
   test(`an admitted writer detaches on a real ${change} change`, async () => {
     await withRestoredControlFixture(async fixture => {
       const { calls, container, host } = fixture;
@@ -1242,6 +1307,10 @@ for (const change of ["selection", "identity", "stream"] as const) {
         host.inventory = () => ({ agent_pid: 41, runtimes: [{ ...managed.runtime, pane_pid: 64 }] });
         const polls = fixture.timerIds(1000, false);
         await fixture.tick(polls[polls.length - 1]);
+      } else if (change === "competing History claim") {
+        const { row } = managedFixture("codex");
+        fixture.setCatalog([row, { ...row, session_id: testId(46) }, w1Row]);
+        await fixture.tick(fixture.timerIds(5000, true)[0]);
       } else {
         const chunk = writerOutput(fixture, [67]);
         const status = fixture.terminalStatus(admittedView);

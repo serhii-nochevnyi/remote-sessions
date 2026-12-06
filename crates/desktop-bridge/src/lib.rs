@@ -580,10 +580,16 @@ struct Views {
     allocated: Arc<AtomicUsize>,
     paste_holds: HashMap<Uuid, PasteAdmission>,
     control_samples: HashMap<Uuid, ControlSample>,
+    #[cfg(target_os = "macos")]
+    installed: Option<Arc<installed_services::InstalledServices>>,
+    #[cfg(target_os = "macos")]
+    confirmed_services: HashMap<Uuid, installed_services::FreshAction>,
     #[cfg(debug_assertions)]
     attachment_probes: HashMap<Uuid, Weak<AttachmentProbeState>>,
     #[cfg(test)]
     paste_fixture: Option<mpsc::UnboundedSender<PasteFixtureFrame>>,
+    #[cfg(all(test, target_os = "macos", debug_assertions))]
+    writer_requests: Option<mpsc::UnboundedSender<String>>,
 }
 
 #[cfg(debug_assertions)]
@@ -679,6 +685,15 @@ async fn agent_request(
     directory: &Path,
     message: &Request,
 ) -> Result<Response> {
+    #[cfg(all(test, target_os = "macos", debug_assertions))]
+    if matches!(
+        message,
+        Request::AcquireTerminal { .. } | Request::Release { .. }
+    ) && let Some(registry) = _views.upgrade()
+        && let Some(trace) = &registry.lock().unwrap().writer_requests
+    {
+        let _ = trace.send(encode_local_observation(message)?);
+    }
     #[cfg(test)]
     if let Some(reply) = fixture_exchange(_views, message).await? {
         return Ok(reply);
@@ -1221,6 +1236,60 @@ struct View {
     cleanup_confirmations: AtomicU64,
 }
 impl View {
+    #[cfg(target_os = "macos")]
+    async fn writer_service_proof(
+        &self,
+        agent_pid: Option<u32>,
+    ) -> Result<Option<installed_services::FreshAction>> {
+        let registry = self.views.upgrade().context("View detached")?;
+        let (installed, history) = {
+            let views = registry.lock().unwrap();
+            (
+                views.installed.clone(),
+                views
+                    .restored_writers
+                    .get(&self.terminal.view_id)
+                    .map(|writer| writer.source.clone()),
+            )
+        };
+        let Some(installed) = installed else {
+            return Ok(None);
+        };
+        let proof = if let Some(ObserverSource::History(route)) = history.as_deref() {
+            let action = installed
+                .fresh_action()
+                .await
+                .map_err(|issue| anyhow::anyhow!("Installed W1 History unavailable ({issue:?})"))?;
+            installed
+                .check_history_open(
+                    &action,
+                    &route.pin,
+                    route.binding.session_id,
+                    self.terminal.target.runtime_id,
+                    || {
+                        ensure!(!self.closed() && !self.output_only(), "View detached");
+                        Ok(())
+                    },
+                )
+                .await?;
+            action
+        } else {
+            installed
+                .check_local_writer_admission(self, agent_pid)
+                .await?
+        };
+        ensure!(
+            registry
+                .lock()
+                .unwrap()
+                .confirmed_services
+                .get(&self.terminal.view_id)
+                .is_none_or(|confirmed| *confirmed == proof),
+            "Installed writer admission changed"
+        );
+        Ok(Some(proof))
+    }
+
     fn output_only(&self) -> bool {
         matches!(
             self.reader_state.load(Ordering::Acquire),
@@ -1451,17 +1520,35 @@ impl View {
             if self.output_drain_expired(views) {
                 Retirement::Typed(TerminalClosure::GeometryTimeout)
             } else {
-                match self.reader_state.load(Ordering::Acquire) {
-                    PAUSE | PAUSE_EOF | CHECK_EXIT if views.history_bindings.contains_key(&id) => {
-                        self.reader_state.store(PAUSE_EOF, Ordering::Release);
-                        return None;
+                let reader = self.reader_state.load(Ordering::Acquire);
+                if reader == DRAIN
+                    && views.observers.contains_key(&id)
+                    && let Some(deadline) = views.pending_grid_deadlines.get(&id)
+                {
+                    // @invariant: EOF before grid issuance drains the admitted observer bytes.
+                    self.reader_state.store(EXIT_DRAIN, Ordering::Release);
+                    if Instant::now() >= *deadline {
+                        Retirement::Typed(TerminalClosure::GeometryTimeout)
+                    } else {
+                        Retirement::Eof
                     }
-                    _ => match self.reader_state.swap(CLOSE, Ordering::AcqRel) {
-                        DRAIN | PAUSE | CHECK_EXIT => {
-                            Retirement::Typed(TerminalClosure::GeometryTimeout)
+                } else {
+                    match reader {
+                        PAUSE | PAUSE_EOF | CHECK_EXIT
+                            if views.history_bindings.contains_key(&id)
+                                || (views.observers.contains_key(&id)
+                                    && views.pending_grid_deadlines.contains_key(&id)) =>
+                        {
+                            self.reader_state.store(PAUSE_EOF, Ordering::Release);
+                            return None;
                         }
-                        _ => reason,
-                    },
+                        _ => match self.reader_state.swap(CLOSE, Ordering::AcqRel) {
+                            DRAIN | PAUSE | CHECK_EXIT => {
+                                Retirement::Typed(TerminalClosure::GeometryTimeout)
+                            }
+                            _ => reason,
+                        },
+                    }
                 }
             }
         } else {
@@ -1515,6 +1602,8 @@ impl View {
         views.pending_grid_deadlines.remove(&id);
         views.control_releases.remove(&id);
         views.restored_writers.remove(&id);
+        #[cfg(target_os = "macos")]
+        views.confirmed_services.remove(&id);
         views.forget_writer_candidate(&self.terminal);
         self.reader_state.store(CLOSE, Ordering::Release);
         if !self.reading.load(Ordering::Relaxed)
@@ -1923,6 +2012,15 @@ async fn refresh_control_attempt(view: &View, renew_only: bool, now: impl Fn() -
         },
     };
     let deadline = requested_at + INPUT_LEASE_TTL;
+    #[cfg(target_os = "macos")]
+    let admission = if matches!(&message, Request::AcquireTerminal { .. }) {
+        match view.writer_service_proof(None).await {
+            Ok(proof) if !view.closed() && !view.output_only() && now() < deadline => proof,
+            _ => return false,
+        }
+    } else {
+        None
+    };
     let result = match renewal_deadline {
         Some(expires) if expires <= requested_at => Err(anyhow::anyhow!("Writer lease expired")),
         Some(expires) => {
@@ -1933,11 +2031,23 @@ async fn refresh_control_attempt(view: &View, renew_only: bool, now: impl Fn() -
         }
         None => view.agent_request(&message).await,
     };
+    #[cfg(target_os = "macos")]
+    let service_current =
+        if let (Some(proof), Ok(Response::TerminalControl { .. })) = (&admission, &result) {
+            view.writer_service_proof(None)
+                .await
+                .is_ok_and(|current| current.as_ref() == Some(proof))
+        } else {
+            true
+        };
+    #[cfg(not(target_os = "macos"))]
+    let service_current = true;
     {
         let views = view.views.upgrade();
         let mut registry = views.as_ref().map(|views| views.lock().unwrap());
         let applied_at = now();
-        if !view.closed()
+        if service_current
+            && !view.closed()
             && !view.output_only()
             && applied_at < deadline
             && renewal_deadline.is_none_or(|expires| applied_at < expires)
@@ -2534,7 +2644,7 @@ fn arbitrate_status(
     let reader = view.reader_state.load(Ordering::Acquire);
     if changed {
         view.retire_locked(views, Retirement::Failed);
-    } else if closure.is_none() && reader != EXIT_DRAIN && reply.is_err() {
+    } else if closure.is_none() && reader != EXIT_DRAIN && (reply.is_err() || reader == PAUSE_EOF) {
         let deadline = match reader {
             RESUME => Some(Instant::now() + DRAIN_TIMEOUT),
             DRAIN | PAUSE | PAUSE_EOF => views.pending_grid_deadlines.get(&id).copied(),
@@ -2991,17 +3101,26 @@ async fn issue_grid(
     let output_drain = || {
         view.reader_state.load(Ordering::Acquire) == EXIT_DRAIN || view.drain_closure().is_some()
     };
-    if output_drain() {
-        return Ok(None);
-    }
-    ensure!(!view.closed() && !view.output_only(), "View detached");
-    let prepared = tokio::time::timeout(remaining, prepare_grid(view, status)).await;
-    drain_budget(output.drain_started, now())?;
     let registry = view.views.upgrade().context("View detached")?;
+    let eof_at_boundary = |views: &mut Views| -> Result<bool> {
+        if view.reader_state.load(Ordering::Acquire) == PAUSE_EOF {
+            arbitrate_status(views, view, &Ok(status.clone()))?;
+        }
+        Ok(output_drain())
+    };
+    {
+        let mut views = registry.lock().unwrap();
+        if eof_at_boundary(&mut views)? {
+            return Ok(None);
+        }
+        ensure!(!view.closed() && !view.output_only(), "View detached");
+    }
+    let prepared = tokio::time::timeout(remaining, prepare_grid(view, status.clone())).await;
     let mut views = registry.lock().unwrap();
-    if output_drain() {
+    if eof_at_boundary(&mut views)? {
         return Ok(None);
     }
+    drain_budget(output.drain_started, now())?;
     ensure!(!view.closed() && !view.output_only(), "View detached");
     let event = prepared.context(DRAIN_TIMEOUT_ERROR)??;
     views.pending_grid_deadlines.remove(&view.terminal.view_id);
@@ -3251,7 +3370,7 @@ pub struct DesktopBridge {
     views: Arc<Mutex<Views>>,
     creates: tokio::sync::Mutex<()>,
     #[cfg(target_os = "macos")]
-    installed: Option<installed_services::InstalledServices>,
+    installed: Option<Arc<installed_services::InstalledServices>>,
     #[cfg(test)]
     startup_gate: Mutex<Option<w1_terminal_tests::ViewGate>>,
     #[cfg(test)]
@@ -3276,7 +3395,9 @@ impl DesktopBridge {
     #[cfg(target_os = "macos")]
     pub fn installed(resources: Option<PathBuf>) -> Self {
         let mut bridge = Self::new(None, PathBuf::new());
-        bridge.installed = Some(installed_services::InstalledServices::new(resources));
+        bridge.installed = Some(Arc::new(installed_services::InstalledServices::new(
+            resources,
+        )));
         bridge
     }
 
@@ -3641,6 +3762,8 @@ impl DesktopBridge {
             terminal,
             expected,
             async |view, restored| {
+                #[cfg(target_os = "macos")]
+                let services = view.writer_service_proof(Some(expected.agent_pid)).await?;
                 let check_upgrade = || {
                     restored
                         .filter(|writer| writer.upgrade.is_some())
@@ -3678,17 +3801,7 @@ impl DesktopBridge {
                         );
                         check_upgrade()?;
                     }
-                    Some(ObserverSource::Local) | None =>
-                    {
-                        #[cfg(target_os = "macos")]
-                        if let Some(installed) = &self.installed {
-                            installed
-                                .check_local_writer_admission(view, expected.agent_pid)
-                                .await?;
-                            self.check_generation(generation)?;
-                            check_upgrade()?;
-                        }
-                    }
+                    Some(ObserverSource::Local) | None => {}
                 }
                 let current = inventory(&view.views, &view.directory).await?;
                 ensure!(
@@ -3704,6 +3817,20 @@ impl DesktopBridge {
                 if let Some(observer) = check_upgrade()? {
                     observable_status(&observer).await?;
                     client_grid(&observer).await?;
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let current = view.writer_service_proof(Some(expected.agent_pid)).await?;
+                    ensure!(services == current, "Installed writer admission changed");
+                    self.check_generation(generation)?;
+                    check_upgrade()?;
+                    if let Some(current) = current {
+                        let mut views = self.views.lock().unwrap();
+                        views.writer_candidate(&view.terminal, expected)?;
+                        views
+                            .confirmed_services
+                            .insert(view.terminal.view_id, current);
+                    }
                 }
                 Ok(())
             },
@@ -3852,6 +3979,21 @@ impl DesktopBridge {
             control.lease.is_none(),
             "Terminal candidate already controls the terminal"
         );
+        #[cfg(target_os = "macos")]
+        let services = tokio::time::timeout_at(
+            expires.into(),
+            view.writer_service_proof(Some(expected.agent_pid)),
+        )
+        .await
+        .context("Terminal candidate expired")??;
+        self.views
+            .lock()
+            .unwrap()
+            .check_upgrade_writer(view, expected, writer)?;
+        ensure!(
+            view.reader_state.load(Ordering::Acquire) == RESUME,
+            "Terminal grid acknowledgement required"
+        );
         let requested_at = Instant::now();
         ensure!(requested_at < expires, "Terminal candidate expired");
         let lease_deadline = requested_at + INPUT_LEASE_TTL;
@@ -3886,7 +4028,15 @@ impl DesktopBridge {
                     biased;
                     _ = view.retired() => Err(anyhow::anyhow!("Terminal candidate is no longer current")),
                     _ = observer.retired() => Err(anyhow::anyhow!("Terminal observer is no longer current")),
-                    proof = tokio::time::timeout_at(deadline.into(), corroborate_grant(view, observer, writer, epoch)) => {
+                    proof = tokio::time::timeout_at(deadline.into(), async {
+                        corroborate_grant(view, observer, writer, epoch).await?;
+                        #[cfg(target_os = "macos")]
+                        ensure!(
+                            services == view.writer_service_proof(Some(expected.agent_pid)).await?,
+                            "Installed writer admission changed"
+                        );
+                        Ok::<_, anyhow::Error>(())
+                    }) => {
                         proof.context("Terminal candidate expired").and_then(|result| result)
                     }
                 }
@@ -4290,6 +4440,10 @@ impl DesktopBridge {
             generation == self.generation.load(Ordering::SeqCst),
             "View context changed"
         );
+        #[cfg(target_os = "macos")]
+        if let Some(installed) = &self.installed {
+            views.installed.get_or_insert_with(|| installed.clone());
+        }
         let producer = view.clone();
         let (start, begin) = std::sync::mpsc::channel();
         let reader = std::thread::Builder::new()
@@ -8066,6 +8220,77 @@ mod tests {
     #[tokio::test]
     async fn w3_issued_grid_observer_drains_delayed_eof() {
         observer_drains_delayed_eof(ObserverGap::NoBoundary).await;
+    }
+
+    #[tokio::test]
+    async fn w3_issued_grid_observer_eof_before_first_grid() {
+        for at_boundary in [false, true] {
+            let ipc = PasteIpc::new();
+            let allocation = ipc.bridge.reserve(0, None).unwrap();
+            let (view, sender) = ipc.attach_with_slots(Arc::downgrade(&allocation), 4);
+            let id = view.terminal.view_id.to_string();
+            ipc.bridge
+                .views
+                .lock()
+                .unwrap()
+                .observers
+                .insert(view.terminal.view_id, Arc::new(ObserverSource::Local));
+            let mut status = {
+                let mut output = view.output.lock().await;
+                output.refresh_at = Instant::now();
+                output.status.clone()
+            };
+            status.committed.revision += 1;
+            let (first, ()) = tokio::join!(ipc.bridge.read(&id), async {
+                let (peer, request) = ipc.receive().await;
+                assert!(matches!(request, Request::TerminalStatus { .. }));
+                PasteIpc::reply(
+                    peer,
+                    Response::TerminalStatus {
+                        status: status.clone(),
+                    },
+                );
+            });
+            assert!(first.unwrap().geometry.is_none());
+            assert_eq!(view.reader_state.load(Ordering::Acquire), DRAIN);
+
+            let mut publisher = PtyPublisher::new(sender);
+            if at_boundary {
+                view.output.lock().await.refresh_at = Instant::now() + DRAIN_TIMEOUT;
+                view.reader_state.store(PAUSE, Ordering::Release);
+                assert!(view.publish(&mut publisher, PtyRead::Boundary));
+                let (read, ()) = tokio::join!(ipc.bridge.read(&id), async {
+                    let (peer, request) = ipc.receive().await;
+                    assert!(matches!(request, Request::TerminalStatus { .. }));
+                    assert!(view.publish(&mut publisher, PtyRead::Bytes(b"first")));
+                    assert!(view.publish(&mut publisher, PtyRead::Bytes(b" second")));
+                    view.retire(Retirement::Eof);
+                    assert_eq!(view.reader_state.load(Ordering::Acquire), PAUSE_EOF);
+                    PasteIpc::reply(peer, Response::TerminalStatus { status });
+                });
+                let boundary = read.unwrap();
+                assert!(
+                    boundary.geometry.is_none() && boundary.data.is_empty() && !boundary.writable
+                );
+            } else {
+                assert!(view.publish(&mut publisher, PtyRead::Bytes(b"first")));
+                assert!(view.publish(&mut publisher, PtyRead::Bytes(b" second")));
+                view.retire(Retirement::Eof);
+            }
+            let mut bytes = Vec::new();
+            loop {
+                let chunk = ipc.bridge.read(&id).await.unwrap();
+                assert!(!chunk.writable && !chunk.observer_ready && chunk.geometry.is_none());
+                if chunk.closed {
+                    assert_eq!(chunk.closure, Some(TerminalClosure::Eof));
+                    break;
+                }
+                assert!(!chunk.data.is_empty());
+                bytes.extend(chunk.data);
+            }
+            assert_eq!(bytes, b"first second");
+            ipc.no_request().await;
+        }
     }
 
     #[tokio::test]

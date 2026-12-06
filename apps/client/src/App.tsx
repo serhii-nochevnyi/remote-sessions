@@ -264,7 +264,7 @@ export default function App() {
     try {
       const status = await invoke<LocalServiceStatus>(serviceCommands[action]);
       if (serviceRequest.current !== request) return;
-      if (action === "check" && mode === "foreground" &&
+      if ((action === "check" || (action === "repair" && serviceReady(status))) && mode === "foreground" &&
           (serviceReady(status) || catalogOnlyFault(status)) &&
           (restoration || (!serviceReady(currentServices.current) && !catalogOnlyFault(currentServices.current)))) {
         diagnosticInventory.current = { restoration };
@@ -1263,8 +1263,9 @@ export default function App() {
     : serviceFault ? "Не вдалося перевірити локальні служби. Повторіть перевірку."
     : services?.issue ? serviceIssues[services.issue]
     : serviceResult;
-  function recheckServices() {
+  function recoverServices(action: "check" | "repair") {
     if (serviceRequest.current && !serviceRequest.current.background) return;
+    if (action === "repair" && (!recoveryActions(currentServices.current).repair || createDialogActive.current)) return;
     const id = store.current.views.active;
     const tab = id ? savedTab(store.current, id) : null;
     const row = tab?.sessionId ? historyCurrent.current?.get(tab.sessionId) : undefined;
@@ -1274,13 +1275,13 @@ export default function App() {
       : null;
     if (restoration) deferredW1Tabs.current.add(restoration.runtimeId);
     recheckRestoration.current = restoration;
-    void inspectServices("check", "foreground", restoration);
+    void inspectServices(action, "foreground", restoration);
   }
   const serviceControls = (setup: boolean) => <div className="terminal-controls" style={{ justifyContent: setup ? "center" : undefined }}>
     {diagnostics.actions.setup && <button style={{ background: "var(--active)", color: "var(--accent)", maxWidth: "100%", overflowWrap: "anywhere" }}
       disabled={serviceAction !== null} onClick={() => void inspectServices("setup")}>Налаштувати локальні служби</button>}
-    {diagnostics.actions.recheck && <button disabled={serviceAction !== null} onClick={recheckServices}>Перевірити знову</button>}
-    {diagnostics.actions.repair && <button disabled={serviceAction !== null || createOpen} onClick={() => void inspectServices("repair")}>Відновити агент</button>}
+    {diagnostics.actions.recheck && <button disabled={serviceAction !== null} onClick={() => recoverServices("check")}>Перевірити знову</button>}
+    {diagnostics.actions.repair && <button disabled={serviceAction !== null || createOpen} onClick={() => recoverServices("repair")}>Відновити агент</button>}
   </div>;
   const groups = historyWorkspaceGroups(history.rows ?? []);
   return <div ref={app} className={`app${localDesktop ? " desktop" : ""}${activeId ? " has-session" : ""}${expanded && activeId && !showServicePanel ? " expanded" : ""}`}

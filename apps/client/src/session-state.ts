@@ -554,9 +554,9 @@ function localHistoryClaimsW1(row: SessionHistoryRow, binding: TerminalHistorySc
 
 function historyConflicts(row: SessionHistoryRow, binding: TerminalHistoryScope): boolean {
   const { identity, terminal } = binding;
-  if (identity.historySourceId && row.session_id !== identity.sessionId &&
+  if (row.session_id !== identity.sessionId &&
       (row.runtime_id === terminal.target.runtime_id ||
-        row.original_owner?.runtimes.some(runtime => runtime.runtime_id === terminal.target.runtime_id))) {
+        (identity.historySourceId && row.original_owner?.runtimes.some(runtime => runtime.runtime_id === terminal.target.runtime_id)))) {
     return true;
   }
   return row.session_id === identity.sessionId &&
@@ -1144,7 +1144,7 @@ export function confirmMountedWriter(
     }
     if (!scope.owns(terminal.view_id)) return;
     const access = updateMountedStream(stream);
-    if (access === "stale") return;
+    if (access === "stale" || access === "draining") return;
     if (candidate.historyAdmission?.current() === false || (admit && (!canConfirm() || !admit()))) {
       scope.retire();
       return;
@@ -1423,7 +1423,9 @@ export async function runMountedTerminalStream(stream: MountedStream) {
       if (!active()) return;
       const observerReady = chunk.observer_ready === true;
       if (!observerReady) stream.observerReadiness?.clear();
-      if (confirmation.pending && chunk.closure?.reason === "eof") await confirmation.settled;
+      if (confirmation.pending && chunk.closure?.reason === "eof" && stream.access() !== "draining") {
+        await confirmation.settled;
+      }
       if (!active()) return;
       if (confirmation.recovery) {
         if (!await recover(confirmation.recovery, chunk)) return;
