@@ -174,6 +174,7 @@ export interface BoundTerminal {
   readonly identity: InventoryIdentity;
   readonly terminal: TerminalScope;
   readonly mountKey: string;
+  readonly openedFromLocalHistory?: true;
   readonly readOnly?: true;
   readonly restoredControl?: true;
   readonly controlFromViewId?: string;
@@ -233,6 +234,7 @@ export interface TerminalAttachmentIntent {
   readonly runtime: RuntimeInfo;
   readonly reconnect?: true;
   readonly restoredSelection?: number;
+  readonly historySelection?: number;
   readonly controlFrom?: BoundTerminal;
   readonly historyAdmission?: {
     current(): boolean;
@@ -341,19 +343,15 @@ export function mountedTerminal(
       ? { mode: "draining", key: bound.mountKey, outputOnly: bound }
       : { mode: "missing" };
   }
-  if (bound && state === "bound" && (!runtime || runtime.exited)) {
+  if (bound && state === "bound" && (!runtime || runtime.exited || (!ready && sameAgent))) {
     return !inventory || sameAgent
-      ? { mode: "observe", key: bound.mountKey, observation: bound, awaitingEvidence: true }
+      ? { mode: "observe", key: bound.mountKey, observation: bound,
+        ...(!runtime || !observesPane(runtime, bound) ? { awaitingEvidence: true as const } : {}) }
       : { mode: "missing" };
   }
   if (inventory && !runtime) return { mode: "missing" };
   if (runtime?.exited) return { mode: "exited" };
-  if (!ready) {
-    if (bound && state === "bound" && inventory?.agent_pid === bound.identity.agentPid && runtime && observesPane(runtime, bound)) {
-      return { mode: "observe", key: bound.mountKey, observation: bound };
-    }
-    return { mode: inventory ? "pending" : "offline" };
-  }
+  if (!ready) return { mode: inventory ? "pending" : "offline" };
   if (!expected) return { mode: inventory ? "pending" : "offline" };
   if (!inventory || !runtime) return bound ? { mode: "pending", key: bound.mountKey } : { mode: "offline" };
   if (!runtime.pane_id || !runtime.pane_pid) return { mode: "missing" };
@@ -386,6 +384,7 @@ export function terminalPanel(
   selection: number,
   ready = true,
   historyObserver?: W1HistoryIntent,
+  retainObservation = false,
 ): MountedTerminal {
   if (closed || record?.state === "closed" || !views.open.includes(id)) return { mode: "missing" };
   const reconnectFrom = record?.reconnectFrom;
@@ -406,9 +405,10 @@ export function terminalPanel(
       ...(mounted.intent ? { intent: { ...mounted.intent, reconnect: true } } : {}),
     };
   }
+  if (retainObservation && mounted.observation) return { ...mounted, awaitingEvidence: true };
   if (views.active === id) {
     return historyObserver && mounted.intent?.identity.historySourceId === historyObserver.historySourceId
-      ? withObserverControl(mounted, current, selection) : mounted;
+      ? withObserverControl({ ...mounted, intent: { ...mounted.intent, historySelection: selection } }, current, selection) : mounted;
   }
   return mounted.outputOnly
     ? { mode: mounted.mode, key: mounted.outputOnly.mountKey, outputOnly: mounted.outputOnly } : { mode: "inactive" };
@@ -422,6 +422,7 @@ export function restoredTerminalPanel(
   selection: number,
   observedInventory = verified?.inventory ?? null,
   ready = true,
+  retainObservation = false,
 ): MountedTerminal {
   const id = tab.runtimeId;
   if (!views.open.includes(id)) return { mode: "inactive" };
@@ -430,7 +431,7 @@ export function restoredTerminalPanel(
   const exact = verified && tab.sessionId === verified.identity.sessionId && id === verified.runtime.runtime_id ? verified : undefined;
   if (!exact && !bound) return { mode: views.active === id ? "missing" : "inactive" };
   const mounted = terminalPanel(views, id, exact?.inventory ?? observedInventory, exact?.identity ?? bound?.identity,
-    record, false, selection, ready && exact !== undefined);
+    record, false, selection, ready && exact !== undefined, undefined, retainObservation && (!ready || !exact));
   if (!mounted.intent) return mounted;
   return withObserverControl({ ...mounted, intent: { ...mounted.intent, restoredSelection: selection } }, record, selection);
 }
@@ -581,12 +582,12 @@ function exactHistoryExit(row: SessionHistoryRow, binding: TerminalHistoryScope)
   return row.observation === "confirmed_exited" && matchesTerminalHistory(row, binding);
 }
 
-export function terminalHistoryRow(
+export function terminalHistoryRow<Row extends SessionHistoryRow>(
   binding: TerminalHistoryScope,
-  rows: ReadonlyMap<string, SessionHistoryRow> | readonly SessionHistoryRow[],
-): SessionHistoryRow | undefined {
-  let matching: SessionHistoryRow | undefined;
-  let exit: SessionHistoryRow | undefined;
+  rows: ReadonlyMap<string, Row> | readonly Row[],
+): Row | undefined {
+  let matching: Row | undefined;
+  let exit: Row | undefined;
   for (const row of rows.values()) {
     if (localHistoryClaimsW1(row, binding) || historyConflicts(row, binding)) return row;
     if (row.session_id === binding.identity.sessionId) {
@@ -818,16 +819,17 @@ export async function attachCurrentTerminal(
             : !sameInventoryIdentity(previous.identity, intent.identity))))) return;
     return intent;
   };
-  const historyAdmission = current()?.historyAdmission;
+  const entry = current();
   if (await (cancelled ? Promise.race([detached, cancelled]) : detached) === false) return;
   const intent = admissible();
-  if (!intent || intent.historyAdmission !== historyAdmission) return;
+  if (!intent || intent.historyAdmission !== entry?.historyAdmission || intent.restoredSelection !== entry?.restoredSelection ||
+      intent.historySelection !== entry?.historySelection) return;
   const { identity } = intent;
   const stillCurrent = () => {
     const latest = admissible();
     return latest && latest.mode === intent.mode && latest.reconnect === intent.reconnect &&
       latest.restoredSelection === intent.restoredSelection && latest.controlFrom === intent.controlFrom &&
-      latest.historyAdmission === intent.historyAdmission &&
+      latest.historySelection === intent.historySelection && latest.historyAdmission === intent.historyAdmission &&
       sameInventoryIdentity(identity, latest.identity) &&
       sameRuntime(latest.runtime, intent.runtime) ? latest : undefined;
   };
@@ -909,6 +911,7 @@ export async function attachCurrentTerminal(
   }
   const binding: BoundTerminal = {
     identity, terminal, mountKey: previous?.mountKey ?? `${runtimeId}:${identity.agentPid}`,
+    ...(intent.historyAdmission || previous?.openedFromLocalHistory ? { openedFromLocalHistory: true as const } : {}),
     ...(mode === "observer" && (restored || identity.historySourceId) ? { readOnly: true as const } : {}),
     ...(intent.controlFrom ? { restoredControl: true as const, controlFromViewId: intent.controlFrom.terminal.view_id } : {}),
     ...(ownerInventory ? { ownerInventory } : {}),
@@ -1035,17 +1038,20 @@ export function confirmMountedWriter(
   admit?: () => boolean,
 ): MountedConfirmation {
   const { scope } = stream;
-  const { binding, runtime } = candidate;
+  const { binding, runtime, historyAdmission } = candidate;
   const { terminal, identity } = binding;
   const initialIntent = current().intent;
   const restored = initialIntent?.controlFrom;
   let confirmed = false;
   let historyWriterLost = false;
+  const historyCurrent = (intent: TerminalAttachmentIntent | undefined) =>
+    !historyAdmission || (intent?.historyAdmission === historyAdmission && historyAdmission.current());
   const canConfirm = () => {
     const mounted = current();
     const { intent } = mounted;
     return !lost && !historyWriterLost && mode === "ordinary" && !binding.readOnly && scope.owns(terminal.view_id) && stream.access() === "attached" &&
       mayRestore() && intent?.mode === "live" &&
+      (confirmed || historyCurrent(intent)) &&
       (confirmed && binding.restoredControl ? mounted.observerControl?.binding === binding :
         intent.controlFrom === restored && (intent.restoredSelection === undefined || restored !== undefined) &&
         intent.restoredSelection === initialIntent?.restoredSelection) &&
@@ -1061,7 +1067,7 @@ export function confirmMountedWriter(
   let recovery: ConfirmationRecovery | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let evidenceTimer: ReturnType<typeof setTimeout> | undefined;
-  let drainTimer: ReturnType<typeof setTimeout> | undefined;
+  let readDeadlineTimer: ReturnType<typeof setTimeout> | undefined;
   let evidenceDeadline: number | undefined;
   let beginDrain!: (draining: true) => void;
   const draining = new Promise<true>(resolve => { beginDrain = resolve; });
@@ -1070,16 +1076,25 @@ export function confirmMountedWriter(
     evidenceTimer = undefined;
     evidenceDeadline = undefined;
   }
+  function armReadDeadline() {
+    if (readDeadlineTimer !== undefined) return;
+    clearTimeout(timer);
+    if (evidenceTimer !== undefined && evidenceDeadline !== undefined && evidenceDeadline <= (recovery?.deadline ?? Infinity)) {
+      readDeadlineTimer = evidenceTimer;
+      evidenceTimer = undefined;
+      evidenceDeadline = undefined;
+      return;
+    }
+    const deadline = Math.min(recovery?.deadline ?? Infinity, performance.now() + terminalDrainTimeout);
+    readDeadlineTimer = setTimeout(() => scope.retire(), Math.max(0, Math.ceil(deadline - performance.now())));
+  }
   function updateEligibility(access: StreamAccess) {
-    if (candidate.historyAdmission && !confirmed && access !== "attached") historyWriterLost = true;
-    if (access === "draining" && drainTimer === undefined) {
-      const deadline = Math.min(evidenceDeadline ?? Infinity, recovery?.deadline ?? Infinity,
-        performance.now() + terminalDrainTimeout);
-      clearTimeout(timer);
-      drainTimer = setTimeout(() => scope.retire(), Math.max(0, Math.ceil(deadline - performance.now())));
+    if (historyAdmission && !confirmed && access !== "attached") historyWriterLost = true;
+    if (access === "draining") {
+      armReadDeadline();
       beginDrain(true);
     }
-    if (access === "retaining") {
+    if (access === "retaining" && readDeadlineTimer === undefined) {
       if (evidenceTimer === undefined) {
         evidenceDeadline = performance.now() + terminalDrainTimeout;
         evidenceTimer = setTimeout(() => scope.retire(), terminalDrainTimeout);
@@ -1104,12 +1119,14 @@ export function confirmMountedWriter(
       if (!scope.owns(terminal.view_id)) return;
       const access = updateMountedStream(stream, confirmation);
       if (access === "stale") return;
-      const deadline = performance.now() + terminalDrainTimeout;
       // @security: This candidate stays disarmed even if inventory enrichment or a writable sample returns.
       refused = true;
       scope.setInputEligible(false);
       stream.revokeMutations();
-      if (access === "draining") {
+      // The adopted History View already has read custody and its native stream checks the terminal scope.
+      if (access === "draining" || historyAdmission) {
+        armReadDeadline();
+        resetEvidenceTimer();
         recovering();
         return;
       }
@@ -1119,6 +1136,7 @@ export function confirmMountedWriter(
       }
       const hasMountedObservation = () => current().observation === binding;
       const wasObserving = hasMountedObservation();
+      const deadline = performance.now() + terminalDrainTimeout;
       const active = () => {
         if (!scope.owns(terminal.view_id)) return false;
         const access = updateMountedStream(stream, confirmation);
@@ -1170,9 +1188,11 @@ export function confirmMountedWriter(
     if (!scope.owns(terminal.view_id)) return;
     const access = updateMountedStream(stream, confirmation);
     if (access === "stale" || access === "draining") return;
-    if (historyWriterLost || candidate.historyAdmission?.current() === false) {
+    if (historyWriterLost || !historyCurrent(current().intent)) {
       // A late native grant cannot arm a History writer whose admission has lapsed.
       refused = true;
+      armReadDeadline();
+      resetEvidenceTimer();
       recovering();
       return;
     }
@@ -1180,7 +1200,7 @@ export function confirmMountedWriter(
       scope.retire();
       return;
     }
-    candidate.historyAdmission?.complete();
+    historyAdmission?.complete();
     confirmed = true;
     updateEligibility(access);
   }
@@ -1224,7 +1244,7 @@ export function confirmMountedWriter(
     stop() {
       clearTimeout(timer);
       resetEvidenceTimer();
-      clearTimeout(drainTimer);
+      clearTimeout(readDeadlineTimer);
     },
   };
   if (!restored) startConfirmation();
@@ -1372,12 +1392,12 @@ export async function runMountedTerminalStream(stream: MountedStream) {
       return true;
     };
     async function releaseDrain(chunk?: Chunk) {
+      if (chunk) validateScope(chunk);
       confirmation.resumeObservation();
       for (const frame of held) {
         if (!(await render(frame)).rendered) return false;
       }
       if (!chunk) return true;
-      validateScope(chunk);
       if (chunk.closure) {
         if (chunk.closure.reason === "eof") finish(true);
         else {
@@ -1481,7 +1501,7 @@ export async function runMountedTerminalStream(stream: MountedStream) {
       if (!active()) return;
       const observerReady = chunk.observer_ready === true;
       if (!observerReady) stream.observerReadiness?.clear();
-      if (confirmation.pending && chunk.closure?.reason === "eof" && stream.access() !== "draining") {
+      if (confirmation.pending && !binding.openedFromLocalHistory && chunk.closure?.reason === "eof" && stream.access() !== "draining") {
         await confirmation.settled;
       }
       if (!active()) return;

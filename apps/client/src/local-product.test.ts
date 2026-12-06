@@ -318,6 +318,7 @@ function productFixture(initialRows: readonly FixtureHistoryRow[], initialFault:
   const localRuntime = terminalFixture?.managed?.runtime ?? terminalFixture?.localRuntime;
   const host = {
     readiness: terminalFixture?.readiness ?? service,
+    repairWait: undefined as Promise<LocalServiceStatus> | undefined,
     codex: "missing",
     historyFault: initialFault,
     pendingExit: false,
@@ -349,7 +350,8 @@ function productFixture(initialRows: readonly FixtureHistoryRow[], initialFault:
   function invoke(command: string, args: Omit<FixtureCall, "command" | "op">) {
     const { reference, presented, request } = args;
     calls.push({ command, ...args, ...(request ? { op: request.op } : {}) });
-    if (command === "local_service_status" || command === "local_repair_agent") return host.readiness;
+    if (command === "local_service_status") return host.readiness;
+    if (command === "local_repair_agent") return host.repairWait ?? host.readiness;
     if (command === "local_window_fullscreen") return false;
     if (command === "local_inventory") return host.inventory();
     if (terminalFixture) {
@@ -796,23 +798,31 @@ test("A superseded Recheck inventory cannot release the current W1 restoration",
   }, { tab: w1Tab, readiness: service });
 });
 
-test("Repair releases a deferred W1 tab after fresh inventory and History", async () => {
+test("One History observation after Repair restores a deferred W1 tab while local inventory waits", async () => {
   await withProductFixture([unavailableW1Owner], null, async fixture => {
     const { host, calls } = fixture;
-    await fixture.click(recheck);
     const [historyPoll] = fixture.timerIds(5000, true);
     const attaches = () => calls.filter(call => call.command === "terminal_attach");
+    let repair!: (status: LocalServiceStatus) => void;
+    host.repairWait = new Promise(resolve => { repair = resolve; });
     let publish!: (sample: Inventory) => void;
-    const inventory = new Promise<Inventory>(resolve => { publish = resolve; });
-    host.readiness = service;
-    host.inventory = () => inventory;
+    host.inventory = () => new Promise(resolve => { publish = resolve; });
     await fixture.click("Відновити агент");
+
+    let earlierHistory!: () => void;
+    host.historyWait = new Promise<void>(resolve => { earlierHistory = resolve; });
     fixture.setCatalog([w1Row]);
     await fixture.tick(historyPoll);
     assert.deepEqual(attaches(), []);
-    await act(async () => { publish({ agent_pid: 45, runtimes: [] }); });
+    await act(async () => { repair(service); });
+    await act(async () => { earlierHistory(); });
     assert.deepEqual(attaches(), []);
+
+    host.historyWait = undefined;
     await fixture.tick(historyPoll);
+    assert.deepEqual(attaches(), [w1ObserverAttach]);
+    assert(fixture.container.find(node => node.attributes.has("data-terminal-attached")));
+    await act(async () => { publish({ agent_pid: 45, runtimes: [] }); });
     assert.deepEqual(attaches(), [w1ObserverAttach]);
     assert(!calls.some(call => call.command === "terminal_confirm_writer"));
   }, { tab: w1Tab, readiness: unavailableAgent });
@@ -1105,7 +1115,7 @@ for (const publication of ["identical claim", "provider", "conflict", "competing
   });
 }
 
-for (const publication of ["exact", "conflict first", "conflict last", "unavailable"] as const) {
+for (const publication of ["exact", "conflict first", "conflict last", "unavailable", "reselection"] as const) {
   test(`Legacy History revalidates ${publication} before adopting a parked View`, async () => {
     await withProductFixture([legacyRow], null, async fixture => {
       const { calls, container, host } = fixture;
@@ -1122,6 +1132,12 @@ for (const publication of ["exact", "conflict first", "conflict last", "unavaila
       if (publication === "unavailable") host.historyFault = "History temporarily unavailable";
       const [poll] = fixture.timerIds(5000, true);
       await fixture.tick(poll);
+      if (publication === "reselection") {
+        await fixture.click("← Усі сесії");
+        const tab = container.find(node => node.attributes.get("id") === `tab-${legacyRuntime.runtime_id}`);
+        assert(tab);
+        await act(async () => { tab.click(); });
+      }
       host.attachWait = undefined;
       await act(async () => { release(); });
       const view = testId(40);
@@ -1154,7 +1170,7 @@ const typedEof: Chunk = {
   data: [], writable: false, closed: true, status: null, geometry: null, closure: { reason: "eof" },
 };
 
-for (const outcome of ["confirmed", "refused", "refused before exit", "after EOF"] as const) {
+for (const outcome of ["confirmed", "refused", "refused before exit", "after EOF", "after deadline"] as const) {
   test(`Managed History drains its bound View with writer confirmation ${outcome}`, async () => {
     const { managed, exposure, row } = managedFixture("codex");
     await withProductFixture([row], null, async fixture => {
@@ -1172,22 +1188,19 @@ for (const outcome of ["confirmed", "refused", "refused before exit", "after EOF
       assert(renderer?.opened);
       assert.deepEqual(renderer.output, [65]);
 
-      let releaseInventory: (() => void) | undefined;
-      if (outcome === "refused before exit") {
-        host.inventory = () => new Promise(resolve => {
-          releaseInventory = () => resolve({ agent_pid: 41, runtimes: [] });
-        });
-        await act(async () => { refuse(Error("Writer refused before exit was observed")); });
-        assert(releaseInventory);
-      } else {
-        host.inventory = () => ({ agent_pid: 41, runtimes: [] });
-        const polls = fixture.timerIds(1000, false);
-        await fixture.tick(polls[polls.length - 1]);
-      }
+      host.inventory = () => ({ agent_pid: 41, runtimes: [] });
+      const polls = fixture.timerIds(1000, false);
+      await fixture.tick(polls[polls.length - 1]);
+      const beforeRefusal = calls.length;
+      if (outcome === "refused before exit") await act(async () => { refuse(Error("Writer refused before exit was observed")); });
+      const [originalDeadline] = fixture.timerIds(9_000, false, 10_000);
+      assert(originalDeadline !== undefined);
+      assert.deepEqual(operations(calls.slice(beforeRefusal)), []);
+
       fixture.setCatalog([{ ...row, observation: "confirmed_exited", can_stop: false }]);
       await fixture.tick(fixture.timerIds(5000, true)[0]);
       const [deadline] = fixture.timerIds(9_000, false, 10_000);
-      assert(deadline !== undefined);
+      assert.equal(deadline, originalDeadline);
       assert.match(container.textContent, /читаємо останній вивід/);
       if (outcome === "confirmed") await act(async () => { confirm(); });
       if (outcome === "refused") await act(async () => { refuse(Error("Runtime exited")); });
@@ -1204,13 +1217,20 @@ for (const outcome of ["confirmed", "refused", "refused before exit", "after EOF
           data: [byte], writable: false, closed: false, status: null, geometry: null,
         });
       }
+      if (outcome === "after deadline") {
+        await fixture.tick(deadline);
+        await act(async () => { refuse(Error("Writer refused after the original deadline")); });
+        assert.deepEqual(renderer.output, [65, 66, 67]);
+        assert.equal(renderer.disposed, true);
+        assert.deepEqual(calls.filter(call => call.command === "terminal_detach").map(call => call.viewId), [view]);
+        assert.equal(calls.filter(call => call.command === "terminal_attach").length, 1);
+        return;
+      }
       await fixture.deliver(view, typedEof);
       assert.deepEqual(calls.filter(call => call.command === "terminal_detach").map(call => call.viewId), [view]);
       assert.match(container.textContent, /Процес завершився · режим перегляду/);
       assert.deepEqual(fixture.timerIds(9_000, false, 10_000), []);
       if (outcome === "after EOF") await act(async () => { confirm(); });
-      const release = releaseInventory;
-      if (release) await act(async () => { release(); });
       assert.deepEqual(renderer.output, [65, 66, 67]);
       assert.equal(renderer.disposed, false);
       assert.equal(calls.filter(call => call.command === "terminal_attach").length, 1);
@@ -1219,7 +1239,7 @@ for (const outcome of ["confirmed", "refused", "refused before exit", "after EOF
   });
 }
 
-for (const outcome of ["late grant", "late refusal", "replacement pane"] as const) {
+for (const outcome of ["prior grant", "late grant", "late refusal", "EOF before confirmation", "replacement pane"] as const) {
   test(`Catalog-only loss keeps the bound History renderer read-only until ${outcome === "replacement pane" ? "pane replacement" : "EOF"} (${outcome})`, async () => {
     const { managed, exposure, row } = managedFixture("codex");
     await withProductFixture([row], null, async fixture => {
@@ -1227,12 +1247,14 @@ for (const outcome of ["late grant", "late refusal", "replacement pane"] as cons
       const view = testId(40);
       let settle!: () => void;
       host.confirmWriter = () => new Promise<void>((resolve, reject) => {
-        settle = outcome === "late grant" ? resolve : () => reject(Error("Candidate lost its catalog proof"));
+        settle = outcome === "prior grant" || outcome === "late grant" ? resolve
+          : () => reject(Error("Candidate lost its catalog proof"));
       });
       host.createStatus = () => Promise.reject(Error("Create status unavailable"));
       await fixture.click("Відкрити Exact managed session");
       const [renderer] = await fixture.renderedTerminals();
       assert(renderer?.opened);
+      if (outcome === "prior grant") await act(async () => { settle(); });
       // The native wire shape encodes an unverified managed runtime as
       // managed with both operation and workspace omitted; parseInventory
       // normalizes that to origin="unverified".
@@ -1246,9 +1268,19 @@ for (const outcome of ["late grant", "late refusal", "replacement pane"] as cons
       assert.equal(renderer.disposed, false);
       assert.match(container.textContent, /режим перегляду/);
       assert(!calls.some(call => call.command === "terminal_detach"));
-      if (outcome === "late refusal") {
+      if (outcome === "prior grant" || outcome === "late refusal" || outcome === "EOF before confirmation") {
         host.historyFault = "History temporarily unavailable";
         await fixture.tick(historyPoll);
+        host.inventory = () => ({ agent_pid: 41, runtimes: [{ ...degraded, pane_pid: null }] });
+        const timers = fixture.timerIds(1000, false);
+        await fixture.tick(timers[timers.length - 1]);
+        const [deadline] = fixture.timerIds(9_000, false, 10_000);
+        assert(deadline !== undefined);
+        await fixture.click("← Усі сесії");
+        const tab = container.find(node => node.attributes.get("id") === `tab-${managed.runtime.runtime_id}`);
+        assert(tab);
+        await act(async () => { tab.click(); });
+        assert.deepEqual(fixture.timerIds(9_000, false, 10_000), [deadline]);
       }
       if (outcome === "late grant") {
         host.readiness = service;
@@ -1258,7 +1290,7 @@ for (const outcome of ["late grant", "late refusal", "replacement pane"] as cons
         await fixture.tick(timers[timers.length - 1]);
       }
       assert.equal(renderer.disposed, false);
-      await act(async () => { settle(); });
+      if (outcome !== "prior grant" && outcome !== "EOF before confirmation") await act(async () => { settle(); });
       await fixture.deliver(view, {
         data: [66], closed: false, writable: true, geometry: null, paste_incarnation: testId(44),
         status: { ...fixture.terminalStatus(view), epoch: { agent: w1Status.terminal.agent_epoch, owner: testId(45) } },
@@ -1272,6 +1304,11 @@ for (const outcome of ["late grant", "late refusal", "replacement pane"] as cons
         await fixture.tick(timers[timers.length - 1]);
         await act(async () => { await Promise.resolve(); await Promise.resolve(); });
         assert.equal(renderer.disposed, true);
+      } else if (outcome === "EOF before confirmation") {
+        await fixture.deliver(view, typedEof);
+        await act(async () => { settle(); });
+        assert.match(container.textContent, /Потік термінала закрито · режим перегляду/);
+        assert.equal(renderer.disposed, false);
       } else {
         host.historyFault = null;
         fixture.setCatalog([{ ...row, observation: "confirmed_exited" }]);
@@ -1333,10 +1370,14 @@ for (const claim of ["competing Runtime", "competing Session"] as const) {
         assert.deepEqual(calls.filter(call => call.op === "stop_status").map(call => call.request?.mutation_id),
           [operation.mutation_id, operation.mutation_id]);
         host.historyPage = undefined;
-        fixture.setCatalog([{ ...stopped, stop_operation: { ...stopped.stop_operation, operation: { ...operation, mutation_id: testId(36) } } }]);
-        await fixture.tick(poll);
-        assert.match(container.textContent, /Зупинку процесу не підтверджено/);
-        assert.doesNotMatch(container.textContent, /Процес зупинено/);
+        for (const status of ["stopped", "unconfirmed"] as const) {
+          fixture.setCatalog([{ ...stopped, stop_operation: { status, operation: { ...operation, mutation_id: testId(36) } } }]);
+          await fixture.tick(poll);
+          assert.match(container.textContent, /Зупинку процесу не підтверджено/);
+          assert.match(container.textContent, /Тимчасово недоступна/);
+          assert.doesNotMatch(container.textContent, /Процес зупинено|читаємо останній вивід/);
+          assert.equal(renderer.disposed, false);
+        }
         if (conflictFirst) {
           fixture.setCatalog([running]);
           await fixture.tick(poll);
