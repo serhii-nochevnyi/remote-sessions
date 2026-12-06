@@ -152,10 +152,12 @@ export function verifiedSavedTab(
   inventory: Inventory | null,
   exposure?: CreateExposure,
   original?: HistoryClaim,
+  allowLocalHistory = true,
 ): VerifiedSavedTab | undefined {
   const matches = [...(history?.values() ?? [])].filter(row => row.runtime_id === tab.runtimeId);
   const [row] = matches;
-  if (matches.length !== 1 || !row || (original && !sameHistoryClaim(row, original)) ||
+  if (matches.length !== 1 || !row || (!allowLocalHistory && row.origin !== "enrolled_w1") ||
+      (original && !sameHistoryClaim(row, original)) ||
       (row.origin === "managed" && !row.provider) || (tab.sessionId !== null && row.session_id !== tab.sessionId) ||
       (tab.provider !== undefined && row.provider !== tab.provider) ||
       (exposure && (exposure.state !== "presented" || exposure.runtimeId !== tab.runtimeId || row.session_id !== exposure.sessionId ||

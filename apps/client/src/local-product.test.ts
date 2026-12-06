@@ -740,6 +740,65 @@ const w1ObserverAttach = {
   command: "terminal_attach", runtimeId: w1Tab.runtimeId, observer: true, historyTarget: { session_id: w1Tab.sessionId },
 };
 
+for (const recovery of ["History poll", "History Open"] as const) {
+  test(`Recheck fences a saved local legacy tab until ${recovery}`, async () => {
+    const tab = { runtimeId: legacyRuntime.runtime_id, sessionId: legacyRuntime.session_id };
+    await withProductFixture([legacyRow], null, async fixture => {
+      const { host, calls, container } = fixture;
+      const [historyPoll] = fixture.timerIds(5000, true);
+      const isAttached = () => Boolean(container.find(node => node.attributes.has("data-terminal-attached")));
+      const attaches = () => calls.filter(call => call.command === "terminal_attach");
+      assert.deepEqual(savedTab(fixture.preferences(), tab.runtimeId), tab);
+      assert.match(container.textContent, /Exact restored session/);
+      assert(calls.some(call => call.op === "history"));
+      assert.deepEqual(attaches(), []);
+
+      let releaseOldHistory!: () => void;
+      host.historyWait = new Promise<void>(resolve => { releaseOldHistory = resolve; });
+      await fixture.tick(historyPoll);
+      const inventory = { agent_pid: 41, runtimes: [legacyRuntime] };
+      let releaseInventory!: (inventory: Inventory) => void;
+      const diagnosticInventory = new Promise<Inventory>(resolve => { releaseInventory = resolve; });
+      host.inventory = () => diagnosticInventory;
+      host.readiness = service;
+      const before = fixture.snapshot();
+      const start = calls.length;
+      await fixture.click(recheck);
+      assert.deepEqual(operations(calls.slice(start)), recheckObservations);
+      await act(async () => { releaseInventory(inventory); });
+      assert.deepEqual(operations(calls.slice(start)), recheckObservations);
+      await act(async () => { releaseOldHistory(); });
+      assert.deepEqual(operations(calls.slice(start)), recheckObservations);
+      assert.match(container.textContent, /● Підключено/);
+      assert.deepEqual(attaches(), []);
+      assert.equal(isAttached(), false);
+      assert.deepEqual(fixture.snapshot(), before);
+      assert.deepEqual(fixture.writes, []);
+
+      host.historyWait = undefined;
+      host.inventory = () => inventory;
+      if (recovery === "History poll") await fixture.tick(historyPoll);
+      else await fixture.click("Відкрити Exact restored session");
+      const attach = { command: "terminal_attach", runtimeId: tab.runtimeId, observer: true };
+      assert.deepEqual(attaches(), [attach]);
+      assert(isAttached());
+      const [observer] = await fixture.renderedTerminals();
+      assert(observer?.opened);
+      assert.deepEqual(observer.output, [65]);
+
+      const beforeBoundRecheck = calls.length;
+      await fixture.click(recheck);
+      assert.deepEqual(operations(calls.slice(beforeBoundRecheck)), recheckObservations.slice(0, 2));
+      await fixture.deliver(testId(40), { data: [66], closed: false, writable: false, status: null, geometry: null });
+      assert.deepEqual(observer.output, [65, 66]);
+      assert.equal(observer.disposed, false);
+      await fixture.tick(historyPoll);
+      assert.deepEqual(attaches(), [attach]);
+      assert(!calls.some(call => call.command === "terminal_confirm_writer" || call.command === "local_create_session"));
+    }, { tab, readiness: unavailableAgent, localRuntime: legacyRuntime });
+  });
+}
+
 for (const scenario of ["service recovery", "already Ready", "inventory retry"] as const) {
   test(`Independent History after Recheck restores the selected W1 observer (${scenario})`, async () => {
     const recheckFromReady = scenario !== "service recovery";

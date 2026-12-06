@@ -264,7 +264,7 @@ export default function App() {
   const selectingLocalHistory = useRef<LocalHistoryClaim | null>(null);
   const localHistoryOpens = useRef(new Map<string, LocalHistoryOpen>());
   const managedRestorations = useRef(new Map<string, ManagedRestoration>());
-  const managedRestoreAfterHistory = useRef<number | null>(null);
+  const localRestoreAfterHistory = useRef<number | null>(null);
   const historySequence = useRef(0);
   const observedHistorySequence = useRef(0);
   const historyLivenessRevision = useRef(0);
@@ -404,14 +404,16 @@ export default function App() {
     if (record ? record.state !== "retired" || !record.binding.identity.historySourceId : row && row.origin !== "enrolled_w1") return null;
     return { runtimeId: id, sessionId: tab.sessionId, selection, record, awaitingInventory: !record && awaitMissingInventory };
   }, [store]);
-  const verifyRestored = useCallback((id: string, observed: Inventory | null, allowManaged = true) => {
+  const verifyRestored = useCallback((id: string, observed: Inventory | null, record?: TerminalRecord, explicitOpen = false) => {
     const tab = savedTab(store.current, id);
     const exposure = store.exposure(id);
     const restoration = managedRestorations.current.get(id);
+    const allowLocalHistory = localRestoreAfterHistory.current === null || explicitOpen ||
+      (record?.state === "bound" && record.binding.identity.agentPid === observed?.agent_pid);
     const verified = currentServices.current?.setup === "lab"
       ? verifiedLabSavedTab(tab, observed, exposure, externalRef.current.get(id))
-      : verifiedSavedTab(tab, historyCurrent.current, observed, exposure, restoration?.claim);
-    if (verified?.managedClaim && !allowManaged) return;
+      : verifiedSavedTab(tab, historyCurrent.current, observed, exposure, restoration?.claim, allowLocalHistory);
+    if (verified?.managedClaim && record?.state === "retired" && !explicitOpen) return;
     const deferred = recheckRestoration.current;
     if (verified?.inventory.sourceId && deferred?.runtimeId === id && isCurrentRestoration(deferred)) return;
     return verified;
@@ -425,7 +427,7 @@ export default function App() {
       if (!store.isRestored(id)) continue;
       const tab = savedTab(before, id);
       const verified = verifyRestored(id, inventoryRef.current);
-      if (!verified || (verified.managedClaim && managedRestoreAfterHistory.current !== null)) continue;
+      if (!verified) continue;
       if (verified.managedClaim && !managedRestorations.current.has(id)) {
         managedRestorations.current.set(id, { claim: verified.managedClaim, revision: {} });
       }
@@ -441,9 +443,9 @@ export default function App() {
     const deferred = recheckRestoration.current;
     // @invariant: Only History started for this selection after any required inventory can release it.
     const canReleaseRestoration = deferred && !deferred.awaitingInventory && actionsReady();
-    // @invariant: Managed admission requires a fresh catalog read after diagnostic inventory settles.
-    const managedFence = managedRestoreAfterHistory.current;
-    const canReleaseManaged = managedFence !== null && !diagnosticInventory.current &&
+    // @invariant: Local History admission requires a fresh catalog read after diagnostic inventory settles.
+    const localFence = localRestoreAfterHistory.current;
+    const canReleaseLocal = localFence !== null && !diagnosticInventory.current &&
       !(serviceRequest.current?.action === "check" && !serviceRequest.current.background);
     const livenessRevision = historyLivenessRevision.current;
     const sequence = ++historySequence.current;
@@ -478,8 +480,8 @@ export default function App() {
       observedHistorySequence.current = sequence;
       observedHistoryRevision.current = livenessRevision;
       const freshStopHistory = stopHistoryIsCurrent();
-      if (freshStopHistory && canReleaseManaged && managedRestoreAfterHistory.current === managedFence) {
-        managedRestoreAfterHistory.current = null;
+      if (freshStopHistory && canReleaseLocal && localRestoreAfterHistory.current === localFence) {
+        localRestoreAfterHistory.current = null;
       }
 
       const pending = new Map(pendingStopsRef.current);
@@ -619,10 +621,8 @@ export default function App() {
       : !row || !matchesReaderClaim || !historyRuntime(row, observed);
     const retainObservation = Boolean(historyReader &&
       (!actionsAvailable || conflictedStop || missingHistoryProof || (!admitted && !providerFenced)));
-    const allowManagedRestore = (record?.state === "bound" && record.binding.identity.agentPid === observed?.agent_pid) ||
-      (managedRestoreAfterHistory.current === null && record?.state !== "retired") || Boolean(admission && admitted);
     const mounted = restoring
-      ? restoredTerminalPanel(views, tab, canObserve ? verifyRestored(id, observed, allowManagedRestore) : undefined,
+      ? restoredTerminalPanel(views, tab, canObserve ? verifyRestored(id, observed, record, Boolean(admission && admitted)) : undefined,
         record, selected, observed, ready && !providerFenced, Boolean(historyReader), managedRestorations.current.get(id)?.revision)
       : terminalPanel(views, id, w1 && canObserve ? w1HistoryInventory(row, w1) : observed, expected,
         record, exposure?.state === "closed", selected, ready && !retainObservation && !providerFenced, w1, retainObservation);
@@ -659,9 +659,7 @@ export default function App() {
     if (mode === "draining" || mode === "completed" || mode === "exited") return "exited";
     if (mounted?.awaitingEvidence) return "missing";
     if (store.isRestored(id)) {
-      const verified = canCreate && verifyRestored(id, inventory);
-      const canRestore = verified && (!verified.managedClaim ||
-        (managedRestoreAfterHistory.current === null && attachments.get(id)?.state !== "retired"));
+      const canRestore = canCreate && verifyRestored(id, inventory, attachments.get(id));
       return mode === "observe" || mounted?.intent || canRestore ? "live"
         : (installed ? history.rows === null && !history.fault : !online) ? "offline" : "missing";
     }
@@ -1222,7 +1220,7 @@ export default function App() {
     const selection = advanceSelection();
     recheckRestoration.current = deferW1Restoration(id, selection);
     setViews(value => openView(value, id, value.open));
-    if (installed && store.isRestored(id) && managedRestoreAfterHistory.current !== null &&
+    if (installed && store.isRestored(id) && localRestoreAfterHistory.current !== null &&
         !recheckRestoration.current) void refreshHistory("explicit");
   }
   function title(id: string) {
@@ -1426,7 +1424,7 @@ export default function App() {
   function recoverServices(action: "check" | "repair") {
     if (serviceRequest.current && !serviceRequest.current.background) return;
     if (action === "repair" && (!recoveryActions(currentServices.current).repair || createDialogActive.current)) return;
-    if (action === "check" && installed) managedRestoreAfterHistory.current = historySequence.current;
+    if (action === "check" && installed) localRestoreAfterHistory.current = historySequence.current;
     const id = store.current.views.active;
     const deferred = recheckRestoration.current;
     const restoration = deferred?.record && isCurrentRestoration(deferred) ? deferred
