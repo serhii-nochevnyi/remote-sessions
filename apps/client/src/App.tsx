@@ -412,7 +412,9 @@ export default function App() {
       (record?.state === "bound" && record.binding.identity.agentPid === observed?.agent_pid);
     const verified = currentServices.current?.setup === "lab"
       ? verifiedLabSavedTab(tab, observed, exposure, externalRef.current.get(id))
-      : verifiedSavedTab(tab, historyCurrent.current, observed, exposure, restoration?.claim, allowLocalHistory);
+      : allowLocalHistory
+        ? verifiedSavedTab(tab, historyCurrent.current, observed, exposure, restoration?.claim)
+        : verifiedSavedTab(tab, historyCurrent.current, observed, exposure, restoration?.claim, false);
     if (verified?.managedClaim && record?.state === "retired" && !explicitOpen) return;
     const deferred = recheckRestoration.current;
     if (verified?.inventory.sourceId && deferred?.runtimeId === id && isCurrentRestoration(deferred)) return;
@@ -1075,7 +1077,8 @@ export default function App() {
     const exposure = store.exposure(id);
     const record = attachmentsRef.current.get(id);
     if (store.current.views.active === id && (exposure || externalRef.current.has(id)) &&
-        (!fromHistory || record?.binding) && !requiresTerminalReopen(record?.state) && currentAttachment(id, record?.binding ?? null, record?.attempt ?? 0).mode !== "missing") {
+        (!fromHistory || (record?.binding && exposure?.state !== "unresolved")) &&
+        !requiresTerminalReopen(record?.state) && currentAttachment(id, record?.binding ?? null, record?.attempt ?? 0).mode !== "missing") {
       focusTerminal();
       return;
     }
@@ -1130,18 +1133,22 @@ export default function App() {
       if (previousOpen) localHistoryOpens.current.set(id, previousOpen);
       else localHistoryOpens.current.delete(id);
     };
-    if (decision !== "inventory" && decision !== "settled-history") {
+    const settledHistory = decision === "settled-history" || decision === "acknowledged-history";
+    if (decision !== "inventory" && !settledHistory) {
       if (!showCreated(decision, "user")) {
         restorePreviousOpen();
         return;
       }
     } else {
-      if (decision === "settled-history") {
-        if (!exposure || exposure !== store.exposure(id) || !fromHistory?.provider) {
+      if (settledHistory) {
+        const latestExposure = store.exposure(id);
+        const acknowledged = decision === "acknowledged-history";
+        if (!latestExposure || !fromHistory?.provider ||
+            (acknowledged ? latestExposure.reference !== exposure?.reference : latestExposure !== exposure)) {
           restorePreviousOpen();
           return;
         }
-        const result = store.reopenSettled(exposure, latest, fromHistory.provider);
+        const result = store.reopenSettled(latestExposure, latest, fromHistory.provider, acknowledged);
         if (result.result !== "opened") {
           restorePreviousOpen();
           setNotice(result.result === "storage" ? "Не вдалося зберегти вкладку. Повторіть відкриття з попередніх спроб."
