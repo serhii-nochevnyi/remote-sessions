@@ -355,7 +355,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
         self.established + CONNECTION_LIFETIME
     }
 
-    /// Bounds work on this pending connection, including native pin lookup before the first Hello.
+    // @contract: Bounds work on this pending connection, including native pin lookup before Hello.
     pub fn pairing_deadline(&self) -> Instant {
         self.lifetime_deadline()
             .min(self.approval_deadline())
