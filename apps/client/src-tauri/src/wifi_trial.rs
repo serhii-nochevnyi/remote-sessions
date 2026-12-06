@@ -25,9 +25,12 @@ async fn wifi_phone_confirm_fingerprint(
     attempt_id: AttemptId,
     owner: State<'_, PhoneOwner>,
 ) -> Result<ConnectionState, PhoneCommandError> {
-    let active = owner.0.lock().await;
-    let phone = active.as_ref().ok_or(PhoneCommandError::StaleAttempt)?;
-    phone.confirm_fingerprint(attempt_id).await
+    let response = {
+        let active = owner.0.lock().await;
+        let phone = active.as_ref().ok_or(PhoneCommandError::StaleAttempt)?;
+        phone.confirm_fingerprint(attempt_id)
+    };
+    response.await
 }
 
 #[tauri::command]

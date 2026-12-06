@@ -225,21 +225,28 @@ pub mod wifi {
             self.state.clone()
         }
 
-        pub async fn confirm_fingerprint(
+        // Queue the request on this connection before the native owner releases its lock.
+        pub fn confirm_fingerprint(
             &self,
             attempt_id: AttemptId,
-        ) -> Result<ConnectionState, PhoneCommandError> {
-            if !matches!(
+        ) -> impl Future<Output = Result<ConnectionState, PhoneCommandError>> + use<> {
+            let response = if matches!(
                 self.status(),
                 ConnectionState::PairingPending { attempt_id: live, .. } if live == attempt_id
             ) {
-                return Err(PhoneCommandError::StaleAttempt);
+                let (reply, response) = oneshot::channel();
+                self.confirm
+                    .try_send(Confirmation { attempt_id, reply })
+                    .map(|()| response)
+                    .map_err(|_| PhoneCommandError::StaleAttempt)
+            } else {
+                Err(PhoneCommandError::StaleAttempt)
+            };
+            async move {
+                response?
+                    .await
+                    .map_err(|_| PhoneCommandError::StaleAttempt)?
             }
-            let (reply, result) = oneshot::channel();
-            self.confirm
-                .try_send(Confirmation { attempt_id, reply })
-                .map_err(|_| PhoneCommandError::StaleAttempt)?;
-            result.await.map_err(|_| PhoneCommandError::StaleAttempt)?
         }
 
         pub async fn disconnect(&mut self) {
@@ -296,7 +303,7 @@ pub mod wifi {
     async fn drive<S, F, W>(
         stream: S,
         identity: StaticIdentity,
-        mut task: PhoneTask,
+        task: PhoneTask,
         pin_status: impl FnOnce([u8; 32], Instant) -> F,
         persist_pin: impl FnOnce([u8; 32], Instant) -> W,
     ) -> ConnectionState
@@ -321,13 +328,14 @@ pub mod wifi {
             Ok(Err(_)) | Err(_) => return ConnectionState::KeyStoreUnavailable,
         };
 
+        let updates = task.updates.clone();
         let pairing = async {
             channel.send(Message::PhoneHello(pin)).await?;
             expect(&mut channel, Message::HostHello).await?;
             match channel.next_pairing_message().await? {
                 Message::PairingPending => {
-                    compare_fingerprint(&mut channel, &mut task, pin).await?;
-                    task.updates.send_replace(ConnectionState::SavingHostPin);
+                    compare_fingerprint(&mut channel, task, pin).await?;
+                    updates.send_replace(ConnectionState::SavingHostPin);
                     let deadline = channel.pairing_deadline();
                     match timeout_at(deadline, persist_pin(host, deadline)).await {
                         Ok(Ok(())) => {}
@@ -339,7 +347,7 @@ pub mod wifi {
                 Message::HostHello if pin == PinStatus::PinnedMatch => {}
                 _ => return Err(WireError::Message),
             }
-            task.updates.send_replace(ConnectionState::Connected);
+            updates.send_replace(ConnectionState::Connected);
             channel.next_pairing_message().await?;
             Err(WireError::Message)
         };
@@ -360,39 +368,45 @@ pub mod wifi {
 
     async fn compare_fingerprint<S: AsyncRead + AsyncWrite + Unpin>(
         channel: &mut Channel<S>,
-        task: &mut PhoneTask,
+        task: PhoneTask,
         pin: PinStatus,
     ) -> Result<(), WireError> {
+        let PhoneTask {
+            attempt_id,
+            updates,
+            mut confirm,
+        } = task;
         let fingerprint = channel.fingerprint();
-        task.updates.send_replace(ConnectionState::PairingPending {
-            attempt_id: task.attempt_id.clone(),
+        updates.send_replace(ConnectionState::PairingPending {
+            attempt_id: attempt_id.clone(),
             fingerprint: fingerprint.clone(),
         });
-        loop {
+        let confirmation = loop {
             tokio::select! {
                 biased;
-                confirmation = task.confirm.recv() => {
+                confirmation = confirm.recv() => {
                     let confirmation = confirmation.ok_or(WireError::Closed)?;
-                    if confirmation.attempt_id != task.attempt_id
+                    if confirmation.attempt_id != attempt_id
                         || Instant::now() >= channel.pairing_deadline()
                         || confirmation.reply.is_closed()
                     {
                         let _ = confirmation.reply.send(Err(PhoneCommandError::StaleAttempt));
                         continue;
                     }
-                    channel.send(Message::PhoneConfirmed).await?;
-                    expect(channel, Message::PairingPending).await?;
-                    let state = ConnectionState::AwaitingMacApproval { fingerprint };
-                    task.updates.send_replace(state.clone());
-                    let _ = confirmation.reply.send(Ok(state));
-                    break;
+                    break confirmation;
                 }
                 _ = sleep(PAIRING_POLL) => {
                     channel.send(Message::PhoneHello(pin)).await?;
                     expect(channel, Message::PairingPending).await?;
                 }
             }
-        }
+        };
+        drop(confirm);
+        channel.send(Message::PhoneConfirmed).await?;
+        expect(channel, Message::PairingPending).await?;
+        let state = ConnectionState::AwaitingMacApproval { fingerprint };
+        updates.send_replace(state.clone());
+        let _ = confirmation.reply.send(Ok(state));
         loop {
             sleep(PAIRING_POLL).await;
             channel.send(Message::PhoneHello(pin)).await?;
@@ -580,6 +594,7 @@ pub mod wifi {
         async fn dropping_phone_owner_clears_pairing_and_closes_stream() {
             let identity = load_or_create_identity(&FixtureKeys, Slot::HostStatic).unwrap();
             let (phone_stream, host_stream) = duplex(256);
+            let (received, confirming) = oneshot::channel();
             let host = tokio::spawn(async move {
                 let mut host = Channel::handshake(host_stream, Role::Host, &identity)
                     .await
@@ -590,20 +605,29 @@ pub mod wifi {
                 );
                 host.send(Message::HostHello).await.unwrap();
                 host.send(Message::PairingPending).await.unwrap();
+                expect(&mut host, Message::PhoneConfirmed).await.unwrap();
+                received.send(()).unwrap();
                 host.next_pairing_message().await
             });
             let phone = PhoneConnection::over_test_stream(phone_stream, FixtureKeys);
             let mut observed = phone.subscribe();
-            timeout(
+            let attempt = match &*timeout(
                 Duration::from_secs(1),
                 observed.wait_for(|state| matches!(state, ConnectionState::PairingPending { .. })),
             )
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            {
+                ConnectionState::PairingPending { attempt_id, .. } => attempt_id.clone(),
+                _ => unreachable!(),
+            };
 
+            let response = phone.confirm_fingerprint(attempt);
+            confirming.await.unwrap();
             drop(phone);
 
+            assert_eq!(response.await, Err(PhoneCommandError::StaleAttempt));
             let closed = timeout(Duration::from_secs(1), host)
                 .await
                 .unwrap()
@@ -616,6 +640,8 @@ pub mod wifi {
         async fn phone_confirmation_fails_if_host_closes_before_acknowledgment() {
             let identity = load_or_create_identity(&FixtureKeys, Slot::HostStatic).unwrap();
             let (phone_stream, host_stream) = duplex(256);
+            let (received, confirming) = oneshot::channel();
+            let (close, held) = oneshot::channel();
             let host = tokio::spawn(async move {
                 let mut host = Channel::handshake(host_stream, Role::Host, &identity)
                     .await
@@ -626,6 +652,8 @@ pub mod wifi {
                 host.send(Message::HostHello).await.unwrap();
                 host.send(Message::PairingPending).await.unwrap();
                 expect(&mut host, Message::PhoneConfirmed).await.unwrap();
+                received.send(()).unwrap();
+                held.await.unwrap();
             });
             let phone = PhoneConnection::over_test_stream(phone_stream, FixtureKeys);
             let mut observed = phone.subscribe();
@@ -638,10 +666,16 @@ pub mod wifi {
                 _ => unreachable!(),
             };
 
+            let response = phone.confirm_fingerprint(attempt.clone());
+            confirming.await.unwrap();
             assert_eq!(
-                phone.confirm_fingerprint(attempt).await,
+                timeout(Duration::from_secs(1), phone.confirm_fingerprint(attempt))
+                    .await
+                    .expect("duplicate confirmation waited for the host"),
                 Err(PhoneCommandError::StaleAttempt)
             );
+            close.send(()).unwrap();
+            assert_eq!(response.await, Err(PhoneCommandError::StaleAttempt));
             host.await.unwrap();
             assert_eq!(phone.status(), ConnectionState::Reconnect);
         }

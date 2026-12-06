@@ -72,8 +72,9 @@ def check():
     require(re.search(cfg_ios + r"\s*mod wifi_trial\s*;", lib),
             "wifi_trial must be an iOS-only module")
     registration = r"let builder\s*=\s*wifi_trial::register_ios_handler\(builder\)\s*;"
+    ios_registration = cfg_ios + r"\s*" + registration
     require(len(re.findall(r"\bregister_ios_handler\s*\(", lib)) == 1
-            and re.search(cfg_ios + r"\s*" + registration, lib),
+            and re.search(ios_registration, lib),
             "register_ios_handler must be called only under the iOS cfg")
     require("scaffold_status" in COMMAND.findall(lib), "scaffold_status must be a Tauri command")
     scaffold_registration = (
@@ -84,6 +85,9 @@ def check():
     )
     require(re.search(scaffold_registration, lib),
             "the plain scaffold handler must be excluded on iOS and macOS")
+    require(re.search(ios_registration + r"\s*" + scaffold_registration
+                      + r"\s*builder\s*\.run\(tauri::generate_context!\(\)\)", lib),
+            "the iOS builder must reach app startup with its handler intact")
 
     builder = re.search(r"^pub\(super\) fn register_ios_handler[^\n]*\{(.*?)^\}",
                         trial, re.MULTILINE | re.DOTALL)
