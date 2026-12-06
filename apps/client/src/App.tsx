@@ -526,7 +526,22 @@ export default function App() {
         const verified = verifiedSavedTab(tab, current, inventoryRef.current, store.exposure(deferred.runtimeId));
         if (verified?.inventory.sourceId) recheckRestoration.current = null;
       }
-      setHistory({ rows, fault: null });
+      setHistory(previous => {
+        const displayRows = new Map(rows.map(row => [row.session_id, row]));
+        for (const prior of previous.rows ?? []) {
+          const stop = pending.get(prior.session_id);
+          if (!stop || prior.observation !== "confirmed_exited" || !matchesStopHistory(prior, stop)) continue;
+          const { session_id, runtime_id } = stop.operation;
+          const claimant = runtimeClaims.get(runtime_id);
+          if (conflicts.has(session_id) || (claimant && claimant !== session_id)) continue;
+          const row = current.get(session_id);
+          const fresh = freshStopHistory && sequence > (stop.dispatchedAfter ?? 0);
+          if (row && (!matchesStopHistory(row, stop) || row.observation === "confirmed_exited" ||
+              (row.observation === "running" && fresh))) continue;
+          displayRows.set(session_id, { ...(row ?? prior), observation: "confirmed_exited", can_stop: false });
+        }
+        return { rows: [...displayRows.values()], fault: null };
+      });
       migrateSavedTabs();
       return current;
     } catch (error) {
@@ -1453,7 +1468,7 @@ export default function App() {
     {diagnostics.actions.repair && <button disabled={serviceAction !== null || createOpen} onClick={() => recoverServices("repair")}>Відновити агент</button>}
   </div>;
   const groups = historyWorkspaceGroups([...historyBySession.values()]);
-  const currentStopHistory = stopHistoryIsCurrent() ? historyCurrent.current : null;
+  const freshStopHistory = stopHistoryIsCurrent();
   return <div ref={app} className={`app${localDesktop ? " desktop" : ""}${activeId ? " has-session" : ""}${expanded && activeId && !showServicePanel ? " expanded" : ""}`}
     onPointerDownCapture={event => {
       const intent = fullscreenFocus.current;
@@ -1506,13 +1521,14 @@ export default function App() {
               const row = historyBySession.get(saved.session_id);
               if (!row) return null;
               const pending = pendingStops.get(row.session_id);
-              const current = observedHistorySequence.current > (pending?.dispatchedAfter ?? 0)
-                ? currentStopHistory?.get(row.session_id) : undefined;
+              const current = historyCurrent.current?.get(row.session_id);
+              const fresh = freshStopHistory && observedHistorySequence.current > (pending?.dispatchedAfter ?? 0);
               const restoration = recheckRestoration.current;
               const retired = restoration?.record?.state === "retired" && restoration.sessionId === row.session_id &&
                 isCurrentRestoration(restoration);
               const { available, status, canStop, refreshOperation: journalOperation } = historyStopPresentation(row, history.fault,
-                row.origin === "enrolled_w1" ? !retired && Boolean(selectW1History(row).intent) : Boolean(historyRuntime(row, inventory)), { current, pending });
+                row.origin === "enrolled_w1" ? !retired && Boolean(selectW1History(row).intent) : Boolean(historyRuntime(row, inventory)),
+                { current, pending, fresh });
               const refreshStop = journalOperation && (pending ?? { operation: journalOperation, claim: row });
               const menuOpen = menuSession === row.session_id;
               return <div className="session-row" key={row.session_id} aria-current={(menuSession ?? activeSessionId) === row.session_id ? "true" : undefined}>

@@ -71,6 +71,7 @@ export function matchesStopHistory(row: DesktopSessionHistoryRow | undefined, { 
 interface StopPresentationEvidence {
   readonly current: DesktopSessionHistoryRow | undefined;
   readonly pending: StopClaim | undefined;
+  readonly fresh: boolean;
 }
 
 export function historyStopPresentation(row: DesktopSessionHistoryRow, fault: string | null, verifiedRunning: boolean,
@@ -80,12 +81,17 @@ export function historyStopPresentation(row: DesktopSessionHistoryRow, fault: st
     stop.session_id === row.session_id && stop.runtime_id === row.runtime_id ? stop : undefined;
   const journal = row.stop_operation;
   const original = evidence?.pending ?? (journal?.status === "unconfirmed" ? { operation: journal.operation, claim: row } : undefined);
+  const matchesOriginal = original && matchesStopHistory(row, original);
+  const matchesCurrent = original && matchesStopHistory(evidence?.current, original);
   const exact = original && evidence
-    ? (!fault && matchesStopHistory(row, original) && matchesStopHistory(evidence.current, original) ? evidence.current : undefined)
+    ? (!fault && evidence.fresh && matchesOriginal && matchesCurrent ? evidence.current : undefined)
     : row;
   const proof = (original || pending) && exact?.observation === "running" &&
     (!evidence || exact.stop_operation?.status !== "unconfirmed") ? undefined : exact;
-  const diagnostic = proof ? sessionDiagnostic(proof, fault, verifiedRunning) : { available: false, status: "unavailable" } as const;
+  const retainedExit = row.observation === "confirmed_exited" && matchesOriginal && (!evidence?.current || matchesCurrent);
+  const diagnosticRow = retainedExit && proof?.observation !== "running" ? row : proof;
+  const diagnostic = diagnosticRow ? sessionDiagnostic(diagnosticRow, fault, verifiedRunning)
+    : { available: false, status: "unavailable" } as const;
   const stopped = proof?.stop_operation?.status === "stopped";
   const refreshOperation = stopped ? undefined : original?.operation ?? pending;
   return {
