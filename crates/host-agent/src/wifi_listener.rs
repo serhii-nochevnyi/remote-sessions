@@ -1,25 +1,21 @@
-#[cfg(any(target_os = "macos", test))]
-use remote_sessions_protocol::{
-    wifi_keystore::StaticIdentity,
-    wifi_wire::{Channel, Message, Role, WireError},
-};
+use crate::wifi_pairing::{Pairing, respond};
+use remote_sessions_protocol::wifi_keystore::StaticIdentity;
 use serde::{Deserialize, Serialize};
 use std::{
     io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
-use tokio::time::Instant;
-
-#[cfg(any(target_os = "macos", test))]
-use std::sync::Arc;
-#[cfg(any(target_os = "macos", test))]
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{Semaphore, watch},
     task::JoinSet,
-    time::timeout_at,
+    time::Instant,
 };
+use uuid::Uuid;
 
 const REVALIDATE_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -37,6 +33,9 @@ pub enum WifiOwnerRequest {
     Status {},
     Enable { selection: WifiAddress },
     Disable {},
+    Approve { handle: Uuid, fingerprint: String },
+    Deny { handle: Uuid, fingerprint: String },
+    Revoke { device_id: Uuid },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -48,6 +47,10 @@ pub enum WifiListenerIssue {
     InterfaceLost,
     ListenerFailed,
     KeyStoreUnavailable,
+    PairingUnavailable,
+    PairingNotPending,
+    PhoneNotConfirmed,
+    PhoneNotPaired,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -57,6 +60,12 @@ pub struct WifiOwnerReply {
     pub issue: Option<WifiListenerIssue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_handle: Option<Uuid>,
+    #[serde(default)]
+    pub pairing_phone_confirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_phone: Option<Uuid>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -103,20 +112,21 @@ struct Generation<L> {
     endpoint: SocketAddrV4,
     listener: L,
     revalidate_at: Instant,
-    #[cfg(any(target_os = "macos", test))]
     connections: Connections,
 }
 
 struct Supervisor<P: Platform> {
     platform: P,
+    pairing: Arc<Pairing>,
     active: Option<Generation<P::Listener>>,
     issue: Option<WifiListenerIssue>,
 }
 
 impl<P: Platform> Supervisor<P> {
-    fn new(platform: P) -> Self {
+    fn new(platform: P, pairing: Arc<Pairing>) -> Self {
         Self {
             platform,
+            pairing,
             active: None,
             issue: None,
         }
@@ -147,7 +157,7 @@ impl<P: Platform> Supervisor<P> {
         }
     }
 
-    fn handle_owner(
+    async fn handle_owner(
         &mut self,
         request: OwnerEnvelope<WifiOwnerRequest>,
         now: Instant,
@@ -160,14 +170,14 @@ impl<P: Platform> Supervisor<P> {
         let was_active = self.active.is_some();
         let mut eligible = self.refresh(now);
         let mut request_issue = None;
-        if let WifiOwnerRequest::Enable { selection } = request {
+        if let WifiOwnerRequest::Enable { selection } = &request {
             if let Some(active) = &self.active {
-                if selection != active.interface.selection {
+                if selection != &active.interface.selection {
                     request_issue = Some(WifiListenerIssue::AlreadyEnabled);
                 }
             } else if was_active {
                 request_issue = Some(WifiListenerIssue::InterfaceLost);
-            } else if let Some(interface) = selected_interface(&eligible, &selection) {
+            } else if let Some(interface) = selected_interface(&eligible, selection) {
                 match self.platform.bind(interface) {
                     Ok((listener, endpoint))
                         if *endpoint.ip() == selection.address && endpoint.port() != 0 =>
@@ -177,8 +187,7 @@ impl<P: Platform> Supervisor<P> {
                             endpoint,
                             listener,
                             revalidate_at: now + REVALIDATE_INTERVAL,
-                            #[cfg(any(target_os = "macos", test))]
-                            connections: Connections::new(),
+                            connections: Connections::new(self.pairing.clone()),
                         });
                         self.issue = None;
                         eligible = self.refresh(now);
@@ -189,10 +198,23 @@ impl<P: Platform> Supervisor<P> {
                 request_issue = Some(WifiListenerIssue::AddressUnavailable);
             }
         }
-        self.owner_reply(&eligible, request_issue)
+        let outcome = match request {
+            WifiOwnerRequest::Approve {
+                handle,
+                fingerprint,
+            } => self.pairing.decide(handle, &fingerprint, true),
+            WifiOwnerRequest::Deny {
+                handle,
+                fingerprint,
+            } => self.pairing.decide(handle, &fingerprint, false),
+            WifiOwnerRequest::Revoke { device_id } => self.pairing.revoke(device_id).await,
+            _ => Ok(()),
+        };
+        self.owner_reply(&eligible, request_issue.or(outcome.err()))
+            .await
     }
 
-    fn owner_reply(
+    async fn owner_reply(
         &self,
         eligible: &[InterfaceAddress],
         request_issue: Option<WifiListenerIssue>,
@@ -204,18 +226,19 @@ impl<P: Platform> Supervisor<P> {
             .collect();
         candidates.sort_unstable();
         candidates.dedup();
+        let paired_phone = self.pairing.paired_phone().await;
+        let pairing = self.pairing.status();
         OwnerEnvelope {
             wifi_owner: WifiOwnerReply {
                 candidates,
                 endpoint: self.active.as_ref().map(|active| active.endpoint),
-                issue: request_issue.or(self.issue),
-                #[cfg(any(target_os = "macos", test))]
-                pairing_fingerprint: self
-                    .active
-                    .as_ref()
-                    .and_then(|active| active.connections.fingerprint.borrow().clone()),
-                #[cfg(not(any(target_os = "macos", test)))]
-                pairing_fingerprint: None,
+                issue: request_issue
+                    .or(self.issue)
+                    .or_else(|| paired_phone.as_ref().err().copied()),
+                pairing_fingerprint: pairing.fingerprint,
+                pairing_handle: pairing.handle,
+                pairing_phone_confirmed: pairing.phone_confirmed,
+                paired_phone: paired_phone.ok().flatten(),
             },
         }
     }
@@ -256,20 +279,18 @@ fn selected_interface<'a>(
     matching.all(|entry| entry == first).then_some(first)
 }
 
-#[cfg(any(target_os = "macos", test))]
 struct Connections {
     tasks: JoinSet<()>,
-    pending: Arc<Semaphore>,
-    fingerprint: watch::Sender<Option<String>>,
+    pairing: Arc<Pairing>,
+    listening: Arc<AtomicBool>,
 }
 
-#[cfg(any(target_os = "macos", test))]
 impl Connections {
-    fn new() -> Self {
+    fn new(pairing: Arc<Pairing>) -> Self {
         Self {
             tasks: JoinSet::new(),
-            pending: Arc::new(Semaphore::new(1)),
-            fingerprint: watch::channel(None).0,
+            pairing,
+            listening: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -281,51 +302,20 @@ impl Connections {
         if self.tasks.len() >= 2 {
             return;
         }
-        let pending = self.pending.clone();
-        let fingerprint = self.fingerprint.clone();
+        let pairing = self.pairing.clone();
+        let listening = self.listening.clone();
         self.tasks.spawn(async move {
-            let _ = respond(stream, &identity, pending, fingerprint).await;
+            let _ = respond(stream, &identity, pairing, &listening).await;
         });
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
-struct PendingFingerprint(watch::Sender<Option<String>>);
-
-#[cfg(any(target_os = "macos", test))]
-impl Drop for PendingFingerprint {
+impl Drop for Connections {
     fn drop(&mut self) {
-        self.0.send_replace(None);
+        self.listening.store(false, Ordering::Release);
+        self.pairing.close();
+        self.tasks.abort_all();
     }
-}
-
-#[cfg(any(target_os = "macos", test))]
-async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: S,
-    identity: &StaticIdentity,
-    pending: Arc<Semaphore>,
-    fingerprint: watch::Sender<Option<String>>,
-) -> Result<(), WireError> {
-    let mut channel = Channel::handshake(stream, Role::Host, identity).await?;
-    timeout_at(channel.approval_deadline(), async {
-        let Message::PhoneHello(_) = channel.next_pairing_message().await? else {
-            return Err(WireError::Message);
-        };
-
-        let _permit = pending.try_acquire().map_err(|_| WireError::Closed)?;
-        let clear = PendingFingerprint(fingerprint);
-        channel.send(Message::HostHello).await?;
-        clear.0.send_replace(Some(channel.fingerprint()));
-        channel.send(Message::PairingPending).await?;
-
-        if channel.next_pairing_message().await? != Message::PhoneConfirmed {
-            return Err(WireError::Message);
-        }
-        channel.next_pairing_message().await?;
-        Err(WireError::Message)
-    })
-    .await
-    .map_err(|_| WireError::Timeout)?
 }
 
 #[cfg(target_os = "macos")]
@@ -608,11 +598,16 @@ mod macos {
     }
 
     impl OwnerListener {
-        pub(crate) fn start() -> Self {
+        pub(crate) fn start(catalog: crate::catalog::CatalogLane) -> Self {
             let (sender, receiver) = mpsc::channel(16);
             Self {
                 sender: OwnerHandle(sender),
-                task: tokio::spawn(supervise(receiver)),
+                task: tokio::spawn(supervise(
+                    receiver,
+                    Arc::new(Pairing::new(crate::catalog::WifiPeerStore::Installed(
+                        catalog,
+                    ))),
+                )),
             }
         }
 
@@ -632,8 +627,8 @@ mod macos {
         }
     }
 
-    async fn supervise(mut requests: mpsc::Receiver<OwnerCall>) {
-        let mut supervisor = Supervisor::new(MacWifi);
+    async fn supervise(mut requests: mpsc::Receiver<OwnerCall>, pairing: Arc<Pairing>) {
+        let mut supervisor = Supervisor::new(MacWifi, pairing);
         let mut identity: Option<Arc<StaticIdentity>> = None;
         loop {
             let active = supervisor.active.as_ref();
@@ -650,7 +645,7 @@ mod macos {
                             let reply = supervisor.owner_reply(
                                 &eligible,
                                 Some(WifiListenerIssue::AddressUnavailable),
-                            );
+                            ).await;
                             let _ = call.reply.send(reply);
                             continue;
                         }
@@ -663,11 +658,11 @@ mod macos {
                         if identity.is_none() {
                             supervisor.issue = Some(WifiListenerIssue::KeyStoreUnavailable);
                             let status = OwnerEnvelope { wifi_owner: WifiOwnerRequest::Status {} };
-                            let _ = call.reply.send(supervisor.handle_owner(status, Instant::now()));
+                            let _ = call.reply.send(supervisor.handle_owner(status, Instant::now()).await);
                             continue;
                         }
                     }
-                    let _ = call.reply.send(supervisor.handle_owner(call.request, Instant::now()));
+                    let _ = call.reply.send(supervisor.handle_owner(call.request, Instant::now()).await);
                 }
                 _ = async {
                     match active {
@@ -777,10 +772,16 @@ mod tests {
             observations: Rc::default(),
             fail_bind: false,
         };
-        (Supervisor::new(platform), selection)
+        (
+            Supervisor::new(
+                platform,
+                Arc::new(Pairing::new(crate::catalog::WifiPeerStore::memory())),
+            ),
+            selection,
+        )
     }
 
-    fn owner(
+    async fn owner(
         supervisor: &mut Supervisor<FakePlatform>,
         request: WifiOwnerRequest,
         now: Instant,
@@ -791,6 +792,7 @@ mod tests {
         .unwrap();
         supervisor
             .handle_owner(serde_json::from_slice(&frame).unwrap(), now)
+            .await
             .wifi_owner
     }
 
@@ -817,6 +819,7 @@ mod tests {
         let now = Instant::now();
         assert!(
             owner(&mut supervisor, WifiOwnerRequest::Enable { selection }, now)
+                .await
                 .endpoint
                 .is_some()
         );
@@ -842,7 +845,7 @@ mod tests {
                 .wait_for(|state| !matches!(state, ConnectionState::Connecting))
                 .await
                 .unwrap();
-            let ConnectionState::PairingPending { fingerprint } = &*state else {
+            let ConnectionState::PairingPending { fingerprint, .. } = &*state else {
                 panic!("expected only pairing status, got {state:?}");
             };
             fingerprint.clone()
@@ -850,7 +853,9 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            owner(&mut supervisor, WifiOwnerRequest::Status {}, now).pairing_fingerprint,
+            owner(&mut supervisor, WifiOwnerRequest::Status {}, now)
+                .await
+                .pairing_fingerprint,
             Some(fingerprint),
         );
 
@@ -877,7 +882,7 @@ mod tests {
             ConnectionState::PairingPending { .. }
         ));
 
-        let disabled = owner(&mut supervisor, WifiOwnerRequest::Disable {}, now);
+        let disabled = owner(&mut supervisor, WifiOwnerRequest::Disable {}, now).await;
         assert!(disabled.endpoint.is_none());
         assert!(disabled.pairing_fingerprint.is_none());
         let disconnected = timeout(
@@ -890,8 +895,353 @@ mod tests {
         assert_eq!(*disconnected, ConnectionState::Reconnect);
     }
 
-    #[test]
-    fn w4_listener_owner_round_trip() {
+    #[tokio::test]
+    async fn w4_pairing_catalog_and_revocation() {
+        use remote_sessions_core::wifi::{ConnectionState, PhoneCommandError, PhoneConnection};
+        use remote_sessions_protocol::{
+            wifi_keystore::{
+                Add, KeyStore, KeyStoreError, KeyValue, Slot, host_pin_status,
+                load_or_create_identity,
+            },
+            wifi_wire::{Channel, Message, PinStatus, Role, WireError},
+        };
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::{
+            io::{DuplexStream, duplex},
+            time::{sleep, timeout},
+        };
+
+        #[derive(Clone, Default)]
+        struct Keys(Arc<Mutex<Option<KeyValue>>>);
+
+        impl KeyStore for Keys {
+            fn read(&self, slot: Slot) -> Result<Option<KeyValue>, KeyStoreError> {
+                Ok(match slot {
+                    Slot::HostStatic => Some(KeyValue::new([1; 32])),
+                    Slot::PhoneStatic => Some(KeyValue::new([2; 32])),
+                    Slot::PinnedHost => self.0.lock().unwrap().clone(),
+                })
+            }
+
+            fn add(&self, slot: Slot, value: &KeyValue) -> Result<Add, KeyStoreError> {
+                assert!(slot == Slot::PinnedHost);
+                let mut pin = self.0.lock().unwrap();
+                if pin.is_some() {
+                    return Ok(Add::Duplicate);
+                }
+                *pin = Some(value.clone());
+                Ok(Add::Stored)
+            }
+        }
+
+        fn start_phone(
+            supervisor: &mut Supervisor<FakePlatform>,
+            host: &Arc<StaticIdentity>,
+        ) -> DuplexStream {
+            let (phone, stream) = duplex(256);
+            supervisor
+                .active
+                .as_mut()
+                .unwrap()
+                .connections
+                .start(stream, host.clone());
+            phone
+        }
+
+        async fn retired(supervisor: &mut Supervisor<FakePlatform>) {
+            supervisor
+                .active
+                .as_mut()
+                .unwrap()
+                .connections
+                .tasks
+                .join_next()
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        async fn status(supervisor: &mut Supervisor<FakePlatform>) -> WifiOwnerReply {
+            owner(supervisor, WifiOwnerRequest::Status {}, Instant::now()).await
+        }
+
+        async fn approve(
+            supervisor: &mut Supervisor<FakePlatform>,
+            handle: Uuid,
+            fingerprint: String,
+        ) -> WifiOwnerReply {
+            owner(
+                supervisor,
+                WifiOwnerRequest::Approve {
+                    handle,
+                    fingerprint,
+                },
+                Instant::now(),
+            )
+            .await
+        }
+
+        async fn wait_confirmed(supervisor: &mut Supervisor<FakePlatform>) -> WifiOwnerReply {
+            loop {
+                let pending = status(supervisor).await;
+                if pending.pairing_phone_confirmed {
+                    return pending;
+                }
+                sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        async fn native_pending(
+            phone: &PhoneConnection,
+        ) -> (String, remote_sessions_core::wifi::AttemptId) {
+            let mut observed = phone.subscribe();
+            let state = observed
+                .wait_for(|state| !matches!(state, ConnectionState::Connecting))
+                .await
+                .unwrap();
+            let ConnectionState::PairingPending {
+                fingerprint,
+                attempt_id,
+            } = &*state
+            else {
+                panic!("expected pending fingerprint, got {state:?}");
+            };
+            (fingerprint.clone(), attempt_id.clone())
+        }
+
+        async fn native_connected(phone: &PhoneConnection) {
+            let mut observed = phone.subscribe();
+            let state = observed
+                .wait_for(|state| {
+                    matches!(
+                        state,
+                        ConnectionState::Connected
+                            | ConnectionState::Reconnect
+                            | ConnectionState::ProtocolRejected
+                            | ConnectionState::KeyStoreUnavailable
+                    )
+                })
+                .await
+                .unwrap();
+            assert_eq!(*state, ConnectionState::Connected);
+        }
+
+        async fn raw_channel(
+            stream: DuplexStream,
+            keys: &Keys,
+        ) -> (Channel<DuplexStream>, PinStatus) {
+            let identity = load_or_create_identity(keys, Slot::PhoneStatic).unwrap();
+            let mut channel = Channel::handshake(stream, Role::Phone, &identity)
+                .await
+                .unwrap();
+            let pin = host_pin_status(keys, channel.peer_static()).unwrap();
+            channel.send(Message::PhoneHello(pin)).await.unwrap();
+            (channel, pin)
+        }
+
+        async fn expect(channel: &mut Channel<DuplexStream>, message: Message) {
+            assert_eq!(channel.next_pairing_message().await, Ok(message));
+        }
+
+        timeout(Duration::from_secs(8), async {
+            let (mut supervisor, selection) = fixture();
+            let inventory_calls = Arc::new(AtomicUsize::new(0));
+            let calls = inventory_calls.clone();
+            supervisor.pairing = Arc::new(
+                Pairing::new(crate::catalog::WifiPeerStore::memory()).with_inventory_probe(
+                    move || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                    },
+                ),
+            );
+            assert!(
+                owner(
+                    &mut supervisor,
+                    WifiOwnerRequest::Enable { selection },
+                    Instant::now()
+                )
+                .await
+                .endpoint
+                .is_some()
+            );
+
+            let keys = Keys::default();
+            let host = Arc::new(load_or_create_identity(&keys, Slot::HostStatic).unwrap());
+            let mut phone = PhoneConnection::over_test_stream(
+                start_phone(&mut supervisor, &host),
+                keys.clone(),
+            );
+            let (fingerprint, first_attempt) = native_pending(&phone).await;
+            let pending = status(&mut supervisor).await;
+            let first_handle = pending.pairing_handle.unwrap();
+            assert_eq!(
+                pending.pairing_fingerprint.as_deref(),
+                Some(fingerprint.as_str())
+            );
+            assert_eq!(pending.paired_phone, None);
+            assert!(!pending.pairing_phone_confirmed);
+            assert_eq!(
+                approve(&mut supervisor, first_handle, fingerprint.clone())
+                    .await
+                    .issue,
+                Some(WifiListenerIssue::PhoneNotConfirmed)
+            );
+            assert!(keys.read(Slot::PinnedHost).unwrap().is_none());
+
+            assert!(matches!(
+                phone.confirm_fingerprint(first_attempt.clone()).await,
+                Ok(ConnectionState::AwaitingMacApproval { .. })
+            ));
+            assert_eq!(
+                phone.confirm_fingerprint(first_attempt.clone()).await,
+                Err(PhoneCommandError::StaleAttempt)
+            );
+            let _ = wait_confirmed(&mut supervisor).await;
+            assert_eq!(
+                approve(&mut supervisor, first_handle, "wrong fingerprint".into())
+                    .await
+                    .issue,
+                Some(WifiListenerIssue::PairingNotPending)
+            );
+            assert_eq!(
+                approve(&mut supervisor, first_handle, fingerprint)
+                    .await
+                    .issue,
+                None
+            );
+            native_connected(&phone).await;
+            assert!(keys.read(Slot::PinnedHost).unwrap().is_some());
+            let paired = status(&mut supervisor).await.paired_phone.unwrap();
+            assert_eq!(inventory_calls.load(Ordering::SeqCst), 0);
+            phone.disconnect().await;
+            retired(&mut supervisor).await;
+
+            // Losing the host pin leaves the Mac's approval record intact.
+            keys.0.lock().unwrap().take();
+            let inventory_request = Message::PhoneHello(PinStatus::PinnedMatch);
+            let (mut unpinned, pin) = raw_channel(start_phone(&mut supervisor, &host), &keys).await;
+            assert_eq!(pin, PinStatus::NeedsHostPin);
+            expect(&mut unpinned, Message::HostHello).await;
+            expect(&mut unpinned, Message::PairingPending).await;
+            unpinned.send(inventory_request).await.unwrap();
+            assert_eq!(
+                unpinned.next_pairing_message().await,
+                Err(WireError::Closed)
+            );
+            retired(&mut supervisor).await;
+
+            // A prior handle cannot approve this fresh transcript. Even after
+            // exact approval, inventory is rejected until the phone stores the pin.
+            let (mut unpinned, pin) = raw_channel(start_phone(&mut supervisor, &host), &keys).await;
+            expect(&mut unpinned, Message::HostHello).await;
+            expect(&mut unpinned, Message::PairingPending).await;
+            unpinned.send(Message::PhoneConfirmed).await.unwrap();
+            expect(&mut unpinned, Message::PairingPending).await;
+            let pending = status(&mut supervisor).await;
+            let handle = pending.pairing_handle.unwrap();
+            let fingerprint = unpinned.fingerprint();
+            assert_ne!(first_handle, handle);
+            assert_eq!(
+                pending.pairing_fingerprint.as_deref(),
+                Some(fingerprint.as_str())
+            );
+            assert_eq!(pending.paired_phone, Some(paired));
+            let stale = approve(&mut supervisor, first_handle, fingerprint.clone()).await;
+            assert_eq!(stale.issue, Some(WifiListenerIssue::PairingNotPending));
+            assert_eq!(stale.pairing_handle, Some(handle));
+            unpinned.send(Message::PhoneHello(pin)).await.unwrap();
+            expect(&mut unpinned, Message::PairingPending).await;
+            assert_eq!(
+                approve(&mut supervisor, handle, fingerprint).await.issue,
+                None
+            );
+            unpinned.send(Message::PhoneHello(pin)).await.unwrap();
+            expect(&mut unpinned, Message::HostHello).await;
+            unpinned.send(inventory_request).await.unwrap();
+            assert_eq!(
+                unpinned.next_pairing_message().await,
+                Err(WireError::Closed)
+            );
+            retired(&mut supervisor).await;
+            assert_eq!(inventory_calls.load(Ordering::SeqCst), 0);
+
+            let mut phone = PhoneConnection::over_test_stream(
+                start_phone(&mut supervisor, &host),
+                keys.clone(),
+            );
+            let (fingerprint, recovery_attempt) = native_pending(&phone).await;
+            assert_ne!(first_attempt, recovery_attempt);
+            assert_eq!(
+                phone.confirm_fingerprint(first_attempt).await,
+                Err(PhoneCommandError::StaleAttempt)
+            );
+            assert!(matches!(
+                phone.status(),
+                ConnectionState::PairingPending { .. }
+            ));
+            phone.confirm_fingerprint(recovery_attempt).await.unwrap();
+            let pending = wait_confirmed(&mut supervisor).await;
+            assert_eq!(
+                pending.pairing_fingerprint.as_deref(),
+                Some(fingerprint.as_str())
+            );
+            assert_eq!(
+                approve(
+                    &mut supervisor,
+                    pending.pairing_handle.unwrap(),
+                    fingerprint
+                )
+                .await
+                .issue,
+                None
+            );
+            native_connected(&phone).await;
+            assert_eq!(status(&mut supervisor).await.paired_phone, Some(paired));
+            phone.disconnect().await;
+            retired(&mut supervisor).await;
+
+            let (mut pinned, pin) = raw_channel(start_phone(&mut supervisor, &host), &keys).await;
+            assert_eq!(pin, PinStatus::PinnedMatch);
+            expect(&mut pinned, Message::HostHello).await;
+            expect(&mut pinned, Message::HostHello).await;
+            assert!(status(&mut supervisor).await.pairing_handle.is_none());
+            pinned.send(inventory_request).await.unwrap();
+            // The test-only response stands in for synthetic inventory; the
+            // call count proves the request reached the gated authority.
+            expect(&mut pinned, Message::PairingPending).await;
+            assert_eq!(inventory_calls.swap(0, Ordering::SeqCst), 1);
+
+            let revoked = owner(
+                &mut supervisor,
+                WifiOwnerRequest::Revoke { device_id: paired },
+                Instant::now(),
+            )
+            .await;
+            assert_eq!(revoked.issue, None);
+            assert_eq!(revoked.paired_phone, None);
+            assert_eq!(pinned.next_pairing_message().await, Err(WireError::Closed));
+            retired(&mut supervisor).await;
+
+            let (mut revoked, pin) = raw_channel(start_phone(&mut supervisor, &host), &keys).await;
+            assert_eq!(pin, PinStatus::PinnedMatch);
+            let attempt = revoked.send(inventory_request).await;
+            assert!(matches!(
+                attempt,
+                Ok(()) | Err(WireError::Io | WireError::Closed)
+            ));
+            assert_eq!(revoked.next_pairing_message().await, Err(WireError::Closed));
+            assert_eq!(inventory_calls.load(Ordering::SeqCst), 0);
+            assert!(status(&mut supervisor).await.pairing_handle.is_none());
+        })
+        .await
+        .expect("pairing and revocation fixture timed out");
+    }
+
+    #[tokio::test]
+    async fn w4_listener_owner_round_trip() {
         let (mut supervisor, selection) = fixture();
         let now = Instant::now();
         let observations = supervisor.platform.observations.clone();
@@ -905,7 +1255,7 @@ mod tests {
             selection: alternate.clone(),
             netmask: selected_interface.netmask,
         });
-        let status = owner(&mut supervisor, WifiOwnerRequest::Status {}, now);
+        let status = owner(&mut supervisor, WifiOwnerRequest::Status {}, now).await;
         assert_eq!(status.candidates, [alternate.clone(), selection.clone()]);
         assert_eq!(status.endpoint, None);
         assert_eq!(status.issue, None);
@@ -918,7 +1268,8 @@ mod tests {
                     selection: selection.clone(),
                 },
                 now,
-            );
+            )
+            .await;
             assert_eq!(
                 status.endpoint,
                 Some(SocketAddrV4::new(selection.address, PORT))
@@ -931,7 +1282,8 @@ mod tests {
                 selection: alternate,
             },
             now,
-        );
+        )
+        .await;
         assert_eq!(
             status.endpoint,
             Some(SocketAddrV4::new(selection.address, PORT))
@@ -940,15 +1292,15 @@ mod tests {
         assert_eq!(observations.borrow().binds, [selected_interface]);
         assert!(observations.borrow().closes.is_empty());
 
-        let status = owner(&mut supervisor, WifiOwnerRequest::Disable {}, now);
+        let status = owner(&mut supervisor, WifiOwnerRequest::Disable {}, now).await;
         assert_eq!(status.endpoint, None);
         assert_eq!(status.issue, None);
         assert_eq!(observations.borrow().closes, ["listener"]);
         assert!(supervisor.active.is_none());
     }
 
-    #[test]
-    fn w4_listener_interface_and_shutdown() {
+    #[tokio::test]
+    async fn w4_listener_interface_and_shutdown() {
         let (mut supervisor, selection) = fixture();
         let now = Instant::now();
         let observations = supervisor.platform.observations.clone();
@@ -976,7 +1328,8 @@ mod tests {
                     selection: unavailable,
                 },
                 now,
-            );
+            )
+            .await;
             assert_eq!(
                 status.candidates.as_slice(),
                 std::slice::from_ref(&selection)
@@ -994,7 +1347,8 @@ mod tests {
                 },
             },
             now,
-        );
+        )
+        .await;
         assert_eq!(status.issue, Some(WifiListenerIssue::AddressUnavailable));
         assert_eq!(status.endpoint, None);
         assert!(observations.borrow().binds.is_empty());
@@ -1003,11 +1357,16 @@ mod tests {
         let enable = || WifiOwnerRequest::Enable {
             selection: selection.clone(),
         };
-        let status = owner(&mut supervisor, enable(), now);
+        let status = owner(&mut supervisor, enable(), now).await;
         assert_eq!(status.issue, Some(WifiListenerIssue::BindFailed));
         assert_eq!(status.endpoint, None);
         supervisor.platform.fail_bind = false;
-        assert!(owner(&mut supervisor, enable(), now).endpoint.is_some());
+        assert!(
+            owner(&mut supervisor, enable(), now)
+                .await
+                .endpoint
+                .is_some()
+        );
 
         let listener = &supervisor.active.as_ref().unwrap().listener;
         let off_link = listener.accept("off-link", Ipv4Addr::new(192, 168, 43, 2));
@@ -1029,17 +1388,19 @@ mod tests {
             &mut supervisor,
             WifiOwnerRequest::Status {},
             now + REVALIDATE_INTERVAL,
-        );
+        )
+        .await;
         assert_eq!(status.issue, Some(WifiListenerIssue::InterfaceLost));
         assert_eq!(status.endpoint, None);
         assert!(status.candidates.is_empty());
 
         supervisor.platform.interfaces.push(interface);
         let restored_at = now + 2 * REVALIDATE_INTERVAL;
-        let status = owner(&mut supervisor, WifiOwnerRequest::Status {}, restored_at);
+        let status = owner(&mut supervisor, WifiOwnerRequest::Status {}, restored_at).await;
         assert_eq!(status.endpoint, None);
         assert!(
             owner(&mut supervisor, enable(), restored_at)
+                .await
                 .endpoint
                 .is_some()
         );
@@ -1059,7 +1420,7 @@ mod tests {
             observations.borrow().closes,
             ["off-link", "on-link", "listener", "listener", "stale"]
         );
-        let status = owner(&mut supervisor, WifiOwnerRequest::Disable {}, restored_at);
+        let status = owner(&mut supervisor, WifiOwnerRequest::Disable {}, restored_at).await;
         assert_eq!(status.endpoint, None);
         assert_eq!(status.issue, None);
     }

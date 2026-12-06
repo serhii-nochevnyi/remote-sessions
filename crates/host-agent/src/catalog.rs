@@ -37,7 +37,7 @@ use std::{
 };
 
 const APPLICATION_ID: i32 = 0x5253_4341;
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
 const BUSY_TIMEOUT_MS: u32 = 100;
 const PRODUCT_TIMEOUT: Duration = Duration::from_secs(2);
 const DB: &str = "catalog.sqlite3";
@@ -126,6 +126,15 @@ const STOP_SCHEMA: &str = "CREATE TABLE stop_operations (
 ) STRICT";
 const STOP_RUNTIME_INDEX: &str = "CREATE UNIQUE INDEX stop_runtime ON stop_operations (runtime_id)
     WHERE disposition IN ('armed', 'settled', 'witnessed', 'stopped')";
+const WIFI_PEER_SCHEMA: &str = "CREATE TABLE wifi_peers (
+    public_key BLOB PRIMARY KEY NOT NULL CHECK (length(public_key) = 32),
+    device_id TEXT NOT NULL UNIQUE,
+    revoked INTEGER NOT NULL CHECK (revoked IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL
+) STRICT";
+const WIFI_ACTIVE_PEER_INDEX: &str =
+    "CREATE UNIQUE INDEX wifi_active_peer ON wifi_peers (revoked) WHERE revoked = 0";
 
 type CatalogResult<T> = Result<T, ProductIssue>;
 type Identity = (u64, u64);
@@ -516,7 +525,7 @@ pub fn lock_unrecorded_installed_catalog(dir: &Path) -> AnyResult<UnrecordedInst
         let (mut db, before) = files.read_only(dir)?;
         let snapshot = db.transaction().map_err(database_error)?;
         let version = pragma::<i32>(&snapshot, "user_version")?;
-        if !matches!(version, 3 | 4 | SCHEMA_VERSION) {
+        if !matches!(version, 3..=SCHEMA_VERSION) {
             return Err(ProductIssue::CatalogUnsupported);
         }
         validate_read_only_catalog(&snapshot, version, provision)?;
@@ -605,6 +614,9 @@ fn provision_version(dir: &Path, version: i32) -> CatalogResult<()> {
     }
     if version >= 5 {
         migrate_to_v5(&transaction)?;
+    }
+    if version >= 6 {
+        migrate_to_v6(&transaction)?;
     }
     validate_schema(&transaction, version)?;
     transaction.commit().map_err(database_error)?;
@@ -725,6 +737,12 @@ fn validate_schema(connection: &Connection, version: i32) -> CatalogResult<()> {
             ("stop_runtime", STOP_RUNTIME_INDEX),
         ]);
     }
+    if version >= 6 {
+        expected.extend([
+            ("wifi_peers", WIFI_PEER_SCHEMA),
+            ("wifi_active_peer", WIFI_ACTIVE_PEER_INDEX),
+        ]);
+    }
     expected.sort_unstable_by_key(|(name, _)| *name);
     let text_limit = expected.iter().map(|(_, sql)| sql.len()).max().unwrap_or(0) + 1;
     let mut statement = connection
@@ -842,8 +860,32 @@ fn migrate_to_v5(connection: &Connection) -> CatalogResult<()> {
         .map_err(database_error)
 }
 
+fn migrate_to_v6(connection: &Connection) -> CatalogResult<()> {
+    for schema in [WIFI_PEER_SCHEMA, WIFI_ACTIVE_PEER_INDEX] {
+        connection.execute_batch(schema).map_err(database_error)?;
+    }
+    connection
+        .pragma_update(None, "user_version", 6)
+        .map_err(database_error)
+}
+
 #[cfg(any(test, debug_assertions))]
-fn fixture_downgrade_v5(connection: &Connection) -> CatalogResult<()> {
+fn fixture_downgrade_to_v4(connection: &Connection) -> CatalogResult<()> {
+    let version = pragma::<i32>(connection, "user_version")?;
+    validate_schema(connection, version)?;
+    if version == 6 {
+        let peers: bool = connection
+            .query_row("SELECT EXISTS (SELECT 1 FROM wifi_peers)", [], |row| {
+                row.get(0)
+            })
+            .map_err(database_error)?;
+        if peers {
+            return Err(ProductIssue::CatalogUnsupported);
+        }
+        connection
+            .execute_batch("DROP TABLE wifi_peers; PRAGMA user_version = 5;")
+            .map_err(database_error)?;
+    }
     validate_schema(connection, 5)?;
     connection
         .execute_batch(
@@ -864,7 +906,7 @@ pub(crate) fn fixture_restore_v3(dir: &Path) -> CatalogResult<()> {
     let tx = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(database_error)?;
-    fixture_downgrade_v5(&tx)?;
+    fixture_downgrade_to_v4(&tx)?;
     tx.execute_batch(
         "DROP TABLE legacy_history; ALTER TABLE sessions DROP COLUMN display_name;
         ALTER TABLE runtime_attempts DROP COLUMN confirmed_exit; PRAGMA user_version = 3;",
@@ -1275,7 +1317,7 @@ fn read_w1_snapshot(
     let (db, _) = files.read_only(dir)?;
     db.execute_batch("BEGIN DEFERRED").map_err(database_error)?;
     let version = pragma::<i32>(&db, "user_version")?;
-    if !matches!(version, 3 | 4 | SCHEMA_VERSION) {
+    if !matches!(version, 3..=SCHEMA_VERSION) {
         return Err(ProductIssue::CatalogUnsupported);
     }
     validate_read_only_catalog(&db, version, expected_provision)?;
@@ -1499,8 +1541,12 @@ impl Catalog {
             if version < 4 {
                 migrate_to_v4(&transaction)?;
             }
-            validate_schema(&transaction, 4)?;
-            migrate_to_v5(&transaction)?;
+            if version < 5 {
+                validate_schema(&transaction, 4)?;
+                migrate_to_v5(&transaction)?;
+            }
+            validate_schema(&transaction, 5)?;
+            migrate_to_v6(&transaction)?;
             validate_schema(&transaction, SCHEMA_VERSION)?;
             transaction.commit().map_err(database_error)?;
         }
@@ -2708,6 +2754,117 @@ pub(crate) struct CatalogLane {
     jobs: mpsc::Sender<Job>,
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(super) enum WifiPeerStore {
+    #[cfg(target_os = "macos")]
+    Installed(CatalogLane),
+    #[cfg(test)]
+    Memory(std::sync::Mutex<Connection>),
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl WifiPeerStore {
+    #[cfg(test)]
+    pub(super) fn memory() -> Self {
+        let mut db = Connection::open_in_memory().unwrap();
+        let tx = db.transaction().unwrap();
+        migrate_to_v6(&tx).unwrap();
+        tx.commit().unwrap();
+        Self::Memory(std::sync::Mutex::new(db))
+    }
+
+    pub(super) async fn run<T: Send + 'static>(
+        &self,
+        action: impl FnOnce(&mut Connection, &dyn Fn() -> bool) -> CatalogResult<T> + Send + 'static,
+    ) -> CatalogResult<T> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Installed(lane) => {
+                lane.submit(None, move |catalog, _, reply| {
+                    action(&mut catalog.connection, &|| reply.is_closed())
+                })
+                .await
+            }
+            #[cfg(test)]
+            Self::Memory(db) => action(&mut db.lock().unwrap(), &|| false),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) mod wifi_peers {
+    use super::*;
+
+    pub(crate) fn active(db: &Connection) -> CatalogResult<Option<Uuid>> {
+        db.query_row(
+            "SELECT device_id FROM wifi_peers WHERE revoked = 0",
+            [],
+            |row| uuid(row, 0),
+        )
+        .optional()
+        .map_err(database_error)
+    }
+
+    pub(crate) fn record(db: &Connection, key: &[u8; 32]) -> CatalogResult<Option<bool>> {
+        db.query_row(
+            "SELECT revoked FROM wifi_peers WHERE public_key = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(database_error)
+    }
+
+    pub(crate) fn touch(db: &Connection, key: &[u8; 32]) -> CatalogResult<bool> {
+        db.execute(
+            "UPDATE wifi_peers SET last_seen_at = unixepoch() WHERE public_key = ?1 AND revoked = 0",
+            [key],
+        )
+        .map(|count| count == 1)
+        .map_err(database_error)
+    }
+
+    pub(crate) fn approve(db: &Transaction<'_>, key: &[u8; 32]) -> CatalogResult<bool> {
+        if record(db, key)? == Some(true) {
+            return Ok(false);
+        }
+        db.execute(
+            "UPDATE wifi_peers SET revoked = 1 WHERE revoked = 0 AND public_key != ?1",
+            [key],
+        )
+        .map_err(database_error)?;
+        db.execute(
+            "INSERT INTO wifi_peers (public_key, device_id, revoked, created_at, last_seen_at)
+             VALUES (?1, ?2, 0, unixepoch(), unixepoch())
+             ON CONFLICT (public_key) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+            params![key, Uuid::new_v4().to_string()],
+        )
+        .map_err(database_error)?;
+        Ok(true)
+    }
+
+    pub(crate) fn revoke(db: &Transaction<'_>, id: Uuid) -> CatalogResult<Option<[u8; 32]>> {
+        let key = db.query_row(
+            "UPDATE wifi_peers SET revoked = 1 WHERE revoked = 0 AND device_id = ?1 RETURNING public_key",
+            [id.to_string()],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()
+        .map_err(database_error)?;
+        key.map(|bytes| bytes.try_into().map_err(|_| ProductIssue::CatalogUnsafe))
+            .transpose()
+    }
+
+    pub(crate) fn transaction(db: &mut Connection) -> CatalogResult<Transaction<'_>> {
+        db.transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(database_error)
+    }
+
+    pub(crate) fn commit(tx: Transaction<'_>) -> CatalogResult<()> {
+        tx.commit().map_err(database_error)
+    }
+}
+
 // Only the initial arm creates this token. Losing it before spawn is affirmative
 // evidence that this exact operation never dispatched.
 pub(crate) struct StopDispatch(Option<StopSettlement>);
@@ -3244,7 +3401,7 @@ mod tests {
     #[cfg(all(target_os = "macos", debug_assertions))]
     #[test]
     fn w3_unrecorded_installed_catalog_accepts_supported_schema_versions() {
-        for version in [3, 4, SCHEMA_VERSION] {
+        for version in 3..=SCHEMA_VERSION {
             let temp = tempfile::tempdir_in("/tmp").unwrap();
             let dir = temp.path().canonicalize().unwrap().join("catalog");
             provision_version(&dir, version).unwrap();
@@ -3629,7 +3786,7 @@ mod tests {
             .unwrap();
         drop(opened);
         let mut reader = connect(&dir).unwrap();
-        fixture_downgrade_v5(&reader).unwrap();
+        fixture_downgrade_to_v4(&reader).unwrap();
         reader
             .execute_batch(
                 "DROP TABLE legacy_history; DROP TABLE diagnostic_creates; DROP TABLE create_operations;
@@ -3708,7 +3865,7 @@ mod tests {
         drop(opened);
 
         let mut reader = connect(&dir).unwrap();
-        fixture_downgrade_v5(&reader).unwrap();
+        fixture_downgrade_to_v4(&reader).unwrap();
         reader
             .execute_batch(
                 "DROP TABLE legacy_history; ALTER TABLE sessions DROP COLUMN display_name;
@@ -3763,7 +3920,7 @@ mod tests {
         ).unwrap();
         drop(reader);
 
-        for _ in 0..2 {
+        for prior_version in [4, 5] {
             let db = open_fixture(&dir).unwrap();
             assert_eq!(
                 pragma::<i32>(&db.connection, "user_version").unwrap(),
@@ -3812,6 +3969,16 @@ mod tests {
                 legacy_record.row.observation,
                 HistoryObservation::ConfirmedExited
             );
+            if prior_version == 4 {
+                // Reopen the populated catalog from the immediately preceding
+                // schema as well as the older W1 history migration path.
+                drop(db);
+                let before_wifi = connect(&dir).unwrap();
+                before_wifi
+                    .execute_batch("DROP TABLE wifi_peers; PRAGMA user_version = 5;")
+                    .unwrap();
+                validate_schema(&before_wifi, 5).unwrap();
+            }
         }
         let mut db = open_fixture(&dir).unwrap();
         let retained = db.history_exact(legacy_session).unwrap().unwrap();
@@ -3896,7 +4063,7 @@ mod tests {
         let provision = opened.provision_id;
         drop(opened);
         let reader = connect(&dir).unwrap();
-        fixture_downgrade_v5(&reader).unwrap();
+        fixture_downgrade_to_v4(&reader).unwrap();
         reader
             .execute_batch(
                 "DROP TABLE legacy_history; DROP TABLE diagnostic_creates; DROP TABLE create_operations;
