@@ -561,7 +561,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn heartbeat_reply_uses_refreshed_idle_deadline() {
         let (mut phone, mut host) = pair_with_capacity(2 + TAG_BYTES + 2).await;
-        // Fill the host's write buffer so the Pong needs to wait for the phone to read.
+        // @contract: Fill the host's write buffer so the Pong waits for the phone to read.
         host.send(Message::Ping).await.unwrap();
         phone.send(Message::Ping).await.unwrap();
         host.last_received = Instant::now() - IDLE_TIMEOUT + Duration::from_secs(1);
