@@ -88,7 +88,6 @@ export function historyStopPresentation(row: DesktopSessionHistoryRow, fault: st
     : row;
   const proof = (original || pending) && exact?.observation === "running" &&
     (!evidence || exact.stop_operation?.status !== "unconfirmed") ? undefined : exact;
-  // The retained Runtime exit can be displayed independently of fresh Stop settlement evidence.
   const retainedExit = row.observation === "confirmed_exited" && matchesOriginal && (!evidence?.current || matchesCurrent);
   const diagnostic = proof ? sessionDiagnostic(proof, fault, verifiedRunning)
     : { available: false, status: retainedExit ? "confirmed_exited" : "unavailable" } as const;
