@@ -5922,6 +5922,10 @@ async fn dispatch(
     catalog: Option<&CatalogLane>,
 ) -> Result<Vec<u8>> {
     let envelope = serde_json::from_slice::<serde_json::Value>(bytes)?;
+    ensure!(
+        envelope.get("wifi_owner").is_none(),
+        "invalid or unavailable Wi-Fi owner request"
+    );
     #[cfg(debug_assertions)]
     if let Some(target) = engine.resize_fixture_target() {
         let response = dispatch_resize_fixture(

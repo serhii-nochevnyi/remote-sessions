@@ -183,20 +183,21 @@ impl<P: Platform> Supervisor<P> {
         }
     }
 
-    fn accepted<C>(&mut self, result: io::Result<(C, SocketAddr)>, now: Instant) -> Option<C> {
+    fn finish_accept<C>(&mut self, result: io::Result<(C, SocketAddr)>, now: Instant) -> bool {
         match result {
-            Ok((connection, SocketAddr::V4(peer))) => {
+            Ok((_connection, peer)) => {
                 self.refresh(now);
+                let SocketAddr::V4(peer) = peer else {
+                    return false;
+                };
                 self.active
                     .as_ref()
                     .is_some_and(|active| active.interface.contains(*peer.ip()))
-                    .then_some(connection)
             }
-            Ok(_) => None,
             Err(_) => {
                 self.active = None;
                 self.issue = Some(WifiListenerIssue::ListenerFailed);
-                None
+                false
             }
         }
     }
@@ -539,7 +540,7 @@ mod macos {
                     }
                 } => {
                     // Finish each accepted socket in this turn, before any read, write or task.
-                    drop(supervisor.accepted(accepted, Instant::now()));
+                    supervisor.finish_accept(accepted, Instant::now());
                 }
             }
         }
@@ -650,11 +651,17 @@ mod tests {
         let (mut supervisor, selection) = fixture();
         let now = Instant::now();
         let observations = supervisor.platform.observations.clone();
+        let selected_interface = supervisor.platform.interfaces[0].clone();
+        let alternate = WifiAddress {
+            address: Ipv4Addr::new(192, 168, 42, 19),
+            ..selection.clone()
+        };
+        supervisor.platform.interfaces.push(InterfaceAddress {
+            selection: alternate.clone(),
+            netmask: selected_interface.netmask,
+        });
         let status = owner(&mut supervisor, WifiOwnerRequest::Status {}, now);
-        assert_eq!(
-            status.candidates.as_slice(),
-            std::slice::from_ref(&selection)
-        );
+        assert_eq!(status.candidates, [selection.clone(), alternate.clone()]);
         assert_eq!(status.endpoint, None);
         assert_eq!(status.issue, None);
         assert!(observations.borrow().binds.is_empty());
@@ -673,7 +680,19 @@ mod tests {
             );
             assert_eq!(status.issue, None);
         }
-        assert_eq!(observations.borrow().binds, supervisor.platform.interfaces);
+        let status = owner(
+            &mut supervisor,
+            WifiOwnerRequest::Enable {
+                selection: alternate,
+            },
+            now,
+        );
+        assert_eq!(
+            status.endpoint,
+            Some(SocketAddrV4::new(selection.address, PORT))
+        );
+        assert_eq!(status.issue, Some(WifiListenerIssue::AlreadyEnabled));
+        assert_eq!(observations.borrow().binds, [selected_interface]);
         assert!(observations.borrow().closes.is_empty());
 
         let status = owner(&mut supervisor, WifiOwnerRequest::Disable {}, now);
@@ -688,16 +707,24 @@ mod tests {
         let (mut supervisor, selection) = fixture();
         let now = Instant::now();
         let observations = supervisor.platform.observations.clone();
-        for unavailable in [
-            WifiAddress {
-                address: Ipv4Addr::UNSPECIFIED,
-                ..selection.clone()
-            },
-            WifiAddress {
-                index: selection.index + 1,
-                ..selection.clone()
-            },
+        let netmask = supervisor.platform.interfaces[0].netmask;
+        for (address, netmask) in [
+            (Ipv4Addr::UNSPECIFIED, netmask),
+            (Ipv4Addr::new(203, 0, 113, 18), netmask),
+            (Ipv4Addr::new(192, 168, 42, 255), netmask),
+            (
+                Ipv4Addr::new(192, 168, 42, 20),
+                Ipv4Addr::new(255, 0, 255, 0),
+            ),
         ] {
+            let unavailable = WifiAddress {
+                address,
+                ..selection.clone()
+            };
+            supervisor.platform.interfaces.push(InterfaceAddress {
+                selection: unavailable.clone(),
+                netmask,
+            });
             let status = owner(
                 &mut supervisor,
                 WifiOwnerRequest::Enable {
@@ -705,9 +732,26 @@ mod tests {
                 },
                 now,
             );
+            assert_eq!(
+                status.candidates.as_slice(),
+                std::slice::from_ref(&selection)
+            );
             assert_eq!(status.issue, Some(WifiListenerIssue::AddressUnavailable));
             assert_eq!(status.endpoint, None);
+            supervisor.platform.interfaces.pop();
         }
+        let status = owner(
+            &mut supervisor,
+            WifiOwnerRequest::Enable {
+                selection: WifiAddress {
+                    index: selection.index + 1,
+                    ..selection.clone()
+                },
+            },
+            now,
+        );
+        assert_eq!(status.issue, Some(WifiListenerIssue::AddressUnavailable));
+        assert_eq!(status.endpoint, None);
         assert!(observations.borrow().binds.is_empty());
 
         supervisor.platform.fail_bind = true;
@@ -724,10 +768,8 @@ mod tests {
         let off_link = listener.accept("off-link", Ipv4Addr::new(192, 168, 43, 2));
         let peer = Ipv4Addr::new(192, 168, 42, 2);
         let on_link = listener.accept("on-link", peer);
-        assert!(supervisor.accepted(Ok(off_link), now).is_none());
-        let admitted = supervisor.accepted(Ok(on_link), now);
-        assert!(admitted.is_some());
-        drop(admitted);
+        assert!(!supervisor.finish_accept(Ok(off_link), now));
+        assert!(supervisor.finish_accept(Ok(on_link), now));
 
         let interface = supervisor.platform.interfaces.pop().unwrap();
         supervisor.revalidate(now + REVALIDATE_INTERVAL);
@@ -761,7 +803,7 @@ mod tests {
             .unwrap()
             .listener
             .accept("stale", peer);
-        assert!(supervisor.accepted(Ok(stale), restored_at).is_none());
+        assert!(!supervisor.finish_accept(Ok(stale), restored_at));
         assert_eq!(
             observations.borrow().closes,
             ["off-link", "on-link", "listener", "listener", "stale"]
