@@ -2323,6 +2323,12 @@ impl InstalledServices {
             verify_dependencies()
                 .await
                 .map_err(fault(ServiceIssue::RepairUnverified))?;
+            require(
+                definition_exists(scope, AGENT, &intent.agent_definition)
+                    .map_err(fault(ServiceIssue::StateUnsafe))?,
+                "Installed agent definition disappeared before restart",
+            )
+            .map_err(fault(ServiceIssue::RepairUnverified))?;
             match agent.restart().await {
                 Ok(InstalledAgentReply::Restarting { identity }) if identity == previous => {
                     #[cfg(all(test, debug_assertions))]
@@ -3843,6 +3849,33 @@ exec "$tmux" "${{args[@]}}"
         fs::rename(catalog.with_file_name("retained-catalog"), &catalog).unwrap();
         assert_eq!(interrupted.setup().await.catalog, Some(original));
 
+        let before_agent = Fixture::new(false);
+        stage_incomplete(&before_agent).await;
+        let catalog = before_agent.scope.catalog();
+        provision_fixture(&catalog).unwrap();
+        let original = CatalogIdentity::read(&catalog).unwrap();
+        provision_fixture(&catalog.with_file_name("replacement-catalog")).unwrap();
+        before_agent
+            .machine
+            .observations
+            .lock()
+            .unwrap()
+            .replace_catalog_on_job_list = Some(8);
+        assert_eq!(
+            before_agent.bridge.setup_services().await.issue,
+            Some(ServiceIssue::CatalogBlocked)
+        );
+        assert_ne!(CatalogIdentity::read(&catalog).unwrap(), original);
+        let recorded = read_record(&before_agent.scope).unwrap().unwrap();
+        assert!(!recorded.complete);
+        assert_eq!(recorded.catalog, Some(original));
+        let bootstraps = before_agent.machine.bootstrap_entries();
+        assert_eq!(bootstraps.len(), 1);
+        assert_eq!(
+            bootstraps[0][3],
+            before_agent.scope.definition(TMUX).into_os_string()
+        );
+
         let fixture = Fixture::new(false);
         fixture.machine.observations.lock().unwrap().withhold_tmux = true;
         let unavailable = fixture.bridge.service_status().await;
@@ -4097,6 +4130,26 @@ exec "$tmux" "${{args[@]}}"
         assert!(unproved.tmux_server_version.is_none());
         fs::rename(&parked_socket, &socket).unwrap();
 
+        for job in [Job::Absent, Job::Loaded(None)] {
+            fixture
+                .machine
+                .observations
+                .lock()
+                .unwrap()
+                .tmux_job_override = Some(job);
+            let unregistered = observe_unchanged(&fixture, &record).await;
+            assert!(unregistered.tmux_binary_ready && !unregistered.tmux_server_ready);
+            assert_eq!(
+                unregistered.tmux_server_version.as_deref(),
+                Some(TMUX_VERSION)
+            );
+        }
+        fixture
+            .machine
+            .observations
+            .lock()
+            .unwrap()
+            .tmux_job_override = None;
         fs::remove_file(&tmux_definition).unwrap();
         let missing = observe_unchanged(&fixture, &record).await;
         assert!(missing.tmux_binary_ready && !missing.tmux_server_ready);
