@@ -1052,6 +1052,41 @@ pub(crate) struct HistoryRecord {
 }
 
 impl HistoryRecord {
+    pub(crate) fn same_runtime_proof(&self, current: &Self) -> bool {
+        if self.row.session_id != current.row.session_id
+            || self.row.runtime_id != current.row.runtime_id
+            || self.row.origin != current.row.origin
+            || self.operation != current.operation
+        {
+            return false;
+        }
+        match (&self.legacy, &current.legacy) {
+            (
+                Some(LegacyHistoryProof::Local {
+                    generation,
+                    terminal,
+                }),
+                Some(LegacyHistoryProof::Local {
+                    generation: stamped,
+                    terminal: current,
+                }),
+            ) if generation.token.is_nil() && !stamped.token.is_nil() => {
+                // Initial Stop may stamp an otherwise identical legacy pane.
+                *stamped
+                    == (ServerGeneration {
+                        token: stamped.token,
+                        ..*generation
+                    })
+                    && *current
+                        == (TerminalTarget {
+                            generation: stamped.token,
+                            ..terminal.clone()
+                        })
+            }
+            (previous, current) => previous == current,
+        }
+    }
+
     pub(crate) fn has_stop_witness(&self, operation: StopIdentity, witness: &StopWitness) -> bool {
         self.stop_witness.as_ref() == Some(witness)
             && self
@@ -1123,38 +1158,26 @@ pub(crate) fn w1_snapshot(
     expected_catalog: [Identity; 3],
     expected_provision: Uuid,
     ids: &[Uuid],
-) -> CatalogResult<Vec<Operation>> {
-    let (_, operations) = read_w1_snapshot(dir, expected_catalog, expected_provision, ids)?;
-    Ok(operations)
+) -> CatalogResult<(i32, Vec<Operation>)> {
+    let (_, version, operations) =
+        read_w1_snapshot(dir, expected_catalog, expected_provision, ids)?;
+    Ok((version, operations))
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) fn revalidate_w1_enrollment(
     dir: &Path,
     source: &W1Source,
+    expected_version: i32,
     expected: &[Operation],
 ) -> CatalogResult<Connection> {
     let ids = expected
         .iter()
         .map(|operation| operation.runtime_id)
         .collect::<Vec<_>>();
-    let (reader, operations) = read_w1_snapshot(dir, source.catalog, source.provision, &ids)?;
-    if operations.len() != expected.len()
-        || operations.iter().zip(expected).any(|(current, original)| {
-            current.key != original.key
-                || current.id != original.id
-                || current.workspace_id != original.workspace_id
-                || current.profile != original.profile
-                || current.session_id != original.session_id
-                || current.runtime_id != original.runtime_id
-                || current.target != original.target
-                || current.nonce != original.nonce
-                || current.generation != original.generation
-                || current.locator != original.locator
-                || current.policy != original.policy
-                || current.launched_identity() != original.launched_identity()
-        })
-    {
+    let (reader, version, operations) =
+        read_w1_snapshot(dir, source.catalog, source.provision, &ids)?;
+    if version != expected_version || operations != expected {
         return Err(ProductIssue::PendingUnavailable);
     }
     Ok(reader)
@@ -1166,7 +1189,7 @@ fn read_w1_snapshot(
     expected_catalog: [Identity; 3],
     expected_provision: Uuid,
     ids: &[Uuid],
-) -> CatalogResult<(Connection, Vec<Operation>)> {
+) -> CatalogResult<(Connection, i32, Vec<Operation>)> {
     let directory = private_directory(dir)?;
     let files = CatalogFiles::inspect(dir)?;
     files.verify(dir)?;
@@ -1192,7 +1215,7 @@ fn read_w1_snapshot(
         .into_iter()
         .filter(|operation| operation.launched_identity().is_some())
         .collect();
-    Ok((db, launched))
+    Ok((db, version, launched))
 }
 
 fn operations_by_runtime(connection: &Connection, ids: &[Uuid]) -> CatalogResult<Vec<Operation>> {
@@ -2725,11 +2748,11 @@ impl CatalogLane {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) async fn run_enrollment(
+    pub(crate) async fn run_enrollment<T>(
         &self,
         rows: Vec<(SessionHistoryRow, LegacyHistoryProof)>,
         source: W1Source,
-        recheck: impl FnOnce() -> CatalogResult<Connection> + Send + 'static,
+        recheck: impl FnOnce() -> CatalogResult<T> + Send + 'static,
     ) -> CatalogResult<usize> {
         self.submit(None, move |catalog, _, reply| {
             catalog.retain_history_checked(rows, || {
@@ -3006,7 +3029,9 @@ mod tests {
             agent_birth: 0,
             tmux_birth: 0,
         };
-        let proof = revalidate_w1_enrollment(&dir, &source, &[]).unwrap();
+        let (version, operations) = w1_snapshot(&dir, source.catalog, provision, &[]).unwrap();
+        assert_eq!(version, 3);
+        let proof = revalidate_w1_enrollment(&dir, &source, version, &operations).unwrap();
         let writer = connect(&dir).unwrap();
         let replace_provision = || {
             writer
@@ -3018,9 +3043,23 @@ mod tests {
         };
         assert_eq!(replace_provision(), Err(ProductIssue::CatalogBusy));
         drop(proof);
+        drop(Catalog::open(&dir).unwrap());
+        assert_eq!(
+            installed_catalog_identity(&dir).unwrap(),
+            (identities, provision)
+        );
+        assert_eq!(
+            w1_snapshot(&dir, source.catalog, provision, &[]).unwrap(),
+            (SCHEMA_VERSION, operations.clone())
+        );
+        assert!(matches!(
+            revalidate_w1_enrollment(&dir, &source, version, &operations),
+            Err(ProductIssue::PendingUnavailable)
+        ));
+        assert!(revalidate_w1_enrollment(&dir, &source, SCHEMA_VERSION, &operations).is_ok());
         assert_eq!(replace_provision(), Ok(1));
         assert!(matches!(
-            revalidate_w1_enrollment(&dir, &source, &[]),
+            revalidate_w1_enrollment(&dir, &source, SCHEMA_VERSION, &operations),
             Err(ProductIssue::CatalogUnsafe)
         ));
     }

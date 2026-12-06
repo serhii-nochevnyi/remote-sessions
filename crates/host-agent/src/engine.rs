@@ -2859,8 +2859,7 @@ impl Engine {
                 let _ = timeout_at(probe_deadline, pause.proceed.notified()).await;
             }
         }
-        self.refresh_history_stops(catalog, &mut page.rows, deadline)
-            .await;
+        Self::refresh_history_stops(catalog, &mut page.rows, deadline).await;
         let response = DesktopSessionResponse::History {
             rows: page.rows.into_iter().map(|record| record.row).collect(),
             next_cursor: page.next_cursor,
@@ -2876,7 +2875,6 @@ impl Engine {
     }
 
     async fn refresh_history_stops(
-        &self,
         catalog: &CatalogLane,
         rows: &mut [HistoryRecord],
         deadline: AsyncInstant,
@@ -2884,19 +2882,12 @@ impl Engine {
         let mut candidates = Vec::new();
         let mut sessions = Vec::new();
         for record in rows {
-            let Some(runtime_id) = record.row.runtime_id else {
-                continue;
-            };
-            if record.row.origin == HistoryOrigin::EnrolledW1 {
+            if record.row.runtime_id.is_none() || record.row.origin == HistoryOrigin::EnrolledW1 {
                 continue;
             }
-            // Hold the lane for a fresh Stop offer. A busy lane can still
-            // publish the exact journal identity for a status-only refresh.
-            let lane = std::mem::take(&mut record.row.can_stop)
-                .then(|| self.lane(runtime_id).try_lock_owned().ok())
-                .flatten();
+            record.row.can_stop = false;
             sessions.push(record.row.session_id);
-            candidates.push((record, lane));
+            candidates.push(record);
         }
         if sessions.is_empty() || AsyncInstant::now() >= deadline {
             return;
@@ -2909,23 +2900,18 @@ impl Engine {
         else {
             return;
         };
-        for ((record, _lane), current) in candidates.iter_mut().zip(current) {
-            let Some(current) = current.filter(|current| {
-                current.row.runtime_id == record.row.runtime_id
-                    && current.row.origin == record.row.origin
-                    && current.operation == record.operation
-                    && current.legacy == record.legacy
-            }) else {
+        for (record, current) in candidates.into_iter().zip(current) {
+            let Some(current) = current.filter(|current| record.same_runtime_proof(current)) else {
+                record.row.observation = HistoryObservation::Unavailable;
+                record.row.stop_operation = None;
                 continue;
             };
             record.row.stop_operation = current.row.stop_operation;
             if current.row.observation == HistoryObservation::ConfirmedExited {
                 record.row.observation = HistoryObservation::ConfirmedExited;
             }
-            // `can_stop` is an eligibility claim, not a snapshot of whether
-            // the per-runtime lane happened to be busy while History was
-            // being enriched. Keep a running, journal-free row actionable;
-            // the Stop request performs the authoritative lane admission.
+            // The final catalog snapshot is the publication point for the
+            // journal. The Stop request acquires the Runtime lane and checks it again.
             record.row.can_stop = record.row.observation == HistoryObservation::Running
                 && record.row.stop_operation.is_none();
         }
@@ -3003,8 +2989,7 @@ impl Engine {
             }
             self.enrich_history_row(catalog, &mut record, deadline)
                 .await;
-            self.refresh_history_stops(catalog, std::slice::from_mut(&mut record), deadline)
-                .await;
+            Self::refresh_history_stops(catalog, std::slice::from_mut(&mut record), deadline).await;
             ensure!(
                 AsyncInstant::now() < deadline
                     && record.row.observation == HistoryObservation::ConfirmedExited,
