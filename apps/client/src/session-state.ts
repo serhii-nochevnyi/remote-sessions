@@ -85,11 +85,16 @@ export function historyRuntime(row: SessionHistoryRow, inventory: Inventory | nu
   if (rows?.length === 1 && matchesHistoryRuntime(row, rows[0]!)) return rows[0];
 }
 
-export function sameRunningHistoryClaim(current: SessionHistoryRow | undefined, selected: SessionHistoryRow): boolean {
-  return current?.observation === "running" && selected.observation === "running" &&
-    current.session_id === selected.session_id && current.runtime_id === selected.runtime_id &&
+export type HistoryClaim = Pick<SessionHistoryRow, "session_id" | "runtime_id" | "operation_id" | "workspace_id" | "origin" | "provider" | "source_id">;
+
+export function sameHistoryClaim(current: SessionHistoryRow | undefined, selected: HistoryClaim): boolean {
+  return current?.session_id === selected.session_id && current.runtime_id === selected.runtime_id &&
     current.operation_id === selected.operation_id && current.workspace_id === selected.workspace_id &&
-    current.origin === selected.origin && current.provider === selected.provider;
+    current.origin === selected.origin && current.provider === selected.provider && current.source_id === selected.source_id;
+}
+
+export function sameRunningHistoryClaim(current: SessionHistoryRow | undefined, selected: SessionHistoryRow): boolean {
+  return current?.observation === "running" && selected.observation === "running" && sameHistoryClaim(current, selected);
 }
 
 function matchesHistoryRuntime(row: SessionHistoryRow, runtime: RuntimeInfo): boolean {
@@ -104,6 +109,7 @@ export interface W1HistoryIntent extends SessionIdentity {
   readonly historySourceId: string;
   readonly runtimeId: string;
   readonly workspaceId: string;
+  readonly provider: SessionHistoryRow["provider"];
 }
 
 export function w1HistoryInventory(row: SessionHistoryRow | undefined, expected: W1HistoryIntent): Inventory | null {
@@ -111,7 +117,7 @@ export function w1HistoryInventory(row: SessionHistoryRow | undefined, expected:
   const [runtime] = inventory?.runtimes ?? [];
   if (!row || row.origin !== "enrolled_w1" || row.observation !== "running" ||
       row.session_id !== expected.sessionId || row.runtime_id !== expected.runtimeId ||
-      row.operation_id !== expected.operationId || row.workspace_id !== expected.workspaceId ||
+      row.operation_id !== expected.operationId || row.workspace_id !== expected.workspaceId || row.provider !== expected.provider ||
       row.source_id !== expected.historySourceId || !inventory || inventory.sourceId !== expected.historySourceId ||
       !runtime || inventory.runtimes.length !== 1 || !inventoryMatches(runtime, expected) ||
       runtime.runtime_id !== expected.runtimeId || runtime.workspace_id !== expected.workspaceId ||
@@ -120,7 +126,7 @@ export function w1HistoryInventory(row: SessionHistoryRow | undefined, expected:
 }
 
 export function selectW1History(row: SessionHistoryRow) {
-  const { session_id, runtime_id, operation_id, workspace_id, source_id } = row;
+  const { session_id, runtime_id, operation_id, workspace_id, source_id, provider } = row;
   if (row.origin !== "enrolled_w1" || row.observation !== "running") {
     return { row, intent: undefined };
   }
@@ -128,7 +134,7 @@ export function selectW1History(row: SessionHistoryRow) {
   if (!runtime_id || !operation_id || !workspace_id || !source_id) return unavailable;
   const intent: W1HistoryIntent = {
     sessionId: session_id, operationId: operation_id, workspaceId: workspace_id,
-    runtimeId: runtime_id, historySourceId: source_id,
+    runtimeId: runtime_id, historySourceId: source_id, provider,
   };
   return w1HistoryInventory(row, intent) ? { row, intent } : unavailable;
 }
@@ -187,6 +193,7 @@ interface SessionIdentity {
   readonly sessionId: string;
   readonly operationId: string | null;
   readonly historySourceId?: string;
+  readonly provider?: SessionHistoryRow["provider"];
 }
 
 export interface InventoryIdentity extends SessionIdentity {
@@ -272,7 +279,8 @@ function sameInventoryIdentity(left: InventoryIdentity, right: InventoryIdentity
 }
 
 function sameSessionIdentity(left: SessionIdentity, right: SessionIdentity) {
-  return left.sessionId === right.sessionId && left.operationId === right.operationId && left.historySourceId === right.historySourceId;
+  return left.sessionId === right.sessionId && left.operationId === right.operationId &&
+    left.historySourceId === right.historySourceId && left.provider === right.provider;
 }
 
 function inventoryConflicts(runtime: RuntimeInfo, expected: SessionIdentity, bound: TerminalHistoryScope | null) {
@@ -369,6 +377,7 @@ export function mountedTerminal(
     operationId: expected.operationId,
     workspaceId: runtime.workspace_id ?? bound?.identity.workspaceId ?? null,
     ...(expected.historySourceId ? { historySourceId: expected.historySourceId } : {}),
+    ...(expected.provider !== undefined ? { provider: expected.provider } : {}),
   };
   const mode = rollover ? "rollover" : "live";
   return { mode, key: bound?.mountKey ?? `${id}:${identity.agentPid}`, intent: { mode, identity, runtime } };
@@ -428,7 +437,8 @@ export function restoredTerminalPanel(
   if (!views.open.includes(id)) return { mode: "inactive" };
   const bound = record?.binding;
   if (bound && (tab.sessionId !== bound.identity.sessionId || id !== bound.terminal.target.runtime_id)) return { mode: "missing" };
-  const exact = verified && tab.sessionId === verified.identity.sessionId && id === verified.runtime.runtime_id ? verified : undefined;
+  const exact = verified && tab.sessionId === verified.identity.sessionId && id === verified.runtime.runtime_id &&
+    (!bound?.identity.historySourceId || sameSessionIdentity(verified.identity, bound.identity)) ? verified : undefined;
   if (!exact && !bound) return { mode: views.active === id ? "missing" : "inactive" };
   const mounted = terminalPanel(views, id, exact?.inventory ?? observedInventory, exact?.identity ?? bound?.identity,
     record, false, selection, ready && exact !== undefined, undefined, retainObservation && (!ready || !exact));
@@ -562,6 +572,7 @@ function historyConflicts(row: SessionHistoryRow, binding: TerminalHistoryScope)
   }
   return row.session_id === identity.sessionId &&
     ((row.source_id !== null && row.source_id !== (identity.historySourceId ?? null)) ||
+      (row.provider !== null && identity.provider != null && row.provider !== identity.provider) ||
       (row.runtime_id !== null && row.origin === "legacy_managed" && identity.operationId !== null) ||
       (identity.historySourceId !== undefined && row.original_owner !== null &&
         (row.original_owner.sourceId !== identity.historySourceId ||
@@ -575,7 +586,8 @@ export function matchesTerminalHistory(row: SessionHistoryRow, binding: Terminal
   const { identity, terminal } = binding;
   return row.session_id === identity.sessionId && row.runtime_id === terminal.target.runtime_id &&
     row.operation_id === identity.operationId && row.workspace_id === identity.workspaceId &&
-    row.source_id === (identity.historySourceId ?? null);
+    row.source_id === (identity.historySourceId ?? null) &&
+    (identity.provider === undefined || row.provider === identity.provider);
 }
 
 function exactHistoryExit(row: SessionHistoryRow, binding: TerminalHistoryScope): boolean {
@@ -822,8 +834,9 @@ export async function attachCurrentTerminal(
   const entry = current();
   if (await (cancelled ? Promise.race([detached, cancelled]) : detached) === false) return;
   const intent = admissible();
-  if (!intent || intent.historyAdmission !== entry?.historyAdmission || intent.restoredSelection !== entry?.restoredSelection ||
-      intent.historySelection !== entry?.historySelection) return;
+  if (!intent || !entry || intent.identity.provider !== entry.identity.provider ||
+      intent.historyAdmission !== entry.historyAdmission || intent.restoredSelection !== entry.restoredSelection ||
+      intent.historySelection !== entry.historySelection) return;
   const { identity } = intent;
   const stillCurrent = () => {
     const latest = admissible();
@@ -873,12 +886,12 @@ export async function attachCurrentTerminal(
   const proofMatches = matchesPane(intent.runtime, terminal) && sameTarget && matchesAttempt;
   const restored = intent.restoredSelection !== undefined || intent.controlFrom !== undefined;
   const needsFreshInventory = rollover || intent.reconnect || restored;
-  const { historySourceId, workspaceId } = identity;
-  const ownerInventory = historySourceId && workspaceId
+  const { historySourceId, workspaceId, provider } = identity;
+  const ownerInventory = historySourceId && workspaceId && provider !== undefined
     ? async () => {
       const rows = await client.history?.().catch(() => null);
       if (!rows) return null;
-      const expected = { ...identity, historySourceId, workspaceId, runtimeId };
+      const expected = { ...identity, historySourceId, workspaceId, runtimeId, provider };
       const inventory = w1HistoryInventory(terminalHistoryRow({ identity, terminal }, rows), expected);
       if (!inventory) return null;
       for (const row of rows) {
