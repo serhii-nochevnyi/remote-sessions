@@ -492,7 +492,7 @@ pub mod wifi {
         ) -> Result<T, KeyStoreError> {
             tokio::task::spawn_blocking(move || {
                 let _guard = KEYCHAIN.lock().map_err(|_| KeyStoreError::Unavailable)?;
-                // A blocking job can acquire the Keychain lock after its caller times out.
+                // @invariant: A blocking job can acquire the Keychain lock after its caller times out.
                 if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
                     return Err(KeyStoreError::Unavailable);
                 }

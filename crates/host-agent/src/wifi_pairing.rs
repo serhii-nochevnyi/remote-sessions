@@ -17,8 +17,8 @@ use tokio::{
 };
 use uuid::Uuid;
 
-// The pairing codec has no Runtime messages yet. This exchange exercises the
-// inventory authority only when the production dispatcher admits the peer.
+// @invariant: The pairing codec has no Runtime messages yet. This exchange exercises the
+// @invariant: inventory authority only when the production dispatcher admits the peer.
 #[cfg(test)]
 pub(super) const INVENTORY_PROBE_REQUEST: Message = Message::PhoneHello(PinStatus::PinnedMatch);
 
