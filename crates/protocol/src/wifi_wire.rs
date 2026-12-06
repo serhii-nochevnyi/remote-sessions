@@ -355,14 +355,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
         self.established + CONNECTION_LIFETIME
     }
 
-    fn pairing_io_deadline(&self) -> Instant {
+    /// Bounds work on this pending connection, including native pin lookup before the first Hello.
+    pub fn pairing_deadline(&self) -> Instant {
         self.lifetime_deadline()
             .min(self.approval_deadline())
             .min(self.last_received + IDLE_TIMEOUT)
     }
 
     pub async fn send(&mut self, message: Message) -> Result<(), WireError> {
-        finish_before(self.pairing_io_deadline(), async {
+        finish_before(self.pairing_deadline(), async {
             let frame = self.codec.seal(message)?;
             write_frame(&mut self.stream, &frame, TAG_BYTES, MAX_CIPHERTEXT).await
         })
@@ -372,7 +373,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
     // @contract: Callers retire the channel after a read or write failure.
     pub async fn next_pairing_message(&mut self) -> Result<Message, WireError> {
         loop {
-            let deadline = self.pairing_io_deadline();
+            let deadline = self.pairing_deadline();
             let result = finish_before(deadline, async {
                 let first = tokio::select! {
                     biased;

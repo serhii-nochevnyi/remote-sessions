@@ -9,5 +9,8 @@ remote-sessions-protocol = { path = "../protocol" }
 serde.workspace = true
 tokio.workspace = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [features]
 wifi-test-fixtures = []

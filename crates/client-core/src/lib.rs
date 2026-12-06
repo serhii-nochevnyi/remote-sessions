@@ -1,7 +1,7 @@
 //! Trusted client boundary. Runtime operations are not exposed to the WebView yet.
 pub use remote_sessions_protocol::{Status, scaffold_status};
 
-#[cfg(any(target_os = "ios", feature = "wifi-test-fixtures"))]
+#[cfg(any(target_os = "ios", feature = "wifi-test-fixtures", test))]
 pub mod wifi {
     use remote_sessions_protocol::{
         wifi_keystore::{KeyStoreError, StaticIdentity},
@@ -73,6 +73,7 @@ pub mod wifi {
             }))
         }
 
+        #[cfg(any(target_os = "ios", feature = "wifi-test-fixtures"))]
         fn start<F: Future<Output = ConnectionState> + Send + 'static>(
             run: impl FnOnce(watch::Sender<ConnectionState>) -> F,
         ) -> Self {
@@ -156,13 +157,19 @@ pub mod wifi {
         };
         drop(identity);
 
-        let deadline = channel.approval_deadline();
+        let pin = match timeout_at(
+            channel.pairing_deadline(),
+            pin_status(*channel.peer_static()),
+        )
+        .await
+        {
+            Ok(Ok(pin)) => pin,
+            Ok(Err(KeyStoreError::PinMismatch)) => return ConnectionState::HostPinChanged,
+            Ok(Err(_)) => return ConnectionState::KeyStoreUnavailable,
+            Err(_) => return ConnectionState::Reconnect,
+        };
+
         let pairing = async {
-            let pin = match pin_status(*channel.peer_static()).await {
-                Ok(pin) => pin,
-                Err(KeyStoreError::PinMismatch) => return Ok(ConnectionState::HostPinChanged),
-                Err(_) => return Ok(ConnectionState::KeyStoreUnavailable),
-            };
             channel.send(Message::PhoneHello(pin)).await?;
             if channel.next_pairing_message().await? != Message::HostHello
                 || channel.next_pairing_message().await? != Message::PairingPending
@@ -172,13 +179,11 @@ pub mod wifi {
             updates.send_replace(ConnectionState::PairingPending {
                 fingerprint: channel.fingerprint(),
             });
-            channel.next_pairing_message().await?;
-            Err(WireError::Message)
+            channel.next_pairing_message().await
         };
-        match timeout_at(deadline, pairing).await {
-            Ok(Ok(state)) => state,
-            Ok(Err(error)) => transport_state(error),
-            Err(_) => ConnectionState::Reconnect,
+        match pairing.await {
+            Ok(_) => ConnectionState::ProtocolRejected,
+            Err(error) => transport_state(error),
         }
     }
 
@@ -188,6 +193,55 @@ pub mod wifi {
             WireError::Length | WireError::Noise | WireError::Message => {
                 ConnectionState::ProtocolRejected
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use remote_sessions_protocol::wifi_keystore::{
+            Add, KeyStore, KeyValue, Slot, load_or_create_identity,
+        };
+        use std::{future::pending, time::Duration};
+        use tokio::{
+            io::duplex,
+            time::{Instant, timeout},
+        };
+
+        struct FixtureKeys;
+
+        impl KeyStore for FixtureKeys {
+            fn read(&self, slot: Slot) -> Result<Option<KeyValue>, KeyStoreError> {
+                Ok(match slot {
+                    Slot::HostStatic => Some(KeyValue::new([1; 32])),
+                    Slot::PhoneStatic => Some(KeyValue::new([2; 32])),
+                    Slot::PinnedHost => None,
+                })
+            }
+
+            fn add(&self, _: Slot, _: &KeyValue) -> Result<Add, KeyStoreError> {
+                panic!("fixture identities are preloaded")
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn phone_pin_lookup_obeys_channel_idle_deadline() {
+            let phone = load_or_create_identity(&FixtureKeys, Slot::PhoneStatic).unwrap();
+            let host = load_or_create_identity(&FixtureKeys, Slot::HostStatic).unwrap();
+            let (phone_stream, host_stream) = duplex(256);
+            let (updates, _) = watch::channel(ConnectionState::Connecting);
+            let phone = tokio::spawn(drive(phone_stream, phone, updates, |_| pending()));
+            let _host = Channel::handshake(host_stream, Role::Host, &host)
+                .await
+                .unwrap();
+            let established = Instant::now();
+
+            let state = timeout(Duration::from_secs(31), phone)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(state, ConnectionState::Reconnect);
+            assert!(established.elapsed() >= Duration::from_secs(30));
         }
     }
 }
