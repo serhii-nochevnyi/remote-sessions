@@ -34,14 +34,16 @@ function record(value: unknown): Record<string, unknown> {
 }
 
 function ipv4(value: unknown): value is string {
-  return matches(value, /^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$/)
+  return matches(value, /^(?:(?:0|[1-9][0-9]{0,2})\.){3}(?:0|[1-9][0-9]{0,2})$/)
     && value.split(".").every(octet => Number(octet) <= 255);
 }
 
 function wifiEndpoint(value: unknown): value is string {
   if (typeof value !== "string") return false;
   const [address, port, ...rest] = value.split(":");
-  return rest.length === 0 && ipv4(address) && matches(port, /^[0-9]{1,5}$/) && Number(port) > 0 && Number(port) <= 65535;
+  if (rest.length || !ipv4(address) || !matches(port, /^[0-9]{1,5}$/) || Number(port) < 1 || Number(port) > 65535) return false;
+  const [first, second = 0] = address.split(".", 2).map(Number);
+  return first === 10 || (first === 172 && second >= 16 && second <= 31) || (first === 192 && second === 168);
 }
 
 function isOwnerIssue(value: unknown): value is WifiOwnerIssue {
@@ -198,15 +200,16 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
       }
     },
 
-    confirmationHandler(attemptId: string) {
+    confirmationHandler(attemptId: string, displayedFingerprint: string) {
       return async () => {
         const { status, action } = view;
-        if (action || status.state !== "pairing_pending" || status.attempt_id !== attemptId) return;
+        if (action || status.state !== "pairing_pending" || status.attempt_id !== attemptId ||
+          status.fingerprint !== displayedFingerprint) return;
         const confirming = update(status, "confirm");
         try {
           const result = await client.confirm(attemptId);
           if (view !== confirming) return;
-          update(result.state === "awaiting_mac_approval" && result.fingerprint === status.fingerprint
+          update(result.state === "awaiting_mac_approval" && result.fingerprint === displayedFingerprint
             ? result : { state: "status_unavailable" });
         } catch (error) {
           if (view === confirming) update({ state: error === "stale_attempt" ? "pairing_ended" : "status_unavailable" });

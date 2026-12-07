@@ -46,7 +46,7 @@ export function WifiPhone({ initialStatus }: { readonly initialStatus: WifiPhone
         <p>Відбиток <code>{status.fingerprint}</code></p>
         <div className="terminal-controls">
           <button type="button" disabled={action === "confirm"}
-            onClick={flow.confirmationHandler(status.attempt_id)}>Підтвердити відбиток</button>
+            onClick={flow.confirmationHandler(status.attempt_id, status.fingerprint)}>Підтвердити відбиток</button>
         </div>
       </div>}
       {status.state === "awaiting_mac_approval" && <p>Відбиток <code>{status.fingerprint}</code></p>}

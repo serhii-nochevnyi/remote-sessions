@@ -39,7 +39,7 @@ test("W4 pairing keeps attempts and approval scoped", async () => {
   const confirmations = () => calls.filter(({ command }) => command === "wifi_phone_confirm_fingerprint");
 
   await flow.connect(addressA);
-  const confirmA = flow.confirmationHandler(attemptA.attempt_id);
+  const confirmA = flow.confirmationHandler(attemptA.attempt_id, attemptA.fingerprint);
   const refreshA = flow.refresh();
   assert.deepEqual(calls, [
     { command: "wifi_phone_connect", args: { request: { endpoint: addressA } } },
@@ -51,7 +51,7 @@ test("W4 pairing keeps attempts and approval scoped", async () => {
   nextAttempt = attemptB;
   await flow.connect(addressB);
   assert.deepEqual(flow.view.status, attemptB);
-  const confirmB = flow.confirmationHandler(attemptB.attempt_id);
+  const confirmB = flow.confirmationHandler(attemptB.attempt_id, attemptB.fingerprint);
   await confirmA();
   assert.equal(confirmations().length, 0);
 
@@ -96,7 +96,7 @@ test("W4 pairing renders approval, ended attempts, permission advice and manual 
   await flow.connect(addressB);
   assert.match(wifiPhonePresentation(flow.view).message, /Звірте відбиток/);
   status = waitingB;
-  await flow.confirmationHandler(attemptB.attempt_id)();
+  await flow.confirmationHandler(attemptB.attempt_id, attemptB.fingerprint)();
   status = { state: "reconnect" };
   await flow.refresh();
   assert.equal(flow.view.status.state, "pairing_ended");
@@ -115,7 +115,7 @@ test("W4 pairing renders approval, ended attempts, permission advice and manual 
   status = attemptB;
   await flow.connect(addressB, "repair");
   status = waitingB;
-  await flow.confirmationHandler(attemptB.attempt_id)();
+  await flow.confirmationHandler(attemptB.attempt_id, attemptB.fingerprint)();
   status = { state: "saving_host_pin" };
   await flow.refresh();
   assert.equal(flow.view.status.state, "saving_host_pin");
@@ -147,7 +147,7 @@ test("W4 pairing drops a late confirmation reply after disconnect", async () => 
   });
   const flow = createWifiPhoneFlow(closed, () => {}, client);
   await flow.connect(addressA);
-  const confirmingA = flow.confirmationHandler(attemptA.attempt_id)();
+  const confirmingA = flow.confirmationHandler(attemptA.attempt_id, attemptA.fingerprint)();
   await flow.disconnect();
   nextAttempt = attemptB;
   await flow.connect(addressB);
@@ -155,6 +155,45 @@ test("W4 pairing drops a late confirmation reply after disconnect", async () => 
   await confirmingA;
   assert.deepEqual(flow.view.status, attemptB);
   assert.equal(wifiPhonePresentation(flow.view).runtimeAccess, "pending_review");
+});
+
+test("W4 pairing rejects confirmation for a superseded fingerprint", async () => {
+  const calls: string[] = [];
+  const client = createWifiPhoneClient(async command => {
+    calls.push(command);
+    return { ...attemptB, fingerprint: fingerprintA };
+  });
+  const flow = createWifiPhoneFlow(attemptB, () => {}, client);
+  const confirmDisplayed = flow.confirmationHandler(attemptB.attempt_id, attemptB.fingerprint);
+
+  await flow.refresh();
+  assert.deepEqual(flow.view.status, { ...attemptB, fingerprint: fingerprintA });
+  await confirmDisplayed();
+
+  assert.deepEqual(calls, ["wifi_phone_status"]);
+  assert.equal(wifiPhonePresentation(flow.view).runtimeAccess, "pending_review");
+});
+
+test("W4 pairing validates the private Mac endpoint before connecting", async () => {
+  const endpoints: unknown[] = [];
+  const client = createWifiPhoneClient(async (command, args) => {
+    assert.equal(command, "wifi_phone_connect");
+    endpoints.push(args?.request);
+    return closed;
+  });
+  const flow = createWifiPhoneFlow(closed, () => {}, client);
+
+  for (const endpoint of ["172.15.0.1:7332", "172.32.0.1:7332", "127.0.0.1:7332", "192.168.01.12:7332", "10.0.0.1:65536"]) {
+    await flow.connect(endpoint);
+    assert.equal(flow.view.status.state, "invalid_endpoint");
+    assert.equal(wifiPhonePresentation(flow.view).canConnect, true);
+  }
+  assert.deepEqual(endpoints, []);
+
+  for (const endpoint of ["10.0.0.1:1", "172.16.0.1:7332", "172.31.0.1:65535", addressB]) {
+    await flow.connect(endpoint);
+    assert.deepEqual(endpoints[endpoints.length - 1], { endpoint });
+  }
 });
 
 test("W4 owner commands carry the live peer handle, fingerprint and paired device", async () => {
