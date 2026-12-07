@@ -332,6 +332,11 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
     if (connection() === id) updateObserver({ busy: false });
   }
 
+  async function terminalUnavailable(attachment: WifiAttachment) {
+    const id = connection();
+    if (id && view.observer.attachment === attachment) await runtimeUnavailable(id, attachment);
+  }
+
   return {
     get view() { return view; },
 
@@ -476,6 +481,8 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
       }
     },
 
+    terminalUnavailable,
+
     bindTerminal(attachment: WifiAttachment, terminal: WifiTerminal) {
       const id = connection();
       if (!id || view.observer.attachment !== attachment || stream) return;
@@ -506,7 +513,8 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
           }
         },
         dispose() {
-          if (stream === binding) retireTerminal();
+          // A replacement emulator needs a fresh View and redraw, even if a read is still pending.
+          if (stream === binding) void terminalUnavailable(attachment);
         },
       };
     },

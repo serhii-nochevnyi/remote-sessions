@@ -199,6 +199,7 @@ test("W4 pairing validates the private Mac endpoint before connecting", async ()
 test("W4 observer reset discards stale View output", async () => {
   const firstId = "10";
   const freshId = "11";
+  const bufferedId = "12";
   const connected = { state: "connected", connectionId: firstId };
   const hexId = (id: number) => id.toString(16).padStart(32, "0");
   const nextCursor = "0123456789abcdef".repeat(4);
@@ -208,6 +209,7 @@ test("W4 observer reset discards stale View output", async () => {
   const target = { sessionId: hexId(33), runtimeId: hexId(133) };
   const oldScope = { viewId: hexId(201), epoch: hexId(202) };
   const freshScope = { viewId: hexId(203), epoch: hexId(204) };
+  const bufferedScope = { viewId: hexId(205), epoch: hexId(206) };
   const attached = { target, scope: oldScope, cols: 120, rows: 36, readOnly: true };
   const fresh = { ...attached, scope: freshScope };
   const nextPage = deferred();
@@ -216,6 +218,7 @@ test("W4 observer reset discards stale View output", async () => {
   const calls: { command: string; args: Record<string, unknown> | undefined }[] = [];
   let holdInventory = false;
   let transportDropped = false;
+  let reconnectId = freshId;
   let reconnectAttachment = fresh;
   let oldRead = 0;
   let freshRead = 0;
@@ -231,6 +234,12 @@ test("W4 observer reset discards stale View output", async () => {
       case "wifi_phone_attach": return attached;
       case "wifi_phone_read":
         if (transportDropped) throw "unavailable";
+        if (args?.connectionId === bufferedId) {
+          return {
+            scope: bufferedScope,
+            chunks: [{ sequence: 1, bytes: [65] }, { sequence: 2, bytes: [66] }],
+          };
+        }
         if (args?.connectionId === firstId) {
           return ++oldRead === 1 ? chunk(oldScope, 1, [27, 91]) : oldPull.promise;
         }
@@ -241,7 +250,7 @@ test("W4 observer reset discards stale View output", async () => {
         return null;
       case "wifi_phone_status": return { state: "reconnect" };
       case "wifi_phone_disconnect": return closed;
-      case "wifi_phone_reconnect": return { connectionId: freshId, attachment: reconnectAttachment };
+      case "wifi_phone_reconnect": return { connectionId: reconnectId, attachment: reconnectAttachment };
       default: throw new Error(command);
     }
   };
@@ -309,7 +318,7 @@ test("W4 observer reset discards stale View output", async () => {
   assert.deepEqual(lastCall(), { command: "wifi_phone_read", args: { connectionId: freshId, scope: freshScope } });
   oldPull.resolve(chunk(oldScope, 2, [255]));
   await stale;
-  assert.deepEqual(rendered, [
+  assert.deepEqual<unknown[]>(rendered, [
     ["old", "reset", attached],
     ["old", "bytes", Uint8Array.of(27, 91)],
     ["old", "dispose"],
@@ -358,6 +367,51 @@ test("W4 observer reset discards stale View output", async () => {
   assert.equal(view().observer.attachment, null);
   assert.equal(view().canReconnect, true);
   assert.deepEqual(rendered[rendered.length - 1], ["dropped", "dispose"]);
+
+  transportDropped = false;
+  reconnectId = bufferedId;
+  reconnectAttachment = { ...attached, scope: bufferedScope };
+  await flow.reconnect(addressA);
+  const bufferedAttachment = view().observer.attachment;
+  assert.ok(bufferedAttachment);
+  const writeStarted = deferred();
+  const finishWrite = deferred();
+  const buffered = flow.bindTerminal(bufferedAttachment, {
+    ...terminal("buffered"),
+    async write(bytes) {
+      rendered.push(["buffered", "bytes", bytes]);
+      writeStarted.resolve(undefined);
+      await finishWrite.promise;
+    },
+  });
+  assert.ok(buffered);
+  const bufferPull = buffered.pull();
+  await writeStarted.promise;
+  await flow.terminalUnavailable(droppedAttachment);
+  assert.equal(view().observer.attachment, bufferedAttachment);
+  await flow.disconnect();
+  finishWrite.resolve(undefined);
+  await bufferPull;
+  assert.deepEqual(rendered.slice(-3), [
+    ["buffered", "reset", reconnectAttachment],
+    ["buffered", "bytes", Uint8Array.of(65)],
+    ["buffered", "dispose"],
+  ]);
+  assert.equal(view().observer.attachment, null);
+
+  reconnectId = "13";
+  reconnectAttachment = { ...attached, scope: { viewId: hexId(207), epoch: hexId(208) } };
+  await flow.reconnect(addressA);
+  const closingAttachment = view().observer.attachment;
+  assert.ok(closingAttachment);
+  const closing = flow.bindTerminal(closingAttachment, terminal("closing"));
+  assert.ok(closing);
+  closing.dispose();
+  assert.deepEqual(lastCall(), {
+    command: "wifi_phone_detach", args: { connectionId: reconnectId, scope: closingAttachment.scope },
+  });
+  assert.equal(view().observer.attachment, null);
+  assert.equal(flow.bindTerminal(closingAttachment, terminal("remount")), undefined);
 });
 
 test("W4 owner commands carry the live peer handle, fingerprint and paired device", async () => {

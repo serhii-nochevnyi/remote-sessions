@@ -24,6 +24,15 @@ function PhoneTerminal({ attachment, flow }: {
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let disposeBinding: (() => void) | undefined;
+    const disposeTerminal = () => {
+      if (disposed) return;
+      disposed = true;
+      clearTimeout(timer);
+      terminal?.dispose();
+      terminal = undefined;
+      finishWrite?.();
+      finishWrite = undefined;
+    };
     const mount = async () => {
       const [{ Terminal }] = await Promise.all([
         import("@xterm/xterm"),
@@ -53,14 +62,7 @@ function PhoneTerminal({ attachment, flow }: {
             });
           });
         },
-        dispose() {
-          disposed = true;
-          clearTimeout(timer);
-          terminal?.dispose();
-          terminal = undefined;
-          finishWrite?.();
-          finishWrite = undefined;
-        },
+        dispose: disposeTerminal,
       });
       if (!binding) return;
       disposeBinding = binding.dispose;
@@ -70,15 +72,14 @@ function PhoneTerminal({ attachment, flow }: {
       };
       timer = setTimeout(pull, 0);
     };
-    void mount();
+    void mount().catch(() => {
+      if (disposed) return;
+      disposeTerminal();
+      void flow.terminalUnavailable(attachment);
+    });
     return () => {
-      disposed = true;
-      clearTimeout(timer);
       disposeBinding?.();
-      terminal?.dispose();
-      terminal = undefined;
-      finishWrite?.();
-      finishWrite = undefined;
+      disposeTerminal();
     };
   }, [attachment, flow]);
 
@@ -95,6 +96,7 @@ export function WifiPhone({ initialStatus }: { readonly initialStatus: WifiPhone
   const view = snapshot ?? flow.view;
   const { status, action, observer, canReconnect } = view;
   const presentation = wifiPhonePresentation(view);
+  const connectionId = status.state === "connected" ? status.connectionId : null;
 
   useEffect(() => {
     if (!wifiPhonePresentation(view).pollStatus) return;
@@ -115,6 +117,10 @@ export function WifiPhone({ initialStatus }: { readonly initialStatus: WifiPhone
       window.removeEventListener("pagehide", disconnect);
     };
   }, [flow]);
+
+  useEffect(() => {
+    if (connectionId && document.visibilityState === "visible") void flow.firstPage();
+  }, [flow, connectionId]);
 
   return <div className="app">
     <header className="titlebar"><strong>Remote Sessions</strong></header>

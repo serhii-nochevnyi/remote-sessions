@@ -149,12 +149,12 @@ where
             .ok_or(PhoneCommandError::StaleAttempt)?;
         request(phone)
     };
-    let result = response.await?;
+    let result = response.await;
     let active = owner.0.lock().await;
     if active.as_ref().is_some_and(|phone| {
         phone.id() == connection_id && phone.status() == ConnectionState::Connected
     }) {
-        Ok(result)
+        result
     } else {
         Err(PhoneCommandError::StaleAttempt)
     }
