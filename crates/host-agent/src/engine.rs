@@ -28,6 +28,7 @@ use std::{
         unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
+    pin::Pin,
     process::{Output, Stdio},
     sync::{Arc, Mutex},
     task::Poll,
@@ -113,8 +114,21 @@ impl InputOutcome {
     }
 }
 
+pub(crate) type WriterCheckFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<std::sync::MutexGuard<'a, ()>>> + Send + 'a>>;
+
 pub(crate) type WriterCheck<'a> =
-    dyn Fn(&TerminalTarget, ServerGeneration) -> Result<std::sync::MutexGuard<'a, ()>> + Sync + 'a;
+    dyn Fn(&TerminalTarget, ServerGeneration) -> WriterCheckFuture<'a> + Sync + 'a;
+
+async fn check_wifi_writer<'a>(
+    check: Option<&WriterCheck<'a>>,
+    read: &GeometryReadback,
+) -> Result<Option<std::sync::MutexGuard<'a, ()>>> {
+    match check {
+        Some(check) => check(&read.target, read.server).await.map(Some),
+        None => Ok(None),
+    }
+}
 
 #[cfg(test)]
 type FixtureInputEffect = dyn Fn(&[&str]) -> Result<String> + Send + Sync;
@@ -1793,11 +1807,7 @@ impl Engine {
             diagnostic: None,
             tty: PathBuf::new(),
             epoch: None,
-            committed: CommittedGeometry {
-                size: proof.size,
-                revision: 0,
-                intent: None,
-            },
+            committed: proof.committed,
             paste_launch: Uuid::new_v4().to_string(),
             paste_marker: String::new(),
             sender_supported: true,
@@ -1809,7 +1819,7 @@ impl Engine {
             send: Box::new(send),
         });
         self.paste_test.provider_sample = Some(ProviderSample {
-            size: proof.size,
+            size: proof.committed.size,
             sampled_at_us: 1,
         });
         self
@@ -3661,7 +3671,7 @@ impl Engine {
         Ok(crate::wifi_observer::ProvenObserver {
             terminal: read.target,
             server: read.server,
-            size: read.committed.size,
+            committed: read.committed,
         })
     }
 
@@ -3711,7 +3721,7 @@ impl Engine {
         ensure!(
             initial.target == checked.target
                 && initial.server == checked.server
-                && initial.committed.size == checked.committed.size,
+                && initial.committed == checked.committed,
             "Observer Runtime or committed grid changed during attach"
         );
         let deadline = AsyncInstant::now() + Duration::from_millis(500);
@@ -6682,9 +6692,7 @@ impl Engine {
             Err(_) if lane.has_paste_hold() => return Ok(control_hold()),
             Err(error) => return Err(error),
         };
-        if let Some(check) = check {
-            drop(check(&read.target, read.server)?);
-        }
+        drop(check_wifi_writer(check, &read).await?);
         if let Err(error) = self.authorize_terminal_writer(&read, catalog).await {
             return read.writer_refusal(error);
         }
@@ -6761,15 +6769,11 @@ impl Engine {
             agent: self.agent_epoch,
             owner: Uuid::new_v4(),
         };
-        if let Some(check) = check {
-            drop(check(&read.target, read.server)?);
-        }
+        drop(check_wifi_writer(check, &read).await?);
         let after = self.rotate_epoch(&read, epoch).await?;
         self.sample_provider(&after).await?;
         let native = terminal.is_some();
-        let _admission = check
-            .map(|check| check(&after.target, after.server))
-            .transpose()?;
+        let _admission = check_wifi_writer(check, &after).await?;
         let token = self
             .owners()
             .grant(runtime_id, terminal, Some(epoch), self.now())?;
@@ -6958,9 +6962,7 @@ impl Engine {
             self.owners().release(runtime_id, token);
             return Ok(control_recovering(hold));
         }
-        let _admission = check
-            .map(|check| check(&read.target, read.server))
-            .transpose()?;
+        let _admission = check_wifi_writer(check, &read).await?;
         let mut owners = self.owners();
         if let Err(error) = owners.renew(runtime_id, token, self.now()) {
             owners.release(runtime_id, token);
@@ -7017,9 +7019,7 @@ impl Engine {
                 args.push(&rejection);
             }
             let child = {
-                let _admission = check
-                    .map(|check| check(&read.target, read.server))
-                    .transpose()?;
+                let _admission = check_wifi_writer(check, &read).await?;
                 {
                     let mut owners = self.owners();
                     owners.input(runtime_id, token, sequence, self.now())?;
