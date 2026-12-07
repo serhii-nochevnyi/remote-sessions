@@ -137,6 +137,7 @@ type FixtureInputEffect = dyn Fn(&[&str]) -> Result<String> + Send + Sync;
 struct WifiWriterFixture {
     read: Mutex<GeometryReadback>,
     send: Box<FixtureInputEffect>,
+    before_epoch_submission: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 pub(crate) const HISTORY_PAGE_BUDGET: Duration = Duration::from_millis(2400);
@@ -1817,6 +1818,7 @@ impl Engine {
         self.wifi_writer_fixture = Some(WifiWriterFixture {
             read: Mutex::new(read),
             send: Box::new(send),
+            before_epoch_submission: None,
         });
         self.paste_test.provider_sample = Some(ProviderSample {
             size: proof.committed.size,
@@ -6611,41 +6613,64 @@ impl Engine {
         PasteResult::Acknowledged { writable }
     }
 
+    #[cfg(all(test, target_os = "macos"))]
     async fn rotate_epoch(
         &self,
         from: &GeometryReadback,
         successor: ResizeEpoch,
     ) -> Result<GeometryReadback> {
+        self.rotate_epoch_checked(from, successor, None).await
+    }
+
+    async fn rotate_epoch_checked(
+        &self,
+        from: &GeometryReadback,
+        successor: ResizeEpoch,
+        check: Option<&WriterCheck<'_>>,
+    ) -> Result<GeometryReadback> {
         let conditional_absence = if from.epoch.is_none() { "-o " } else { "" };
         let ready = from.ready_marker(Some(successor));
-        #[cfg(test)]
-        if let Some(fixture) = &self.wifi_writer_fixture {
-            let mut read = fixture.read.lock().unwrap();
-            ensure!(*read == *from);
-            read.epoch = Some(successor);
-            read.paste_marker = ready;
-            return Ok(read.clone());
-        }
         let pane = &from.target.pane;
         let witness = pane_witness(pane, "rs-fenced");
         let branch = format!(
             "set-option -p {conditional_absence}-t {pane} {EPOCH_OPTION} {} ; set-option -p -t {pane} {PASTE_OPTION} {ready} ; {witness}",
             epoch_text(Some(successor)),
         );
-        let reply = self
-            .geometry_command(&[
-                "if-shell",
-                "-F",
-                "-t",
-                pane,
-                &self.paste_guard(from),
-                &branch,
-            ])
+        let guard = self.paste_guard(from);
+        let submit = || -> Result<Option<tokio::process::Child>> {
+            #[cfg(test)]
+            if let Some(fixture) = &self.wifi_writer_fixture {
+                if let Some(before) = &fixture.before_epoch_submission {
+                    before();
+                }
+                let mut read = fixture.read.lock().unwrap();
+                ensure!(*read == *from);
+                read.epoch = Some(successor);
+                read.paste_marker.clone_from(&ready);
+                return Ok(None);
+            }
+            Ok(Some(
+                self.tmux_command(&["if-shell", "-F", "-t", pane, &guard, &branch])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()?,
+            ))
+        };
+        let child = {
+            let _admission = check_wifi_writer(check, from).await?;
+            submit()?
+        };
+        if let Some(child) = child {
+            let reply = Self::collect_tmux_output(
+                child.wait_with_output(),
+                self.terminal_command_watchdog(),
+            )
             .await?;
-        ensure!(
-            reply.trim_end() == "rs-fenced",
-            "Engine epoch predecessor changed"
-        );
+            ensure!(
+                reply.trim_end() == "rs-fenced",
+                "Engine epoch predecessor changed"
+            );
+        }
         let after = self
             .geometry(from.target.runtime_id, &from.target.pane)
             .await?;
@@ -6769,8 +6794,7 @@ impl Engine {
             agent: self.agent_epoch,
             owner: Uuid::new_v4(),
         };
-        drop(check_wifi_writer(check, &read).await?);
-        let after = self.rotate_epoch(&read, epoch).await?;
+        let after = self.rotate_epoch_checked(&read, epoch, check).await?;
         self.sample_provider(&after).await?;
         let native = terminal.is_some();
         let _admission = check_wifi_writer(check, &after).await?;
@@ -8298,6 +8322,111 @@ fn validate_launch(cwd: &Path, argv: &[String]) -> Result<()> {
 mod tests {
     use super::w1_resize_tests::Fixture;
     use super::*;
+
+    #[tokio::test]
+    async fn w4_writer_epoch_submission_fences_listener_retirement() {
+        use crate::{
+            catalog::WifiPeerStore,
+            wifi_listener::{Connections, ListenerControl},
+            wifi_observer::{InstalledObserver, ProvenObserver},
+            wifi_pairing::Pairing,
+        };
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        };
+        use tokio::sync::oneshot;
+
+        let runtime_id = Uuid::new_v4();
+        let generation = Uuid::new_v4();
+        let proof = ProvenObserver {
+            terminal: TerminalTarget {
+                runtime_id,
+                generation,
+                session: "$1".into(),
+                window: "@2".into(),
+                pane: "%3".into(),
+                pid: 21,
+                process_start: 22,
+            },
+            server: ServerGeneration {
+                pid: 19,
+                start: 20,
+                token: generation,
+            },
+            committed: CommittedGeometry {
+                size: TerminalSize { cols: 80, rows: 24 },
+                revision: 0,
+                intent: None,
+            },
+        };
+        let mut engine = Engine::new("unused-tmux".into(), "unused-socket".into())
+            .with_wifi_writer_fixture(&proof, |_| panic!("unexpected input"));
+        let listener = Arc::new(ListenerControl::new(None));
+        let (submitting, submit) = mpsc::channel();
+        let (checked, check) = mpsc::channel();
+        let (retired, retirement) = oneshot::channel();
+        let closing = Arc::clone(&listener);
+        let close = tokio::task::spawn_blocking(move || {
+            let connections = Connections::<InstalledObserver>::new(
+                Arc::new(Pairing::new(WifiPeerStore::memory())),
+                Arc::clone(&closing),
+                None,
+            );
+            submit.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(closing.submission.try_lock().is_err());
+            assert!(closing.listening.load(Ordering::Acquire));
+            checked.send(()).unwrap();
+            drop(connections);
+            retired.send(()).unwrap();
+        });
+        let check = Mutex::new(check);
+        engine
+            .wifi_writer_fixture
+            .as_mut()
+            .unwrap()
+            .before_epoch_submission = Some(Box::new(move || {
+            submitting.send(()).unwrap();
+            check
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap();
+        }));
+
+        let terminal = engine.wifi_terminal_view(&proof.terminal, Uuid::new_v4());
+        let checks = AtomicUsize::new(0);
+        let retirement = Mutex::new(Some(retirement));
+        let admission = |target: &TerminalTarget, server| -> WriterCheckFuture<'_> {
+            assert_eq!(target, &proof.terminal);
+            assert_eq!(server, proof.server);
+            Box::pin(async {
+                if checks.fetch_add(1, Ordering::SeqCst) == 2 {
+                    let retired = retirement.lock().unwrap().take().unwrap();
+                    tokio::time::timeout(Duration::from_secs(1), retired).await??;
+                }
+                let guard = listener.submission.try_lock().unwrap();
+                ensure!(
+                    listener.listening.load(Ordering::Acquire),
+                    "listener retired"
+                );
+                Ok(guard)
+            })
+        };
+        let error = engine
+            .acquire_terminal(runtime_id, Some(terminal), None, Some(&admission))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "listener retired");
+        assert_eq!(checks.load(Ordering::SeqCst), 3);
+        close.await.unwrap();
+        let after = engine
+            .geometry(runtime_id, &proof.terminal.pane)
+            .await
+            .unwrap();
+        assert!(after.epoch.is_some());
+        assert!(engine.owners().unowned(runtime_id, engine.now()).is_ok());
+    }
 
     #[tokio::test]
     async fn w4_inventory_withholds_liveness_after_settled_stop_or_catalog_collision() {

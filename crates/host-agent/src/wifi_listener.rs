@@ -435,7 +435,7 @@ fn selected_interface<'a>(
 pub(super) struct ListenerControl {
     pub listening: ListenerAdmission,
     pub revocation: tokio::sync::RwLock<()>,
-    pub submission: Mutex<()>,
+    pub submission: Arc<Mutex<()>>,
 }
 
 impl ListenerControl {
@@ -449,7 +449,7 @@ impl ListenerControl {
                 review,
             },
             revocation: tokio::sync::RwLock::new(()),
-            submission: Mutex::new(()),
+            submission: Arc::new(Mutex::new(())),
         }
     }
 
@@ -532,7 +532,7 @@ impl<A: ObserverAuthority + Clone> Connections<A> {
                 stream,
                 &identity,
                 pairing,
-                || control.listening.state(Ordering::Acquire),
+                move || control.listening.state(Ordering::Acquire),
                 observer,
             )
             .await;
@@ -548,9 +548,9 @@ impl<A> Drop for Connections<A> {
                 .listening
                 .enabled
                 .store(false, Ordering::Release);
+            self.pairing.close();
         }
         self.tasks.abort_all();
-        self.pairing.close();
     }
 }
 

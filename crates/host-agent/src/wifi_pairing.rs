@@ -1,11 +1,11 @@
 use crate::{
     catalog::{WifiPeerStore, wifi_peers},
     wifi_listener::{RuntimeAdmission, WifiListenerIssue},
-    wifi_observer::{self, ObserverAuthority, PeerStream},
+    wifi_observer::{self, ObserverAuthority, PeerStream, ReadState},
 };
 use remote_sessions_protocol::{
     wifi_keystore::StaticIdentity,
-    wifi_wire::{Channel, Message, PinStatus, Role, WireError},
+    wifi_wire::{Channel, Message, ObserverEvent, PinStatus, Role, WireError},
 };
 use std::sync::{Arc, Mutex};
 use tokio::{
@@ -44,6 +44,15 @@ pub(super) struct PairingStatus {
 pub(super) struct Pairing {
     store: WifiPeerStore,
     live: Mutex<Option<LivePeer>>,
+    #[cfg(all(test, target_os = "macos"))]
+    pin_commit_pause: Mutex<Option<PinCommitPause>>,
+}
+
+#[cfg(all(test, target_os = "macos"))]
+struct PinCommitPause {
+    admitted: bool,
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
 }
 
 impl Pairing {
@@ -51,6 +60,8 @@ impl Pairing {
         Self {
             store,
             live: Mutex::new(None),
+            #[cfg(all(test, target_os = "macos"))]
+            pin_commit_pause: Mutex::new(None),
         }
     }
 
@@ -170,7 +181,11 @@ impl Pairing {
             .ok_or(WireError::Closed)
     }
 
-    async fn finish(self: &Arc<Self>, id: Uuid) -> Result<(), WireError> {
+    async fn finish(
+        self: &Arc<Self>,
+        id: Uuid,
+        connected: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<(), WireError> {
         let pairing = Arc::clone(self);
         let saved = self
             .store
@@ -182,14 +197,24 @@ impl Pairing {
                     return Ok(false);
                 };
                 let tx = wifi_peers::transaction(db)?;
-                // Admit the durable operation while this handle is current.
-                // Closing the listener remains independent of the SQL commit.
-                if !wifi_peers::approve(&tx, &key)?
-                    || cancelled()
-                    || !pairing.advance(id, Stage::AwaitingPin, Stage::CommittingPin)
-                {
+                if !wifi_peers::approve(&tx, &key)? {
                     return Ok(false);
                 }
+                #[cfg(all(test, target_os = "macos"))]
+                pairing.pause_pin_commit(false);
+                {
+                    let mut live = pairing.live.lock().unwrap();
+                    let Some(peer) = current(&mut live, id, Stage::AwaitingPin)
+                        .filter(|_| !cancelled() && connected())
+                    else {
+                        return Ok(false);
+                    };
+                    // This exact handle admitted the transaction. Retirement can
+                    // proceed while SQLite settles and invalidate publication.
+                    peer.stage = Stage::CommittingPin;
+                }
+                #[cfg(all(test, target_os = "macos"))]
+                pairing.pause_pin_commit(true);
                 wifi_peers::commit(tx)?;
                 Ok(pairing.advance(id, Stage::CommittingPin, Stage::Authorized))
             })
@@ -200,6 +225,34 @@ impl Pairing {
         // @invariant: A failed settlement invalidates this exact handle before the caller can continue.
         self.retire(id);
         Err(WireError::Closed)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn block_pin_commit_fixture(
+        &self,
+        admitted: bool,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, blocked) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        *self.pin_commit_pause.lock().unwrap() = Some(PinCommitPause {
+            admitted,
+            entered,
+            release: wait,
+        });
+        (blocked, release)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    fn pause_pin_commit(&self, admitted: bool) {
+        let pause = self
+            .pin_commit_pause
+            .lock()
+            .unwrap()
+            .take_if(|pause| pause.admitted == admitted);
+        if let Some(pause) = pause {
+            let _ = pause.entered.send(());
+            let _ = pause.release.blocking_recv();
+        }
     }
 
     fn pairing_reply(
@@ -262,14 +315,14 @@ pub(super) async fn respond_observer<S: PeerStream>(
     stream: S,
     identity: &StaticIdentity,
     pairing: Arc<Pairing>,
-    admission: impl Fn() -> RuntimeAdmission + Send,
+    admission: impl Fn() -> RuntimeAdmission + Clone + Send + Sync + 'static,
     authority: Option<impl ObserverAuthority>,
 ) -> Result<(), WireError> {
     if admission() == RuntimeAdmission::Closed {
         return Err(WireError::Closed);
     }
     let stream = wifi_observer::PeerTransport::new(stream);
-    let probe = stream.admission_probe();
+    let probe = Arc::new(stream.admission_probe());
     let mut channel = Channel::handshake(stream, Role::Host, identity).await?;
     let Message::PhoneHello(pin) = channel.next_pairing_message().await? else {
         return Err(WireError::Message);
@@ -314,7 +367,22 @@ pub(super) async fn respond_observer<S: PeerStream>(
                 if channel.next_pairing_message().await? != Message::PinStored {
                     return Err(WireError::Message);
                 }
-                pairing.finish(id).await?;
+                let check_listener = admission.clone();
+                let check_transport = Arc::clone(&probe);
+                let finish = pairing.finish(id, move || {
+                    check_listener() != RuntimeAdmission::Closed
+                        && !matches!(check_transport(), ReadState::Closed)
+                });
+                // This reader handles the shared heartbeat frames and only
+                // yields to the catalog between frames. Any application frame
+                // before the final HostHello terminates this pending attempt.
+                match channel.next_observer_event(finish).await? {
+                    ObserverEvent::Ready(saved) => saved?,
+                    ObserverEvent::Message(_) => return Err(WireError::Message),
+                }
+            }
+            if admission() == RuntimeAdmission::Closed {
+                return Err(WireError::Closed);
             }
             channel.send(Message::HostHello).await
         } => result?,
@@ -329,7 +397,7 @@ pub(super) async fn respond_observer<S: PeerStream>(
         biased;
         _ = retired => Err(WireError::Closed),
         _ = sleep_until(deadline) => Err(WireError::Timeout),
-        result = wifi_observer::serve(channel, probe, authority, admission, || {
+        result = wifi_observer::serve(channel, move || probe(), authority, admission, || {
             pairing.peer_key(id, Stage::Authorized).is_some()
         }) => result,
     }
@@ -354,7 +422,7 @@ mod tests {
             _cancel_on_remove: cancel,
         });
 
-        assert_eq!(pairing.finish(id).await, Err(WireError::Closed));
+        assert_eq!(pairing.finish(id, || true).await, Err(WireError::Closed));
         assert_eq!(
             retired.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
@@ -403,14 +471,14 @@ mod tests {
             _cancel_on_remove: cancel,
         });
 
-        assert_eq!(pairing.finish(id).await, Err(WireError::Closed));
+        assert_eq!(pairing.finish(id, || true).await, Err(WireError::Closed));
         assert!(pairing.status().handle.is_none());
         assert_eq!(
             retired.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
         );
         assert!(pairing.peer_key(id, Stage::Authorized).is_none());
-        assert_eq!(pairing.finish(id).await, Err(WireError::Closed));
+        assert_eq!(pairing.finish(id, || true).await, Err(WireError::Closed));
         assert_eq!(pairing.paired_phone().await.unwrap(), approved);
         assert_eq!(
             pairing

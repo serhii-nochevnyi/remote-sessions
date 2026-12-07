@@ -168,7 +168,7 @@ pub(super) trait ObserverAuthority: Send + Sync + 'static {
         None
     }
 
-    fn writer_submission(&self) -> Option<&Mutex<()>>;
+    fn writer_submission(&self) -> Option<&Arc<Mutex<()>>>;
 }
 
 #[derive(Clone)]
@@ -251,7 +251,7 @@ impl ObserverAuthority for InstalledObserver {
         ))
     }
 
-    fn writer_submission(&self) -> Option<&Mutex<()>> {
+    fn writer_submission(&self) -> Option<&Arc<Mutex<()>>> {
         self.listener.as_ref().map(|listener| &listener.submission)
     }
 }
@@ -262,6 +262,7 @@ struct GridOutput {
 }
 
 struct GridStream {
+    submission: Option<Arc<Mutex<()>>>,
     overflow: Arc<AtomicBool>,
     output: mpsc::Receiver<GridOutput>,
     producer: JoinHandle<()>,
@@ -288,12 +289,13 @@ impl View {
             client,
         }: OpenObserver,
         retired: watch::Receiver<()>,
+        submission: Option<Arc<Mutex<()>>>,
     ) -> Self {
         let scope = ObserverScope {
             view_id: *Uuid::new_v4().as_bytes(),
             epoch: *Uuid::new_v4().as_bytes(),
         };
-        let grid = GridStream::start(proof.committed, reader, retired);
+        let grid = GridStream::start(proof.committed, reader, retired, submission);
         Self {
             target,
             proof,
@@ -329,27 +331,38 @@ impl GridStream {
         committed: CommittedGeometry,
         mut reader: Box<dyn Read + Send>,
         retired: watch::Receiver<()>,
+        submission: Option<Arc<Mutex<()>>>,
     ) -> Self {
         let (sender, output) = mpsc::channel(MAX_VIEW_OUTPUT_CHUNKS);
         let overflow = Arc::new(AtomicBool::new(false));
         let saturated = overflow.clone();
+        let fence = submission.clone();
         let producer = tokio::spawn(async move {
             let mut buffer = [0; MAX_OUTPUT_BYTES];
             // A writer can outlive the peer while settling a submitted action.
             while retired.has_changed().is_ok() {
                 match reader.read(&mut buffer) {
                     Ok(0) => break,
-                    Ok(count) => match sender.try_send(GridOutput {
-                        committed,
-                        bytes: buffer[..count].to_vec(),
-                    }) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            saturated.store(true, Ordering::Release);
-                            break;
+                    Ok(count) => {
+                        let output = GridOutput {
+                            committed,
+                            bytes: buffer[..count].to_vec(),
+                        };
+                        // This is the only sender. Spare capacity cannot shrink
+                        // before its send, so only a possible overflow needs the fence.
+                        let _submission = fence
+                            .as_ref()
+                            .filter(|_| sender.capacity() == 0)
+                            .map(|lock| lock.lock().unwrap());
+                        match sender.try_send(output) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                saturated.store(true, Ordering::Release);
+                                break;
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
                         }
-                        Err(mpsc::error::TrySendError::Closed(_)) => break,
-                    },
+                    }
                     Err(error) if error.kind() == ErrorKind::Interrupted => {
                         tokio::task::yield_now().await;
                     }
@@ -359,9 +372,14 @@ impl GridStream {
                     Err(_) => break,
                 }
             }
+            {
+                let _submission = fence.as_ref().map(|lock| lock.lock().unwrap());
+                drop(sender);
+            }
             drop(reader);
         });
         Self {
+            submission,
             overflow,
             output,
             producer,
@@ -499,6 +517,11 @@ impl Connection {
     }
 
     fn retire_view(&mut self) -> Result<ObserverMessage, WireError> {
+        let submission = self
+            .view
+            .as_ref()
+            .and_then(|view| view.grid.submission.clone());
+        let _submission = submission.as_ref().map(|lock| lock.lock().unwrap());
         let view = self.view.take().ok_or(WireError::Closed)?;
         let retired = if view.grid.overflow.load(Ordering::Acquire) {
             ObserverStatus::Overflow
@@ -529,19 +552,26 @@ impl Connection {
                 && view.proof.same_target(&open.proof)
                 && (open.proof.committed == fresh.committed
                     || open.proof.committed.revision > fresh.committed.revision)
-                && !view.grid.overflow.load(Ordering::Acquire)
             {
-                let TerminalSize { cols, rows } = open.proof.committed.size;
-                view.grid =
-                    GridStream::start(open.proof.committed, open.reader, self.retired.clone());
-                view.client = open.client;
-                view.proof = open.proof;
-                return Ok(Some(ObserverMessage::ViewGeometry {
-                    scope: view.scope,
-                    sequence: view.next_sequence()?,
-                    cols,
-                    rows,
-                }));
+                let submission = view.grid.submission.clone();
+                let _submission = submission.as_ref().map(|lock| lock.lock().unwrap());
+                if !view.grid.overflow.load(Ordering::Acquire) {
+                    let TerminalSize { cols, rows } = open.proof.committed.size;
+                    view.grid = GridStream::start(
+                        open.proof.committed,
+                        open.reader,
+                        self.retired.clone(),
+                        submission.clone(),
+                    );
+                    view.client = open.client;
+                    view.proof = open.proof;
+                    return Ok(Some(ObserverMessage::ViewGeometry {
+                        scope: view.scope,
+                        sequence: view.next_sequence()?,
+                        cols,
+                        rows,
+                    }));
+                }
             }
         }
         Ok(Some(self.retire_view()?))
@@ -557,6 +587,7 @@ async fn attach(
         target,
         open_verified(authority, target).await?,
         retired,
+        authority.writer_submission().cloned(),
     ))
 }
 
@@ -746,7 +777,8 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     let (_lifetime, retired) = PeerLifetime::new(
         authority
             .as_deref()
-            .and_then(ObserverAuthority::writer_submission),
+            .and_then(ObserverAuthority::writer_submission)
+            .map(Arc::as_ref),
     );
     let (requests, mut fence_requests) = mpsc::channel(1);
     let mut connection = Connection {
@@ -1301,7 +1333,7 @@ mod tests {
             ))
         }
 
-        fn writer_submission(&self) -> Option<&Mutex<()>> {
+        fn writer_submission(&self) -> Option<&Arc<Mutex<()>>> {
             Some(&self.0.listener.submission)
         }
     }
@@ -1335,7 +1367,7 @@ mod tests {
                 host_stream,
                 &host_identity,
                 pairing,
-                || admission,
+                move || admission,
                 authority,
             )
             .await
@@ -1351,6 +1383,12 @@ mod tests {
     }
 
     async fn approve_fixture_phone(phone: &mut Channel<DuplexStream>, pairing: &Pairing) {
+        prepare_fixture_pin(phone, pairing).await;
+        phone.send(Message::PinStored).await.unwrap();
+        assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
+    }
+
+    async fn prepare_fixture_pin(phone: &mut Channel<DuplexStream>, pairing: &Pairing) {
         assert_eq!(
             phone.next_pairing_message().await,
             Ok(Message::PairingPending)
@@ -1368,8 +1406,67 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
-        phone.send(Message::PinStored).await.unwrap();
-        assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn w4_pairing_phone_eof_during_catalog_commit() {
+        use crate::{
+            catalog::{provision, wifi_peers},
+            product_launch::ServiceProfiles,
+            wifi_listener::WifiListenerIssue,
+        };
+
+        timeout(Duration::from_secs(8), async {
+            for admitted in [false, true] {
+                let directory = tempfile::tempdir_in("/tmp").unwrap();
+                let state = directory.path().canonicalize().unwrap().join("state");
+                provision(&state).unwrap();
+                let lane =
+                    CatalogLane::start_fixture(move || Ok(state), ServiceProfiles::new(None), None)
+                        .await
+                        .unwrap();
+                let store = WifiPeerStore::Installed(lane);
+                let previous = store
+                    .run(|db, _| {
+                        let tx = wifi_peers::transaction(db)?;
+                        assert!(wifi_peers::approve(&tx, &[3; 32])?);
+                        wifi_peers::commit(tx)?;
+                        wifi_peers::active(db)
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let pairing = Arc::new(Pairing::new(store));
+                let (blocked, release) = pairing.block_pin_commit_fixture(admitted);
+                let host = Arc::new(
+                    load_or_create_identity(&Identity(Slot::HostStatic, 1), Slot::HostStatic)
+                        .unwrap(),
+                );
+                let (mut phone, served) =
+                    connect(&pairing, &host, None, PinStatus::NeedsHostPin).await;
+                prepare_fixture_pin(&mut phone, &pairing).await;
+                let handle = pairing.status().handle.unwrap();
+                let fingerprint = phone.fingerprint();
+                phone.send(Message::PinStored).await.unwrap();
+                blocked.await.unwrap();
+
+                drop(phone);
+                assert_eq!(served.await.unwrap(), Err(WireError::Closed));
+                assert!(pairing.status().handle.is_none());
+                assert!(matches!(
+                    pairing.decide(handle, &fingerprint, true),
+                    Err(WifiListenerIssue::PairingNotPending)
+                ));
+
+                release.send(()).unwrap();
+                let saved = pairing.paired_phone().await.unwrap().unwrap();
+                assert_eq!(saved != previous, admitted);
+                assert!(pairing.status().handle.is_none());
+            }
+        })
+        .await
+        .expect("phone retirement waited for the catalog commit");
     }
 
     async fn exchange(
@@ -1983,6 +2080,96 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w4_control_overflow_waits_for_final_input_submission() {
+        timeout(Duration::from_secs(5), async {
+            let (submitting, submitted) = oneshot::channel();
+            let submitting = Mutex::new(Some(submitting));
+            let (resume, wait) = fixture_channel::channel();
+            let wait = Mutex::new(wait);
+            let fixture = Fixture::new().with_writer(move |_| {
+                submitting.lock().unwrap().take().unwrap().send(()).unwrap();
+                wait.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap();
+                Ok("rs-input-accepted".into())
+            });
+            let listener = &fixture.0.listener;
+            let (_lifetime, retired) = PeerLifetime::new(Some(&listener.submission));
+            let target = fixture.0.target;
+            let view = attach(&fixture, target, retired.clone()).await.unwrap();
+            let overflow = view.grid.overflow.clone();
+            let scope = view.scope;
+            let mut connection = Connection {
+                peer: ControlPeer {
+                    key: [0; 32],
+                    epoch: [0; 32],
+                },
+                retired,
+                read_fence: None,
+                continuation: None,
+                view: Some(view),
+            };
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let ObserverMessage::ControlGranted { grant } = connection
+                .request_control(&fixture, target, scope, deadline)
+                .await
+            else {
+                panic!("phone writer grant missing");
+            };
+            let producer = fixture.clone();
+            let race = tokio::spawn(async move {
+                submitted.await.unwrap();
+                for _ in 0..=MAX_VIEW_OUTPUT_CHUNKS {
+                    producer.emit(target, b"queued");
+                }
+                wait_until(|| producer.0.reads.load(Ordering::SeqCst) > MAX_VIEW_OUTPUT_CHUNKS)
+                    .await;
+                assert!(
+                    timeout(
+                        Duration::from_millis(50),
+                        wait_until(|| overflow.load(Ordering::Acquire)),
+                    )
+                    .await
+                    .is_err(),
+                    "overflow crossed the writer submission guard"
+                );
+                resume.send(()).unwrap();
+            });
+
+            assert_eq!(
+                connection
+                    .terminal_input(&fixture, grant, 0, TerminalAction::Scalar('x'), deadline)
+                    .await,
+                ObserverMessage::InputDisposition {
+                    grant,
+                    sequence: 0,
+                    disposition: InputDisposition::Accepted,
+                }
+            );
+            race.await.unwrap();
+            wait_until(|| fixture.cleanups() == [0]).await;
+            assert_eq!(
+                connection.reconcile_geometry(&fixture).await.unwrap(),
+                Some(status(Some(scope), ObserverStatus::Overflow))
+            );
+            assert!(connection.view.is_none());
+            assert_eq!(
+                connection
+                    .terminal_input(&fixture, grant, 1, TerminalAction::Scalar('y'), deadline)
+                    .await,
+                ObserverMessage::InputDisposition {
+                    grant,
+                    sequence: 1,
+                    disposition: InputDisposition::Rejected,
+                }
+            );
+        })
+        .await
+        .expect("overflow race fixture timed out");
     }
 
     #[tokio::test]
