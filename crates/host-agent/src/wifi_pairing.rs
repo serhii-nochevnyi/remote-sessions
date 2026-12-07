@@ -1,26 +1,19 @@
 use crate::{
     catalog::{WifiPeerStore, wifi_peers},
-    wifi_listener::WifiListenerIssue,
+    wifi_listener::{RuntimeAdmission, WifiListenerIssue},
+    wifi_observer::{self, ObserverAuthority},
 };
 use remote_sessions_protocol::{
     wifi_keystore::StaticIdentity,
     wifi_wire::{Channel, Message, PinStatus, Role, WireError},
 };
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::oneshot,
     time::{Instant, sleep_until},
 };
 use uuid::Uuid;
-
-// @invariant: The pairing codec has no Runtime messages yet. This exchange exercises the
-// @invariant: inventory authority only when the production dispatcher admits the peer.
-#[cfg(test)]
-pub(super) const INVENTORY_PROBE_REQUEST: Message = Message::PhoneHello(PinStatus::PinnedMatch);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Stage {
@@ -51,8 +44,6 @@ pub(super) struct PairingStatus {
 pub(super) struct Pairing {
     store: WifiPeerStore,
     live: Mutex<Option<LivePeer>>,
-    #[cfg(test)]
-    inventory_probe: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Pairing {
@@ -60,15 +51,7 @@ impl Pairing {
         Self {
             store,
             live: Mutex::new(None),
-            #[cfg(test)]
-            inventory_probe: None,
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn with_inventory_probe(mut self, probe: impl Fn() + Send + Sync + 'static) -> Self {
-        self.inventory_probe = Some(Box::new(probe));
-        self
     }
 
     pub(super) fn close(&self) {
@@ -246,19 +229,8 @@ impl Pairing {
         }
     }
 
-    fn dispatch(&self, id: Uuid, message: Message) -> Result<Message, WireError> {
-        let mut live = self.live.lock().unwrap();
-        current(&mut live, id, Stage::Authorized).ok_or(WireError::Closed)?;
-
-        #[cfg(test)]
-        if message == INVENTORY_PROBE_REQUEST
-            && let Some(probe) = &self.inventory_probe
-        {
-            probe();
-            return Ok(Message::PairingPending);
-        }
-        let _ = message;
-        Err(WireError::Message)
+    fn authorized(&self, id: Uuid) -> bool {
+        current(&mut self.live.lock().unwrap(), id, Stage::Authorized).is_some()
     }
 }
 
@@ -275,12 +247,16 @@ impl Drop for Retire {
     }
 }
 
-pub(super) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
+pub(super) async fn respond_observer<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     identity: &StaticIdentity,
     pairing: Arc<Pairing>,
-    listening: &AtomicBool,
+    admission: impl Fn() -> RuntimeAdmission + Send,
+    authority: Option<impl ObserverAuthority>,
 ) -> Result<(), WireError> {
+    if admission() == RuntimeAdmission::Closed {
+        return Err(WireError::Closed);
+    }
     let mut channel = Channel::handshake(stream, Role::Host, identity).await?;
     let Message::PhoneHello(pin) = channel.next_pairing_message().await? else {
         return Err(WireError::Message);
@@ -288,10 +264,10 @@ pub(super) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     let id = Uuid::new_v4();
     let key = *channel.peer_static();
     let expires = channel.approval_deadline();
-    let (cancel, retired) = oneshot::channel();
+    let (cancel, mut retired) = oneshot::channel();
     {
         let mut live = pairing.live.lock().unwrap();
-        if !listening.load(Ordering::Acquire) || live.is_some() {
+        if admission() == RuntimeAdmission::Closed || live.is_some() {
             return Err(WireError::Closed);
         }
         *live = Some(LivePeer {
@@ -306,9 +282,9 @@ pub(super) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     let _retire = Retire(Arc::clone(&pairing), id);
     tokio::select! {
         biased;
-        _ = retired => Err(WireError::Closed),
-        // @invariant: Channel frame deadlines do not cover time spent waiting on the catalog.
-        _ = sleep_until(expires) => Err(WireError::Timeout),
+        _ = &mut retired => return Err(WireError::Closed),
+        // Channel frame deadlines do not cover time spent waiting on the catalog.
+        _ = sleep_until(expires) => return Err(WireError::Timeout),
         result = async {
             let stage = pairing.admit(id, pin).await?;
             channel.send(Message::HostHello).await?;
@@ -327,13 +303,20 @@ pub(super) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 pairing.finish(id).await?;
             }
-            channel.send(Message::HostHello).await?;
-            loop {
-                let message = channel.next_pairing_message().await?;
-                let reply = pairing.dispatch(id, message)?;
-                channel.send(reply).await?;
-            }
-        } => result,
+            channel.send(Message::HostHello).await
+        } => result?,
+    }
+    let deadline = channel.lifetime_deadline();
+    {
+        let mut live = pairing.live.lock().unwrap();
+        let peer = current(&mut live, id, Stage::Authorized).ok_or(WireError::Closed)?;
+        peer.expires = deadline;
+    }
+    tokio::select! {
+        biased;
+        _ = retired => Err(WireError::Closed),
+        _ = sleep_until(deadline) => Err(WireError::Timeout),
+        result = wifi_observer::serve(channel, authority, admission, || pairing.authorized(id)) => result,
     }
 }
 
@@ -362,10 +345,7 @@ mod tests {
             Err(oneshot::error::TryRecvError::Closed)
         );
         assert_eq!(pairing.paired_phone().await.unwrap(), None);
-        assert_eq!(
-            pairing.dispatch(id, INVENTORY_PROBE_REQUEST),
-            Err(WireError::Closed)
-        );
+        assert!(!pairing.authorized(id));
     }
 
     #[tokio::test]
@@ -414,10 +394,7 @@ mod tests {
             retired.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
         );
-        assert_eq!(
-            pairing.dispatch(id, INVENTORY_PROBE_REQUEST),
-            Err(WireError::Closed)
-        );
+        assert!(!pairing.authorized(id));
         assert_eq!(pairing.finish(id).await, Err(WireError::Closed));
         assert_eq!(pairing.paired_phone().await.unwrap(), approved);
         assert_eq!(

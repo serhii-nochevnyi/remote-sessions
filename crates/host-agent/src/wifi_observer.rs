@@ -2,6 +2,7 @@ use crate::{
     catalog::{CatalogLane, ServerGeneration},
     engine::Engine,
     model::{TerminalSize, TerminalTarget},
+    wifi_listener::RuntimeAdmission,
 };
 use anyhow::{Result, ensure};
 use remote_sessions_protocol::wifi_wire::{
@@ -57,10 +58,6 @@ pub(super) trait ObserverAuthority: Send + Sync + 'static {
 
     fn control(&self) -> Option<ControlAuthority<'_>> {
         None
-    }
-
-    fn live(&self) -> bool {
-        true
     }
 }
 
@@ -125,10 +122,6 @@ impl ObserverAuthority for InstalledObserver {
             &self.catalog,
             self.listener.as_deref()?,
         ))
-    }
-
-    fn live(&self) -> bool {
-        self.listener_live()
     }
 }
 
@@ -348,8 +341,9 @@ fn status(scope: Option<ObserverScope>, status: ObserverStatus) -> ObserverMessa
 
 pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     mut channel: Channel<S>,
-    authority: impl ObserverAuthority,
-    approved: impl Fn() -> bool + Send,
+    authority: Option<impl ObserverAuthority>,
+    admission: impl Fn() -> RuntimeAdmission + Send,
+    trusted: impl Fn() -> bool + Send,
 ) -> Result<(), WireError> {
     let mut connection = Connection {
         peer: ControlPeer {
@@ -384,21 +378,33 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             })
             .await?;
-        if !approved() || !authority.live() {
+        if !trusted() {
             return Err(WireError::Closed);
         }
+        let authority = match admission() {
+            RuntimeAdmission::ReviewHold => {
+    // @contract: A held peer has no View and can only receive this metadata-free response.
+                if !matches!(event, ObserverEvent::Message(_)) || connection.view.is_some() {
+                    return Err(WireError::Closed);
+                }
+                channel
+                    .send_observer(ObserverMessage::RuntimeReviewHold)
+                    .await?;
+                continue;
+            }
+            RuntimeAdmission::Approved => authority.as_ref(),
+            RuntimeAdmission::Closed => None,
+        }
+        .ok_or(WireError::Closed)?;
         let reply = match event {
             ObserverEvent::Message(message) => {
                 let deadline = channel.observer_deadline();
-                tokio::time::timeout_at(
-                    deadline,
-                    connection.dispatch(&authority, message, deadline),
-                )
-                .await
-                .map_err(|_| WireError::Timeout)??
+                tokio::time::timeout_at(deadline, connection.dispatch(authority, message, deadline))
+                    .await
+                    .map_err(|_| WireError::Timeout)??
             }
             ObserverEvent::Ready(ViewEvent::Output(bytes)) => {
-                connection.output(&authority, bytes).await?
+                connection.output(authority, bytes).await?
             }
             ObserverEvent::Ready(ViewEvent::ControlExpired) => {
                 if let Some(view) = &mut connection.view {
@@ -407,7 +413,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 continue;
             }
         };
-        if !approved() || !authority.live() {
+        if !trusted() || admission() != RuntimeAdmission::Approved {
             return Err(WireError::Closed);
         }
         channel.send_observer(reply).await?;
@@ -424,8 +430,12 @@ mod tests {
     use super::*;
     use crate::{
         catalog::WifiPeerStore,
-        wifi_listener::ListenerControl,
-        wifi_pairing::{Pairing, respond, respond_observer},
+        w4_review_gate::tests::{activate, fixture_gate},
+        wifi_listener::{Connections, ListenerControl},
+        wifi_pairing::{Pairing, respond_observer},
+    };
+    use remote_sessions_core::wifi::{
+        ConnectionState, PhoneCommandError, PhoneConnection, PhoneTarget, PhoneViewScope,
     };
     use remote_sessions_protocol::{
         wifi_keystore::{
@@ -463,12 +473,36 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct PhoneKeys(Mutex<Option<KeyValue>>);
+
+    impl KeyStore for PhoneKeys {
+        fn read(&self, slot: Slot) -> Result<Option<KeyValue>, KeyStoreError> {
+            Ok(match slot {
+                Slot::PhoneStatic => Some(KeyValue::new([2; 32])),
+                Slot::PinnedHost => self.0.lock().unwrap().clone(),
+                Slot::HostStatic => None,
+            })
+        }
+
+        fn add(&self, slot: Slot, value: &KeyValue) -> Result<Add, KeyStoreError> {
+            assert!(slot == Slot::PinnedHost);
+            let mut pin = self.0.lock().unwrap();
+            if pin.is_some() {
+                return Ok(Add::Duplicate);
+            }
+            *pin = Some(value.clone());
+            Ok(Add::Stored)
+        }
+    }
+
     struct FixtureState {
         proof: ProvenObserver,
         target: ManagedTarget,
         rows: Vec<ManagedSession>,
         inventory_calls: AtomicUsize,
         resolutions: AtomicUsize,
+        control_calls: AtomicUsize,
         server_replaced: AtomicBool,
         reads: Arc<AtomicUsize>,
         views: Mutex<FixtureViews>,
@@ -570,11 +604,12 @@ mod tests {
                 rows,
                 inventory_calls: AtomicUsize::new(0),
                 resolutions: AtomicUsize::new(0),
+                control_calls: AtomicUsize::new(0),
                 server_replaced: AtomicBool::new(false),
                 reads: Arc::new(AtomicUsize::new(0)),
                 views: Mutex::default(),
                 writer: None,
-                listener: ListenerControl::new(),
+                listener: ListenerControl::new(None),
             }))
         }
 
@@ -654,6 +689,7 @@ mod tests {
         }
 
         fn control(&self) -> Option<ControlAuthority<'_>> {
+            self.0.control_calls.fetch_add(1, Ordering::SeqCst);
             Some(ControlAuthority::fixture(
                 self.0.writer.as_ref()?,
                 &self.0.listener,
@@ -681,14 +717,19 @@ mod tests {
         let host_identity = host_identity.clone();
         let pairing = pairing.clone();
         let task = tokio::spawn(async move {
-            let listening = AtomicBool::new(true);
-            match authority {
-                Some(authority) => {
-                    respond_observer(host_stream, &host_identity, pairing, &listening, authority)
-                        .await
-                }
-                None => respond(host_stream, &host_identity, pairing, &listening).await,
-            }
+            let admission = if authority.is_some() {
+                RuntimeAdmission::Approved
+            } else {
+                RuntimeAdmission::ReviewHold
+            };
+            respond_observer(
+                host_stream,
+                &host_identity,
+                pairing,
+                || admission,
+                authority,
+            )
+            .await
         });
         let keys = Identity(Slot::PhoneStatic, 2);
         let phone_identity = load_or_create_identity(&keys, Slot::PhoneStatic).unwrap();
@@ -1195,6 +1236,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn w4_pairing_review_hold() {
+        timeout(Duration::from_secs(8), async {
+            let host = Arc::new(
+                load_or_create_identity(&Identity(Slot::HostStatic, 1), Slot::HostStatic).unwrap(),
+            );
+            for gate in [None, Some(fixture_gate())] {
+                let pairing = Arc::new(Pairing::new(WifiPeerStore::memory()));
+                let fixture = Fixture::new();
+                let control = Arc::new(ListenerControl::new(gate.clone()));
+                let mut connections =
+                    Connections::new(pairing.clone(), control, Some(fixture.clone()));
+                let (phone_stream, host_stream) = duplex(256);
+                connections.start(host_stream, host.clone());
+                let phone = PhoneConnection::over_test_stream(phone_stream, PhoneKeys::default());
+                let mut observed = phone.subscribe();
+                let fingerprint = {
+                    let state = observed
+                        .wait_for(|state| *state != ConnectionState::Connecting)
+                        .await
+                        .unwrap();
+                    let ConnectionState::PairingPending { fingerprint, .. } = &*state else {
+                        panic!("expected a pending fingerprint, got {state:?}");
+                    };
+                    fingerprint.clone()
+                };
+                phone.confirm_fingerprint(phone.id().clone()).await.unwrap();
+                wait_until(|| pairing.status().phone_confirmed).await;
+                pairing
+                    .decide(pairing.status().handle.unwrap(), &fingerprint, true)
+                    .unwrap();
+                assert_eq!(
+                    *observed
+                        .wait_for(|state| !matches!(
+                            state,
+                            ConnectionState::PairingPending { .. }
+                                | ConnectionState::AwaitingMacApproval { .. }
+                                | ConnectionState::SavingHostPin
+                        ))
+                        .await
+                        .unwrap(),
+                    ConnectionState::Connected
+                );
+                let before = serde_json::to_value(phone.bridge_status()).unwrap();
+                assert!(before["connectionId"].is_string());
+
+    // @contract: This is the native operation invoked for the first automatic inventory load.
+                assert!(matches!(
+                    phone.inventory(None).await,
+                    Err(PhoneCommandError::PendingReview)
+                ));
+                let target: PhoneTarget = serde_json::from_value(serde_json::json!({
+                    "sessionId": Uuid::from_bytes(fixture.0.target.session_id).simple().to_string(),
+                    "runtimeId": Uuid::from_bytes(fixture.0.target.runtime_id).simple().to_string(),
+                }))
+                .unwrap();
+                assert!(matches!(
+                    phone.attach(target).await,
+                    Err(PhoneCommandError::PendingReview)
+                ));
+                let scope = ObserverScope {
+                    view_id: [3; 16],
+                    epoch: [4; 16],
+                };
+                assert!(matches!(
+                    phone.read(PhoneViewScope::from(scope)).await,
+                    Err(PhoneCommandError::Unavailable)
+                ));
+                assert_eq!(
+                    phone.request_control(scope.into()).await,
+                    Err(PhoneCommandError::Unavailable)
+                );
+                assert!(matches!(
+                    phone.inventory(None).await,
+                    Err(PhoneCommandError::PendingReview)
+                ));
+                assert_eq!(serde_json::to_value(phone.bridge_status()).unwrap(), before);
+                assert_eq!(fixture.0.inventory_calls.load(Ordering::SeqCst), 0);
+                assert_eq!(fixture.0.resolutions.load(Ordering::SeqCst), 0);
+                assert_eq!(fixture.0.control_calls.load(Ordering::SeqCst), 0);
+                assert_eq!(fixture.0.views.lock().unwrap().next_phone, 0);
+                assert_eq!(fixture.0.reads.load(Ordering::SeqCst), 0);
+
+                if let Some(gate) = gate {
+                    let id = Uuid::new_v4();
+                    activate(&gate, id, tokio::time::Instant::now());
+                    let first = serde_json::to_value(phone.inventory(None).await.unwrap()).unwrap();
+                    assert_eq!(first["rows"].as_array().unwrap().len(), MAX_INVENTORY_ROWS);
+                    let cursor = first["nextCursor"].as_str().unwrap().to_owned();
+                    let last =
+                        serde_json::to_value(phone.inventory(Some(cursor)).await.unwrap()).unwrap();
+                    assert_eq!(last["rows"].as_array().unwrap().len(), 1);
+                    assert!(last.get("nextCursor").is_none());
+                    assert_eq!(fixture.0.inventory_calls.load(Ordering::SeqCst), 2);
+                    assert_eq!(serde_json::to_value(phone.bridge_status()).unwrap(), before);
+                    gate.close(id);
+                    assert!(matches!(
+                        phone.inventory(None).await,
+                        Err(PhoneCommandError::Unavailable)
+                    ));
+                    assert_eq!(fixture.0.inventory_calls.load(Ordering::SeqCst), 2);
+                }
+            }
+        })
+        .await
+        .expect("encrypted Runtime review hold fixture timed out");
+    }
+
+    #[tokio::test]
     async fn w4_observer_reconnect_same_runtime() {
         timeout(Duration::from_secs(8), async {
             let pair = Arc::new(Pairing::new(WifiPeerStore::memory()));
@@ -1399,17 +1548,37 @@ mod tests {
             drop(phone);
             assert_eq!(overloaded.await.unwrap(), Err(WireError::Closed));
 
+            let (mut held, held_task) = connect(&pair, &host, None, PinStatus::PinnedMatch).await;
+            assert_eq!(held.next_pairing_message().await, Ok(Message::HostHello));
+            let scope = ObserverScope {
+                view_id: [3; 16],
+                epoch: [4; 16],
+            };
+            let grant = ControlGrant {
+                target,
+                scope,
+                id: [5; 16],
+            };
             for request in [
                 ObserverMessage::ListManagedSessions { cursor: None },
                 ObserverMessage::AttachObserver { target },
+                ObserverMessage::DetachView { scope },
+                ObserverMessage::RequestControl { target, scope },
+                ObserverMessage::RenewControl { grant },
+                ObserverMessage::ReleaseControl { grant },
+                ObserverMessage::TerminalInput {
+                    grant,
+                    sequence: 0,
+                    action: TerminalAction::Scalar('x'),
+                },
             ] {
-                let (mut denied, denied_task) =
-                    connect(&pair, &host, None, PinStatus::PinnedMatch).await;
-                assert_eq!(denied.next_pairing_message().await, Ok(Message::HostHello));
-                denied.send_observer(request).await.unwrap();
-                assert_eq!(denied.next_observer_message().await, Err(WireError::Closed));
-                assert_eq!(denied_task.await.unwrap(), Err(WireError::Message));
+                assert_eq!(
+                    exchange(&mut held, request).await,
+                    ObserverMessage::RuntimeReviewHold
+                );
             }
+            drop(held);
+            assert_eq!(held_task.await.unwrap(), Err(WireError::Closed));
 
             let (mut phone, revoked) =
                 connect(&pair, &host, Some(fixture.clone()), PinStatus::PinnedMatch).await;

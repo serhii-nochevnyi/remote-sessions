@@ -218,6 +218,7 @@ pub enum ObserverMessage {
         sequence: u64,
         disposition: InputDisposition,
     },
+    RuntimeReviewHold,
 }
 
 pub enum ObserverEvent<T> {
@@ -423,6 +424,7 @@ impl ObserverMessage {
                 bytes.extend(sequence.to_be_bytes());
                 bytes.push(disposition as u8);
             }
+            (Role::Host, Self::RuntimeReviewHold) => bytes.push(22),
             _ => return Err(WireError::Message),
         }
         Ok(bytes)
@@ -547,6 +549,7 @@ impl ObserverMessage {
                     _ => return Err(WireError::Message),
                 },
             },
+            (Role::Host, [VERSION, 22]) => Self::RuntimeReviewHold,
             _ => return Err(WireError::Message),
         };
         if !bytes.is_empty() {

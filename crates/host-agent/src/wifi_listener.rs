@@ -1,7 +1,7 @@
 use crate::{
     w4_review_gate::Gate,
-    wifi_observer::InstalledObserver,
-    wifi_pairing::{Pairing, respond, respond_observer},
+    wifi_observer::{InstalledObserver, ObserverAuthority},
+    wifi_pairing::{Pairing, respond_observer},
 };
 use remote_sessions_protocol::wifi_keystore::StaticIdentity;
 use serde::{Deserialize, Serialize};
@@ -149,17 +149,6 @@ impl<P: Platform> Supervisor<P> {
         }
     }
 
-    fn review_admission(&self, now: Instant) -> Option<(Arc<Gate>, Uuid)> {
-        let gate = self.review.as_ref()?;
-        gate.current(now).map(|id| (gate.clone(), id))
-    }
-
-    fn requires_review(&self) -> bool {
-        self.review
-            .as_ref()
-            .is_some_and(|gate| gate.reviewed_build())
-    }
-
     fn refresh(&mut self, now: Instant) -> Vec<InterfaceAddress> {
         let mut eligible = self.platform.interfaces();
         eligible.retain(InterfaceAddress::eligible);
@@ -200,10 +189,7 @@ impl<P: Platform> Supervisor<P> {
         let mut eligible = self.refresh(now);
         let mut request_issue = None;
         if let WifiOwnerRequest::Enable { selection } = &request {
-            let admission = self.review_admission(now);
-            if self.requires_review() && admission.is_none() {
-                request_issue = Some(WifiListenerIssue::PairingUnavailable);
-            } else if let Some(active) = &self.active {
+            if let Some(active) = &self.active {
                 if selection != &active.interface.selection {
                     request_issue = Some(WifiListenerIssue::AlreadyEnabled);
                 }
@@ -214,16 +200,17 @@ impl<P: Platform> Supervisor<P> {
                     Ok((listener, endpoint))
                         if *endpoint.ip() == selection.address && endpoint.port() != 0 =>
                     {
+                        let control = Arc::new(ListenerControl::new(self.review.clone()));
+                        let observer = self
+                            .observer
+                            .clone()
+                            .map(|observer| observer.with_listener_control(control.clone()));
                         self.active = Some(Generation {
                             interface: interface.clone(),
                             endpoint,
                             listener,
                             revalidate_at: now + REVALIDATE_INTERVAL,
-                            connections: Connections::new(
-                                self.pairing.clone(),
-                                self.observer.clone(),
-                                admission,
-                            ),
+                            connections: Connections::new(self.pairing.clone(), control, observer),
                         });
                         self.issue = None;
                         eligible = self.refresh(now);
@@ -329,11 +316,14 @@ pub(super) struct ListenerControl {
 }
 
 impl ListenerControl {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(gate: Option<Arc<Gate>>) -> Self {
+        let gate = gate.filter(|gate| gate.reviewed_build());
+        let review = Mutex::new(gate.as_ref().and_then(|gate| gate.current(Instant::now())));
         Self {
             listening: ListenerAdmission {
                 enabled: AtomicBool::new(true),
-                review: None,
+                gate,
+                review,
             },
             revocation: tokio::sync::RwLock::new(()),
             submission: Mutex::new(()),
@@ -341,50 +331,72 @@ impl ListenerControl {
     }
 
     pub(super) fn runtime_live(&self) -> bool {
-        self.listening.review.is_some() && self.listening.load(Ordering::Acquire)
+        self.listening.state(Ordering::Acquire) == RuntimeAdmission::Approved
     }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum RuntimeAdmission {
+    ReviewHold,
+    Approved,
+    Closed,
 }
 
 pub(super) struct ListenerAdmission {
     enabled: AtomicBool,
-    review: Option<(Arc<Gate>, Uuid)>,
+    gate: Option<Arc<Gate>>,
+    review: Mutex<Option<Uuid>>,
 }
 
 impl ListenerAdmission {
     pub(super) fn load(&self, ordering: Ordering) -> bool {
-        self.enabled.load(ordering)
-            && self
-                .review
-                .as_ref()
-                .is_none_or(|(gate, id)| gate.current(Instant::now()) == Some(*id))
+        self.state(ordering) != RuntimeAdmission::Closed
+    }
+
+    fn state(&self, ordering: Ordering) -> RuntimeAdmission {
+        if !self.enabled.load(ordering) {
+            return RuntimeAdmission::Closed;
+        }
+        let Some(gate) = &self.gate else {
+            return RuntimeAdmission::ReviewHold;
+        };
+        let mut review = self.review.lock().unwrap();
+        let current = gate.current(Instant::now());
+    // @invariant: A listener can adopt its first verified guard. Losing it requires a fresh owner enable.
+        match (*review, current) {
+            (None, None) => RuntimeAdmission::ReviewHold,
+            (None, Some(id)) => {
+                *review = Some(id);
+                RuntimeAdmission::Approved
+            }
+            (Some(id), Some(current)) if id == current => RuntimeAdmission::Approved,
+            _ => RuntimeAdmission::Closed,
+        }
     }
 }
 
-struct Connections {
+pub(super) struct Connections<A = InstalledObserver> {
     tasks: JoinSet<()>,
     pairing: Arc<Pairing>,
-    observer: Option<InstalledObserver>,
+    observer: Option<A>,
     control: Arc<ListenerControl>,
 }
 
-impl Connections {
-    fn new(
+impl<A: ObserverAuthority + Clone> Connections<A> {
+    pub(super) fn new(
         pairing: Arc<Pairing>,
-        observer: Option<InstalledObserver>,
-        admission: Option<(Arc<Gate>, Uuid)>,
+        control: Arc<ListenerControl>,
+        observer: Option<A>,
     ) -> Self {
-        let mut control = ListenerControl::new();
-        let observer = if admission.is_some() { observer } else { None };
-        control.listening.review = admission;
         Self {
             tasks: JoinSet::new(),
             pairing,
             observer,
-            control: Arc::new(control),
+            control,
         }
     }
 
-    fn start<S>(&mut self, stream: S, identity: Arc<StaticIdentity>)
+    pub(super) fn start<S>(&mut self, stream: S, identity: Arc<StaticIdentity>)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -396,24 +408,19 @@ impl Connections {
         let observer = self.observer.clone();
         let control = self.control.clone();
         self.tasks.spawn(async move {
-            let _ = if let Some(authority) = observer {
-                let authority = authority.with_listener_control(control.clone());
-                respond_observer(
-                    stream,
-                    &identity,
-                    pairing,
-                    &control.listening.enabled,
-                    authority,
-                )
-                .await
-            } else {
-                respond(stream, &identity, pairing, &control.listening.enabled).await
-            };
+            let _ = respond_observer(
+                stream,
+                &identity,
+                pairing,
+                || control.listening.state(Ordering::Acquire),
+                observer,
+            )
+            .await;
         });
     }
 }
 
-impl Drop for Connections {
+impl<A> Drop for Connections<A> {
     fn drop(&mut self) {
         {
             let _submission = self.control.submission.lock().unwrap();
@@ -796,14 +803,6 @@ mod macos {
                 call = requests.recv() => {
                     let Some(call) = call else { break };
                     supervisor.retire_review();
-                    if matches!(call.request.wifi_owner, WifiOwnerRequest::Enable { .. })
-                        && supervisor.requires_review()
-                        && supervisor.review_admission(Instant::now()).is_none()
-                    {
-                        let reply = supervisor.handle_owner(call.request, Instant::now()).await;
-                        let _ = call.reply.send(reply);
-                        continue;
-                    }
                     if let WifiOwnerRequest::Enable { selection } = &call.request.wifi_owner
                         && supervisor.active.is_none()
                     {
@@ -970,7 +969,7 @@ pub(crate) mod tests {
         let id = Uuid::from_u128(91);
         let gate = fixture_gate();
         let (mut supervisor, selection) = fixture();
-        assert!(!ListenerControl::new().runtime_live());
+        assert!(!ListenerControl::new(None).runtime_live());
         supervisor.review = Some(gate.clone());
         let mac_local = supervisor.platform.socket("mac-local-view");
         let runtime = supervisor.platform.socket("runtime");
@@ -979,17 +978,12 @@ pub(crate) mod tests {
             owner(&mut supervisor, enable(selection.clone()), now)
                 .await
                 .endpoint
-                .is_none()
-        );
-        activate(&gate, id, now);
-        assert!(
-            owner(&mut supervisor, enable(selection.clone()), now)
-                .await
-                .endpoint
                 .is_some()
         );
         let trial = &mut supervisor.active.as_mut().unwrap().connections;
         let control = trial.control.clone();
+        assert!(!control.runtime_live());
+        activate(&gate, id, now);
         assert!(control.runtime_live());
         struct PhoneEffect(Option<tokio::sync::oneshot::Sender<()>>);
         impl Drop for PhoneEffect {
@@ -1006,6 +1000,9 @@ pub(crate) mod tests {
             std::future::pending::<()>().await;
         });
         gate.close(id);
+        assert!(!control.runtime_live());
+    // @invariant: A fresh verified guard cannot revive this listener generation.
+        activate(&gate, Uuid::from_u128(92), now);
         assert!(!control.runtime_live());
         supervisor.retire_review();
         assert!(
@@ -1128,18 +1125,13 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn w4_pairing_catalog_and_revocation() {
-        use crate::wifi_pairing::INVENTORY_PROBE_REQUEST;
         use remote_sessions_core::wifi::{ConnectionState, PhoneCommandError, PhoneConnection};
         use remote_sessions_protocol::{
             wifi_keystore::{
                 Add, KeyStore, KeyStoreError, KeyValue, Slot, host_pin_status,
                 load_or_create_identity,
             },
-            wifi_wire::{Channel, Message, PinStatus, Role, WireError},
-        };
-        use std::sync::{
-            Mutex,
-            atomic::{AtomicUsize, Ordering},
+            wifi_wire::{Channel, Message, ObserverMessage, PinStatus, Role, WireError},
         };
         use tokio::{
             io::{DuplexStream, duplex},
@@ -1283,15 +1275,7 @@ pub(crate) mod tests {
 
         timeout(Duration::from_secs(8), async {
             let (mut supervisor, selection) = fixture();
-            let inventory_calls = Arc::new(AtomicUsize::new(0));
-            let calls = inventory_calls.clone();
-            supervisor.pairing = Arc::new(
-                Pairing::new(crate::catalog::WifiPeerStore::memory()).with_inventory_probe(
-                    move || {
-                        calls.fetch_add(1, Ordering::SeqCst);
-                    },
-                ),
-            );
+            let unexpected_pin = Message::PhoneHello(PinStatus::PinnedMatch);
             assert!(
                 owner(
                     &mut supervisor,
@@ -1309,7 +1293,7 @@ pub(crate) mod tests {
             };
             let host = Arc::new(load_or_create_identity(&keys, Slot::HostStatic).unwrap());
 
-            for premature in [INVENTORY_PROBE_REQUEST, Message::PinStored] {
+            for premature in [unexpected_pin, Message::PinStored] {
                 let (mut pending, pin) =
                     raw_channel(start_phone(&mut supervisor, &host), &keys).await;
                 assert_eq!(pin, PinStatus::NeedsHostPin);
@@ -1321,7 +1305,6 @@ pub(crate) mod tests {
                 let mac = status(&mut supervisor).await;
                 assert!(mac.pairing_handle.is_none());
                 assert!(mac.paired_phone.is_none());
-                assert_eq!(inventory_calls.load(Ordering::SeqCst), 0);
             }
 
             let mut phone = PhoneConnection::over_test_stream(
@@ -1369,7 +1352,6 @@ pub(crate) mod tests {
             native_connected(&phone).await;
             assert!(keys.read(Slot::PinnedHost).unwrap().is_some());
             let paired = status(&mut supervisor).await.paired_phone.unwrap();
-            assert_eq!(inventory_calls.load(Ordering::SeqCst), 0);
             phone.disconnect().await;
             retired(&mut supervisor).await;
 
@@ -1390,14 +1372,13 @@ pub(crate) mod tests {
             let mac = status(&mut supervisor).await;
             assert!(mac.pairing_handle.is_none());
             assert_eq!(mac.paired_phone, Some(paired));
-            assert_eq!(inventory_calls.load(Ordering::SeqCst), 0);
 
             keys.host_pin.lock().unwrap().take();
             let (mut unpinned, pin) = raw_channel(start_phone(&mut supervisor, &host), &keys).await;
             assert_eq!(pin, PinStatus::NeedsHostPin);
             expect(&mut unpinned, Message::HostHello).await;
             expect(&mut unpinned, Message::PairingPending).await;
-            unpinned.send(INVENTORY_PROBE_REQUEST).await.unwrap();
+            unpinned.send(unexpected_pin).await.unwrap();
             assert_eq!(
                 unpinned.next_pairing_message().await,
                 Err(WireError::Closed)
@@ -1429,13 +1410,12 @@ pub(crate) mod tests {
             );
             unpinned.send(Message::PhoneHello(pin)).await.unwrap();
             expect(&mut unpinned, Message::HostHello).await;
-            unpinned.send(INVENTORY_PROBE_REQUEST).await.unwrap();
+            unpinned.send(unexpected_pin).await.unwrap();
             assert_eq!(
                 unpinned.next_pairing_message().await,
                 Err(WireError::Closed)
             );
             retired(&mut supervisor).await;
-            assert_eq!(inventory_calls.load(Ordering::SeqCst), 0);
 
             let (mut denied, pin) = raw_channel(start_phone(&mut supervisor, &host), &keys).await;
             expect(&mut denied, Message::HostHello).await;
@@ -1511,9 +1491,14 @@ pub(crate) mod tests {
             expect(&mut pinned, Message::HostHello).await;
             expect(&mut pinned, Message::HostHello).await;
             assert!(status(&mut supervisor).await.pairing_handle.is_none());
-            pinned.send(INVENTORY_PROBE_REQUEST).await.unwrap();
-            expect(&mut pinned, Message::PairingPending).await;
-            assert_eq!(inventory_calls.swap(0, Ordering::SeqCst), 1);
+            pinned
+                .send_observer(ObserverMessage::ListManagedSessions { cursor: None })
+                .await
+                .unwrap();
+            assert_eq!(
+                pinned.next_observer_message().await,
+                Ok(ObserverMessage::RuntimeReviewHold)
+            );
 
             let revoked = owner(
                 &mut supervisor,
@@ -1523,18 +1508,17 @@ pub(crate) mod tests {
             .await;
             assert_eq!(revoked.issue, None);
             assert_eq!(revoked.paired_phone, None);
-            assert_eq!(pinned.next_pairing_message().await, Err(WireError::Closed));
+            assert_eq!(pinned.next_observer_message().await, Err(WireError::Closed));
             retired(&mut supervisor).await;
 
             let (mut revoked, pin) = raw_channel(start_phone(&mut supervisor, &host), &keys).await;
             assert_eq!(pin, PinStatus::PinnedMatch);
-            let attempt = revoked.send(INVENTORY_PROBE_REQUEST).await;
+            let attempt = revoked.send(unexpected_pin).await;
             assert!(matches!(
                 attempt,
                 Ok(()) | Err(WireError::Io | WireError::Closed)
             ));
             assert_eq!(revoked.next_pairing_message().await, Err(WireError::Closed));
-            assert_eq!(inventory_calls.load(Ordering::SeqCst), 0);
             assert!(status(&mut supervisor).await.pairing_handle.is_none());
             retired(&mut supervisor).await;
 
@@ -1568,7 +1552,6 @@ pub(crate) mod tests {
             );
             native_connected(&replacement).await;
             assert_ne!(status(&mut supervisor).await.paired_phone.unwrap(), paired);
-            assert_eq!(inventory_calls.load(Ordering::SeqCst), 0);
             replacement.disconnect().await;
             retired(&mut supervisor).await;
         })

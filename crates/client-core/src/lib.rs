@@ -1176,14 +1176,22 @@ pub mod wifi {
                     *view = None;
                 }
             }
-            ObserverMessage::Status {
-                scope: None,
-                status,
-            } => {
-                let error = match status {
-                    ObserverStatus::InvalidCursor => PhoneCommandError::InvalidCursor,
-                    ObserverStatus::Busy => PhoneCommandError::Busy,
-                    ObserverStatus::Denied => PhoneCommandError::PendingReview,
+            reply @ (ObserverMessage::Status { scope: None, .. }
+            | ObserverMessage::RuntimeReviewHold) => {
+                let error = match reply {
+                    ObserverMessage::Status {
+                        status: ObserverStatus::InvalidCursor,
+                        ..
+                    } => PhoneCommandError::InvalidCursor,
+                    ObserverMessage::Status {
+                        status: ObserverStatus::Busy,
+                        ..
+                    } => PhoneCommandError::Busy,
+                    ObserverMessage::Status {
+                        status: ObserverStatus::Denied,
+                        ..
+                    }
+                    | ObserverMessage::RuntimeReviewHold => PhoneCommandError::PendingReview,
                     _ => PhoneCommandError::Unavailable,
                 };
                 match pending.take() {

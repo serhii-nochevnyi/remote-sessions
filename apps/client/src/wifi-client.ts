@@ -1,6 +1,9 @@
-import { invoke } from "@tauri-apps/api/core";
-
 export type WifiInvoke = (command: string, args?: Record<string, unknown>) => Promise<unknown>;
+
+const invokeNative: WifiInvoke = async (command, args) => {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke(command, args);
+};
 
 export type WifiAddress = { readonly interface: string; readonly index: number; readonly address: string };
 export type WifiOwnerRequest = { readonly op: "status" | "disable" }
@@ -78,7 +81,7 @@ function parseWifiOwnerStatus(value: unknown): WifiOwnerStatus {
   return { candidates: addresses, endpoint, issue, pending, pairedPhone: pairedPhone ?? null };
 }
 
-export function createWifiOwnerClient(call: WifiInvoke = invoke) {
+export function createWifiOwnerClient(call: WifiInvoke = invokeNative) {
   return async (request: WifiOwnerRequest): Promise<WifiOwnerStatus> =>
     parseWifiOwnerStatus(await call("wifi_owner_listener", { request }));
 }
@@ -220,7 +223,7 @@ function parseWifiOutput(value: unknown) {
   };
 }
 
-export function createWifiPhoneClient(call: WifiInvoke = invoke) {
+export function createWifiPhoneClient(call: WifiInvoke = invokeNative) {
   const status = async () => parseWifiPhoneStatus(await call("wifi_phone_status"));
   return {
     status,
@@ -380,14 +383,15 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
   async function inventory(cursor?: string) {
     const id = connection();
     if (!id || view.action || view.observer.busy || view.observer.attachment) return;
-    updateObserver({ busy: true, issue: null });
+    updateObserver({ busy: true, issue: view.observer.issue === "pending_review" ? "pending_review" : null });
     try {
       const page = await client.inventory(id, cursor);
-      if (connection() === id) updateObserver({ page, laterPage: cursor !== undefined, busy: false });
+      if (connection() === id) updateObserver({ page, laterPage: cursor !== undefined, busy: false, issue: null });
     } catch (error) {
-      if (connection() === id) updateObserver({
-        busy: false, issue: error === "pending_review" ? "pending_review" : "inventory_unavailable",
-      });
+      if (connection() !== id) return;
+      updateObserver(error === "pending_review"
+        ? { ...emptyObserver, issue: "pending_review" }
+        : { busy: false, issue: "inventory_unavailable" });
     }
   }
 
