@@ -171,6 +171,15 @@ function PhoneTerminal({ attachment, flow }: {
   return <section aria-label="Вивід термінала">
     <p>Сітка {attachment.cols}×{attachment.rows}</p>
     <div ref={container} className="live-terminal" style={{ maxHeight: "55dvh", background: "#111a21" }} />
+    <details>
+      <summary>Ідентифікатори перегляду</summary>
+      <dl>
+        <dt>Session</dt><dd><code>{attachment.target.sessionId}</code></dd>
+        <dt>Runtime</dt><dd><code>{attachment.target.runtimeId}</code></dd>
+        <dt>View</dt><dd><code>{attachment.scope.viewId}</code></dd>
+        <dt>Епоха підключення</dt><dd><code>{attachment.scope.epoch}</code></dd>
+      </dl>
+    </details>
   </section>;
 }
 
@@ -224,14 +233,18 @@ export function WifiPhone({ initialStatus }: { readonly initialStatus: WifiPhone
         <p id="wifi-phone-status" role="status">{presentation.message}</p>
         <div className="terminal-controls">
           {presentation.canConnect && <button type="submit" disabled={!endpoint.trim()}>{presentation.connectLabel}</button>}
-          {presentation.canRepair && <button type="button" disabled={!endpoint.trim()} onClick={() => {
-            if (document.visibilityState === "visible") void flow.connect(endpoint.trim(), "repair");
-          }}>Створити пару заново</button>}
+          {presentation.canRepair && <button type="button" disabled={!endpoint.trim()}
+            aria-describedby="wifi-phone-repair-note" onClick={event => {
+              if (document.visibilityState === "visible") void flow.repair(endpoint.trim(), event.nativeEvent);
+            }}>Створити пару заново</button>}
           {canReconnect && <button type="button" disabled={!endpoint.trim()} onClick={() => {
             if (document.visibilityState === "visible") void flow.reconnect(endpoint.trim());
           }}>Підключитися до того ж процесу</button>}
           {presentation.canDisconnect && <button type="button" onClick={() => void flow.disconnect()}>Від’єднатися</button>}
         </div>
+        {presentation.canRepair && <p id="wifi-phone-repair-note" className="input-note">
+          Створення пари заново видалить збережений ключ Mac із цього iPhone. Знову звірте відбиток і схваліть підключення на Mac.
+        </p>}
       </form>
       {status.state === "pairing_pending" && <div key={status.attempt_id} style={{ marginTop: 16 }}>
         <p>Відбиток <code>{status.fingerprint}</code></p>

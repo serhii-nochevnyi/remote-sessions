@@ -53,7 +53,7 @@ private struct Settings: Decodable {
     let worktree: String
     let graph: String
     let tools: [String: String]
-    let verifier_install_sha256: String
+    let expected_verifier_install_sha256: String
 }
 
 private struct Gate: Decodable {
@@ -217,7 +217,8 @@ private final class Verifier {
         let installation = URL(fileURLWithPath: home)
             .appendingPathComponent(".codex/agents/.shipyard-manifest.json")
         let installerDigest = try hash(installation, max: 2 * 1024 * 1024)
-        try require(installerDigest == settings.verifier_install_sha256, "Canonical verifier installation changed")
+        try require(installerDigest == settings.expected_verifier_install_sha256,
+            "Verifier installation differs from the release-authorized digest")
         let manager = FileManager.default
         guard let entries = manager.enumerator(at: tools,
               includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
@@ -330,6 +331,7 @@ private final class Verifier {
             && w3.head.ref == "feat/reliable-local-mac-product-release-clean" && w3.head.repo.full_name == repository
             && matches(w3.merge_commit_sha, #"\A[0-9a-f]{40}\z"#), "Installed-service integration is not landed")
         let _ = try git(["merge-base", "--is-ancestor", w3.merge_commit_sha, source.base])
+        let _ = try git(["merge-base", "--is-ancestor", w3.merge_commit_sha, source.head])
         let actualHead = try git(["rev-parse", "HEAD"])
         let actualTree = try git(["rev-parse", "\(source.head)^{tree}"])
         let branch = try git(["symbolic-ref", "--short", "HEAD"])
