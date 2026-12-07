@@ -513,7 +513,6 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
           }
         },
         dispose() {
-          // A replacement emulator needs a fresh View and redraw, even if a read is still pending.
           if (stream === binding) void terminalUnavailable(attachment);
         },
       };
