@@ -272,7 +272,7 @@ export function WifiPhone({ initialStatus }: { readonly initialStatus: WifiPhone
           </>}
           <div className="terminal-controls">
             {!observer.page && <button type="button" disabled={observer.busy} onClick={() => void flow.firstPage()}>
-              Переглянути сесії
+              {observer.issue === "pending_review" ? "Перевірити доступ" : "Переглянути сесії"}
             </button>}
             {observer.laterPage && <button type="button" disabled={observer.busy} onClick={() => void flow.firstPage()}>
               Перша сторінка

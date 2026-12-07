@@ -196,6 +196,44 @@ test("W4 pairing validates the private Mac endpoint before connecting", async ()
   }
 });
 
+test("W4 inventory review hold keeps the same phone connection available", async () => {
+  const connected = { state: "connected", connectionId: "20" } as const;
+  const approvedInventory = deferred();
+  const inventoryCalls: unknown[] = [];
+  const client = createWifiPhoneClient(async (command, args) => {
+    if (command === "wifi_phone_status") return connected;
+    assert.equal(command, "wifi_phone_inventory");
+    inventoryCalls.push(args);
+    if (inventoryCalls.length === 1) throw "pending_review";
+    return approvedInventory.promise;
+  });
+  const flow = createWifiPhoneFlow(connected, () => {}, client);
+
+  await flow.loadInitialPage(connected.connectionId);
+  const held = flow.view;
+  assert.deepEqual(held.status, connected);
+  assert.equal(held.observer.issue, "pending_review");
+  assert.equal(held.observer.page, null);
+  assert.equal(held.observer.attachment, null);
+  assert.equal(wifiPhonePresentation(held).runtimeAccess, "pending_review");
+  assert.equal(wifiPhonePresentation(held).canDisconnect, true);
+
+  await flow.refresh();
+  await flow.loadInitialPage(connected.connectionId);
+  assert.equal(inventoryCalls.length, 1);
+  const retry = flow.firstPage();
+  assert.equal(flow.view.observer.issue, "pending_review");
+  assert.equal(flow.view.observer.busy, true);
+  approvedInventory.resolve({ rows: [] });
+  await retry;
+
+  assert.deepEqual(inventoryCalls, [{ connectionId: "20" }, { connectionId: "20" }]);
+  assert.deepEqual(flow.view.status, connected);
+  assert.equal(flow.view.observer.issue, null);
+  assert.deepEqual(flow.view.observer.page?.rows, []);
+  assert.equal(wifiPhonePresentation(flow.view).runtimeAccess, "observer");
+});
+
 test("W4 observer reset discards stale View output", async () => {
   const firstId = "10";
   const freshId = "11";
