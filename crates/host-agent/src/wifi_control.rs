@@ -280,13 +280,14 @@ impl View {
                         committed,
                         lost: &self.attachment_lost,
                     }),
-                    final_check: Box::new(move || {
+                    revalidate_attachment: Box::new(move || {
                         self.require_attachment(
                             authority
                                 .revalidate_writer_binding(&self.client, &self.proof)
                                 .is_ok(),
-                        )?;
-                        // EOF can become readable during the synchronous proof.
+                        )
+                    }),
+                    probe_peer: Box::new(move || {
                         admission.ready_to_submit(control).inspect_err(|_| {
                             self.attachment_lost.store(true, Ordering::Release);
                         })
@@ -626,10 +627,10 @@ mod tests {
             proof: &ProvenObserver,
         ) -> Result<()> {
             assert!(self.listener.submission.try_lock().is_err());
+            client.verify_pty(proof.committed.size)?;
             if self.close_on_revalidation.swap(false, Ordering::SeqCst) {
                 drop(self.peer.lock().unwrap().take().unwrap());
             }
-            client.verify_pty(proof.committed.size)?;
             assert_eq!(client.start, 5);
             Ok(())
         }
@@ -649,6 +650,7 @@ mod tests {
             (None, InputDisposition::Rejected),
             (Some("rs-input-accepted"), InputDisposition::Accepted),
             (Some("rs-input-rejected"), InputDisposition::Rejected),
+            (Some(""), InputDisposition::Unknown),
         ] {
             let close_during_revalidation = engine_reply.is_none();
             let (phone, host) = duplex(64);
@@ -768,6 +770,7 @@ mod tests {
                 (connection.read_fence.as_ref().unwrap().probe)(),
                 ReadState::Closed
             ));
+            assert!(connection.retired.has_changed().is_ok());
             let view = connection.view.as_ref().unwrap();
             assert_eq!(
                 view.attachment_lost.load(Ordering::Acquire),
@@ -786,7 +789,7 @@ mod tests {
                     .engine
                     .wifi_writer_deadline(runtime_id, token)
                     .is_none(),
-                disposition == InputDisposition::Rejected
+                disposition != InputDisposition::Accepted
             );
             if close_during_revalidation {
                 assert_eq!(
