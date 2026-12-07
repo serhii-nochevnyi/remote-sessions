@@ -133,14 +133,16 @@ impl Drop for ObserverPty {
 
 pub(super) trait ObserverAuthority: Send + Sync + 'static {
     fn inventory(&self, after: Option<Uuid>) -> impl Future<Output = Result<InventoryPage>> + Send;
-    fn resolve(&self, target: ManagedTarget)
-    -> impl Future<Output = Result<ProvenObserver>> + Send;
     fn open(&self, target: ManagedTarget) -> impl Future<Output = Result<OpenObserver>> + Send;
-    fn resolve_output(
+    fn resolve_attachment(
         &self,
         target: ManagedTarget,
         client: &ObserverClient,
     ) -> impl Future<Output = Result<ProvenObserver>> + Send;
+
+    fn verify_client_process(&self, client: &ObserverClient) -> Result<()> {
+        client.verify_process()
+    }
 
     fn control(&self) -> Option<ControlAuthority<'_>> {
         None
@@ -185,19 +187,12 @@ impl ObserverAuthority for InstalledObserver {
         self.engine.wifi_inventory(&self.catalog, after).await
     }
 
-    async fn resolve(&self, target: ManagedTarget) -> Result<ProvenObserver> {
-        ensure!(self.listener_live(), "Reviewed Wi-Fi listener unavailable");
-        self.engine
-            .wifi_observer_target(&self.catalog, target, None)
-            .await
-    }
-
     async fn open(&self, target: ManagedTarget) -> Result<OpenObserver> {
         ensure!(self.listener_live(), "Reviewed Wi-Fi listener unavailable");
         self.engine.wifi_open_observer(&self.catalog, target).await
     }
 
-    async fn resolve_output(
+    async fn resolve_attachment(
         &self,
         target: ManagedTarget,
         client: &ObserverClient,
@@ -230,6 +225,7 @@ struct View {
     output: mpsc::Receiver<Vec<u8>>,
     producer: JoinHandle<()>,
     grant: Option<Grant>,
+    client_lost: AtomicBool,
 }
 
 impl View {
@@ -282,7 +278,24 @@ impl View {
             output,
             producer,
             grant: None,
+            client_lost: AtomicBool::new(false),
         }
+    }
+
+    async fn reconcile_attachment(
+        &self,
+        authority: &impl ObserverAuthority,
+    ) -> Option<ProvenObserver> {
+        authority
+            .resolve_attachment(self.target, &self.client)
+            .await
+            .ok()
+            .filter(|fresh| self.proof.same_target(fresh) && fresh.size.supported())
+    }
+
+    fn next_sequence(&mut self) -> Result<u64, WireError> {
+        self.sequence = self.sequence.checked_add(1).ok_or(WireError::Closed)?;
+        Ok(self.sequence)
     }
 }
 
@@ -391,7 +404,7 @@ impl Connection {
         &mut self,
         authority: &impl ObserverAuthority,
         bytes: Option<Vec<u8>>,
-    ) -> Result<ObserverMessage, WireError> {
+    ) -> Result<(Option<ObserverMessage>, ObserverMessage), WireError> {
         let Some(view) = self.view.as_mut() else {
             return Err(WireError::Closed);
         };
@@ -399,24 +412,35 @@ impl Connection {
         let mut retired = ObserverStatus::Unavailable;
         if !view.overflow.load(Ordering::Acquire)
             && let Some(bytes) = bytes
-            && authority
-                .resolve_output(view.target, &view.client)
-                .await
-                .is_ok_and(|fresh| view.proof.same_target(&fresh))
+            && let Some(fresh) = view.reconcile_attachment(authority).await
             && !view.overflow.load(Ordering::Acquire)
         {
-            view.sequence = view.sequence.checked_add(1).ok_or(WireError::Closed)?;
-            return Ok(ObserverMessage::TerminalOutput {
-                scope,
-                sequence: view.sequence,
-                bytes,
-            });
+            let geometry = if view.proof.size != fresh.size {
+                let TerminalSize { cols, rows } = fresh.size;
+                view.proof.size = fresh.size;
+                Some(ObserverMessage::ViewGeometry {
+                    scope,
+                    sequence: view.next_sequence()?,
+                    cols,
+                    rows,
+                })
+            } else {
+                None
+            };
+            return Ok((
+                geometry,
+                ObserverMessage::TerminalOutput {
+                    scope,
+                    sequence: view.next_sequence()?,
+                    bytes,
+                },
+            ));
         }
         if view.overflow.load(Ordering::Acquire) {
             retired = ObserverStatus::Overflow;
         }
         self.view = None;
-        Ok(status(Some(scope), retired))
+        Ok((None, status(Some(scope), retired)))
     }
 }
 
@@ -491,12 +515,20 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             RuntimeAdmission::Closed => None,
         }
         .ok_or(WireError::Closed)?;
-        let reply = match event {
+        let (preceding, reply) = match event {
             ObserverEvent::Message(message) => {
                 let deadline = channel.observer_deadline();
-                tokio::time::timeout_at(deadline, connection.dispatch(authority, message, deadline))
-                    .await
-                    .map_err(|_| WireError::Timeout)??
+                let reply = tokio::time::timeout_at(
+                    deadline,
+                    connection.dispatch(authority, message, deadline),
+                )
+                .await
+                .map_err(|_| WireError::Timeout)??;
+                let retired = connection
+                    .view
+                    .take_if(|view| view.client_lost.load(Ordering::Acquire))
+                    .map(|view| status(Some(view.scope), ObserverStatus::Unavailable));
+                (retired, reply)
             }
             ObserverEvent::Ready(ViewEvent::Output(bytes)) => {
                 connection.output(authority, bytes).await?
@@ -508,10 +540,12 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 continue;
             }
         };
-        if !trusted() || admission() != RuntimeAdmission::Approved {
-            return Err(WireError::Closed);
+        for message in preceding.into_iter().chain([reply]) {
+            if !trusted() || admission() != RuntimeAdmission::Approved {
+                return Err(WireError::Closed);
+            }
+            channel.send_observer(message).await?;
         }
-        channel.send_observer(reply).await?;
     }
 }
 
@@ -600,6 +634,9 @@ mod tests {
         control_calls: AtomicUsize,
         server_replaced: AtomicBool,
         wrong_client_pty: AtomicBool,
+        wrong_client_pane: AtomicBool,
+        client_start: AtomicUsize,
+        committed_grid: Mutex<TerminalSize>,
         reads: Arc<AtomicUsize>,
         views: Mutex<FixtureViews>,
         writer: Option<Arc<Engine>>,
@@ -703,6 +740,9 @@ mod tests {
                 control_calls: AtomicUsize::new(0),
                 server_replaced: AtomicBool::new(false),
                 wrong_client_pty: AtomicBool::new(false),
+                wrong_client_pane: AtomicBool::new(false),
+                client_start: AtomicUsize::new(5),
+                committed_grid: Mutex::new(GRID),
                 reads: Arc::new(AtomicUsize::new(0)),
                 views: Mutex::default(),
                 writer: None,
@@ -742,14 +782,20 @@ mod tests {
         }
 
         fn verify_client(&self, client: &ObserverClient, proof: &ProvenObserver) -> Result<()> {
+            self.verify_client_process(client)?;
             let reported_tty = if self.0.wrong_client_pty.load(Ordering::SeqCst) {
                 "/dev/ttys002"
             } else {
                 "/dev/ttys001"
             };
+            let pane = if self.0.wrong_client_pane.load(Ordering::SeqCst) {
+                "%6"
+            } else {
+                "%5"
+            };
             let server = proof.server;
             let sample = format!(
-                "44|{reported_tty}|$3|@4|%5|ignore-size|{}|{}|{}",
+                "44|{reported_tty}|$3|@4|{pane}|ignore-size|{}|{}|{}",
                 server.pid, server.start, server.token
             );
             ensure!(
@@ -757,6 +803,17 @@ mod tests {
                 "Fixture client unavailable"
             );
             Ok(())
+        }
+
+        async fn resolve(&self, target: ManagedTarget) -> Result<ProvenObserver> {
+            ensure!(target == self.0.target, "Fixture exact Runtime changed");
+            self.0.resolutions.fetch_add(1, Ordering::SeqCst);
+            let mut proof = self.0.proof.clone();
+            if self.0.server_replaced.load(Ordering::SeqCst) {
+                proof.server.pid += 1;
+            }
+            proof.size = *self.0.committed_grid.lock().unwrap();
+            Ok(proof)
         }
     }
 
@@ -777,16 +834,6 @@ mod tests {
                 after: (end < self.0.rows.len())
                     .then(|| Uuid::from_bytes(self.0.rows[end - 1].session_id)),
             })
-        }
-
-        async fn resolve(&self, target: ManagedTarget) -> Result<ProvenObserver> {
-            ensure!(target == self.0.target, "Fixture exact Runtime changed");
-            self.0.resolutions.fetch_add(1, Ordering::SeqCst);
-            let mut proof = self.0.proof.clone();
-            if self.0.server_replaced.load(Ordering::SeqCst) {
-                proof.server.pid += 1;
-            }
-            Ok(proof)
         }
 
         async fn open(&self, target: ManagedTarget) -> Result<OpenObserver> {
@@ -816,7 +863,7 @@ mod tests {
             })
         }
 
-        async fn resolve_output(
+        async fn resolve_attachment(
             &self,
             target: ManagedTarget,
             client: &ObserverClient,
@@ -824,6 +871,14 @@ mod tests {
             let proof = self.resolve(target).await?;
             self.verify_client(client, &proof)?;
             Ok(proof)
+        }
+
+        fn verify_client_process(&self, client: &ObserverClient) -> Result<()> {
+            ensure!(
+                client.start == self.0.client_start.load(Ordering::SeqCst) as u64,
+                "Fixture client process changed"
+            );
+            Ok(())
         }
 
         fn control(&self) -> Option<ControlAuthority<'_>> {
@@ -986,7 +1041,7 @@ mod tests {
                 .output(&fixture, Some(b"unverified redraw".to_vec()))
                 .await
                 .unwrap(),
-            status(Some(scope), ObserverStatus::Unavailable)
+            (None, status(Some(scope), ObserverStatus::Unavailable))
         );
         assert!(connection.view.is_none());
         timeout(
@@ -997,6 +1052,135 @@ mod tests {
         .unwrap();
         fixture.emit(target, b"Mac continues");
         assert_eq!(mac.1.try_recv().unwrap(), b"Mac continues");
+    }
+
+    #[tokio::test]
+    async fn w4_observer_committed_grid_precedes_bytes_on_the_same_view() {
+        let fixture = Fixture::new();
+        let target = fixture.0.target;
+        let view = attach(&fixture, target).await.unwrap();
+        let scope = view.scope;
+        let mut connection = Connection {
+            peer: ControlPeer {
+                key: [0; 32],
+                epoch: [0; 32],
+            },
+            continuation: None,
+            view: Some(view),
+        };
+        *fixture.0.committed_grid.lock().unwrap() = TerminalSize { cols: 90, rows: 27 };
+        let (geometry, bytes) = connection.output(&fixture, Some(vec![65])).await.unwrap();
+        assert_eq!(
+            geometry,
+            Some(ObserverMessage::ViewGeometry {
+                scope,
+                sequence: 1,
+                cols: 90,
+                rows: 27
+            })
+        );
+        assert_eq!(
+            bytes,
+            ObserverMessage::TerminalOutput {
+                scope,
+                sequence: 2,
+                bytes: vec![65]
+            }
+        );
+        assert_eq!(
+            connection.output(&fixture, Some(vec![66])).await.unwrap(),
+            (
+                None,
+                ObserverMessage::TerminalOutput {
+                    scope,
+                    sequence: 3,
+                    bytes: vec![66]
+                }
+            )
+        );
+        let view = connection.view.as_ref().unwrap();
+        assert_eq!(view.target, target);
+        assert!(view.grant.is_none());
+    }
+
+    #[tokio::test]
+    async fn w4_control_retires_stale_client_before_writer_admission() {
+        use crate::model::{Request, Response};
+
+        timeout(Duration::from_secs(8), async {
+            for operation in ["request", "renew", "input"] {
+                let fixture = Fixture::new().with_writer(|_| panic!("stale client sent input"));
+                let target = fixture.0.target;
+                let mac = fixture.mac_view(target);
+                let pairing = Arc::new(Pairing::new(WifiPeerStore::memory()));
+                let host = Arc::new(
+                    load_or_create_identity(&Identity(Slot::HostStatic, 1), Slot::HostStatic)
+                        .unwrap(),
+                );
+                let (mut phone, served) = connect(
+                    &pairing,
+                    &host,
+                    Some(fixture.clone()),
+                    PinStatus::NeedsHostPin,
+                )
+                .await;
+                approve_fixture_phone(&mut phone, &pairing).await;
+                let scope = attach_phone(&mut phone, target).await;
+                let request = ObserverMessage::RequestControl { target, scope };
+                let denied = ObserverMessage::ControlDenied { target, scope };
+                let (message, expected) = if operation == "request" {
+                    fixture.0.wrong_client_pty.store(true, Ordering::SeqCst);
+                    (request.clone(), denied.clone())
+                } else {
+                    let ObserverMessage::ControlGranted { grant } =
+                        exchange(&mut phone, request.clone()).await
+                    else {
+                        panic!("phone writer grant missing");
+                    };
+                    if operation == "renew" {
+                        fixture.0.client_start.fetch_add(1, Ordering::SeqCst);
+                        (ObserverMessage::RenewControl { grant }, denied.clone())
+                    } else {
+                        fixture.0.wrong_client_pane.store(true, Ordering::SeqCst);
+                        (
+                            ObserverMessage::TerminalInput {
+                                grant,
+                                sequence: 0,
+                                action: TerminalAction::Scalar('x'),
+                            },
+                            ObserverMessage::InputDisposition {
+                                grant,
+                                sequence: 0,
+                                disposition: InputDisposition::Rejected,
+                            },
+                        )
+                    }
+                };
+                assert_eq!(
+                    exchange(&mut phone, message).await,
+                    status(Some(scope), ObserverStatus::Unavailable)
+                );
+                assert_eq!(phone.next_observer_message().await, Ok(expected));
+                assert_eq!(exchange(&mut phone, request).await, denied);
+                wait_until(|| fixture.cleanups() == [0]).await;
+
+                let engine = fixture.0.writer.as_ref().unwrap();
+                let terminal = engine.wifi_terminal_view(&fixture.0.proof.terminal, Uuid::new_v4());
+                assert!(matches!(
+                    engine
+                        .handle(Request::AcquireTerminal { terminal }, None)
+                        .await
+                        .unwrap(),
+                    Response::TerminalControl { .. }
+                ));
+                fixture.emit(target, b"Mac continues");
+                assert_eq!(mac.1.try_recv().unwrap(), b"Mac continues");
+                drop(phone);
+                assert_eq!(served.await.unwrap(), Err(WireError::Closed));
+            }
+        })
+        .await
+        .expect("stale writer attachment fixture timed out");
     }
 
     #[tokio::test]
@@ -1152,20 +1336,33 @@ mod tests {
             fixture.0.server_replaced.store(true, Ordering::SeqCst);
             assert_eq!(
                 exchange(&mut phone, input(changed_proof, 0)).await,
+                status(Some(scope), ObserverStatus::Unavailable)
+            );
+            assert_eq!(
+                phone.next_observer_message().await.unwrap(),
                 disposition(changed_proof, 0, InputDisposition::Rejected)
             );
             fixture.0.server_replaced.store(false, Ordering::SeqCst);
             assert_eq!(effects.lock().unwrap().as_slice(), [sent]);
+            assert_eq!(exchange(&mut phone, request).await, denied);
 
-            let ObserverMessage::ControlGranted { grant: abandoned } =
-                exchange(&mut phone, request).await
+            let replacement = attach_phone(&mut phone, target).await;
+            assert_ne!(replacement, scope);
+            let ObserverMessage::ControlGranted { grant: abandoned } = exchange(
+                &mut phone,
+                ObserverMessage::RequestControl {
+                    target,
+                    scope: replacement,
+                },
+            )
+            .await
             else {
                 panic!("phone could not reacquire after the target was proven again");
             };
             assert!(engine.handle(acquire(), None).await.is_err());
             drop(phone);
             assert_eq!(disconnected.await.unwrap(), Err(WireError::Closed));
-            wait_until(|| fixture.cleanups() == [0]).await;
+            wait_until(|| fixture.cleanups() == [0, 1]).await;
 
             let Response::TerminalControl {
                 token: mac_token, ..
@@ -1195,7 +1392,7 @@ mod tests {
             assert_eq!(effects.lock().unwrap().as_slice(), [sent]);
             drop(phone);
             assert_eq!(reconnected.await.unwrap(), Err(WireError::Closed));
-            wait_until(|| fixture.cleanups() == [0, 1]).await;
+            wait_until(|| fixture.cleanups() == [0, 1, 2]).await;
             assert!(matches!(
                 engine.handle(renew(mac_token), None).await.unwrap(),
                 Response::Accepted {}
@@ -1263,9 +1460,11 @@ mod tests {
             };
 
             let revoke = fixture.0.listener.revocation.write().await;
+            let control_calls = fixture.0.control_calls.load(Ordering::SeqCst);
             let resolutions = fixture.0.resolutions.load(Ordering::SeqCst);
             phone.send_observer(input(0, 'a')).await.unwrap();
-            wait_until(|| fixture.0.resolutions.load(Ordering::SeqCst) > resolutions).await;
+            wait_until(|| fixture.0.control_calls.load(Ordering::SeqCst) > control_calls).await;
+            assert_eq!(fixture.0.resolutions.load(Ordering::SeqCst), resolutions);
             assert_eq!(effects.load(Ordering::SeqCst), 0);
             drop(revoke);
             assert_eq!(

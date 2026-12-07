@@ -393,6 +393,7 @@ test("W4 observer reset discards stale View output", async () => {
   const rendered: unknown[] = [];
   const terminal = (label: string) => ({
     reset(view: WifiAttachment) { rendered.push([label, "reset", view]); },
+    resize(cols: number, rows: number) { rendered.push([label, "grid", cols, rows]); },
     async write(bytes: Uint8Array) { rendered.push([label, "bytes", bytes]); },
     dispose() { rendered.push([label, "dispose"]); },
   });
@@ -693,6 +694,7 @@ test("W4 deliberate input rejects stale or untrusted actions", async () => {
   const rendered: Uint8Array[] = [];
   const terminal = flow.bindTerminal(first, {
     reset() {},
+    resize() {},
     async write(bytes) { rendered.push(bytes); },
     dispose() {},
   });
@@ -710,12 +712,12 @@ test("W4 deliberate input rejects stale or untrusted actions", async () => {
   pendingRead.resolve({ scope: first.scope, controlGranted: false, chunks: [] });
   await lossRead;
   assert.equal(view().control.phase, "read_only");
-  assert.equal(view().inputReceipt, "unknown");
+  assert.equal(view().inputReceipt, null);
   await flow.typeText(first, text("f"));
   receipt.resolve("accepted");
   await lost;
   assert.equal(view().control.phase, "read_only");
-  assert.equal(view().inputReceipt, "unknown");
+  assert.equal(view().inputReceipt, "accepted");
   assert.equal(sends().length, 5);
 
   await acquire(first);
@@ -789,7 +791,7 @@ test("W4 input receipt survives detach and disconnect, and idle grant loss stays
   assert.ok(row);
   await flow.select(row);
   const first = currentAttachment();
-  const terminal = flow.bindTerminal(first, { reset() {}, async write() {}, dispose() {} });
+  const terminal = flow.bindTerminal(first, { reset() {}, resize() {}, async write() {}, dispose() {} });
   assert.ok(terminal);
 
   await flow.requestControl(first, trusted);
@@ -843,6 +845,125 @@ test("W4 input receipt survives detach and disconnect, and idle grant loss stays
   await unresolved;
   assert.equal(inputMessage(), "Доставку попереднього введення не підтверджено.");
   assert.equal(sends.length, 3);
+});
+
+test("W4 observer grid is applied in order without replacing the View or invoking resize", async () => {
+  const target = { sessionId: "1".repeat(32), runtimeId: "2".repeat(32) };
+  const scope = { viewId: "3".repeat(32), epoch: "4".repeat(32) };
+  const calls: string[] = [];
+  let batch: unknown = {
+    scope, controlGranted: false, chunks: [
+      { sequence: 1, bytes: [65] },
+      { sequence: 2, geometry: { cols: 90, rows: 27 } },
+      { sequence: 3, bytes: [66] },
+    ],
+  };
+  const client = createWifiPhoneClient(async command => {
+    calls.push(command);
+    switch (command) {
+      case "wifi_phone_inventory": return { rows: [{ ...target, provider: "codex", state: "running" }] };
+      case "wifi_phone_attach": return { target, scope, cols: 80, rows: 24, readOnly: true };
+      case "wifi_phone_read": return batch;
+      case "wifi_phone_detach": return undefined;
+      default: throw new Error(command);
+    }
+  });
+  const flow = createWifiPhoneFlow({ state: "connected", connectionId: "1" }, () => {}, client);
+  await flow.firstPage();
+  const row = flow.view.observer.page?.rows[0];
+  assert.ok(row);
+  await flow.select(row);
+  const attachment = flow.view.observer.attachment;
+  assert.ok(attachment);
+  const rendered: unknown[] = [];
+  const started = deferred();
+  const finish = deferred();
+  const terminal = flow.bindTerminal(attachment, {
+    reset() { rendered.push("reset"); },
+    resize(cols, rows) { rendered.push([cols, rows]); },
+    async write(bytes) {
+      rendered.push(bytes[0]);
+      if (bytes[0] === 65) {
+        started.resolve(undefined);
+        await finish.promise;
+      }
+    },
+    dispose() { rendered.push("dispose"); },
+  });
+  assert.ok(terminal);
+  const read = terminal.pull();
+  await started.promise;
+  assert.deepEqual(rendered, ["reset", 65]);
+  finish.resolve(undefined);
+  await read;
+  assert.deepEqual(rendered, ["reset", 65, [90, 27], 66]);
+  assert.equal(flow.view.observer.attachment, attachment);
+  assert.deepEqual(attachment.scope, scope);
+  assert.deepEqual(attachment.target, target);
+  assert.equal(flow.view.control.phase, "read_only");
+
+  for (const chunk of [
+    { sequence: 4, geometry: { cols: 501, rows: 27 } },
+    { sequence: 4, geometry: { cols: 91, rows: 27 }, bytes: [1] },
+  ]) {
+    batch = { scope, controlGranted: false, chunks: [chunk] };
+    await assert.rejects(client.read("1", scope), /Invalid Wi-Fi observer grid/);
+  }
+  batch = {
+    scope: { ...scope, epoch: "5".repeat(32) }, controlGranted: false,
+    chunks: [{ sequence: 4, geometry: { cols: 91, rows: 27 } }],
+  };
+  await terminal.pull();
+  assert.deepEqual(rendered, ["reset", 65, [90, 27], 66, "dispose"]);
+  assert.equal(flow.view.observer.attachment, null);
+  assert.deepEqual(calls, [
+    "wifi_phone_inventory", "wifi_phone_attach", "wifi_phone_read", "wifi_phone_read", "wifi_phone_read",
+    "wifi_phone_read", "wifi_phone_detach",
+  ]);
+});
+
+test("W4 late input receipt resolves after detach without restoring control or replaying input", async () => {
+  const target = { sessionId: "1".repeat(32), runtimeId: "2".repeat(32) };
+  const sends: unknown[] = [];
+  let nextView = 3;
+  let pending = deferred();
+  const client = createWifiPhoneClient(async (command, args) => {
+    switch (command) {
+      case "wifi_phone_inventory": return { rows: [{ ...target, provider: "codex", state: "running" }] };
+      case "wifi_phone_attach": return {
+        target, scope: { viewId: String(nextView++).repeat(32), epoch: "a".repeat(32) },
+        cols: 80, rows: 24, readOnly: true,
+      };
+      case "wifi_phone_request_control": return true;
+      case "wifi_phone_type":
+        sends.push(args?.action);
+        return pending.promise;
+      case "wifi_phone_detach": return undefined;
+      default: throw new Error(command);
+    }
+  });
+  const flow = createWifiPhoneFlow({ state: "connected", connectionId: "1" }, () => {}, client);
+  const trusted = { isTrusted: true };
+  await flow.firstPage();
+  const row = flow.view.observer.page?.rows[0];
+  assert.ok(row);
+  for (const receipt of ["accepted", "rejected", "unknown"]) {
+    pending = deferred();
+    await flow.select(row);
+    const attachment = flow.view.observer.attachment;
+    assert.ok(attachment);
+    await flow.requestControl(attachment, trusted);
+    const input = flow.typeKey(attachment, "ArrowUp", trusted);
+    await flow.detach();
+    assert.equal(flow.view.inputReceipt, null);
+    await flow.typeKey(attachment, "ArrowUp", trusted);
+    pending.resolve(receipt);
+    await input;
+    assert.equal(flow.view.inputReceipt, receipt);
+    assert.equal(flow.view.observer.attachment, null);
+    assert.equal(flow.view.control.phase, "read_only");
+  }
+  assert.deepEqual(sends, Array.from({ length: 3 }, () => ({ kind: "key", value: "ArrowUp" })));
 });
 
 test("W4 owner commands carry the live peer handle, fingerprint and paired device", async () => {

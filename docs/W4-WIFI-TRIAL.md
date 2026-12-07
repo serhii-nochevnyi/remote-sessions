@@ -4,10 +4,11 @@ Keep the trial on HOLD until current review, the staged signatures, and both ins
 
 ## Release prerequisites
 
-- Confirm the landed Phase 3 integration commit is an ancestor of both the live integration base and the exact Phase 4 candidate head. The Phase 3 baseline includes the original installed-service proof and installed acceptance tooling. Retain the actual passing W3 installed report, its independently retained SHA-256, and the matching build record for the tested revision and tree. The tracked W3 report can be a HOLD record. Use the installed acceptance procedure to obtain the real PASS. [Phase 3 integration](https://github.com/serhii-nochevnyi/remote-sessions/pull/190) · [Service proof](https://github.com/serhii-nochevnyi/remote-sessions/pull/184) · [Acceptance tooling](https://github.com/serhii-nochevnyi/remote-sessions/pull/189) · [Installed Mac workflow](LOCAL-DESKTOP-WORKFLOW.md)
+- Confirm the landed Phase 3 integration commit is an ancestor of both the live integration base and the exact Phase 4 candidate head. The Phase 3 baseline includes the original installed-service proof and installed acceptance tooling. Retain the actual passing W3 installed report, its independently retained digest, and the matching build record for the tested revision and tree. The tracked W3 report can be a HOLD record. Use the installed acceptance procedure to obtain the real PASS. [Phase 3 integration](https://github.com/serhii-nochevnyi/remote-sessions/pull/190) · [Service proof](https://github.com/serhii-nochevnyi/remote-sessions/pull/184) · [Acceptance tooling](https://github.com/serhii-nochevnyi/remote-sessions/pull/189) · [Installed Mac workflow](LOCAL-DESKTOP-WORKFLOW.md)
 - Use full Xcode, the iPhoneOS SDK, the Rust arm64 iOS target, an authorized Apple signing team, its Mac signing identity, and a development provisioning profile for the selected arm64 iPhone. Confirm the phone is paired to Xcode with Developer Mode and record its model and iOS version/build. Use the release Mac's device help to confirm each devicectl flag and result field. [Apple device tooling](https://developer.apple.com/documentation/xcode/interacting-with-devices-using-the-command-line)
 - Use the authorized release account with read access to authenticated Shipyard architecture and code review records. Its canonical installation lives under `~/.codex/shipyard`. Obtain `W4_VERIFIER_INSTALL_SHA256` from the release authority's independently retained record of the approved `~/.codex/agents/.shipyard-manifest.json` bytes for this installation. The local manifest and matching verifier files alone cannot establish provenance. Staging checks the retained digest before using the manifest's file digests, then seals the verified snapshot with the candidate. Use administrator-managed, signed standalone arm64-capable node and gh in `/usr/local/bin` with system library dependencies only. Authenticate gh to the canonical GitHub repository through its normal account configuration. The source build uses Node 24, the checked-in npm lock and the pinned Rust toolchain.
 - Use one release account and retain its private ~/Library/Application Support/Remote Sessions W4 Release/iphone-build-numbers ledger across candidates. The 1000.* build namespace is reserved for this bundle's trial. Each allocation consumes a build number, including when a later validation fails.
+- Review the locked `snow` 0.10.3 baseline and its transitive dependencies for the exact candidate. Advisory RUSTSEC-2026-0626 rules out the originally drafted 0.10.0 candidate.
 
 ~~~sh
 xcodebuild -version
@@ -19,7 +20,7 @@ xcrun devicectl device info processes --help
 xcrun devicectl device process launch --help
 ~~~
 
-Check out the live Phase 4 integration PR's exact head in the canonical epic worktree. The worktree must be clean and use the canonical origin and graph. The review binds the repository, PR number, exact head and base names and OIDs, Git tree OID, and SHA-256 of the Git archive. Obtain the canonical conform architecture verdict and complete passing independent code/security review for the exact tuple.
+Check out the live Phase 4 integration PR's exact head in the canonical epic worktree. The worktree must be clean and use the canonical origin and graph. The review binds the repository, PR number, exact head and base names and OIDs, Git tree OID, and the digest of the Git archive. Obtain the canonical conform architecture verdict and complete passing independent code/security review for the exact tuple.
 
 The release authority designates the independent reviewer by GitHub numeric user ID. That reviewer approves the exact open PR head in GitHub with a JSON review body. Substitute the actual values and use a UTC ISO 8601 expiry. Obtain the artifact path from current code-review evidence and hash that sealed artifact. The reviewer attests to each listed area. The helper verifies the canonical verdicts and the reviewer's current, non-dismissed approval. The approval must cover the full host guard lifetime at each check.
 
@@ -35,9 +36,9 @@ The release authority designates the independent reviewer by GitHub numeric user
     "base_ref": "main",
     "base": "<base OID>",
     "tree": "<tree OID>",
-    "archive_sha256": "<SHA-256 of git archive --format=tar HEAD>",
+    "archive_sha256": "<digest of git archive --format=tar HEAD>",
     "artifact_ref": "<canonical sealed artifact path>",
-    "artifact_sha256": "<SHA-256>"
+    "artifact_sha256": "<sealed artifact digest>"
   },
   "covers": [
     "snow_pin_and_transitive_lock",
@@ -240,7 +241,7 @@ After every listener enable, read the current IPv4 address and port in the Mac's
 
 For each phone View, open **View identifiers** (`Ідентифікатори перегляду`) below the terminal after observing its redraw. Record the live Session, Runtime, View and attachment epoch from that attachment. Record the Session and Runtime independently on Mac before the journey. Write IDs as 32 lowercase hexadecimal characters, omitting UUID hyphens where applicable. Keep the observations in private evidence storage.
 
-1. **Keychain denial before trust.** Start the signed helper with the listener disabled. For a cold load, lock the login Keychain before a fresh enable attempt, while the signed guard is active, and attempt to connect from the signed iPhone. Confirm the installed PID emitted “Wi-Fi trial host-static native Keychain read: AccessDenied”. Retain the redacted line, its digest, and the checked PID. Verify zero Session/Runtime metadata, Views and grants. Run `capture_mac keychain_denied` to tie the absence of a listener to that PID. Restore normal login Keychain access and use a fresh connection.
+1. **Keychain denial before trust.** Start the signed helper with the listener disabled. For a cold load, lock the login Keychain before a fresh enable attempt, while the signed guard is active, and attempt to connect from the signed iPhone. Confirm the installed agent emitted “Wi-Fi trial host-static native Keychain read: AccessDenied”. Record the emitting PID and process start and run `capture_mac keychain_denied` while that same process is still installed and running. Verify zero Session/Runtime metadata, Views, grants and bound listeners. Retain the redacted observation as described below, then restore normal login Keychain access and use a fresh connection.
 2. **Claude Code.** Use a disposable Runtime already created on Mac. Record the original Session and Runtime identity. Capture the claude phone observation and claude_before Mac bind. Enable the selected private Wi-Fi address and capture claude_enabled. The foreground phone enters the displayed address. Record local-network permission, reachability and no inventory before approval. Compare both live fingerprints. Confirm on iPhone, then use Mac's exact pending connection approval. Open a read-only View of that existing Runtime and observe redraw. Deliberately acquire control. On an empty disposable line type one x without Enter and observe it once as delivery evidence.
 3. **Disconnect and reconnect.** Confirm the Mac View and managed tmux Runtime survive. Edit the unsent line locally without submitting. Reconnect from iPhone to the same Session and Runtime. Record the Session, Runtime, View and epoch from the new phone attachment. Verify a fresh View and epoch, redraw, no second Runtime, no replay, and control still unclaimed.
 4. **Restart and recover the same trust.** Keep both native Keychain states and the Mac's approved phone record intact. Record the original redacted approved phone identity and the persisted host pin match. Restart the installed agent with the command below. Capture `after_restart` before restarting the signed helper and enabling the listener. The new PID and start time must match the same staged agent and the existing tmux Runtime must survive. Fully terminate and relaunch the iPhone app and capture `after_relaunch` from that phone. Reactivate the helper, explicitly enable Wi-Fi, and enter the newly displayed endpoint on iPhone. Use **Connect** and open the existing Claude Code Runtime from the inventory. Verify the same Mac-approved phone identity and acceptance of the original persisted host pin with no new pairing prompt or approval. Record the redacted before/after identities and pin status. While the relaunched phone's View is open and control is unclaimed, record all four identifiers from **View identifiers** and capture `claude_resumed` on Mac. Link the attachment to that bind's PID, start time and endpoint and the `after_relaunch` launch identity. The Session and Runtime must match the original. The View and epoch must each differ from both earlier attachments. Disable Wi-Fi and capture `claude_disabled`.
@@ -257,17 +258,28 @@ Hold on a missing prerequisite, unsigned or changed artifact, stale review, unex
 
 Combine the private phone-*.json normalized observations into one array with stages claude, after_relaunch and codex. Assemble the Mac observations as an object with services containing the before_restart and after_restart captures, and binds containing keychain_denied and the helper_*, claude_* and codex_* captures. Preserve the collector's process recheck and provenance fields.
 
+Save `keychain-denial.json` in the private evidence directory with exactly these five fields.
+
+| Field | Observed value |
+| --- | --- |
+| `source` | `installed_mac_native_host_static` |
+| `native_error` | `AccessDenied` |
+| `event_message` | `Wi-Fi trial host-static native Keychain read: AccessDenied` |
+| `pid`, `process_start` | Integer PID and start time for the installed agent that emitted the denial. Both must match the independent `keychain_denied` Mac bind capture. |
+
+Retain a digest of the final observation file bytes and record it in `keychain_denial.log_sha256`. The validator checks those bytes and requires the same PID and process start in the observation, report and Mac bind capture.
+
 Write a redacted report with schema set to 1 and the fields below. Set a boolean only after witnessing the corresponding outcome. Record opaque identifiers and connection states, with no terminal content or key material.
 
 | Report field | Required contents |
 | --- | --- |
-| review, w3, artifacts | Exact manifest review and w3 objects. For artifacts, use mac and phone keys with their signed distribution SHA-256 values. |
+| review, w3, artifacts | Exact manifest review and w3 objects. For artifacts, use mac and phone keys with their signed distribution digests. |
 | phone, local_network_purpose, foreground_privacy_permission | The normalized redacted device alias, physical set to true, model, and ios_version. Record the effective purpose string and witnessed foreground permission. |
 | signed_helper | identifier, team, cdhash, and the observed same_uid_non_helper_denied, fresh_activation, refreshed, termination_retired_guard, termination_closed_listener, termination_preserved_mac_view booleans. |
 | endpoints | The displayed address/port strings for helper_enabled, claude_enabled, claude_resumed, and codex_enabled. |
 | mac_service_restart | before_pid, before_start, after_pid, after_start from the installed collector. |
 | iphone_app_restart | before and after launch identities from the claude and after_relaunch phone observations. |
-| keychain_denial | source set to installed_mac_native_host_static, native_error set to AccessDenied, pid, log_sha256, before_trusted_approval set to true, zero metadata_rows, views, grants, and listener_bound set to false. |
+| keychain_denial | source set to installed_mac_native_host_static, native_error set to AccessDenied, pid, process_start, log_sha256, before_trusted_approval set to true, zero metadata_rows, views, grants, and listener_bound set to false. |
 | keychain_recovery | Redacted host_identity_before, host_identity_after, phone_identity_before, phone_identity_after, phone_host_pin_before, phone_host_pin_after. Record mac_native_key_recovered, phone_native_key_recovered, native_host_pin_match, no_new_pairing_prompt, no_new_approval, and control_unclaimed. Include post_restart_attachment as described below. |
 | providers | One record with stage claude and another with stage codex. Include session_id, runtime_id, reconnected_session_id, reconnected_runtime_id, initial_view, initial_epoch, reconnected_view, reconnected_epoch, zero preapproval_metadata_rows, non_submitting_marker set to x, one marker_deliveries, and the observations listed below. |
 | source_lifecycle | source set to disposable_archive_launchd_tmux, command set to make check-runtime, exit set to 0, archive_sha256 and the fresh source report's evidence_sha256. |
@@ -282,6 +294,7 @@ python3 scripts/w4_wifi_trial.py --validate-evidence "$W4_EVIDENCE/report.json" 
   --candidate-manifest "$CANDIDATE/candidate.json" \
   --device-observations "$W4_EVIDENCE/device-observations.json" \
   --mac-service-observations "$W4_EVIDENCE/mac-service-observations.json" \
+  --keychain-denial-observation "$W4_EVIDENCE/keychain-denial.json" \
   --mac-candidate "$CANDIDATE/mac.zip" \
   --expected-candidate-manifest-sha256 "$CANDIDATE_MANIFEST_SHA256"
 ~~~
