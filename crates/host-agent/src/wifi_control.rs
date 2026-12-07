@@ -103,23 +103,29 @@ impl Drop for Grant {
 }
 
 impl View {
-    fn live(&self, target: ManagedTarget, scope: ObserverScope) -> bool {
-        self.target == target
-            && self.scope == scope
-            && !self.overflow.load(Ordering::Acquire)
-            && !self.output.is_closed()
+    fn matches(&self, target: ManagedTarget, scope: ObserverScope) -> bool {
+        self.target == target && self.scope == scope
     }
 
-    async fn current_target(&self, authority: &impl ObserverAuthority) -> bool {
-        authority
-            .resolve(self.target)
-            .await
-            .is_ok_and(|fresh| self.proof.same_target(&fresh))
+    fn attachment_live(&self) -> bool {
+        !self.overflow.load(Ordering::Acquire) && !self.output.is_closed()
+    }
+
+    fn require_attachment(&self, verified: bool) -> Result<()> {
+        if !verified || !self.attachment_live() {
+            self.client_lost.store(true, Ordering::Release);
+            anyhow::bail!("Wi-Fi writer attachment changed");
+        }
+        Ok(())
+    }
+
+    async fn verify_writer_attachment(&self, authority: &impl ObserverAuthority) -> Result<()> {
+        self.require_attachment(self.reconcile_attachment(authority).await.is_some())
     }
 
     fn current_grant(&self, peer: ControlPeer, scope: ControlGrant) -> Option<&Grant> {
         self.grant.as_ref().filter(|grant| {
-            self.live(scope.target, scope.scope)
+            self.matches(scope.target, scope.scope)
                 && grant.scope == scope
                 && grant.peer == peer
                 && grant.deadline().is_some()
@@ -129,18 +135,22 @@ impl View {
     fn check_writer<'a>(
         &self,
         control: &'a ControlAuthority<'_>,
+        authority: &impl ObserverAuthority,
         deadline: Instant,
         terminal: &TerminalTarget,
         server: ServerGeneration,
         scope_matches: impl FnOnce() -> bool,
     ) -> Result<MutexGuard<'a, ()>> {
         let submission = control.listener.submission.lock().unwrap();
+        // The tmux attachment was sampled under the peer permit. Check the
+        // same client process again at the engine's serialized admission point.
+        self.require_attachment(
+            terminal == &self.proof.terminal
+                && server == self.proof.server
+                && authority.verify_client_process(&self.client).is_ok(),
+        )?;
         ensure!(
-            control.listening()
-                && Instant::now() < deadline
-                && scope_matches()
-                && terminal == &self.proof.terminal
-                && server == self.proof.server,
+            control.listening() && Instant::now() < deadline && scope_matches(),
             "Wi-Fi writer scope changed"
         );
         Ok(submission)
@@ -156,20 +166,19 @@ impl Connection {
         deadline: Instant,
     ) -> ObserverMessage {
         let result = async {
-            let view = self.view.as_mut().filter(|view| view.live(target, scope))?;
+            let view = self
+                .view
+                .as_mut()
+                .filter(|view| view.matches(target, scope))?;
+            let control = authority.control()?;
+            let _permit = control.permit(self.peer).await.ok()?;
+            view.verify_writer_attachment(authority).await.ok()?;
             if view.grant.as_ref().and_then(Grant::deadline).is_some() {
                 return None;
             }
             view.grant = None;
-            let control = authority.control()?;
-            if !view.current_target(authority).await {
-                return None;
-            }
-            let _permit = control.permit(self.peer).await.ok()?;
             let check = |terminal: &TerminalTarget, server| {
-                view.check_writer(&control, deadline, terminal, server, || {
-                    view.live(target, scope)
-                })
+                view.check_writer(&control, authority, deadline, terminal, server, || true)
             };
             let terminal = control
                 .engine
@@ -223,12 +232,10 @@ impl Connection {
         };
         let renewed = async {
             let control = authority.control()?;
-            if !view.current_target(authority).await {
-                return None;
-            }
             let _permit = control.permit(self.peer).await.ok()?;
+            view.verify_writer_attachment(authority).await.ok()?;
             let check = |terminal: &TerminalTarget, server| {
-                view.check_writer(&control, deadline, terminal, server, || {
+                view.check_writer(&control, authority, deadline, terminal, server, || {
                     view.current_grant(self.peer, scope).is_some()
                 })
             };
@@ -306,12 +313,10 @@ impl Connection {
         };
         let outcome = async {
             let control = authority.control()?;
-            if !view.current_target(authority).await {
-                return None;
-            }
             let _permit = control.permit(self.peer).await.ok()?;
+            view.verify_writer_attachment(authority).await.ok()?;
             let check = |terminal: &TerminalTarget, server| {
-                view.check_writer(&control, deadline, terminal, server, || {
+                view.check_writer(&control, authority, deadline, terminal, server, || {
                     view.current_grant(self.peer, scope)
                         .is_some_and(|grant| grant.next_sequence == sequence)
                 })

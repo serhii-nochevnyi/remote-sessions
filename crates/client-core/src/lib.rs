@@ -222,9 +222,16 @@ pub mod wifi {
     }
 
     #[derive(Serialize)]
-    struct OutputChunk {
-        sequence: u64,
-        bytes: Vec<u8>,
+    #[serde(untagged)]
+    enum OutputChunk {
+        Bytes { sequence: u64, bytes: Vec<u8> },
+        Geometry { sequence: u64, geometry: ViewGrid },
+    }
+
+    #[derive(Serialize)]
+    struct ViewGrid {
+        cols: u16,
+        rows: u16,
     }
 
     type Reply<T> = oneshot::Sender<Result<T, PhoneCommandError>>;
@@ -284,6 +291,25 @@ pub mod wifi {
     impl<T> ControlReply<T> {
         fn send(self, result: Result<T, PhoneCommandError>) -> Result<(), WireError> {
             self.reply.send(result).map_err(|_| WireError::Closed)
+        }
+    }
+
+    struct InFlightInput(Option<ControlReply<PhoneInputReceipt>>);
+
+    impl InFlightInput {
+        fn resolve(mut self, receipt: PhoneInputReceipt) -> Result<(), WireError> {
+            self.0
+                .take()
+                .expect("pending input reply")
+                .send(Ok(receipt))
+        }
+    }
+
+    impl Drop for InFlightInput {
+        fn drop(&mut self) {
+            if let Some(reply) = self.0.take() {
+                let _ = reply.send(Ok(PhoneInputReceipt::Unknown));
+            }
         }
     }
 
@@ -356,7 +382,7 @@ pub mod wifi {
         Acquire(ControlReply<bool>),
         Renew(ControlGrant),
         Release(ControlReply<()>),
-        Input(ControlGrant, u64, ControlReply<PhoneInputReceipt>),
+        Input(ControlGrant, u64, InFlightInput),
     }
 
     enum ObserverWork {
@@ -998,7 +1024,7 @@ pub mod wifi {
                             sequence,
                             action,
                         },
-                        ControlOperation::Input(grant, sequence, reply),
+                        ControlOperation::Input(grant, sequence, InFlightInput(Some(reply))),
                     )
                 }
             };
@@ -1072,25 +1098,24 @@ pub mod wifi {
                         disposition,
                     },
                 ) if grant == expected && sequence == sent => {
-                    let Some(view) = view else {
-                        return reply.send(Ok(PhoneInputReceipt::Unknown));
-                    };
-                    let receipt = match disposition {
-                        InputDisposition::Accepted => {
-                            let writer = view.writer.as_mut().ok_or(WireError::Message)?;
+                    let view = view.filter(|view| {
+                        view.writer
+                            .as_ref()
+                            .is_some_and(|writer| writer.grant == grant)
+                    });
+                    if disposition == InputDisposition::Accepted {
+                        if let Some(writer) = view.and_then(|view| view.writer.as_mut()) {
                             writer.next_sequence = sent.checked_add(1).ok_or(WireError::Message)?;
-                            PhoneInputReceipt::Accepted
                         }
-                        InputDisposition::Rejected => {
-                            view.writer = None;
-                            PhoneInputReceipt::Rejected
-                        }
-                        InputDisposition::Unknown => {
-                            view.writer = None;
-                            PhoneInputReceipt::Unknown
-                        }
+                    } else if let Some(view) = view {
+                        view.writer = None;
+                    }
+                    let receipt = match disposition {
+                        InputDisposition::Accepted => PhoneInputReceipt::Accepted,
+                        InputDisposition::Rejected => PhoneInputReceipt::Rejected,
+                        InputDisposition::Unknown => PhoneInputReceipt::Unknown,
                     };
-                    reply.send(Ok(receipt))
+                    reply.resolve(receipt)
                 }
                 _ => Err(WireError::Message),
             }
@@ -1145,11 +1170,12 @@ pub mod wifi {
                     }))
                     .map_err(|_| WireError::Closed)?;
             }
-            ObserverMessage::TerminalOutput {
-                scope,
-                sequence,
-                bytes,
-            } => {
+            message @ (ObserverMessage::TerminalOutput {
+                scope, sequence, ..
+            }
+            | ObserverMessage::ViewGeometry {
+                scope, sequence, ..
+            }) => {
                 let Some(current) = view.as_mut().filter(|current| current.scope == scope) else {
                     return Ok(());
                 };
@@ -1160,7 +1186,16 @@ pub mod wifi {
                     return Err(WireError::Closed);
                 }
                 current.sequence = sequence;
-                current.chunks.push(OutputChunk { sequence, bytes });
+                current.chunks.push(match message {
+                    ObserverMessage::TerminalOutput { bytes, .. } => {
+                        OutputChunk::Bytes { sequence, bytes }
+                    }
+                    ObserverMessage::ViewGeometry { cols, rows, .. } => OutputChunk::Geometry {
+                        sequence,
+                        geometry: ViewGrid { cols, rows },
+                    },
+                    _ => unreachable!(),
+                });
             }
             ObserverMessage::Status {
                 scope: Some(scope),
@@ -1489,21 +1524,30 @@ pub mod wifi {
                 })
                 .await
                 .unwrap();
-                host.send_observer(ObserverMessage::TerminalOutput {
+                host.send_observer(ObserverMessage::ViewGeometry {
                     scope: stale,
                     sequence: 1,
-                    bytes: vec![255],
+                    cols: 500,
+                    rows: 200,
                 })
                 .await
                 .unwrap();
                 for sequence in 1..=MAX_VIEW_OUTPUT_CHUNKS as u64 {
-                    host.send_observer(ObserverMessage::TerminalOutput {
-                        scope,
-                        sequence,
-                        bytes: vec![sequence as u8],
-                    })
-                    .await
-                    .unwrap();
+                    let output = if sequence == 2 {
+                        ObserverMessage::ViewGeometry {
+                            scope,
+                            sequence,
+                            cols: 90,
+                            rows: 27,
+                        }
+                    } else {
+                        ObserverMessage::TerminalOutput {
+                            scope,
+                            sequence,
+                            bytes: vec![sequence as u8],
+                        }
+                    };
+                    host.send_observer(output).await.unwrap();
                 }
                 sent.send(()).unwrap();
                 assert_eq!(
@@ -1564,8 +1608,18 @@ pub mod wifi {
             let output = phone.read(scope.into()).await.unwrap();
             assert_eq!(output.chunks.len(), MAX_VIEW_OUTPUT_CHUNKS);
             for (index, chunk) in output.chunks.iter().enumerate() {
-                assert_eq!(chunk.sequence, index as u64 + 1);
-                assert_eq!(chunk.bytes, [index as u8 + 1]);
+                let expected_sequence = index as u64 + 1;
+                match chunk {
+                    OutputChunk::Geometry { sequence, geometry } => {
+                        assert_eq!(*sequence, expected_sequence);
+                        assert_eq!((*sequence, geometry.cols, geometry.rows), (2, 90, 27));
+                    }
+                    OutputChunk::Bytes { sequence, bytes } => {
+                        assert_ne!(expected_sequence, 2);
+                        assert_eq!(*sequence, expected_sequence);
+                        assert_eq!(bytes.as_slice(), [index as u8 + 1]);
+                    }
+                }
             }
             assert!(phone.read(scope.into()).await.unwrap().chunks.is_empty());
             phone.detach(scope.into()).await.unwrap();
@@ -1708,6 +1762,122 @@ pub mod wifi {
             assert!(!phone.read(scope.into()).await.unwrap().control_granted);
             assert_eq!(type_scalar().await, Ok(PhoneInputReceipt::Rejected));
             phone.detach(scope.into()).await.unwrap();
+            host.await.unwrap();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn phone_input_disposition_survives_detach() {
+            let phone_identity = load_or_create_identity(&FixtureKeys, Slot::PhoneStatic).unwrap();
+            let host_identity = load_or_create_identity(&FixtureKeys, Slot::HostStatic).unwrap();
+            let (phone_stream, host_stream) = duplex(8192);
+            let target = ManagedTarget {
+                session_id: [1; 16],
+                runtime_id: [2; 16],
+            };
+            let cases = [
+                (
+                    Some(InputDisposition::Accepted),
+                    PhoneInputReceipt::Accepted,
+                ),
+                (
+                    Some(InputDisposition::Rejected),
+                    PhoneInputReceipt::Rejected,
+                ),
+                (None, PhoneInputReceipt::Unknown),
+            ];
+            let scope = |index: usize| ObserverScope {
+                view_id: [3 + index as u8; 16],
+                epoch: [6 + index as u8; 16],
+            };
+            let (input_received, mut wait_for_input) = mpsc::channel(1);
+            let host = tokio::spawn(async move {
+                let mut host = Channel::handshake(host_stream, Role::Host, &host_identity)
+                    .await
+                    .unwrap();
+                for (index, (disposition, _)) in cases.into_iter().enumerate() {
+                    let scope = scope(index);
+                    let grant = ControlGrant {
+                        target,
+                        scope,
+                        id: [9 + index as u8; 16],
+                    };
+                    assert_eq!(
+                        host.next_observer_message().await,
+                        Ok(ObserverMessage::AttachObserver { target })
+                    );
+                    host.send_observer(ObserverMessage::ViewAttached {
+                        target,
+                        scope,
+                        cols: 80,
+                        rows: 24,
+                    })
+                    .await
+                    .unwrap();
+                    assert_eq!(
+                        host.next_observer_message().await,
+                        Ok(ObserverMessage::RequestControl { target, scope })
+                    );
+                    host.send_observer(ObserverMessage::ControlGranted { grant })
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        host.next_observer_message().await,
+                        Ok(ObserverMessage::TerminalInput {
+                            grant,
+                            sequence: 0,
+                            action: TerminalAction::Scalar('x'),
+                        })
+                    );
+                    input_received.try_send(()).unwrap();
+                    assert_eq!(
+                        host.next_observer_message().await,
+                        Ok(ObserverMessage::DetachView { scope })
+                    );
+                    host.send_observer(ObserverMessage::Status {
+                        scope: Some(scope),
+                        status: ObserverStatus::Detached,
+                    })
+                    .await
+                    .unwrap();
+                    if let Some(disposition) = disposition {
+                        host.send_observer(ObserverMessage::InputDisposition {
+                            grant,
+                            sequence: 0,
+                            disposition,
+                        })
+                        .await
+                        .unwrap();
+                    }
+                }
+            });
+            let phone = PhoneConnection::start(move |task| async move {
+                let mut channel = Channel::handshake(phone_stream, Role::Phone, &phone_identity)
+                    .await
+                    .unwrap();
+                task.updates.send_replace(ConnectionState::Connected);
+                run_observer(&mut channel, task.observer).await.unwrap_err();
+                ConnectionState::Reconnect
+            });
+            phone
+                .subscribe()
+                .wait_for(|state| *state == ConnectionState::Connected)
+                .await
+                .unwrap();
+            for (index, (_, receipt)) in cases.into_iter().enumerate() {
+                let scope = scope(index);
+                phone
+                    .attach(PhoneTarget {
+                        session_id: encode_hex(target.session_id),
+                        runtime_id: encode_hex(target.runtime_id),
+                    })
+                    .await
+                    .unwrap();
+                assert!(phone.request_control(scope.into()).await.unwrap());
+                let input = phone.type_action(scope.into(), PhoneTypedAction::Scalar('x'));
+                assert_eq!(wait_for_input.recv().await, Some(()));
+                phone.detach(scope.into()).await.unwrap();
+                assert_eq!(input.await, Ok(receipt));
+            }
             host.await.unwrap();
         }
 

@@ -100,6 +100,7 @@ function PhoneTerminal({ attachment, flow }: {
   readonly flow: ReturnType<typeof createWifiPhoneFlow>;
 }) {
   const container = useRef<HTMLDivElement>(null);
+  const [grid, setGrid] = useState({ cols: attachment.cols, rows: attachment.rows });
 
   useEffect(() => {
     const element = container.current;
@@ -126,6 +127,7 @@ function PhoneTerminal({ attachment, flow }: {
       if (disposed) return;
       const binding = flow.bindTerminal(attachment, {
         reset({ cols, rows }) {
+          setGrid({ cols, rows });
           terminal = new Terminal({
             cols, rows, disableStdin: true, fontSize: 13, lineHeight: 1.25, scrollback: 2000,
             fontFamily: "Menlo, Monaco, monospace", screenReaderMode: true,
@@ -133,6 +135,10 @@ function PhoneTerminal({ attachment, flow }: {
             linkHandler: { activate() {} },
           });
           terminal.open(element);
+        },
+        resize(cols, rows) {
+          terminal?.resize(cols, rows);
+          setGrid({ cols, rows });
         },
         write(bytes) {
           return new Promise<void>(resolve => {
@@ -169,7 +175,7 @@ function PhoneTerminal({ attachment, flow }: {
   }, [attachment, flow]);
 
   return <section aria-label="Вивід термінала">
-    <p>Сітка {attachment.cols}×{attachment.rows}</p>
+    <p>Сітка {grid.cols}×{grid.rows}</p>
     <div ref={container} className="live-terminal" style={{ maxHeight: "55dvh", background: "#111a21" }} />
     <details>
       <summary>Ідентифікатори перегляду</summary>

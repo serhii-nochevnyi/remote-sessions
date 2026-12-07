@@ -184,6 +184,12 @@ pub enum ObserverMessage {
         sequence: u64,
         bytes: Vec<u8>,
     },
+    ViewGeometry {
+        scope: ObserverScope,
+        sequence: u64,
+        cols: u16,
+        rows: u16,
+    },
     DetachView {
         scope: ObserverScope,
     },
@@ -425,6 +431,24 @@ impl ObserverMessage {
                 bytes.push(disposition as u8);
             }
             (Role::Host, Self::RuntimeReviewHold) => bytes.push(22),
+            (
+                Role::Host,
+                Self::ViewGeometry {
+                    scope,
+                    sequence,
+                    cols,
+                    rows,
+                },
+            ) => {
+                if sequence == 0 || !observer_grid_supported(cols, rows) {
+                    return Err(WireError::Message);
+                }
+                bytes.push(23);
+                scope.encode(&mut bytes);
+                bytes.extend(sequence.to_be_bytes());
+                bytes.extend(cols.to_be_bytes());
+                bytes.extend(rows.to_be_bytes());
+            }
             _ => return Err(WireError::Message),
         }
         Ok(bytes)
@@ -550,6 +574,21 @@ impl ObserverMessage {
                 },
             },
             (Role::Host, [VERSION, 22]) => Self::RuntimeReviewHold,
+            (Role::Host, [VERSION, 23]) => {
+                let scope = ObserverScope::decode(&mut bytes)?;
+                let sequence = u64::from_be_bytes(take(&mut bytes)?);
+                let cols = u16::from_be_bytes(take(&mut bytes)?);
+                let rows = u16::from_be_bytes(take(&mut bytes)?);
+                if sequence == 0 || !observer_grid_supported(cols, rows) {
+                    return Err(WireError::Message);
+                }
+                Self::ViewGeometry {
+                    scope,
+                    sequence,
+                    cols,
+                    rows,
+                }
+            }
             _ => return Err(WireError::Message),
         };
         if !bytes.is_empty() {
@@ -1094,6 +1133,44 @@ mod tests {
         assert_eq!(
             ObserverMessage::decode(Role::Host, &frame),
             Err(WireError::Length)
+        );
+    }
+
+    #[test]
+    fn observer_grid_is_bounded_and_host_only() {
+        let scope = ObserverScope {
+            view_id: [3; 16],
+            epoch: [4; 16],
+        };
+        let geometry = |sequence, cols, rows| ObserverMessage::ViewGeometry {
+            scope,
+            sequence,
+            cols,
+            rows,
+        };
+        let update = geometry(1, 120, 36);
+        let mut frame = update.clone().encode(Role::Host).unwrap();
+        assert_eq!(
+            ObserverMessage::decode(Role::Host, &frame),
+            Ok(update.clone())
+        );
+        assert_eq!(update.encode(Role::Phone), Err(WireError::Message));
+        assert_eq!(
+            ObserverMessage::decode(Role::Phone, &frame),
+            Err(WireError::Message)
+        );
+        for malformed in [
+            geometry(0, 120, 36),
+            geometry(1, 501, 36),
+            geometry(1, 120, 1),
+        ] {
+            assert_eq!(malformed.encode(Role::Host), Err(WireError::Message));
+        }
+        let last = frame.len() - 1;
+        frame[last] = 201;
+        assert_eq!(
+            ObserverMessage::decode(Role::Host, &frame),
+            Err(WireError::Message)
         );
     }
 
