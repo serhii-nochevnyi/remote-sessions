@@ -197,8 +197,12 @@ use anyhow::{Context, Result, bail, ensure};
 pub use pending_create::{
     CreateDisposition, CreateSubmission, LocalCreate, LocalCreateStatus, ProviderReadiness,
 };
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+#[cfg(test)]
+use portable_pty::native_pty_system;
+use portable_pty::{Child, MasterPty};
 pub use remote_sessions_host::encode_local_observation;
+#[cfg(test)]
+use remote_sessions_host::engine::set_local_pty_nonblocking;
 pub use remote_sessions_host::model::{
     DesktopSessionRequest, DesktopSessionResponse, HistoryTarget, PasteResult, ProductIssue,
     ProviderProfile, WorkspaceDisplay,
@@ -209,13 +213,13 @@ pub use remote_sessions_host::model::{
 #[cfg(target_os = "macos")]
 pub use remote_sessions_host::{WifiAddress, WifiListenerIssue, WifiOwnerReply, WifiOwnerRequest};
 use remote_sessions_host::{
-    engine::set_local_pty_nonblocking,
     model::{
         CommittedGeometry, INPUT_CHUNK_LIMIT, INPUT_LEASE_TTL, PasteAdmission, PasteBinding,
         ProductRequest, ProductResponse, Request, Response, Runtime, RuntimeOrigin,
     },
     product_launch::workspace_locator,
     product_request, request,
+    terminal_attachment::{AttachmentSpec, LaunchedAttachment, poll_child, pty_size},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -1902,27 +1906,6 @@ fn supervise(
             view.trace_pressure("cleanup_timeout");
         }
         std::thread::sleep(CLEANUP_POLL);
-    }
-}
-
-fn poll_child(child: &mut dyn Child, signalled: &mut bool) -> bool {
-    match child.try_wait() {
-        Ok(Some(_)) => return true,
-        Ok(None) if !*signalled => {
-            *signalled = true;
-            let _ = child.kill();
-        }
-        _ => {}
-    }
-    false
-}
-
-fn pty_size(size: TerminalSize) -> PtySize {
-    PtySize {
-        cols: size.cols,
-        rows: size.rows,
-        pixel_width: 0,
-        pixel_height: 0,
     }
 }
 
@@ -4536,38 +4519,21 @@ impl DesktopBridge {
         );
         mode.check_opened(&status.terminal)?;
         let size = status.committed.size;
-        let pair = native_pty_system().openpty(pty_size(size))?;
-        ensure!(
-            sample_master(pair.master.as_ref())?.size == size,
-            "Unexpected attachment PTY grid"
-        );
-        let tty = pair
-            .master
-            .tty_name()
-            .context("Attachment TTY unavailable")?;
-        let fd = pair
-            .master
-            .as_raw_fd()
-            .context("Attachment PTY descriptor unavailable")?;
-        set_local_pty_nonblocking(unsafe { BorrowedFd::borrow_raw(fd) })?;
-        let mut command = CommandBuilder::new(&tmux);
-        command.args(["-N", "-S"]);
-        command.arg(directory.join("tmux.sock"));
-        command.args([
-            "attach-session",
-            "-f",
-            "ignore-size",
-            "-E",
-            "-t",
+        let LaunchedAttachment {
+            master,
+            reader,
+            child,
+            tty,
+        } = AttachmentSpec::new(
+            &tmux,
+            &directory.join("tmux.sock"),
             &status.terminal.target.session,
-        ]);
-        command.env("TERM", "xterm-256color");
-        command.env_remove("TMUX");
-        let reader = pair.master.try_clone_reader()?;
+            size,
+        )?
+        .launch()?;
         let slot = Arc::downgrade(&allocation);
-        let child = AttachmentChild::new(pair.slave.spawn_command(command)?, allocation);
+        let child = AttachmentChild::new(child, allocation);
         let client_pid = child.owned.as_ref().unwrap().0.process_id().unwrap_or(0);
-        drop(pair.slave);
         let (sender, receiver) = mpsc::channel(OUTPUT_SLOTS);
         let mut view = View {
             terminal: status.terminal.clone(),
@@ -4577,7 +4543,7 @@ impl DesktopBridge {
             tty,
             control: Arc::new(tokio::sync::Mutex::new(Control { lease: None })),
             resize: tokio::sync::Mutex::new(()),
-            master: Mutex::new(Some(pair.master)),
+            master: Mutex::new(Some(master)),
             output: tokio::sync::Mutex::new(Output {
                 receiver,
                 refresh_at: Instant::now(),

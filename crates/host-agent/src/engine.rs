@@ -3271,6 +3271,14 @@ impl Engine {
         operation: &Operation,
         runtime: &Runtime,
     ) -> Result<TerminalTarget> {
+        Ok(self.prove_history_live(operation, runtime).await?.target)
+    }
+
+    async fn prove_history_live(
+        &self,
+        operation: &Operation,
+        runtime: &Runtime,
+    ) -> Result<GeometryReadback> {
         ensure!(
             (runtime.session_id, runtime.runtime_id)
                 == (operation.session_id, operation.runtime_id)
@@ -3288,7 +3296,113 @@ impl Engine {
                 .is_some(),
             "Managed history does not have live terminal proof"
         );
-        Ok(read.target)
+        Ok(read)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    async fn wifi_history_geometry(&self, record: &HistoryRecord) -> Result<GeometryReadback> {
+        ensure!(
+            record.row.origin == HistoryOrigin::Managed
+                && record.row.observation != HistoryObservation::ConfirmedExited,
+            "Managed observer is unavailable"
+        );
+        let operation = record
+            .operation
+            .as_ref()
+            .context("Managed launch unavailable")?;
+        let attempt = operation
+            .launched_identity()
+            .context("Managed launch unresolved")?;
+        let observed = self.observe_history_attempt(operation, &attempt).await?;
+        self.prove_history_live(operation, &observed.runtime).await
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) async fn wifi_inventory(
+        &self,
+        catalog: &CatalogLane,
+        after: Option<Uuid>,
+    ) -> Result<crate::wifi_observer::InventoryPage> {
+        use remote_sessions_protocol::wifi_wire::{ManagedProvider, ManagedSession, ManagedState};
+
+        let cursor = after.map(|id| id.simple().to_string());
+        let page = catalog
+            .run(move |db, _| db.history(cursor.as_deref()))
+            .await
+            .map_err(|issue| anyhow::anyhow!("Managed inventory unavailable: {issue:?}"))?;
+        let mut rows = Vec::new();
+        let deadline = AsyncInstant::now() + HISTORY_PAGE_BUDGET;
+        for record in page.rows {
+            if record.row.origin != HistoryOrigin::Managed {
+                continue;
+            }
+            let provider = match record.row.provider {
+                Some(ProviderProfile::ClaudeCode) => ManagedProvider::ClaudeCode,
+                Some(ProviderProfile::Codex) => ManagedProvider::Codex,
+                None => continue,
+            };
+            let (runtime, state) = if record.row.observation == HistoryObservation::ConfirmedExited
+            {
+                (record.row.runtime_id, ManagedState::Exited)
+            } else if let Ok(Ok(live)) =
+                timeout_at(deadline, self.wifi_history_geometry(&record)).await
+            {
+                (Some(live.target.runtime_id), ManagedState::Running)
+            } else {
+                (None, ManagedState::Unavailable)
+            };
+            rows.push(ManagedSession {
+                session_id: *record.row.session_id.as_bytes(),
+                runtime_id: runtime.map(|id| *id.as_bytes()),
+                provider,
+                state,
+            });
+        }
+        Ok(crate::wifi_observer::InventoryPage {
+            rows,
+            after: page
+                .next_cursor
+                .as_deref()
+                .map(Uuid::try_parse)
+                .transpose()?,
+        })
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) async fn wifi_observer_target(
+        &self,
+        catalog: &CatalogLane,
+        target: remote_sessions_protocol::wifi_wire::ManagedTarget,
+    ) -> Result<crate::wifi_observer::ProvenObserver> {
+        let session = Uuid::from_bytes(target.session_id);
+        let runtime = Uuid::from_bytes(target.runtime_id);
+        let record = catalog
+            .run(move |db, _| db.managed_history_exact(session, runtime))
+            .await
+            .map_err(|issue| anyhow::anyhow!("Managed observer unavailable: {issue:?}"))?
+            .filter(|record| {
+                record.row.session_id == session && record.row.runtime_id == Some(runtime)
+            })
+            .context("Exact managed Runtime is unavailable")?;
+        let read = self.wifi_history_geometry(&record).await?;
+        Ok(crate::wifi_observer::ProvenObserver {
+            terminal: read.target,
+            server: read.server,
+            size: read.committed.size,
+        })
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn wifi_observer_attachment(
+        &self,
+        target: &crate::wifi_observer::ProvenObserver,
+    ) -> Result<crate::terminal_attachment::AttachmentSpec> {
+        crate::terminal_attachment::AttachmentSpec::new(
+            &self.tmux,
+            &self.socket,
+            &target.terminal.session,
+            target.size,
+        )
     }
 
     async fn retain_managed_history_exit(

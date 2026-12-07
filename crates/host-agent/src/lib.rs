@@ -4,10 +4,85 @@ pub mod engine;
 pub mod model;
 pub mod ownership;
 pub mod product_launch;
+pub mod terminal_attachment;
 #[cfg(any(target_os = "macos", test))]
 mod wifi_listener;
 #[cfg(any(target_os = "macos", test))]
-mod wifi_pairing;
+mod wifi_observer;
+#[cfg(any(target_os = "macos", test))]
+mod wifi_pairing {
+    // Use the same pairing state, catalog transactions and revocation guard as the
+    // pairing-only responder. The observer dispatcher starts after the final HostHello.
+    pub(super) async fn respond_observer<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: S,
+        identity: &StaticIdentity,
+        pairing: Arc<Pairing>,
+        listening: &AtomicBool,
+        authority: impl crate::wifi_observer::ObserverAuthority,
+    ) -> Result<(), WireError> {
+        let mut channel = Channel::handshake(stream, Role::Host, identity).await?;
+        let Message::PhoneHello(pin) = channel.next_pairing_message().await? else {
+            return Err(WireError::Message);
+        };
+        let id = Uuid::new_v4();
+        let expires = channel.approval_deadline();
+        let (cancel, mut retired) = oneshot::channel();
+        {
+            let mut live = pairing.live.lock().unwrap();
+            if !listening.load(Ordering::Acquire) || live.is_some() {
+                return Err(WireError::Closed);
+            }
+            *live = Some(LivePeer {
+                id,
+                key: *channel.peer_static(),
+                fingerprint: channel.fingerprint(),
+                expires,
+                stage: Stage::Checking,
+                _cancel_on_remove: cancel,
+            });
+        }
+        let _retire = Retire(pairing.clone(), id);
+        tokio::select! {
+            biased;
+            _ = &mut retired => return Err(WireError::Closed),
+            _ = sleep_until(expires) => return Err(WireError::Timeout),
+            result = async {
+                let stage = pairing.admit(id, pin).await?;
+                channel.send(Message::HostHello).await?;
+                if stage != Stage::Authorized {
+                    channel.send(Message::PairingPending).await?;
+                    loop {
+                        let message = channel.next_pairing_message().await?;
+                        let reply = pairing.pairing_reply(id, pin, message)?;
+                        channel.send(reply).await?;
+                        if reply == Message::HostHello {
+                            break;
+                        }
+                    }
+                    if channel.next_pairing_message().await? != Message::PinStored {
+                        return Err(WireError::Message);
+                    }
+                    pairing.finish(id).await?;
+                }
+                channel.send(Message::HostHello).await
+            } => result?,
+        }
+        let deadline = channel.lifetime_deadline();
+        {
+            let mut live = pairing.live.lock().unwrap();
+            let peer = current(&mut live, id, Stage::Authorized).ok_or(WireError::Closed)?;
+            peer.expires = deadline;
+        }
+        tokio::select! {
+            biased;
+            _ = retired => Err(WireError::Closed),
+            _ = sleep_until(deadline) => Err(WireError::Timeout),
+            result = crate::wifi_observer::serve(channel, authority) => result,
+        }
+    }
+
+    include!("wifi_pairing.rs");
+}
 #[cfg(test)]
 mod w1_create_tests {
     include!("w1_create_tests.rs");
@@ -4507,9 +4582,10 @@ pub async fn serve_with_catalog(directory: PathBuf, tmux: PathBuf, catalog: Path
             move || product_catalog_directory(&catalog),
             ServiceProfiles::new(service_path.as_deref()),
         );
-        let wifi = wifi_listener::OwnerListener::start(lane.clone());
+        let engine = Arc::new(Engine::new(tmux, directory.join("tmux.sock")));
+        let wifi = wifi_listener::OwnerListener::start(lane.clone(), engine.clone());
         return serve_local_with_check_in(
-            Engine::new(tmux, directory.join("tmux.sock")),
+            engine,
             guard,
             Some(lane),
             Some(Arc::new(check_in)),
@@ -6036,7 +6112,7 @@ impl StopAdmission {
 }
 
 async fn serve_local_with_check_in(
-    engine: Engine,
+    engine: impl Into<Arc<Engine>>,
     guard: Arc<AgentLock>,
     catalog: Option<CatalogLane>,
     #[cfg(target_os = "macos")] check_in: Option<Arc<installed::CheckIn>>,
@@ -6044,7 +6120,7 @@ async fn serve_local_with_check_in(
 ) -> Result<()> {
     let listener = UnixListener::bind(&guard.socket)?;
     fs::set_permissions(&guard.socket, fs::Permissions::from_mode(0o600))?;
-    let engine = Arc::new(engine);
+    let engine = engine.into();
     let creations = Arc::new(Mutex::new(()));
     let permits = Arc::new(Semaphore::new(16));
     let mut jobs = JoinSet::new();

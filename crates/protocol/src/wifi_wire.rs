@@ -76,6 +76,328 @@ pub enum Message {
     Pong,
 }
 
+pub type ObserverId = [u8; 16];
+/// Echo unchanged on the authenticated connection that issued this continuation.
+pub type InventoryCursor = [u8; 32];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ManagedTarget {
+    pub session_id: ObserverId,
+    pub runtime_id: ObserverId,
+}
+
+/// Fresh on every attachment. Discard output whose scope differs from the active View.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ObserverScope {
+    pub view_id: ObserverId,
+    pub epoch: ObserverId,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum ManagedProvider {
+    ClaudeCode = 1,
+    Codex = 2,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum ManagedState {
+    Running = 1,
+    Exited = 2,
+    Unavailable = 3,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ManagedSession {
+    pub session_id: ObserverId,
+    pub runtime_id: Option<ObserverId>,
+    pub provider: ManagedProvider,
+    pub state: ManagedState,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum ObserverStatus {
+    Denied = 1,
+    InvalidCursor = 2,
+    Unavailable = 3,
+    Busy = 4,
+    StaleView = 5,
+    Detached = 6,
+    Overflow = 7,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ObserverMessage {
+    ListManagedSessions {
+        cursor: Option<InventoryCursor>,
+    },
+    SessionInventory {
+        rows: Vec<ManagedSession>,
+        next_cursor: Option<InventoryCursor>,
+    },
+    AttachObserver {
+        target: ManagedTarget,
+    },
+    ViewAttached {
+        target: ManagedTarget,
+        scope: ObserverScope,
+        cols: u16,
+        rows: u16,
+    },
+    TerminalOutput {
+        scope: ObserverScope,
+        /// Starts at one and advances by one per output chunk.
+        sequence: u64,
+        bytes: Vec<u8>,
+    },
+    DetachView {
+        scope: ObserverScope,
+    },
+    Status {
+        scope: Option<ObserverScope>,
+        status: ObserverStatus,
+    },
+}
+
+pub enum ObserverEvent<T> {
+    Message(ObserverMessage),
+    Ready(T),
+}
+
+pub fn observer_grid_supported(cols: u16, rows: u16) -> bool {
+    (2..=500).contains(&cols) && (2..=200).contains(&rows)
+}
+
+impl ManagedTarget {
+    fn encode(self, bytes: &mut Vec<u8>) {
+        bytes.extend(self.session_id);
+        bytes.extend(self.runtime_id);
+    }
+
+    fn decode(bytes: &mut &[u8]) -> Result<Self, WireError> {
+        Ok(Self {
+            session_id: take_id(bytes)?,
+            runtime_id: take_id(bytes)?,
+        })
+    }
+}
+
+impl ObserverScope {
+    fn encode(self, bytes: &mut Vec<u8>) {
+        bytes.extend(self.view_id);
+        bytes.extend(self.epoch);
+    }
+
+    fn decode(bytes: &mut &[u8]) -> Result<Self, WireError> {
+        Ok(Self {
+            view_id: take_id(bytes)?,
+            epoch: take_id(bytes)?,
+        })
+    }
+}
+
+impl ObserverMessage {
+    fn encode(self, role: Role) -> Result<Vec<u8>, WireError> {
+        let mut bytes = vec![VERSION];
+        match (role, self) {
+            (Role::Phone, Self::ListManagedSessions { cursor }) => {
+                bytes.push(8);
+                put_optional(&mut bytes, cursor, |bytes, cursor| bytes.extend(cursor));
+            }
+            (Role::Host, Self::SessionInventory { rows, next_cursor }) => {
+                check_length(rows.len(), 0, MAX_INVENTORY_ROWS)?;
+                bytes.extend([9, rows.len() as u8]);
+                for row in rows {
+                    bytes.extend(row.session_id);
+                    put_optional(&mut bytes, row.runtime_id, |bytes, id| bytes.extend(id));
+                    bytes.extend([row.provider as u8, row.state as u8]);
+                }
+                put_optional(&mut bytes, next_cursor, |bytes, cursor| {
+                    bytes.extend(cursor)
+                });
+            }
+            (Role::Phone, Self::AttachObserver { target }) => {
+                bytes.push(10);
+                target.encode(&mut bytes);
+            }
+            (
+                Role::Host,
+                Self::ViewAttached {
+                    target,
+                    scope,
+                    cols,
+                    rows,
+                },
+            ) => {
+                if !observer_grid_supported(cols, rows) {
+                    return Err(WireError::Message);
+                }
+                bytes.push(11);
+                target.encode(&mut bytes);
+                scope.encode(&mut bytes);
+                bytes.extend(cols.to_be_bytes());
+                bytes.extend(rows.to_be_bytes());
+            }
+            (
+                Role::Host,
+                Self::TerminalOutput {
+                    scope,
+                    sequence,
+                    bytes: output,
+                },
+            ) => {
+                check_length(output.len(), 1, MAX_OUTPUT_BYTES)?;
+                if sequence == 0 {
+                    return Err(WireError::Message);
+                }
+                bytes.push(12);
+                scope.encode(&mut bytes);
+                bytes.extend(sequence.to_be_bytes());
+                bytes.extend(output);
+            }
+            (Role::Phone, Self::DetachView { scope }) => {
+                bytes.push(13);
+                scope.encode(&mut bytes);
+            }
+            (Role::Host, Self::Status { scope, status }) => {
+                bytes.extend([14, status as u8]);
+                put_optional(&mut bytes, scope, |bytes, scope| scope.encode(bytes));
+            }
+            _ => return Err(WireError::Message),
+        }
+        Ok(bytes)
+    }
+
+    fn decode(role: Role, mut bytes: &[u8]) -> Result<Self, WireError> {
+        let header = take::<2>(&mut bytes)?;
+        let message = match (role, header) {
+            (Role::Phone, [VERSION, 8]) => Self::ListManagedSessions {
+                cursor: take_optional(&mut bytes, take::<32>)?,
+            },
+            (Role::Host, [VERSION, 9]) => {
+                let count = usize::from(take::<1>(&mut bytes)?[0]);
+                check_length(count, 0, MAX_INVENTORY_ROWS)?;
+                let mut rows = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let session_id = take_id(&mut bytes)?;
+                    let runtime_id = take_optional(&mut bytes, take_id)?;
+                    let [provider, state] = take::<2>(&mut bytes)?;
+                    let provider = match provider {
+                        1 => ManagedProvider::ClaudeCode,
+                        2 => ManagedProvider::Codex,
+                        _ => return Err(WireError::Message),
+                    };
+                    let state = match state {
+                        1 => ManagedState::Running,
+                        2 => ManagedState::Exited,
+                        3 => ManagedState::Unavailable,
+                        _ => return Err(WireError::Message),
+                    };
+                    rows.push(ManagedSession {
+                        session_id,
+                        runtime_id,
+                        provider,
+                        state,
+                    });
+                }
+                Self::SessionInventory {
+                    rows,
+                    next_cursor: take_optional(&mut bytes, take::<32>)?,
+                }
+            }
+            (Role::Phone, [VERSION, 10]) => Self::AttachObserver {
+                target: ManagedTarget::decode(&mut bytes)?,
+            },
+            (Role::Host, [VERSION, 11]) => {
+                let target = ManagedTarget::decode(&mut bytes)?;
+                let scope = ObserverScope::decode(&mut bytes)?;
+                let cols = u16::from_be_bytes(take(&mut bytes)?);
+                let rows = u16::from_be_bytes(take(&mut bytes)?);
+                if !observer_grid_supported(cols, rows) {
+                    return Err(WireError::Message);
+                }
+                Self::ViewAttached {
+                    target,
+                    scope,
+                    cols,
+                    rows,
+                }
+            }
+            (Role::Host, [VERSION, 12]) => {
+                let scope = ObserverScope::decode(&mut bytes)?;
+                let sequence = u64::from_be_bytes(take(&mut bytes)?);
+                if sequence == 0 {
+                    return Err(WireError::Message);
+                }
+                check_length(bytes.len(), 1, MAX_OUTPUT_BYTES)?;
+                return Ok(Self::TerminalOutput {
+                    scope,
+                    sequence,
+                    bytes: bytes.to_vec(),
+                });
+            }
+            (Role::Phone, [VERSION, 13]) => Self::DetachView {
+                scope: ObserverScope::decode(&mut bytes)?,
+            },
+            (Role::Host, [VERSION, 14]) => {
+                let status = match take::<1>(&mut bytes)?[0] {
+                    1 => ObserverStatus::Denied,
+                    2 => ObserverStatus::InvalidCursor,
+                    3 => ObserverStatus::Unavailable,
+                    4 => ObserverStatus::Busy,
+                    5 => ObserverStatus::StaleView,
+                    6 => ObserverStatus::Detached,
+                    7 => ObserverStatus::Overflow,
+                    _ => return Err(WireError::Message),
+                };
+                Self::Status {
+                    scope: take_optional(&mut bytes, ObserverScope::decode)?,
+                    status,
+                }
+            }
+            _ => return Err(WireError::Message),
+        };
+        if !bytes.is_empty() {
+            return Err(WireError::Message);
+        }
+        Ok(message)
+    }
+}
+
+fn put_optional<T>(bytes: &mut Vec<u8>, value: Option<T>, put: impl FnOnce(&mut Vec<u8>, T)) {
+    bytes.push(u8::from(value.is_some()));
+    if let Some(value) = value {
+        put(bytes, value);
+    }
+}
+
+fn take_optional<T>(
+    bytes: &mut &[u8],
+    parse: impl FnOnce(&mut &[u8]) -> Result<T, WireError>,
+) -> Result<Option<T>, WireError> {
+    match take::<1>(bytes)?[0] {
+        0 => Ok(None),
+        1 => parse(bytes).map(Some),
+        _ => Err(WireError::Message),
+    }
+}
+
+fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N], WireError> {
+    let (field, rest) = bytes.split_first_chunk().ok_or(WireError::Message)?;
+    *bytes = rest;
+    Ok(*field)
+}
+
+fn take_id(bytes: &mut &[u8]) -> Result<ObserverId, WireError> {
+    let id = take(bytes)?;
+    if id == [0; 16] {
+        return Err(WireError::Message);
+    }
+    Ok(id)
+}
+
 const PAIRING_ID_BYTES: usize = 16;
 
 struct Codec {
@@ -139,23 +461,38 @@ impl Codec {
             plain.extend_from_slice(self.pairing_id());
         }
 
+        self.encrypt(&plain)
+    }
+
+    fn encrypt(&mut self, plain: &[u8]) -> Result<Vec<u8>, WireError> {
+        check_length(plain.len(), 2, MAX_PLAINTEXT)?;
         let mut cipher = vec![0; plain.len() + TAG_BYTES];
         let count = self
             .noise
-            .write_message(&plain, &mut cipher)
+            .write_message(plain, &mut cipher)
             .map_err(|_| WireError::Noise)?;
         cipher.truncate(count);
         Ok(cipher)
     }
 
     fn open(&mut self, cipher: &[u8]) -> Result<Message, WireError> {
+        let plain = self.decrypt(cipher)?;
+        self.decode_pairing(&plain)
+    }
+
+    fn decrypt(&mut self, cipher: &[u8]) -> Result<Vec<u8>, WireError> {
         check_length(cipher.len(), TAG_BYTES, MAX_CIPHERTEXT)?;
         let mut plain = vec![0; cipher.len() - TAG_BYTES];
         let count = self
             .noise
             .read_message(cipher, &mut plain)
             .map_err(|_| WireError::Noise)?;
-        match (&plain[..count], self.role.peer()) {
+        plain.truncate(count);
+        Ok(plain)
+    }
+
+    fn decode_pairing(&self, plain: &[u8]) -> Result<Message, WireError> {
+        match (plain, self.role.peer()) {
             ([VERSION, 1, 1, 0, 0], Role::Phone) => Ok(Message::PhoneHello(PinStatus::PinnedMatch)),
             ([VERSION, 1, 2, 0, 0], Role::Phone) => {
                 Ok(Message::PhoneHello(PinStatus::NeedsHostPin))
@@ -405,6 +742,72 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
             }
         }
     }
+
+    fn observer_deadline(&self) -> Instant {
+        self.lifetime_deadline()
+            .min(self.last_received + IDLE_TIMEOUT)
+    }
+
+    pub async fn send_observer(&mut self, message: ObserverMessage) -> Result<(), WireError> {
+        let plain = message.encode(self.codec.role)?;
+        self.send_active(&plain).await
+    }
+
+    async fn send_active(&mut self, plain: &[u8]) -> Result<(), WireError> {
+        finish_before(self.observer_deadline(), async {
+            let frame = self.codec.encrypt(plain)?;
+            write_frame(&mut self.stream, &frame, TAG_BYTES, MAX_CIPHERTEXT).await
+        })
+        .await
+    }
+
+    pub async fn next_observer_message(&mut self) -> Result<ObserverMessage, WireError> {
+        match self
+            .next_observer_event(std::future::pending::<std::convert::Infallible>())
+            .await?
+        {
+            ObserverEvent::Message(message) => Ok(message),
+            ObserverEvent::Ready(never) => match never {},
+        }
+    }
+
+    // @invariant: Competing work can win only before the first byte of a frame is consumed.
+    // Once a frame starts, finish it under the frame deadline or retire the channel.
+    pub async fn next_observer_event<T>(
+        &mut self,
+        ready: impl Future<Output = T>,
+    ) -> Result<ObserverEvent<T>, WireError> {
+        let mut ready = std::pin::pin!(ready);
+        loop {
+            let deadline = self.observer_deadline();
+            let first = tokio::select! {
+                biased;
+                _ = sleep_until(deadline) => return Err(WireError::Timeout),
+                _ = sleep_until(self.next_ping) => {
+                    self.send_active(&[VERSION, 6]).await?;
+                    self.next_ping = Instant::now() + HEARTBEAT_INTERVAL;
+                    continue;
+                }
+                first = read_start(&mut self.stream) => first?,
+                event = &mut ready => return Ok(ObserverEvent::Ready(event)),
+            };
+            let frame = finish_before(
+                deadline,
+                read_rest(&mut self.stream, first, TAG_BYTES, MAX_CIPHERTEXT),
+            )
+            .await?;
+            let plain = self.codec.decrypt(&frame)?;
+            self.last_received = Instant::now();
+            match plain.as_slice() {
+                [VERSION, 6] => self.send_active(&[VERSION, 7]).await?,
+                [VERSION, 7] => {}
+                _ => {
+                    return ObserverMessage::decode(self.codec.role.peer(), &plain)
+                        .map(ObserverEvent::Message);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -415,6 +818,88 @@ mod tests {
         store_host_pin,
     };
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn observer_wire_rejects_malformed_and_oversized_messages() {
+        let cursor = [0xA7; 32];
+        let request = ObserverMessage::ListManagedSessions {
+            cursor: Some(cursor),
+        };
+        let mut frame = request.clone().encode(Role::Phone).unwrap();
+        assert_eq!(&frame[3..], &cursor);
+        assert_eq!(ObserverMessage::decode(Role::Phone, &frame), Ok(request));
+        assert_eq!(
+            ObserverMessage::decode(Role::Phone, &frame[..frame.len() - 1]),
+            Err(WireError::Message)
+        );
+        frame.push(0);
+        for rejected in [frame.as_slice(), &[VERSION, 8, 0, 0], &[VERSION, 8, 2]] {
+            assert_eq!(
+                ObserverMessage::decode(Role::Phone, rejected),
+                Err(WireError::Message)
+            );
+        }
+        let row = ManagedSession {
+            session_id: [1; 16],
+            runtime_id: Some([2; 16]),
+            provider: ManagedProvider::ClaudeCode,
+            state: ManagedState::Running,
+        };
+        let mut page = ObserverMessage::SessionInventory {
+            rows: vec![row; MAX_INVENTORY_ROWS],
+            next_cursor: Some(cursor),
+        };
+        let frame = page.clone().encode(Role::Host).unwrap();
+        assert!(frame.len() <= MAX_PLAINTEXT);
+        assert_eq!(
+            ObserverMessage::decode(Role::Host, &frame),
+            Ok(page.clone())
+        );
+        assert_eq!(
+            ObserverMessage::decode(Role::Phone, &frame),
+            Err(WireError::Message)
+        );
+        let ObserverMessage::SessionInventory { rows, .. } = &mut page else {
+            unreachable!()
+        };
+        rows.push(row);
+        assert_eq!(page.encode(Role::Host), Err(WireError::Length));
+
+        let target = ManagedTarget {
+            session_id: [1; 16],
+            runtime_id: [2; 16],
+        };
+        let scope = ObserverScope {
+            view_id: [3; 16],
+            epoch: [4; 16],
+        };
+        let attached = ObserverMessage::ViewAttached {
+            target,
+            scope,
+            cols: 500,
+            rows: 200,
+        };
+        let mut frame = attached.clone().encode(Role::Host).unwrap();
+        assert_eq!(ObserverMessage::decode(Role::Host, &frame), Ok(attached));
+        frame[2 + 2 * 32..].copy_from_slice(&[0, 1, 0, 2]);
+        assert_eq!(
+            ObserverMessage::decode(Role::Host, &frame),
+            Err(WireError::Message)
+        );
+
+        let output = ObserverMessage::TerminalOutput {
+            scope,
+            sequence: 1,
+            bytes: vec![0xFF; MAX_OUTPUT_BYTES],
+        };
+        let mut frame = output.clone().encode(Role::Host).unwrap();
+        assert_eq!(ObserverMessage::decode(Role::Host, &frame), Ok(output));
+        frame.push(0);
+        assert_eq!(
+            ObserverMessage::decode(Role::Host, &frame),
+            Err(WireError::Length)
+        );
+    }
 
     #[derive(Default)]
     struct MemoryStore {
