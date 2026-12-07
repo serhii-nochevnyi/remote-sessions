@@ -1,8 +1,8 @@
 use super::{Connection, ObserverAuthority, ReadFence, ReadState, View};
 use crate::{
     catalog::{CatalogLane, ServerGeneration},
-    engine::{Engine, InputOutcome, WriterCheckFuture},
-    model::{Response, TerminalTarget},
+    engine::{Engine, InputOutcome, WifiWriterAttachment, WriterAdmission, WriterCheckFuture},
+    model::{CommittedGeometry, Response, TerminalTarget},
     wifi_listener::ListenerControl,
 };
 use anyhow::{Result, ensure};
@@ -191,10 +191,6 @@ impl View {
         !self.grid.overflow.load(Ordering::Acquire) && !self.grid.output.is_closed()
     }
 
-    fn grid_matches_proof(&self) -> bool {
-        self.client.verify_grid(self.proof.committed.size).is_ok()
-    }
-
     fn require_attachment(&self, verified: bool) -> Result<()> {
         if !verified || !self.attachment_live() {
             self.attachment_lost.store(true, Ordering::Release);
@@ -215,7 +211,9 @@ impl View {
                 fresh.is_some_and(|fresh| fresh.committed == self.proof.committed)
             },
         };
-        self.require_attachment(verified && self.grid_matches_proof())?;
+        self.require_attachment(
+            verified && self.client.verify_pty(self.proof.committed.size).is_ok(),
+        )?;
         admission.check()
     }
 
@@ -234,9 +232,13 @@ impl View {
         authority: &'a impl ObserverAuthority,
         admission: &'a PeerAdmission<'_>,
         scope_matches: impl FnOnce() -> bool + Copy + Send + Sync + 'a,
-    ) -> impl Fn(&TerminalTarget, ServerGeneration) -> WriterCheckFuture<'a> + Sync + 'a {
-        move |terminal, server| {
-            let exact = terminal == &self.proof.terminal && server == self.proof.server;
+    ) -> impl Fn(&TerminalTarget, ServerGeneration, CommittedGeometry) -> WriterCheckFuture<'a> + Sync + 'a
+    {
+        let queue_generation = self.grid.generation;
+        move |terminal, server, committed| {
+            let exact = terminal == &self.proof.terminal
+                && server == self.proof.server
+                && committed == self.proof.committed;
             Box::pin(async move {
                 loop {
                     admission.check()?;
@@ -253,10 +255,12 @@ impl View {
                                 .is_ok()
                         } => verified,
                     };
-                    let submission = control.listener.submission.try_lock();
-                    self.require_attachment(verified && self.grid_matches_proof())?;
-                    let submission =
-                        submission.map_err(|_| anyhow::anyhow!("Wi-Fi submission unavailable"))?;
+                    let submission = control
+                        .listener
+                        .submission
+                        .try_lock()
+                        .map_err(|_| anyhow::anyhow!("Wi-Fi submission unavailable"))?;
+                    self.require_attachment(verified && queue_generation == self.grid.generation)?;
                     ensure!(
                         control.listening() && scope_matches(),
                         "Wi-Fi writer scope changed"
@@ -268,9 +272,21 @@ impl View {
                         Some(ReadState::Closed) => anyhow::bail!("Wi-Fi peer closed"),
                         Some(ReadState::Idle) | None => {}
                     }
-                    self.require_attachment(true)?;
                     admission.check()?;
-                    return Ok(submission);
+                    self.require_attachment(
+                        authority
+                            .revalidate_writer_binding(&self.client, &self.proof)
+                            .is_ok(),
+                    )?;
+                    return Ok(WriterAdmission {
+                        _submission: submission,
+                        observer: Some(WifiWriterAttachment {
+                            pid: self.client.pid,
+                            tty: &self.client.tty,
+                            committed,
+                            lost: &self.attachment_lost,
+                        }),
+                    });
                 }
             })
         }

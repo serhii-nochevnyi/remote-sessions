@@ -1,5 +1,6 @@
 use crate::{
     catalog::{WifiPeerStore, wifi_peers},
+    model::ProductIssue,
     wifi_listener::{RuntimeAdmission, WifiListenerIssue},
     wifi_observer::{self, ObserverAuthority, PeerStream, ReadState},
 };
@@ -7,6 +8,7 @@ use remote_sessions_protocol::{
     wifi_keystore::StaticIdentity,
     wifi_wire::{Channel, Message, ObserverEvent, PinStatus, Role, WireError},
 };
+use rusqlite::TransactionBehavior;
 use std::sync::{Arc, Mutex};
 use tokio::{
     sync::oneshot,
@@ -21,8 +23,13 @@ enum Stage {
     Confirmed,
     Approved,
     AwaitingPin,
-    CommittingPin,
     Authorized,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum Activation {
+    Applied,
+    ReadPending,
 }
 
 struct LivePeer {
@@ -45,12 +52,11 @@ pub(super) struct Pairing {
     store: WifiPeerStore,
     live: Mutex<Option<LivePeer>>,
     #[cfg(all(test, target_os = "macos"))]
-    pin_commit_pause: Mutex<Option<PinCommitPause>>,
+    activation_pause: Mutex<Option<ActivationPause>>,
 }
 
 #[cfg(all(test, target_os = "macos"))]
-struct PinCommitPause {
-    admitted: bool,
+struct ActivationPause {
     entered: oneshot::Sender<()>,
     release: oneshot::Receiver<()>,
 }
@@ -61,7 +67,7 @@ impl Pairing {
             store,
             live: Mutex::new(None),
             #[cfg(all(test, target_os = "macos"))]
-            pin_commit_pause: Mutex::new(None),
+            activation_pause: Mutex::new(None),
         }
     }
 
@@ -184,8 +190,9 @@ impl Pairing {
     async fn finish(
         self: &Arc<Self>,
         id: Uuid,
-        connected: impl FnOnce() -> bool + Send + 'static,
-    ) -> Result<(), WireError> {
+        submission: Option<Arc<Mutex<()>>>,
+        probe: impl FnOnce() -> ReadState + Send + 'static,
+    ) -> Result<Activation, WireError> {
         let pairing = Arc::clone(self);
         let saved = self
             .store
@@ -194,33 +201,41 @@ impl Pairing {
                     .peer_key(id, Stage::AwaitingPin)
                     .filter(|_| !cancelled())
                 else {
-                    return Ok(false);
+                    return Ok(None);
                 };
-                let tx = wifi_peers::transaction(db)?;
-                if !wifi_peers::approve(&tx, &key)? {
-                    return Ok(false);
+                // Acquire the catalog write lock before the activation check.
+                // In rollback-journal mode this also waits out existing readers.
+                let proposal = db
+                    .transaction_with_behavior(TransactionBehavior::Exclusive)
+                    .map_err(|_| ProductIssue::CatalogUnavailable)?;
+                if !wifi_peers::approve(&proposal, &key)? {
+                    return Ok(None);
                 }
                 #[cfg(all(test, target_os = "macos"))]
-                pairing.pause_pin_commit(false);
-                {
-                    let mut live = pairing.live.lock().unwrap();
-                    let Some(peer) = current(&mut live, id, Stage::AwaitingPin)
-                        .filter(|_| !cancelled() && connected())
-                    else {
-                        return Ok(false);
-                    };
-                    // This exact handle admitted the transaction. Retirement can
-                    // proceed while SQLite settles and invalidate publication.
-                    peer.stage = Stage::CommittingPin;
+                pairing.pause_activation();
+                // Listener retirement takes this fence before closing the live handle.
+                let _submission = submission.as_ref().map(|lock| lock.lock().unwrap());
+                let mut live = pairing.live.lock().unwrap();
+                let Some(peer) =
+                    current(&mut live, id, Stage::AwaitingPin).filter(|_| !cancelled())
+                else {
+                    return Ok(None);
+                };
+                match probe() {
+                    ReadState::Closed => return Ok(None),
+                    // A frame can precede EOF. Let the channel decode it before activation.
+                    ReadState::Data => return Ok(Some(Activation::ReadPending)),
+                    ReadState::Idle => {}
                 }
-                #[cfg(all(test, target_os = "macos"))]
-                pairing.pause_pin_commit(true);
-                wifi_peers::commit(tx)?;
-                Ok(pairing.advance(id, Stage::CommittingPin, Stage::Authorized))
+                // The live handle owns activation from this check through commit.
+                // Before this point the writes are only an uncommitted proposal.
+                wifi_peers::commit(proposal)?;
+                peer.stage = Stage::Authorized;
+                Ok(Some(Activation::Applied))
             })
             .await;
-        if matches!(saved, Ok(true)) {
-            return Ok(());
+        if let Ok(Some(outcome)) = saved {
+            return Ok(outcome);
         }
         // @invariant: A failed settlement invalidates this exact handle before the caller can continue.
         self.retire(id);
@@ -228,14 +243,10 @@ impl Pairing {
     }
 
     #[cfg(all(test, target_os = "macos"))]
-    pub(super) fn block_pin_commit_fixture(
-        &self,
-        admitted: bool,
-    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    pub(super) fn block_activation_fixture(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (entered, blocked) = oneshot::channel();
         let (release, wait) = oneshot::channel();
-        *self.pin_commit_pause.lock().unwrap() = Some(PinCommitPause {
-            admitted,
+        *self.activation_pause.lock().unwrap() = Some(ActivationPause {
             entered,
             release: wait,
         });
@@ -243,12 +254,8 @@ impl Pairing {
     }
 
     #[cfg(all(test, target_os = "macos"))]
-    fn pause_pin_commit(&self, admitted: bool) {
-        let pause = self
-            .pin_commit_pause
-            .lock()
-            .unwrap()
-            .take_if(|pause| pause.admitted == admitted);
+    fn pause_activation(&self) {
+        let pause = self.activation_pause.lock().unwrap().take();
         if let Some(pause) = pause {
             let _ = pause.entered.send(());
             let _ = pause.release.blocking_recv();
@@ -330,6 +337,9 @@ pub(super) async fn respond_observer<S: PeerStream>(
     let id = Uuid::new_v4();
     let key = *channel.peer_static();
     let expires = channel.approval_deadline();
+    let submission = authority
+        .as_ref()
+        .and_then(ObserverAuthority::writer_submission);
     let (cancel, mut retired) = oneshot::channel();
     {
         let mut live = pairing.live.lock().unwrap();
@@ -367,18 +377,24 @@ pub(super) async fn respond_observer<S: PeerStream>(
                 if channel.next_pairing_message().await? != Message::PinStored {
                     return Err(WireError::Message);
                 }
-                let check_listener = admission.clone();
-                let check_transport = Arc::clone(&probe);
-                let finish = pairing.finish(id, move || {
-                    check_listener() != RuntimeAdmission::Closed
-                        && !matches!(check_transport(), ReadState::Closed)
-                });
-                // This reader handles the shared heartbeat frames and only
-                // yields to the catalog between frames. Any application frame
-                // before the final HostHello terminates this pending attempt.
-                match channel.next_observer_event(finish).await? {
-                    ObserverEvent::Ready(saved) => saved?,
-                    ObserverEvent::Message(_) => return Err(WireError::Message),
+                loop {
+                    let check_listener = admission.clone();
+                    let check_transport = Arc::clone(&probe);
+                    let finish = pairing.finish(id, submission.cloned(), move || {
+                        if check_listener() == RuntimeAdmission::Closed {
+                            return ReadState::Closed;
+                        }
+                        check_transport()
+                    });
+                    // The channel handles heartbeats between activation attempts.
+                    match channel.next_observer_event(finish).await? {
+                        ObserverEvent::Ready(saved) => {
+                            if saved? == Activation::Applied {
+                                break;
+                            }
+                        }
+                        ObserverEvent::Message(_) => return Err(WireError::Message),
+                    }
                 }
             }
             if admission() == RuntimeAdmission::Closed {
@@ -422,7 +438,10 @@ mod tests {
             _cancel_on_remove: cancel,
         });
 
-        assert_eq!(pairing.finish(id, || true).await, Err(WireError::Closed));
+        assert_eq!(
+            pairing.finish(id, None, || ReadState::Idle).await,
+            Err(WireError::Closed)
+        );
         assert_eq!(
             retired.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
@@ -471,14 +490,26 @@ mod tests {
             _cancel_on_remove: cancel,
         });
 
-        assert_eq!(pairing.finish(id, || true).await, Err(WireError::Closed));
+        assert_eq!(
+            pairing.finish(id, None, || ReadState::Data).await,
+            Ok(Activation::ReadPending)
+        );
+        assert_eq!(pairing.status().handle, Some(id));
+        assert_eq!(pairing.paired_phone().await.unwrap(), approved);
+        assert_eq!(
+            pairing.finish(id, None, || ReadState::Idle).await,
+            Err(WireError::Closed)
+        );
         assert!(pairing.status().handle.is_none());
         assert_eq!(
             retired.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
         );
         assert!(pairing.peer_key(id, Stage::Authorized).is_none());
-        assert_eq!(pairing.finish(id, || true).await, Err(WireError::Closed));
+        assert_eq!(
+            pairing.finish(id, None, || ReadState::Idle).await,
+            Err(WireError::Closed)
+        );
         assert_eq!(pairing.paired_phone().await.unwrap(), approved);
         assert_eq!(
             pairing
