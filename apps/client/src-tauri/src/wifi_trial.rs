@@ -128,10 +128,21 @@ async fn wifi_phone_type(
     action: PhoneTypedAction,
     owner: State<'_, PhoneOwner>,
 ) -> Result<PhoneInputReceipt, PhoneCommandError> {
-    scoped(&owner, &connection_id, |phone| {
+    let response = {
+        let active = owner.0.lock().await;
+        let Some(phone) = active.as_ref().filter(|phone| phone.id() == &connection_id) else {
+            return Ok(PhoneInputReceipt::Rejected);
+        };
         phone.type_action(scope, action)
-    })
-    .await
+    };
+    // The response belongs to the submitted action even if the owner now
+    // holds a different connection. Core returns Unknown for a possible send.
+    match response.await {
+        Err(PhoneCommandError::Unavailable | PhoneCommandError::InvalidInput) => {
+            Ok(PhoneInputReceipt::Rejected)
+        }
+        result => result,
+    }
 }
 
 #[tauri::command]

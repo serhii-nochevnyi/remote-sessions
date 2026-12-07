@@ -14,8 +14,9 @@ const closed = { state: "disconnected" } as const;
 
 function deferred() {
   let resolve!: (value: unknown) => void;
-  const promise = new Promise<unknown>(settle => { resolve = settle; });
-  return { promise, resolve };
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<unknown>((settle, fail) => { resolve = settle; reject = fail; });
+  return { promise, resolve, reject };
 }
 
 test("W4 pairing keeps attempts and approval scoped", async () => {
@@ -732,6 +733,7 @@ test("W4 deliberate input rejects stale or untrusted actions", async () => {
   receipt = deferred();
   const late = flow.typeText(first, text("g"));
   await flow.disconnect();
+  assert.equal(view().inputReceipt, null);
   const count = actions().length;
   await flow.reconnect(addressA);
   const current = view().observer.attachment;
@@ -745,7 +747,7 @@ test("W4 deliberate input rejects stale or untrusted actions", async () => {
   await late;
   assert.equal(actions().length, count);
   assert.equal(view().control.phase, "read_only");
-  assert.equal(view().inputReceipt, "unknown");
+  assert.equal(view().inputReceipt, "accepted");
   await acquire(current);
   assert.deepEqual(lastAction(), {
     command: "wifi_phone_request_control", args: { connectionId: "2", scope: fresh.scope },
@@ -757,6 +759,7 @@ test("W4 input receipt survives detach and disconnect, and idle grant loss stays
   const hexId = (id: number) => id.toString(16).padStart(32, "0");
   const target = { sessionId: hexId(1), runtimeId: hexId(2) };
   let nextViewId = 3;
+  let nextConnectionId = 2;
   const attach = () => ({
     target, scope: { viewId: hexId(nextViewId++), epoch: hexId(nextViewId++) }, cols: 80, rows: 24, readOnly: true,
   });
@@ -773,7 +776,7 @@ test("W4 input receipt survives detach and disconnect, and idle grant loss stays
         return inputResponse;
       case "wifi_phone_detach": return undefined;
       case "wifi_phone_disconnect": return closed;
-      case "wifi_phone_reconnect": return { connectionId: "2", attachment: attach() };
+      case "wifi_phone_reconnect": return { connectionId: String(nextConnectionId++), attachment: attach() };
       default: throw new Error(command);
     }
   });
@@ -826,25 +829,44 @@ test("W4 input receipt survives detach and disconnect, and idle grant loss stays
   assert.equal(view().control.phase, "read_only");
   assert.equal(inputMessage(), "Mac прийняв введення.");
 
+  for (const receipt of ["accepted", "rejected", "unknown", null]) {
+    await flow.reconnect(addressA);
+    const attachment = currentAttachment();
+    assert.equal(view().control.phase, "read_only");
+    await flow.typeKey(attachment, "ArrowLeft", trusted);
+    await flow.requestControl(attachment, trusted);
+    const pendingReceipt = deferred();
+    inputResponse = pendingReceipt.promise;
+    const input = flow.typeKey(attachment, "ArrowLeft", trusted);
+    await flow.disconnect();
+    assert.equal(view().control.phase, "read_only");
+    assert.equal(inputMessage(), null);
+    await flow.typeKey(attachment, "ArrowLeft", trusted);
+    if (receipt === null) pendingReceipt.reject(new Error("Native response unavailable"));
+    else pendingReceipt.resolve(receipt);
+    await input;
+    assert.equal(view().inputReceipt, receipt ?? "unknown");
+    assert.equal(view().control.phase, "read_only");
+  }
+  assert.equal(sends.length, 6);
+
   await flow.reconnect(addressA);
-  const third = currentAttachment();
-  assert.equal(view().control.phase, "read_only");
-  await flow.typeKey(third, "ArrowLeft", trusted);
-  await flow.requestControl(third, trusted);
-  assert.equal(view().control.phase, "held");
-  assert.equal(sends.length, 2);
-  const pendingReceipt = deferred();
-  inputResponse = pendingReceipt.promise;
-  const unresolved = flow.typeKey(third, "ArrowLeft", trusted);
-  inputResponse = "accepted";
+  const retiring = currentAttachment();
+  await flow.requestControl(retiring, trusted);
+  const lateReceipt = deferred();
+  inputResponse = lateReceipt.promise;
+  const late = flow.typeKey(retiring, "ArrowLeft", trusted);
   await flow.disconnect();
-  assert.equal(view().control.phase, "read_only");
-  assert.equal(inputMessage(), "Доставку попереднього введення не підтверджено.");
-  await flow.typeKey(third, "ArrowLeft", trusted);
-  pendingReceipt.resolve("accepted");
-  await unresolved;
-  assert.equal(inputMessage(), "Доставку попереднього введення не підтверджено.");
-  assert.equal(sends.length, 3);
+  await flow.reconnect(addressA);
+  const fresh = currentAttachment();
+  await flow.requestControl(fresh, trusted);
+  inputResponse = "accepted";
+  await flow.typeKey(fresh, "ArrowRight", trusted);
+  lateReceipt.resolve("rejected");
+  await late;
+  assert.equal(view().inputReceipt, "accepted");
+  assert.equal(view().control.phase, "held");
+  assert.equal(sends.length, 8);
 });
 
 test("W4 observer grid is applied in order without replacing the View or invoking resize", async () => {

@@ -338,7 +338,7 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
   let starting: Promise<unknown> | null = null;
   let stream: { readonly terminal: WifiTerminal; sequence: number; reading: boolean } | null = null;
   let controlAcquisition = 0;
-  let pendingInput: Promise<WifiInputReceipt> | null = null;
+  let pendingInput: { readonly connectionId: string; readonly request: Promise<WifiInputReceipt> } | null = null;
 
   const connection = () => view.status.state === "connected" ? view.status.connectionId : null;
 
@@ -350,11 +350,6 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
 
   function publish(status: PhoneViewStatus, action: PhoneAction, observer: ObserverView,
     control = view.control, inputReceipt = view.inputReceipt) {
-    const next = status.state === "connected" ? status.connectionId : null;
-    if (connection() !== next && pendingInput) {
-      pendingInput = null;
-      inputReceipt = "unknown";
-    }
     if (observer.attachment !== view.observer.attachment) {
       retireTerminal();
       control = readOnlyControl;
@@ -379,20 +374,20 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
 
   async function type(attachment: WifiAttachment, action: WifiTypedAction) {
     const id = controlConnection(attachment);
-    if (!id || view.control.phase !== "held" || pendingInput) return;
-    const request = client.type(id, attachment.scope, action);
-    pendingInput = request;
+    if (!id || view.control.phase !== "held" || pendingInput?.connectionId === id) return;
+    const attempt = { connectionId: id, request: client.type(id, attachment.scope, action) };
+    pendingInput = attempt;
     const sending = updateControl({ phase: "sending", notice: null }, null);
     try {
-      const receipt = await request;
-      if (pendingInput !== request) return;
+      const receipt = await attempt.request;
+      if (pendingInput !== attempt) return;
       pendingInput = null;
       updateControl(view.control === sending ? {
         phase: receipt === "accepted" || receipt === "busy" ? "held" : "read_only",
         notice: null,
       } : view.control, receipt);
     } catch {
-      if (pendingInput !== request) return;
+      if (pendingInput !== attempt) return;
       pendingInput = null;
       const stillSending = view.control === sending;
       updateControl(stillSending ? readOnlyControl : view.control, "unknown");
