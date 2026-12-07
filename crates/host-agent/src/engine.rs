@@ -115,8 +115,10 @@ impl InputOutcome {
 }
 
 pub(crate) struct WriterAdmission<'a> {
-    pub _submission: MutexGuard<'a, ()>,
+    pub submission: MutexGuard<'a, ()>,
     pub observer: Option<WifiWriterAttachment<'a>>,
+    // Buffered transport data requires a new read fence before trying again.
+    pub ready_to_submit: Box<dyn FnOnce() -> Result<bool> + Send + 'a>,
 }
 
 #[derive(Clone, Copy)]
@@ -170,15 +172,26 @@ pub(crate) type WriterCheck<'a> = dyn Fn(&TerminalTarget, ServerGeneration, Comm
     + Sync
     + 'a;
 
-async fn check_wifi_writer<'a>(
+async fn prepare_wifi_submission<'a, T>(
     check: Option<&WriterCheck<'a>>,
     read: &GeometryReadback,
-) -> Result<Option<WriterAdmission<'a>>> {
-    match check {
-        Some(check) => check(&read.target, read.server, read.committed)
-            .await
-            .map(Some),
-        None => Ok(None),
+    mut prepare: impl FnMut(Option<WifiWriterAttachment<'a>>) -> T,
+) -> Result<(T, Option<MutexGuard<'a, ()>>)> {
+    let Some(check) = check else {
+        return Ok((prepare(None), None));
+    };
+    loop {
+        let WriterAdmission {
+            submission,
+            observer,
+            ready_to_submit,
+        } = check(&read.target, read.server, read.committed).await?;
+        let prepared = prepare(observer);
+        // Callers keep the guard through the mutation. The mutation's result
+        // settles the action once it crosses this admission check.
+        if ready_to_submit()? {
+            return Ok((prepared, Some(submission)));
+        }
     }
 }
 
@@ -6688,7 +6701,7 @@ impl Engine {
             "set-option -p {conditional_absence}-t {pane} {EPOCH_OPTION} {} ; set-option -p -t {pane} {PASTE_OPTION} {ready} ; {witness}",
             epoch_text(Some(successor)),
         );
-        let submit = |guard: &str| -> Result<Option<tokio::process::Child>> {
+        let submit = |mut command: Command| -> Result<Option<tokio::process::Child>> {
             #[cfg(test)]
             if let Some(fixture) = &self.wifi_writer_fixture {
                 if let Some(before) = &fixture.before_epoch_submission {
@@ -6700,22 +6713,25 @@ impl Engine {
                 read.paste_marker.clone_from(&ready);
                 return Ok(None);
             }
-            Ok(Some(
-                self.tmux_command(&["if-shell", "-F", "-t", pane, guard, &branch])
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()?,
-            ))
+            Ok(Some(command.spawn()?))
         };
         let guard = self.paste_guard(from);
         let (child, observer) = {
-            let admission = check_wifi_writer(check, from).await?;
-            let observer = admission.as_ref().and_then(|admission| admission.observer);
-            let guard = match observer {
-                Some(observer) => format_all([guard, observer.tmux_guard(&from.name)]),
-                None => guard,
-            };
-            (submit(&guard)?, observer)
+            let ((command, observer), _submission) =
+                prepare_wifi_submission(check, from, |observer| {
+                    let guard = match observer {
+                        Some(observer) => {
+                            format_all([guard.clone(), observer.tmux_guard(&from.name)])
+                        }
+                        None => guard.clone(),
+                    };
+                    let mut command =
+                        self.tmux_command(&["if-shell", "-F", "-t", pane, &guard, &branch]);
+                    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+                    (command, observer)
+                })
+                .await?;
+            (submit(command)?, observer)
         };
         if let Some(child) = child {
             let reply = Self::collect_tmux_output(
@@ -6779,7 +6795,7 @@ impl Engine {
             Err(_) if lane.has_paste_hold() => return Ok(control_hold()),
             Err(error) => return Err(error),
         };
-        drop(check_wifi_writer(check, &read).await?);
+        drop(prepare_wifi_submission(check, &read, |_| ()).await?);
         if let Err(error) = self.authorize_terminal_writer(&read, catalog).await {
             return read.writer_refusal(error);
         }
@@ -6859,10 +6875,10 @@ impl Engine {
         let after = self.rotate_epoch_checked(&read, epoch, check).await?;
         self.sample_provider(&after).await?;
         let native = terminal.is_some();
-        let _admission = check_wifi_writer(check, &after).await?;
-        let token = self
-            .owners()
-            .grant(runtime_id, terminal, Some(epoch), self.now())?;
+        let (mut owners, _submission) =
+            prepare_wifi_submission(check, &after, |_| self.owners()).await?;
+        let token = owners.grant(runtime_id, terminal, Some(epoch), self.now())?;
+        drop(owners);
         self.expire_writer(runtime_id, token, &lock);
         lane.confirmed = Some((after.target, epoch));
         lane.reconcile = false;
@@ -7048,8 +7064,8 @@ impl Engine {
             self.owners().release(runtime_id, token);
             return Ok(control_recovering(hold));
         }
-        let _admission = check_wifi_writer(check, &read).await?;
-        let mut owners = self.owners();
+        let (mut owners, _submission) =
+            prepare_wifi_submission(check, &read, |_| self.owners()).await?;
         if let Err(error) = owners.renew(runtime_id, token, self.now()) {
             owners.release(runtime_id, token);
             return Err(error);
@@ -7099,29 +7115,29 @@ impl Engine {
             branch.push_str(&pane_witness(pane, "rs-input-accepted"));
             let guard = format_all([self.paste_guard(&read), format_equal("pane_input_off", 0)]);
             let (child, observer) = {
-                let admission = check_wifi_writer(check, &read).await?;
-                let observer = admission.as_ref().and_then(|admission| admission.observer);
-                let mut rejection = None;
-                let guard = if let Some(observer) = observer {
-                    let attachment = observer.tmux_guard(&read.name);
-                    rejection = Some(format!(
-                        "if-shell -F -t {pane} {} {} {}",
-                        tmux_word(&attachment),
-                        tmux_word(&rejection_witness(pane, "rs-input-rejected")),
-                        tmux_word(&rejection_witness(pane, "rs-observer-changed")),
-                    ));
-                    format_all([guard, attachment])
-                } else {
-                    guard
-                };
+                let ((guard, rejection, observer, mut owners), _submission) =
+                    prepare_wifi_submission(check, &read, |observer| {
+                        let (guard, rejection) = if let Some(observer) = observer {
+                            let attachment = observer.tmux_guard(&read.name);
+                            let rejection = format!(
+                                "if-shell -F -t {pane} {} {} {}",
+                                tmux_word(&attachment),
+                                tmux_word(&rejection_witness(pane, "rs-input-rejected")),
+                                tmux_word(&rejection_witness(pane, "rs-observer-changed")),
+                            );
+                            (format_all([guard.clone(), attachment]), Some(rejection))
+                        } else {
+                            (guard.clone(), None)
+                        };
+                        (guard, rejection, observer, self.owners())
+                    })
+                    .await?;
+                owners.input(runtime_id, token, sequence, self.now())?;
+                owners.discard_stage(runtime_id, token);
+                drop(owners);
                 let mut args = vec!["if-shell", "-F", "-t", pane, &guard, &branch];
                 if let Some(rejection) = &rejection {
                     args.push(rejection);
-                }
-                {
-                    let mut owners = self.owners();
-                    owners.input(runtime_id, token, sequence, self.now())?;
-                    owners.discard_stage(runtime_id, token);
                 }
                 #[cfg(test)]
                 if let Some(fixture) = &self.wifi_writer_fixture {
@@ -8483,14 +8499,16 @@ mod tests {
                     let retired = retirement.lock().unwrap().take().unwrap();
                     tokio::time::timeout(Duration::from_secs(1), retired).await??;
                 }
-                let guard = listener.submission.try_lock().unwrap();
-                ensure!(
-                    listener.listening.load(Ordering::Acquire),
-                    "listener retired"
-                );
                 Ok(WriterAdmission {
-                    _submission: guard,
+                    submission: listener.submission.try_lock().unwrap(),
                     observer: None,
+                    ready_to_submit: Box::new(|| {
+                        ensure!(
+                            listener.listening.load(Ordering::Acquire),
+                            "listener retired"
+                        );
+                        Ok(true)
+                    }),
                 })
             })
         };

@@ -240,54 +240,51 @@ impl View {
                 && server == self.proof.server
                 && committed == self.proof.committed;
             Box::pin(async move {
-                loop {
-                    admission.check()?;
-                    admission.fence_read().await?;
-                    let verified = tokio::select! {
-                        biased;
-                        _ = admission.ended() => anyhow::bail!("Wi-Fi peer admission ended"),
-                        verified = async {
-                            exact && authority
-                                .verify_writer_binding(
-                                    self.target, &self.client, &self.proof, admission.deadline,
-                                )
-                                .await
-                                .is_ok()
-                        } => verified,
-                    };
-                    let submission = control
-                        .listener
-                        .submission
-                        .try_lock()
-                        .map_err(|_| anyhow::anyhow!("Wi-Fi submission unavailable"))?;
-                    self.require_attachment(verified && queue_generation == self.grid.generation)?;
-                    ensure!(
-                        control.listening() && scope_matches(),
-                        "Wi-Fi writer scope changed"
-                    );
-                    // The async proof can outlive the fence acknowledgment.
-                    // Poll again under the Engine's submission guard.
-                    match admission.read_fence.map(|fence| (fence.probe)()) {
-                        Some(ReadState::Data) => continue,
-                        Some(ReadState::Closed) => anyhow::bail!("Wi-Fi peer closed"),
-                        Some(ReadState::Idle) | None => {}
-                    }
-                    admission.check()?;
-                    self.require_attachment(
-                        authority
-                            .revalidate_writer_binding(&self.client, &self.proof)
-                            .is_ok(),
-                    )?;
-                    return Ok(WriterAdmission {
-                        _submission: submission,
-                        observer: Some(WifiWriterAttachment {
-                            pid: self.client.pid,
-                            tty: &self.client.tty,
-                            committed,
-                            lost: &self.attachment_lost,
-                        }),
-                    });
-                }
+                admission.check()?;
+                admission.fence_read().await?;
+                let verified = tokio::select! {
+                    biased;
+                    _ = admission.ended() => anyhow::bail!("Wi-Fi peer admission ended"),
+                    verified = async {
+                        exact && authority
+                            .verify_writer_binding(
+                                self.target, &self.client, &self.proof, admission.deadline,
+                            )
+                            .await
+                            .is_ok()
+                    } => verified,
+                };
+                let submission = control
+                    .listener
+                    .submission
+                    .try_lock()
+                    .map_err(|_| anyhow::anyhow!("Wi-Fi submission unavailable"))?;
+                self.require_attachment(verified && queue_generation == self.grid.generation)?;
+                ensure!(scope_matches(), "Wi-Fi writer scope changed");
+                self.require_attachment(
+                    authority
+                        .revalidate_writer_binding(&self.client, &self.proof)
+                        .is_ok(),
+                )?;
+                Ok(WriterAdmission {
+                    submission,
+                    observer: Some(WifiWriterAttachment {
+                        pid: self.client.pid,
+                        tty: &self.client.tty,
+                        committed,
+                        lost: &self.attachment_lost,
+                    }),
+                    ready_to_submit: Box::new(move || {
+                        ensure!(control.listening(), "Wi-Fi listener is disabled");
+                        let state = admission.read_fence.map(|fence| (fence.probe)());
+                        if matches!(state, Some(ReadState::Closed)) {
+                            self.attachment_lost.store(true, Ordering::Release);
+                            anyhow::bail!("Wi-Fi peer closed");
+                        }
+                        admission.check()?;
+                        Ok(!matches!(state, Some(ReadState::Data)))
+                    }),
+                })
             })
         }
     }
@@ -528,4 +525,257 @@ fn terminal_bytes(action: TerminalAction, scalar: &mut [u8; 4]) -> Result<&[u8]>
         "Invalid terminal input length"
     );
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        model::TerminalSize,
+        terminal_attachment::pty_size,
+        wifi_observer::{
+            InventoryPage, ObserverClient, OpenObserver, PeerTransport, ProvenObserver, attach,
+        },
+    };
+    use std::{
+        future::poll_fn,
+        io::{self, Read},
+        pin::Pin,
+        sync::atomic::{AtomicBool, AtomicUsize},
+        task::Poll,
+        time::Duration,
+    };
+    use tokio::{
+        io::{AsyncRead, DuplexStream, ReadBuf, duplex},
+        sync::mpsc,
+    };
+
+    struct IdlePty {
+        _slave: Box<dyn portable_pty::SlavePty + Send>,
+    }
+
+    impl Read for IdlePty {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+
+    struct WriterFixture {
+        proof: ProvenObserver,
+        engine: Arc<Engine>,
+        listener: ListenerControl,
+        peer: Arc<Mutex<Option<DuplexStream>>>,
+        close_on_revalidation: AtomicBool,
+    }
+
+    impl ObserverAuthority for WriterFixture {
+        async fn inventory(&self, _: Option<Uuid>) -> Result<InventoryPage> {
+            unreachable!("inventory is outside this fixture")
+        }
+
+        async fn open(&self, target: ManagedTarget) -> Result<OpenObserver> {
+            assert_eq!(
+                target.runtime_id,
+                self.proof.terminal.runtime_id.into_bytes()
+            );
+            let pair =
+                portable_pty::native_pty_system().openpty(pty_size(self.proof.committed.size))?;
+            let tty = pair.master.tty_name().unwrap();
+            Ok(OpenObserver {
+                proof: self.proof.clone(),
+                reader: Box::new(IdlePty { _slave: pair.slave }),
+                client: ObserverClient {
+                    pid: 44,
+                    start: 5,
+                    device: crate::engine::tty_identity(&std::fs::symlink_metadata(&tty)?)?,
+                    tty,
+                    master: Mutex::new(pair.master),
+                },
+            })
+        }
+
+        async fn resolve_attachment(
+            &self,
+            _: ManagedTarget,
+            _: &ObserverClient,
+        ) -> Result<ProvenObserver> {
+            Ok(self.proof.clone())
+        }
+
+        async fn verify_writer_binding(
+            &self,
+            _: ManagedTarget,
+            client: &ObserverClient,
+            proof: &ProvenObserver,
+            _: Instant,
+        ) -> Result<()> {
+            client.verify_pty(proof.committed.size)
+        }
+
+        fn revalidate_writer_binding(
+            &self,
+            client: &ObserverClient,
+            proof: &ProvenObserver,
+        ) -> Result<()> {
+            assert!(self.listener.submission.try_lock().is_err());
+            client.verify_pty(proof.committed.size)?;
+            if self.close_on_revalidation.swap(false, Ordering::SeqCst) {
+                drop(self.peer.lock().unwrap().take().unwrap());
+            }
+            assert_eq!(client.start, 5);
+            Ok(())
+        }
+
+        fn control(&self) -> Option<ControlAuthority<'_>> {
+            Some(ControlAuthority::fixture(&self.engine, &self.listener))
+        }
+
+        fn writer_submission(&self) -> Option<&Arc<Mutex<()>>> {
+            Some(&self.listener.submission)
+        }
+    }
+
+    #[tokio::test]
+    async fn w4_transport_close_during_revalidation_is_fenced_at_input_submission() {
+        for close_during_revalidation in [true, false] {
+            let (phone, host) = duplex(64);
+            let mut host = PeerTransport::new(host);
+            let probe = host.admission_probe();
+            poll_fn(|cx| {
+                let mut byte = [0];
+                let mut buf = ReadBuf::new(&mut byte);
+                assert!(Pin::new(&mut host).poll_read(cx, &mut buf).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            let (requests, mut fences) = mpsc::channel::<oneshot::Sender<()>>(1);
+            // Acknowledge read fences while leaving the transport to the final probe.
+            let fence_reader = tokio::spawn(async move {
+                while let Some(fence) = fences.recv().await {
+                    let _ = fence.send(());
+                }
+            });
+            let runtime_id = Uuid::new_v4();
+            let generation = Uuid::new_v4();
+            let target = ManagedTarget {
+                session_id: Uuid::new_v4().into_bytes(),
+                runtime_id: runtime_id.into_bytes(),
+            };
+            let proof = ProvenObserver {
+                terminal: TerminalTarget {
+                    runtime_id,
+                    generation,
+                    session: "$1".into(),
+                    window: "@2".into(),
+                    pane: "%3".into(),
+                    pid: 21,
+                    process_start: 22,
+                },
+                server: ServerGeneration {
+                    pid: 19,
+                    start: 20,
+                    token: generation,
+                },
+                committed: CommittedGeometry {
+                    size: TerminalSize { cols: 80, rows: 24 },
+                    revision: 0,
+                    intent: None,
+                },
+            };
+            let peer = Arc::new(Mutex::new(Some(phone)));
+            let submitted_peer = peer.clone();
+            let submissions = Arc::new(AtomicUsize::new(0));
+            let sent = submissions.clone();
+            let listener = ListenerControl::new(None);
+            let submission = listener.submission.clone();
+            let engine = Engine::new("unused-tmux".into(), "unused-socket".into())
+                .with_wifi_writer_fixture(&proof, move |_| {
+                    assert!(matches!(
+                        submission.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    ));
+                    sent.fetch_add(1, Ordering::SeqCst);
+                    drop(submitted_peer.lock().unwrap().take());
+                    Ok("rs-input-accepted".into())
+                });
+            let fixture = WriterFixture {
+                proof,
+                engine: Arc::new(engine),
+                listener,
+                peer,
+                close_on_revalidation: AtomicBool::new(false),
+            };
+            let (_lifetime, retired) = PeerLifetime::new(Some(&fixture.listener.submission));
+            let view = attach(&fixture, target, retired.clone()).await.unwrap();
+            let scope = view.scope;
+            let mut connection = Connection {
+                peer: ControlPeer {
+                    key: [0; 32],
+                    epoch: [0; 32],
+                },
+                retired,
+                read_fence: Some(ReadFence {
+                    requests,
+                    probe: Box::new(probe),
+                }),
+                continuation: None,
+                view: Some(view),
+            };
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let ObserverMessage::ControlGranted { grant } = connection
+                .request_control(&fixture, target, scope, deadline)
+                .await
+            else {
+                panic!("phone writer grant missing");
+            };
+            let token = connection
+                .view
+                .as_ref()
+                .unwrap()
+                .grant
+                .as_ref()
+                .unwrap()
+                .token;
+            fixture
+                .close_on_revalidation
+                .store(close_during_revalidation, Ordering::SeqCst);
+            let disposition = if close_during_revalidation {
+                InputDisposition::Rejected
+            } else {
+                InputDisposition::Accepted
+            };
+            assert_eq!(
+                connection
+                    .terminal_input(&fixture, grant, 0, TerminalAction::Scalar('x'), deadline)
+                    .await,
+                ObserverMessage::InputDisposition {
+                    grant,
+                    sequence: 0,
+                    disposition
+                }
+            );
+            assert!(matches!(
+                (connection.read_fence.as_ref().unwrap().probe)(),
+                ReadState::Closed
+            ));
+            let view = connection.view.as_ref().unwrap();
+            assert_eq!(
+                view.attachment_lost.load(Ordering::Acquire),
+                close_during_revalidation
+            );
+            assert_eq!(
+                submissions.load(Ordering::SeqCst),
+                usize::from(!close_during_revalidation)
+            );
+            assert_eq!(
+                fixture
+                    .engine
+                    .wifi_writer_deadline(runtime_id, token)
+                    .is_none(),
+                close_during_revalidation
+            );
+            drop(connection);
+            fence_reader.await.unwrap();
+        }
+    }
 }
