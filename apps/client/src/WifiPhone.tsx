@@ -58,7 +58,6 @@ function PhoneControls({ attachment, control, flow }: {
       if (!composing && document.visibilityState === "visible") void flow.typeText(attachment, event);
     };
     const clearEdit = () => { element.value = ""; };
-    // Use the DOM event so inputType and isComposing come from WebKit.
     element.addEventListener("beforeinput", beforeInput);
     element.addEventListener("compositionstart", startComposition);
     element.addEventListener("compositionend", endComposition);
