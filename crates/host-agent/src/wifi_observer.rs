@@ -2,10 +2,8 @@ use crate::{
     catalog::{CatalogLane, ServerGeneration},
     engine::Engine,
     model::{TerminalSize, TerminalTarget},
-    terminal_attachment::{LaunchedAttachment, poll_child},
 };
 use anyhow::{Result, ensure};
-use portable_pty::{Child, MasterPty};
 use remote_sessions_protocol::wifi_wire::{
     Channel, InventoryCursor, MAX_INVENTORY_ROWS, MAX_OUTPUT_BYTES, MAX_VIEW_OUTPUT_CHUNKS,
     ManagedSession, ManagedTarget, ObserverEvent, ObserverMessage, ObserverScope, ObserverStatus,
@@ -51,31 +49,7 @@ pub(super) trait ObserverAuthority: Send + Sync + 'static {
     fn inventory(&self, after: Option<Uuid>) -> impl Future<Output = Result<InventoryPage>> + Send;
     fn resolve(&self, target: ManagedTarget)
     -> impl Future<Output = Result<ProvenObserver>> + Send;
-    fn open(&self, target: &ProvenObserver) -> Result<ObserverReader>;
-}
-
-pub(super) struct ObserverReader {
-    reader: Box<dyn Read + Send>,
-    _attachment: Box<dyn Send>,
-}
-
-struct ObserverChild {
-    master: Option<Box<dyn MasterPty + Send>>,
-    child: Option<Box<dyn Child + Send + Sync>>,
-}
-
-impl Drop for ObserverChild {
-    fn drop(&mut self) {
-        drop(self.master.take());
-        if let Some(mut child) = self.child.take() {
-            tokio::task::spawn_blocking(move || {
-                let mut signalled = false;
-                while !poll_child(child.as_mut(), &mut signalled) {
-                    std::thread::sleep(PTY_POLL);
-                }
-            });
-        }
-    }
+    fn open(&self, target: &ProvenObserver) -> Result<impl Read + Send + 'static>;
 }
 
 #[derive(Clone)]
@@ -104,20 +78,10 @@ impl ObserverAuthority for InstalledObserver {
             .await
     }
 
-    fn open(&self, target: &ProvenObserver) -> Result<ObserverReader> {
-        let LaunchedAttachment {
-            reader,
-            master,
-            child,
-            ..
-        } = self.engine.wifi_observer_attachment(target)?.launch()?;
-        Ok(ObserverReader {
-            reader,
-            _attachment: Box::new(ObserverChild {
-                master: Some(master),
-                child: Some(child),
-            }),
-        })
+    fn open(&self, target: &ProvenObserver) -> Result<impl Read + Send + 'static> {
+        self.engine
+            .wifi_observer_attachment(target)?
+            .launch_observer()
     }
 }
 
@@ -132,7 +96,11 @@ struct View {
 }
 
 impl View {
-    fn start(target: ManagedTarget, proof: ProvenObserver, mut reader: ObserverReader) -> Self {
+    fn start(
+        target: ManagedTarget,
+        proof: ProvenObserver,
+        mut reader: impl Read + Send + 'static,
+    ) -> Self {
         let scope = ObserverScope {
             view_id: *Uuid::new_v4().as_bytes(),
             epoch: *Uuid::new_v4().as_bytes(),
@@ -143,7 +111,7 @@ impl View {
         let producer = tokio::spawn(async move {
             let mut buffer = [0; MAX_OUTPUT_BYTES];
             loop {
-                match reader.reader.read(&mut buffer) {
+                match reader.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(count) => match sender.try_send(buffer[..count].to_vec()) {
                         Ok(()) => {}
@@ -374,6 +342,7 @@ mod tests {
         rows: Vec<ManagedSession>,
         inventory_calls: AtomicUsize,
         resolutions: AtomicUsize,
+        server_replaced: AtomicBool,
         reads: Arc<AtomicUsize>,
         views: Mutex<FixtureViews>,
     }
@@ -393,6 +362,7 @@ mod tests {
     struct FixtureReader {
         output: fixture_channel::Receiver<Vec<u8>>,
         reads: Arc<AtomicUsize>,
+        _attachment: PhoneAttachment,
     }
 
     impl Read for FixtureReader {
@@ -471,6 +441,7 @@ mod tests {
                 rows,
                 inventory_calls: AtomicUsize::new(0),
                 resolutions: AtomicUsize::new(0),
+                server_replaced: AtomicBool::new(false),
                 reads: Arc::new(AtomicUsize::new(0)),
                 views: Mutex::default(),
             }))
@@ -518,22 +489,24 @@ mod tests {
         async fn resolve(&self, target: ManagedTarget) -> Result<ProvenObserver> {
             ensure!(target == self.0.target, "Fixture exact Runtime changed");
             self.0.resolutions.fetch_add(1, Ordering::SeqCst);
-            Ok(self.0.proof.clone())
+            let mut proof = self.0.proof.clone();
+            if self.0.server_replaced.load(Ordering::SeqCst) {
+                proof.server.pid += 1;
+            }
+            Ok(proof)
         }
 
-        fn open(&self, proof: &ProvenObserver) -> Result<ObserverReader> {
+        fn open(&self, proof: &ProvenObserver) -> Result<impl Read + Send + 'static> {
             assert!(proof.same_target(&self.0.proof));
             let (send, receive) = fixture_channel::channel();
             let mut views = self.0.views.lock().unwrap();
             let id = views.next_phone;
             views.next_phone += 1;
             views.phone.insert(id, send);
-            Ok(ObserverReader {
-                reader: Box::new(FixtureReader {
-                    output: receive,
-                    reads: self.0.reads.clone(),
-                }),
-                _attachment: Box::new(PhoneAttachment(self.clone(), id)),
+            Ok(FixtureReader {
+                output: receive,
+                reads: self.0.reads.clone(),
+                _attachment: PhoneAttachment(self.clone(), id),
             })
         }
     }
@@ -835,13 +808,23 @@ mod tests {
             let (mut phone, revoked) =
                 connect(&pair, &host, Some(fixture.clone()), PinStatus::PinnedMatch).await;
             assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
+            let scope = attach_phone(&mut phone, target).await;
+            fixture.0.server_replaced.store(true, Ordering::SeqCst);
+            fixture.emit(target, b"output with stale server proof");
+            assert_eq!(mac.1.try_recv().unwrap(), b"output with stale server proof");
+            assert_eq!(
+                phone.next_observer_message().await,
+                Ok(super::status(Some(scope), ObserverStatus::Unavailable)),
+            );
+            wait_until(|| fixture.cleanups() == [0, 1, 2, 3]).await;
+            fixture.0.server_replaced.store(false, Ordering::SeqCst);
             attach_phone(&mut phone, target).await;
             pair.revoke(pair.paired_phone().await.unwrap().unwrap())
                 .await
                 .unwrap();
             assert_eq!(phone.next_observer_message().await, Err(WireError::Closed));
             assert_eq!(revoked.await.unwrap(), Err(WireError::Closed));
-            wait_until(|| fixture.cleanups() == [0, 1, 2, 3]).await;
+            wait_until(|| fixture.cleanups() == [0, 1, 2, 3, 4]).await;
             fixture.emit(target, b"Mac continues after revocation");
             assert_eq!(mac.1.try_recv().unwrap(), b"Mac continues after revocation");
         })

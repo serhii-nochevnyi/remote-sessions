@@ -1193,7 +1193,7 @@ fn generation(line: &str) -> Option<ServerGeneration> {
     Some(ServerGeneration { pid, start, token })
 }
 
-fn canonical_tmux_id(value: &str, prefix: char) -> bool {
+pub(crate) fn canonical_tmux_id(value: &str, prefix: char) -> bool {
     value.strip_prefix(prefix).is_some_and(|digits| {
         digits
             .parse::<u32>()
