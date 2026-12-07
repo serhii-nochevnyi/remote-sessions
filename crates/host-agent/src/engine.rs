@@ -30,7 +30,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     process::{Output, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, atomic::AtomicBool},
     task::Poll,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -114,18 +114,70 @@ impl InputOutcome {
     }
 }
 
-pub(crate) type WriterCheckFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<std::sync::MutexGuard<'a, ()>>> + Send + 'a>>;
+pub(crate) struct WriterAdmission<'a> {
+    pub _submission: MutexGuard<'a, ()>,
+    pub observer: Option<WifiWriterAttachment<'a>>,
+}
 
-pub(crate) type WriterCheck<'a> =
-    dyn Fn(&TerminalTarget, ServerGeneration) -> WriterCheckFuture<'a> + Sync + 'a;
+#[derive(Clone, Copy)]
+pub(crate) struct WifiWriterAttachment<'a> {
+    pub pid: u32,
+    pub tty: &'a Path,
+    pub committed: CommittedGeometry,
+    pub lost: &'a AtomicBool,
+}
+
+impl WifiWriterAttachment<'_> {
+    fn tmux_guard(self, name: &str) -> String {
+        // The pane guard proves this session has exactly one window and pane.
+        // Inside L:, client_session refers to each client's actual session.
+        let client = format_all([
+            format_equal("client_pid", self.pid),
+            format_equal("client_tty", self.tty.display()),
+            format_equal("client_session", name),
+            "#{m/r:(^|#,)ignore-size($|#,),#{client_flags}}".into(),
+        ]);
+        format_all([
+            format_equal(&format!("L:#{{?{client},1,}}"), 1),
+            format_equal(INTENT_OPTION, intent_text(self.committed)),
+            format_equal("window_width", self.committed.size.cols),
+            format_equal("window_height", self.committed.size.rows),
+        ])
+    }
+
+    fn retire(self) {
+        self.lost.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn wifi_input_outcome(
+    reply: Result<String>,
+    observer: Option<WifiWriterAttachment<'_>>,
+) -> InputOutcome {
+    if let Some(observer) = observer
+        && matches!(reply.as_ref(), Ok(text) if text.trim_end() == "rs-observer-changed")
+    {
+        observer.retire();
+        return InputOutcome::GuardRejected;
+    }
+    InputOutcome::from_reply(reply)
+}
+
+pub(crate) type WriterCheckFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<WriterAdmission<'a>>> + Send + 'a>>;
+
+pub(crate) type WriterCheck<'a> = dyn Fn(&TerminalTarget, ServerGeneration, CommittedGeometry) -> WriterCheckFuture<'a>
+    + Sync
+    + 'a;
 
 async fn check_wifi_writer<'a>(
     check: Option<&WriterCheck<'a>>,
     read: &GeometryReadback,
-) -> Result<Option<std::sync::MutexGuard<'a, ()>>> {
+) -> Result<Option<WriterAdmission<'a>>> {
     match check {
-        Some(check) => check(&read.target, read.server).await.map(Some),
+        Some(check) => check(&read.target, read.server, read.committed)
+            .await
+            .map(Some),
         None => Ok(None),
     }
 }
@@ -1693,9 +1745,9 @@ fn process_start(_: u32) -> Result<u64> {
     bail!("Process identity unavailable on this platform")
 }
 
-type TtyIdentity = (u64, u64, u64);
+pub(super) type TtyIdentity = (u64, u64, u64);
 
-fn tty_identity(metadata: &fs::Metadata) -> Result<TtyIdentity> {
+pub(super) fn tty_identity(metadata: &fs::Metadata) -> Result<TtyIdentity> {
     ensure!(
         metadata.file_type().is_char_device() && metadata.uid() == nix::unistd::geteuid().as_raw(),
         "Unexpected provider terminal device"
@@ -6636,8 +6688,7 @@ impl Engine {
             "set-option -p {conditional_absence}-t {pane} {EPOCH_OPTION} {} ; set-option -p -t {pane} {PASTE_OPTION} {ready} ; {witness}",
             epoch_text(Some(successor)),
         );
-        let guard = self.paste_guard(from);
-        let submit = || -> Result<Option<tokio::process::Child>> {
+        let submit = |guard: &str| -> Result<Option<tokio::process::Child>> {
             #[cfg(test)]
             if let Some(fixture) = &self.wifi_writer_fixture {
                 if let Some(before) = &fixture.before_epoch_submission {
@@ -6650,15 +6701,21 @@ impl Engine {
                 return Ok(None);
             }
             Ok(Some(
-                self.tmux_command(&["if-shell", "-F", "-t", pane, &guard, &branch])
+                self.tmux_command(&["if-shell", "-F", "-t", pane, guard, &branch])
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .spawn()?,
             ))
         };
-        let child = {
-            let _admission = check_wifi_writer(check, from).await?;
-            submit()?
+        let guard = self.paste_guard(from);
+        let (child, observer) = {
+            let admission = check_wifi_writer(check, from).await?;
+            let observer = admission.as_ref().and_then(|admission| admission.observer);
+            let guard = match observer {
+                Some(observer) => format_all([guard, observer.tmux_guard(&from.name)]),
+                None => guard,
+            };
+            (submit(&guard)?, observer)
         };
         if let Some(child) = child {
             let reply = Self::collect_tmux_output(
@@ -6666,6 +6723,11 @@ impl Engine {
                 self.terminal_command_watchdog(),
             )
             .await?;
+            if reply.is_empty()
+                && let Some(observer) = observer
+            {
+                observer.retire();
+            }
             ensure!(
                 reply.trim_end() == "rs-fenced",
                 "Engine epoch predecessor changed"
@@ -7027,7 +7089,6 @@ impl Engine {
                 return Ok(InputOutcome::Recovering(hold));
             }
             ensure!(read.input_enabled, "Terminal input is disabled");
-            let guard = format_all([self.paste_guard(&read), format_equal("pane_input_off", 0)]);
             let pane = &read.target.pane;
             let mut branch = format!("send-keys -H -t {pane}");
             for byte in data {
@@ -7036,14 +7097,27 @@ impl Engine {
             }
             branch.push_str(" ; ");
             branch.push_str(&pane_witness(pane, "rs-input-accepted"));
-            let mut args = vec!["if-shell", "-F", "-t", pane, &guard, &branch];
-            let rejection;
-            if check.is_some() {
-                rejection = rejection_witness(pane, "rs-input-rejected");
-                args.push(&rejection);
-            }
-            let child = {
-                let _admission = check_wifi_writer(check, &read).await?;
+            let guard = format_all([self.paste_guard(&read), format_equal("pane_input_off", 0)]);
+            let (child, observer) = {
+                let admission = check_wifi_writer(check, &read).await?;
+                let observer = admission.as_ref().and_then(|admission| admission.observer);
+                let mut rejection = None;
+                let guard = if let Some(observer) = observer {
+                    let attachment = observer.tmux_guard(&read.name);
+                    rejection = Some(format!(
+                        "if-shell -F -t {pane} {} {} {}",
+                        tmux_word(&attachment),
+                        tmux_word(&rejection_witness(pane, "rs-input-rejected")),
+                        tmux_word(&rejection_witness(pane, "rs-observer-changed")),
+                    ));
+                    format_all([guard, attachment])
+                } else {
+                    guard
+                };
+                let mut args = vec!["if-shell", "-F", "-t", pane, &guard, &branch];
+                if let Some(rejection) = &rejection {
+                    args.push(rejection);
+                }
                 {
                     let mut owners = self.owners();
                     owners.input(runtime_id, token, sequence, self.now())?;
@@ -7051,15 +7125,18 @@ impl Engine {
                 }
                 #[cfg(test)]
                 if let Some(fixture) = &self.wifi_writer_fixture {
-                    return Ok(InputOutcome::from_reply((fixture.send)(&args)));
+                    return Ok(wifi_input_outcome((fixture.send)(&args), observer));
                 }
-                self.tmux_command(&args)
+                let child = self
+                    .tmux_command(&args)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
-                    .spawn()?
+                    .spawn()?;
+                (child, observer)
             };
-            Ok(InputOutcome::from_reply(
+            Ok(wifi_input_outcome(
                 Self::collect_tmux_output(child.wait_with_output(), TMUX_COMMAND_TIMEOUT).await,
+                observer,
             ))
         }
         .await;
@@ -8397,9 +8474,10 @@ mod tests {
         let terminal = engine.wifi_terminal_view(&proof.terminal, Uuid::new_v4());
         let checks = AtomicUsize::new(0);
         let retirement = Mutex::new(Some(retirement));
-        let admission = |target: &TerminalTarget, server| -> WriterCheckFuture<'_> {
+        let admission = |target: &TerminalTarget, server, committed| -> WriterCheckFuture<'_> {
             assert_eq!(target, &proof.terminal);
             assert_eq!(server, proof.server);
+            assert_eq!(committed, proof.committed);
             Box::pin(async {
                 if checks.fetch_add(1, Ordering::SeqCst) == 2 {
                     let retired = retirement.lock().unwrap().take().unwrap();
@@ -8410,7 +8488,10 @@ mod tests {
                     listener.listening.load(Ordering::Acquire),
                     "listener retired"
                 );
-                Ok(guard)
+                Ok(WriterAdmission {
+                    _submission: guard,
+                    observer: None,
+                })
             })
         };
         let error = engine

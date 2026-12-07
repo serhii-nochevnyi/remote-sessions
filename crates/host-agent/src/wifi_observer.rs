@@ -1,6 +1,6 @@
 use crate::{
     catalog::{CatalogLane, ServerGeneration},
-    engine::{Engine, wifi_client_start},
+    engine::{Engine, TtyIdentity, tty_identity, wifi_client_start},
     model::{CommittedGeometry, TerminalSize, TerminalTarget},
     terminal_attachment::{AttachmentSpec, LaunchedAttachment, poll_child, pty_size},
     wifi_listener::RuntimeAdmission,
@@ -12,6 +12,7 @@ use remote_sessions_protocol::wifi_wire::{
     WireError,
 };
 use std::{
+    fs,
     future::pending,
     io::{self, ErrorKind, Read},
     path::PathBuf,
@@ -64,6 +65,7 @@ pub(super) struct ObserverClient {
     pub pid: u32,
     pub tty: PathBuf,
     start: u64,
+    device: TtyIdentity,
     master: Mutex<Box<dyn portable_pty::MasterPty + Send>>,
 }
 
@@ -76,7 +78,11 @@ impl ObserverClient {
         Ok(())
     }
 
-    fn verify_grid(&self, size: TerminalSize) -> Result<()> {
+    fn verify_pty(&self, size: TerminalSize) -> Result<()> {
+        ensure!(
+            tty_identity(&fs::symlink_metadata(&self.tty)?)? == self.device,
+            "Observer PTY identity changed"
+        );
         ensure!(
             self.master.lock().unwrap().get_size()? == pty_size(size),
             "Observer PTY grid changed"
@@ -120,6 +126,7 @@ impl ObserverPty {
             .context("Observer client PID unavailable")?;
         let client = ObserverClient {
             pid,
+            device: tty_identity(&fs::symlink_metadata(&tty)?)?,
             tty,
             start: wifi_client_start(pid)?,
             master: Mutex::new(master),
@@ -163,6 +170,12 @@ pub(super) trait ObserverAuthority: Send + Sync + 'static {
         proof: &ProvenObserver,
         deadline: Instant,
     ) -> impl Future<Output = Result<()>> + Send;
+
+    fn revalidate_writer_binding(
+        &self,
+        client: &ObserverClient,
+        proof: &ProvenObserver,
+    ) -> Result<()>;
 
     fn control(&self) -> Option<ControlAuthority<'_>> {
         None
@@ -240,6 +253,15 @@ impl ObserverAuthority for InstalledObserver {
         Ok(())
     }
 
+    fn revalidate_writer_binding(
+        &self,
+        client: &ObserverClient,
+        proof: &ProvenObserver,
+    ) -> Result<()> {
+        client.verify_pty(proof.committed.size)?;
+        client.verify_process()
+    }
+
     fn control(&self) -> Option<ControlAuthority<'_>> {
         if !self.listener_live() {
             return None;
@@ -257,11 +279,13 @@ impl ObserverAuthority for InstalledObserver {
 }
 
 struct GridOutput {
+    generation: Uuid,
     committed: CommittedGeometry,
     bytes: Vec<u8>,
 }
 
 struct GridStream {
+    generation: Uuid,
     submission: Option<Arc<Mutex<()>>>,
     overflow: Arc<AtomicBool>,
     output: mpsc::Receiver<GridOutput>,
@@ -334,6 +358,7 @@ impl GridStream {
         submission: Option<Arc<Mutex<()>>>,
     ) -> Self {
         let (sender, output) = mpsc::channel(MAX_VIEW_OUTPUT_CHUNKS);
+        let generation = Uuid::new_v4();
         let overflow = Arc::new(AtomicBool::new(false));
         let saturated = overflow.clone();
         let fence = submission.clone();
@@ -345,6 +370,7 @@ impl GridStream {
                     Ok(0) => break,
                     Ok(count) => {
                         let output = GridOutput {
+                            generation,
                             committed,
                             bytes: buffer[..count].to_vec(),
                         };
@@ -379,6 +405,7 @@ impl GridStream {
             drop(reader);
         });
         Self {
+            generation,
             submission,
             overflow,
             output,
@@ -499,11 +526,9 @@ impl Connection {
             return Ok((Some(self.retire_view()?), None));
         };
         let boundary = self.reconcile_geometry(authority).await?;
-        let Some(view) = self
-            .view
-            .as_mut()
-            .filter(|view| view.proof.committed == output.committed)
-        else {
+        let Some(view) = self.view.as_mut().filter(|view| {
+            view.grid.generation == output.generation && view.proof.committed == output.committed
+        }) else {
             return Ok((boundary, None));
         };
         Ok((
@@ -539,7 +564,7 @@ impl Connection {
         if !view.grid.overflow.load(Ordering::Acquire)
             && let Some(fresh) = view.reconcile_attachment(authority).await
             && !view.grid.overflow.load(Ordering::Acquire)
-            && view.client.verify_grid(view.proof.committed.size).is_ok()
+            && view.client.verify_pty(view.proof.committed.size).is_ok()
         {
             view.grid_due = Instant::now() + GRID_POLL;
             if view.proof.committed == fresh.committed {
@@ -603,7 +628,7 @@ async fn open_verified(
             && open.proof.committed == fresh.committed,
         "Observer Runtime or committed grid changed"
     );
-    open.client.verify_grid(fresh.committed.size)?;
+    open.client.verify_pty(fresh.committed.size)?;
     open.proof = fresh;
     Ok(open)
 }
@@ -1026,7 +1051,7 @@ mod tests {
         }
     }
 
-    type BeforeWriterBinding = Pin<Box<dyn Future<Output = ()> + Send>>;
+    type WriterBindingPause = Pin<Box<dyn Future<Output = ()> + Send>>;
 
     struct FixtureState {
         proof: ProvenObserver,
@@ -1039,8 +1064,9 @@ mod tests {
         wrong_client_pty: AtomicBool,
         wrong_client_pane: AtomicBool,
         drift_after_open: AtomicBool,
-        before_writer_binding: Mutex<Option<BeforeWriterBinding>>,
-        client_start: AtomicUsize,
+        before_writer_binding: Mutex<Option<WriterBindingPause>>,
+        after_writer_binding: Mutex<Option<WriterBindingPause>>,
+        client_start: Arc<AtomicUsize>,
         committed_grid: Mutex<CommittedGeometry>,
         reads: Arc<AtomicUsize>,
         views: Mutex<FixtureViews>,
@@ -1149,7 +1175,8 @@ mod tests {
                 wrong_client_pane: AtomicBool::new(false),
                 drift_after_open: AtomicBool::new(false),
                 before_writer_binding: Mutex::new(None),
-                client_start: AtomicUsize::new(5),
+                after_writer_binding: Mutex::new(None),
+                client_start: Arc::new(AtomicUsize::new(5)),
                 committed_grid: Mutex::new(INITIAL_GRID),
                 reads: Arc::new(AtomicUsize::new(0)),
                 views: Mutex::default(),
@@ -1210,9 +1237,9 @@ mod tests {
                 "Fixture client process changed"
             );
             let reported_tty = if self.0.wrong_client_pty.load(Ordering::SeqCst) {
-                "/dev/ttys002"
+                "/fixture/wrong-pty"
             } else {
-                "/dev/ttys001"
+                client.tty.to_str().unwrap()
             };
             let pane = if self.0.wrong_client_pane.load(Ordering::SeqCst) {
                 "%6"
@@ -1278,9 +1305,11 @@ mod tests {
                 _attachment: PhoneAttachment(self.clone(), id),
                 _slave: pair.slave,
             };
+            let tty = pair.master.tty_name().context("Fixture PTY unavailable")?;
             let client = ObserverClient {
                 pid: 44,
-                tty: "/dev/ttys001".into(),
+                device: tty_identity(&fs::symlink_metadata(&tty)?)?,
+                tty,
                 start: 5,
                 master: Mutex::new(pair.master),
             };
@@ -1321,6 +1350,25 @@ mod tests {
             ensure!(
                 proof.same_target(&fresh) && proof.committed == fresh.committed,
                 "Fixture attachment changed"
+            );
+            let after = self.0.after_writer_binding.lock().unwrap().take();
+            if let Some(after) = after {
+                after.await;
+            }
+            Ok(())
+        }
+
+        fn revalidate_writer_binding(
+            &self,
+            client: &ObserverClient,
+            proof: &ProvenObserver,
+        ) -> Result<()> {
+            self.verify_client(client, proof)?;
+            client.verify_pty(proof.committed.size)?;
+            ensure!(
+                proof.committed == *self.0.committed_grid.lock().unwrap()
+                    && !self.0.server_replaced.load(Ordering::SeqCst),
+                "Fixture proof changed"
             );
             Ok(())
         }
@@ -1410,7 +1458,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn w4_pairing_phone_eof_during_catalog_commit() {
+    async fn w4_pairing_retirement_before_activation_preserves_previous_approval() {
         use crate::{
             catalog::{provision, wifi_peers},
             product_launch::ServiceProfiles,
@@ -1418,7 +1466,7 @@ mod tests {
         };
 
         timeout(Duration::from_secs(8), async {
-            for admitted in [false, true] {
+            for retire_listener in [false, true] {
                 let directory = tempfile::tempdir_in("/tmp").unwrap();
                 let state = directory.path().canonicalize().unwrap().join("state");
                 provision(&state).unwrap();
@@ -1438,7 +1486,7 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 let pairing = Arc::new(Pairing::new(store));
-                let (blocked, release) = pairing.block_pin_commit_fixture(admitted);
+                let (blocked, release) = pairing.block_activation_fixture();
                 let host = Arc::new(
                     load_or_create_identity(&Identity(Slot::HostStatic, 1), Slot::HostStatic)
                         .unwrap(),
@@ -1451,22 +1499,43 @@ mod tests {
                 phone.send(Message::PinStored).await.unwrap();
                 blocked.await.unwrap();
 
-                drop(phone);
+                if retire_listener {
+                    pairing.close();
+                } else {
+                    drop(phone);
+                }
                 assert_eq!(served.await.unwrap(), Err(WireError::Closed));
                 assert!(pairing.status().handle.is_none());
                 assert!(matches!(
                     pairing.decide(handle, &fingerprint, true),
                     Err(WifiListenerIssue::PairingNotPending)
                 ));
-
                 release.send(()).unwrap();
+                assert_eq!(pairing.paired_phone().await.unwrap(), Some(previous));
+
+                let (mut fresh, served) =
+                    connect(&pairing, &host, None, PinStatus::NeedsHostPin).await;
+                approve_fixture_phone(&mut fresh, &pairing).await;
                 let saved = pairing.paired_phone().await.unwrap().unwrap();
-                assert_eq!(saved != previous, admitted);
+                assert_ne!(saved, previous);
+                drop(fresh);
+                assert_eq!(served.await.unwrap(), Err(WireError::Closed));
+                assert_eq!(pairing.paired_phone().await.unwrap(), Some(saved));
                 assert!(pairing.status().handle.is_none());
+                assert!(matches!(
+                    pairing.decide(handle, &fingerprint, true),
+                    Err(WifiListenerIssue::PairingNotPending)
+                ));
+                let (mut pinned, served) =
+                    connect(&pairing, &host, None, PinStatus::PinnedMatch).await;
+                assert_eq!(pinned.next_pairing_message().await, Ok(Message::HostHello));
+                assert!(pairing.status().handle.is_none());
+                drop(pinned);
+                assert_eq!(served.await.unwrap(), Err(WireError::Closed));
             }
         })
         .await
-        .expect("phone retirement waited for the catalog commit");
+        .expect("pairing activation fixture timed out");
     }
 
     async fn exchange(
@@ -1552,6 +1621,7 @@ mod tests {
             .await
             .unwrap();
         let scope = view.scope;
+        let generation = view.grid.generation;
         connection.view = Some(view);
         fixture.0.wrong_client_pty.store(true, Ordering::SeqCst);
         assert_eq!(
@@ -1559,6 +1629,7 @@ mod tests {
                 .output(
                     &fixture,
                     Some(GridOutput {
+                        generation,
                         committed: INITIAL_GRID,
                         bytes: b"unverified redraw".to_vec(),
                     })
@@ -1752,7 +1823,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn w4_control_retires_stale_client_before_writer_admission() {
+    async fn w4_control_retires_stale_client_after_writer_proof_resolution() {
         use crate::model::{Request, Response};
 
         timeout(Duration::from_secs(8), async {
@@ -1808,7 +1879,7 @@ mod tests {
                     }
                 };
                 let changed = fixture.clone();
-                *fixture.0.before_writer_binding.lock().unwrap() = Some(Box::pin(async move {
+                *fixture.0.after_writer_binding.lock().unwrap() = Some(Box::pin(async move {
                     match change {
                         "tty" => changed.0.wrong_client_pty.store(true, Ordering::SeqCst),
                         "process" => {
@@ -2011,8 +2082,10 @@ mod tests {
         for (witness, disposition) in [
             ("rs-input-accepted", InputDisposition::Accepted),
             ("rs-input-rejected", InputDisposition::Rejected),
+            ("rs-observer-changed", InputDisposition::Rejected),
         ] {
             let fixture = Fixture::new();
+            let client_start = fixture.0.client_start.clone();
             let listener = fixture.0.listener.clone();
             let (watched, watch_peer) = tokio::sync::oneshot::channel();
             let (close_peer, close) = fixture_channel::channel();
@@ -2029,6 +2102,7 @@ mod tests {
             let retired = watch_peer.await.unwrap();
             let check = Mutex::new(check);
             let fixture = fixture.with_writer(move |_| {
+                client_start.fetch_add(1, Ordering::SeqCst);
                 close_peer.send(()).unwrap();
                 check
                     .lock()
@@ -2071,6 +2145,15 @@ mod tests {
             assert!(connection.retired.has_changed().is_err());
             assert_eq!(
                 connection
+                    .view
+                    .as_ref()
+                    .unwrap()
+                    .attachment_lost
+                    .load(Ordering::Acquire),
+                witness == "rs-observer-changed",
+            );
+            assert_eq!(
+                connection
                     .terminal_input(&fixture, grant, 1, TerminalAction::Scalar('y'), deadline)
                     .await,
                 ObserverMessage::InputDisposition {
@@ -2085,16 +2168,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn w4_control_overflow_waits_for_final_input_submission() {
         timeout(Duration::from_secs(5), async {
-            let (submitting, submitted) = oneshot::channel();
-            let submitting = Mutex::new(Some(submitting));
+            let (submitting, submitted) = fixture_channel::channel();
             let (resume, wait) = fixture_channel::channel();
             let wait = Mutex::new(wait);
             let fixture = Fixture::new().with_writer(move |_| {
-                submitting.lock().unwrap().take().unwrap().send(()).unwrap();
-                wait.lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(2))
-                    .unwrap();
+                submitting.send(())?;
+                wait.lock().unwrap().recv_timeout(Duration::from_secs(3))?;
                 Ok("rs-input-accepted".into())
             });
             let listener = &fixture.0.listener;
@@ -2121,20 +2200,21 @@ mod tests {
                 panic!("phone writer grant missing");
             };
             let producer = fixture.clone();
-            let race = tokio::spawn(async move {
-                submitted.await.unwrap();
+            // The producer can block a runtime worker on the submission fence.
+            // Coordinate its release without relying on Tokio timers on that worker.
+            let race = tokio::task::spawn_blocking(move || {
+                submitted.recv_timeout(Duration::from_secs(2)).unwrap();
                 for _ in 0..=MAX_VIEW_OUTPUT_CHUNKS {
                     producer.emit(target, b"queued");
                 }
-                wait_until(|| producer.0.reads.load(Ordering::SeqCst) > MAX_VIEW_OUTPUT_CHUNKS)
-                    .await;
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while producer.0.reads.load(Ordering::SeqCst) <= MAX_VIEW_OUTPUT_CHUNKS {
+                    assert!(Instant::now() < deadline, "producer did not fill the queue");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::sleep(Duration::from_millis(50));
                 assert!(
-                    timeout(
-                        Duration::from_millis(50),
-                        wait_until(|| overflow.load(Ordering::Acquire)),
-                    )
-                    .await
-                    .is_err(),
+                    !overflow.load(Ordering::Acquire),
                     "overflow crossed the writer submission guard"
                 );
                 resume.send(()).unwrap();
