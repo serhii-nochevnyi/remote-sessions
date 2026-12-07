@@ -1789,7 +1789,9 @@ impl Engine {
 
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn wifi_writer_deadline(&self, runtime: Uuid, token: Uuid) -> Option<Instant> {
-        self.owners().deadline(runtime, token)
+        self.owners()
+            .deadline(runtime, token)
+            .filter(|deadline| *deadline > self.now())
     }
 
     #[cfg(any(target_os = "macos", test))]
@@ -6811,6 +6813,7 @@ impl Engine {
                     .transpose()?;
                 {
                     let mut owners = self.owners();
+                    // This is the shared sequence fence. Consume before the guarded effect.
                     owners.input(runtime_id, token, sequence, self.now())?;
                     owners.discard_stage(runtime_id, token);
                 }

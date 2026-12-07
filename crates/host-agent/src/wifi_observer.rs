@@ -201,6 +201,16 @@ impl Connection {
         message: ObserverMessage,
         deadline: tokio::time::Instant,
     ) -> Result<ObserverMessage, WireError> {
+        // Incoming frames can take precedence over the expiry timer. Retire the expired
+        // grant even when the phone keeps sending messages.
+        if let Some(view) = &mut self.view
+            && view
+                .grant
+                .as_ref()
+                .is_some_and(|grant| grant.deadline() <= tokio::time::Instant::now())
+        {
+            view.grant = None;
+        }
         match message {
             ObserverMessage::ListManagedSessions { cursor } => {
                 let after = match (cursor, self.continuation) {
@@ -373,6 +383,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 continue;
             }
         };
+        // A failed acknowledgment write ends the connection and drops its exact grant.
         channel.send_observer(reply).await?;
     }
 }
@@ -630,7 +641,17 @@ mod tests {
         authority: Option<Fixture>,
         pin: PinStatus,
     ) -> (Channel<DuplexStream>, JoinHandle<Result<(), WireError>>) {
-        let (phone_stream, host_stream) = duplex(256);
+        connect_buffered(pairing, host_identity, authority, pin, 256).await
+    }
+
+    async fn connect_buffered(
+        pairing: &Arc<Pairing>,
+        host_identity: &Arc<StaticIdentity>,
+        authority: Option<Fixture>,
+        pin: PinStatus,
+        capacity: usize,
+    ) -> (Channel<DuplexStream>, JoinHandle<Result<(), WireError>>) {
+        let (phone_stream, host_stream) = duplex(capacity);
         let host_identity = host_identity.clone();
         let pairing = pairing.clone();
         let task = tokio::spawn(async move {
@@ -651,6 +672,28 @@ mod tests {
         phone.send(Message::PhoneHello(pin)).await.unwrap();
         assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
         (phone, task)
+    }
+
+    async fn approve_fixture_phone(phone: &mut Channel<DuplexStream>, pairing: &Pairing) {
+        assert_eq!(
+            phone.next_pairing_message().await,
+            Ok(Message::PairingPending)
+        );
+        phone.send(Message::PhoneConfirmed).await.unwrap();
+        assert_eq!(
+            phone.next_pairing_message().await,
+            Ok(Message::PairingPending)
+        );
+        pairing
+            .decide(pairing.status().handle.unwrap(), &phone.fingerprint(), true)
+            .unwrap();
+        phone
+            .send(Message::PhoneHello(PinStatus::NeedsHostPin))
+            .await
+            .unwrap();
+        assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
+        phone.send(Message::PinStored).await.unwrap();
+        assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
     }
 
     async fn exchange(
@@ -738,25 +781,7 @@ mod tests {
                 PinStatus::NeedsHostPin,
             )
             .await;
-            assert_eq!(
-                phone.next_pairing_message().await,
-                Ok(Message::PairingPending)
-            );
-            phone.send(Message::PhoneConfirmed).await.unwrap();
-            assert_eq!(
-                phone.next_pairing_message().await,
-                Ok(Message::PairingPending)
-            );
-            pairing
-                .decide(pairing.status().handle.unwrap(), &phone.fingerprint(), true)
-                .unwrap();
-            phone
-                .send(Message::PhoneHello(PinStatus::NeedsHostPin))
-                .await
-                .unwrap();
-            assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
-            phone.send(Message::PinStored).await.unwrap();
-            assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
+            approve_fixture_phone(&mut phone, &pairing).await;
 
             let scope = attach_phone(&mut phone, target).await;
             let request = ObserverMessage::RequestControl { target, scope };
@@ -933,6 +958,135 @@ mod tests {
         })
         .await
         .expect("encrypted control fixture timed out");
+    }
+
+    #[tokio::test]
+    async fn w4_control_lost_disposition_releases_grant() {
+        use crate::model::{INPUT_LEASE_TTL, Request, Response};
+
+        timeout(Duration::from_secs(8), async {
+            let effects = Arc::new(AtomicUsize::new(0));
+            let seen = effects.clone();
+            let fixture = Fixture::new().with_writer(move |args| {
+                assert!(args[5].starts_with("send-keys -H -t %5 1b 5b 44 ; "));
+                assert_eq!(seen.fetch_add(1, Ordering::SeqCst), 0);
+                Ok("rs-input-accepted".into())
+            });
+            let engine = fixture.0.writer.as_ref().unwrap();
+            let target = fixture.0.target;
+            let mac = fixture.mac_view(target);
+            let mac_terminal = engine.wifi_terminal_view(&fixture.0.proof.terminal, Uuid::new_v4());
+            let acquire = || Request::AcquireTerminal {
+                terminal: mac_terminal.clone(),
+            };
+            let pairing = Arc::new(Pairing::new(WifiPeerStore::memory()));
+            let host = Arc::new(
+                load_or_create_identity(&Identity(Slot::HostStatic, 1), Slot::HostStatic).unwrap(),
+            );
+            // The encrypted disposition cannot fit in the pipe without a phone read.
+            let (mut phone, disconnected) = connect_buffered(
+                &pairing,
+                &host,
+                Some(fixture.clone()),
+                PinStatus::NeedsHostPin,
+                64,
+            )
+            .await;
+            approve_fixture_phone(&mut phone, &pairing).await;
+            let scope = attach_phone(&mut phone, target).await;
+            let request = ObserverMessage::RequestControl { target, scope };
+            let clock = engine.fixture_clock();
+            let started = std::time::Instant::now();
+            *clock.lock().unwrap() = Some(started);
+            let ObserverMessage::ControlGranted { grant: expired } =
+                exchange(&mut phone, request.clone()).await
+            else {
+                panic!("initial phone writer grant missing");
+            };
+            *clock.lock().unwrap() = Some(started + INPUT_LEASE_TTL);
+            assert_eq!(
+                exchange(&mut phone, ObserverMessage::RenewControl { grant: expired }).await,
+                ObserverMessage::ControlDenied { target, scope }
+            );
+            let ObserverMessage::ControlGranted { grant } = exchange(&mut phone, request).await
+            else {
+                panic!("phone writer grant missing");
+            };
+            assert_ne!(grant, expired);
+            assert!(engine.handle(acquire(), None).await.is_err());
+
+            let input = ObserverMessage::TerminalInput {
+                grant,
+                sequence: 0,
+                action: TerminalAction::Key(OrdinaryKey::ArrowLeft),
+            };
+            phone.send_observer(input.clone()).await.unwrap();
+            wait_until(|| effects.load(Ordering::SeqCst) == 1).await;
+            drop(phone);
+            assert_eq!(disconnected.await.unwrap(), Err(WireError::Io));
+            wait_until(|| fixture.cleanups() == [0]).await;
+            let Response::TerminalControl { token, .. } =
+                engine.handle(acquire(), None).await.unwrap()
+            else {
+                panic!("lost disposition did not release the phone writer");
+            };
+            engine
+                .handle(
+                    Request::Release {
+                        runtime_id: mac_terminal.target.runtime_id,
+                        token,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+
+            let (mut phone, reconnected) = connect(
+                &pairing,
+                &host,
+                Some(fixture.clone()),
+                PinStatus::PinnedMatch,
+            )
+            .await;
+            assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
+            let fresh = attach_phone(&mut phone, target).await;
+            assert_ne!(fresh, scope);
+            assert!(matches!(
+                exchange(
+                    &mut phone,
+                    ObserverMessage::RequestControl {
+                        target,
+                        scope: fresh
+                    }
+                )
+                .await,
+                ObserverMessage::ControlGranted { .. }
+            ));
+            assert_eq!(
+                exchange(&mut phone, input).await,
+                ObserverMessage::InputDisposition {
+                    grant,
+                    sequence: 0,
+                    disposition: InputDisposition::Rejected,
+                }
+            );
+            assert_eq!(effects.load(Ordering::SeqCst), 1);
+            assert!(engine.handle(acquire(), None).await.is_err());
+            pairing
+                .revoke(pairing.paired_phone().await.unwrap().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(reconnected.await.unwrap(), Err(WireError::Closed));
+            wait_until(|| fixture.cleanups() == [0, 1]).await;
+            assert!(matches!(
+                engine.handle(acquire(), None).await.unwrap(),
+                Response::TerminalControl { .. }
+            ));
+            fixture.emit(target, b"Mac still attached");
+            assert_eq!(mac.1.try_recv().unwrap(), b"Mac still attached");
+        })
+        .await
+        .expect("encrypted disposition fixture timed out");
     }
 
     #[tokio::test]

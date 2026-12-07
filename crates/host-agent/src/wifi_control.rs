@@ -105,7 +105,10 @@ impl Drop for Grant {
 
 impl View {
     fn live(&self, target: ManagedTarget, scope: ObserverScope) -> bool {
-        self.target == target && self.scope == scope && !self.overflow.load(Ordering::Acquire)
+        self.target == target
+            && self.scope == scope
+            && !self.overflow.load(Ordering::Acquire)
+            && !self.output.is_closed()
     }
 
     async fn current_target(&self, authority: &impl ObserverAuthority) -> bool {
