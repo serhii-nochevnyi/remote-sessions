@@ -18,6 +18,7 @@ pub const MAX_INVENTORY_ROWS: usize = 32;
 pub const MAX_INPUT_BYTES: usize = 4_096;
 pub const MAX_OUTPUT_BYTES: usize = 8_192;
 pub const MAX_VIEW_OUTPUT_CHUNKS: usize = 16;
+pub const CONTROL_RENEW_INTERVAL: Duration = Duration::from_secs(5);
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -92,6 +93,40 @@ pub struct ObserverScope {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlGrant {
+    pub target: ManagedTarget,
+    pub scope: ObserverScope,
+    pub id: ObserverId,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum OrdinaryKey {
+    Backspace = 1,
+    ArrowLeft,
+    ArrowRight,
+    ArrowUp,
+    ArrowDown,
+    Tab,
+    Escape,
+    Enter,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TerminalAction {
+    Scalar(char),
+    Key(OrdinaryKey),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum InputDisposition {
+    Accepted = 1,
+    Rejected,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum ManagedProvider {
     ClaudeCode = 1,
@@ -156,6 +191,33 @@ pub enum ObserverMessage {
         scope: Option<ObserverScope>,
         status: ObserverStatus,
     },
+    RequestControl {
+        target: ManagedTarget,
+        scope: ObserverScope,
+    },
+    RenewControl {
+        grant: ControlGrant,
+    },
+    ReleaseControl {
+        grant: ControlGrant,
+    },
+    TerminalInput {
+        grant: ControlGrant,
+        sequence: u64,
+        action: TerminalAction,
+    },
+    ControlGranted {
+        grant: ControlGrant,
+    },
+    ControlDenied {
+        target: ManagedTarget,
+        scope: ObserverScope,
+    },
+    InputDisposition {
+        grant: ControlGrant,
+        sequence: u64,
+        disposition: InputDisposition,
+    },
 }
 
 pub enum ObserverEvent<T> {
@@ -192,6 +254,57 @@ impl ObserverScope {
             view_id: take_id(bytes)?,
             epoch: take_id(bytes)?,
         })
+    }
+}
+
+impl ControlGrant {
+    fn encode(self, bytes: &mut Vec<u8>) {
+        self.target.encode(bytes);
+        self.scope.encode(bytes);
+        bytes.extend(self.id);
+    }
+
+    fn decode(bytes: &mut &[u8]) -> Result<Self, WireError> {
+        Ok(Self {
+            target: ManagedTarget::decode(bytes)?,
+            scope: ObserverScope::decode(bytes)?,
+            id: take_id(bytes)?,
+        })
+    }
+}
+
+impl TerminalAction {
+    fn encode(self, bytes: &mut Vec<u8>) -> Result<(), WireError> {
+        match self {
+            Self::Scalar(scalar) if !scalar.is_control() => {
+                bytes.push(1);
+                bytes.extend(u32::from(scalar).to_be_bytes());
+            }
+            Self::Key(key) => bytes.extend([2, key as u8]),
+            _ => return Err(WireError::Message),
+        }
+        Ok(())
+    }
+
+    fn decode(bytes: &mut &[u8]) -> Result<Self, WireError> {
+        match take::<1>(bytes)?[0] {
+            1 => char::from_u32(u32::from_be_bytes(take(bytes)?))
+                .filter(|scalar| !scalar.is_control())
+                .map(Self::Scalar)
+                .ok_or(WireError::Message),
+            2 => Ok(Self::Key(match take::<1>(bytes)?[0] {
+                1 => OrdinaryKey::Backspace,
+                2 => OrdinaryKey::ArrowLeft,
+                3 => OrdinaryKey::ArrowRight,
+                4 => OrdinaryKey::ArrowUp,
+                5 => OrdinaryKey::ArrowDown,
+                6 => OrdinaryKey::Tab,
+                7 => OrdinaryKey::Escape,
+                8 => OrdinaryKey::Enter,
+                _ => return Err(WireError::Message),
+            })),
+            _ => Err(WireError::Message),
+        }
     }
 }
 
@@ -261,6 +374,54 @@ impl ObserverMessage {
             (Role::Host, Self::Status { scope, status }) => {
                 bytes.extend([14, status as u8]);
                 put_optional(&mut bytes, scope, |bytes, scope| scope.encode(bytes));
+            }
+            (Role::Phone, Self::RequestControl { target, scope }) => {
+                bytes.push(15);
+                target.encode(&mut bytes);
+                scope.encode(&mut bytes);
+            }
+            (Role::Phone, Self::RenewControl { grant }) => {
+                bytes.push(16);
+                grant.encode(&mut bytes);
+            }
+            (Role::Phone, Self::ReleaseControl { grant }) => {
+                bytes.push(17);
+                grant.encode(&mut bytes);
+            }
+            (
+                Role::Phone,
+                Self::TerminalInput {
+                    grant,
+                    sequence,
+                    action,
+                },
+            ) => {
+                bytes.push(18);
+                grant.encode(&mut bytes);
+                bytes.extend(sequence.to_be_bytes());
+                action.encode(&mut bytes)?;
+            }
+            (Role::Host, Self::ControlGranted { grant }) => {
+                bytes.push(19);
+                grant.encode(&mut bytes);
+            }
+            (Role::Host, Self::ControlDenied { target, scope }) => {
+                bytes.push(20);
+                target.encode(&mut bytes);
+                scope.encode(&mut bytes);
+            }
+            (
+                Role::Host,
+                Self::InputDisposition {
+                    grant,
+                    sequence,
+                    disposition,
+                },
+            ) => {
+                bytes.push(21);
+                grant.encode(&mut bytes);
+                bytes.extend(sequence.to_be_bytes());
+                bytes.push(disposition as u8);
             }
             _ => return Err(WireError::Message),
         }
@@ -354,6 +515,38 @@ impl ObserverMessage {
                     status,
                 }
             }
+            (Role::Phone, [VERSION, 15]) => Self::RequestControl {
+                target: ManagedTarget::decode(&mut bytes)?,
+                scope: ObserverScope::decode(&mut bytes)?,
+            },
+            (Role::Phone, [VERSION, 16]) => Self::RenewControl {
+                grant: ControlGrant::decode(&mut bytes)?,
+            },
+            (Role::Phone, [VERSION, 17]) => Self::ReleaseControl {
+                grant: ControlGrant::decode(&mut bytes)?,
+            },
+            (Role::Phone, [VERSION, 18]) => Self::TerminalInput {
+                grant: ControlGrant::decode(&mut bytes)?,
+                sequence: u64::from_be_bytes(take(&mut bytes)?),
+                action: TerminalAction::decode(&mut bytes)?,
+            },
+            (Role::Host, [VERSION, 19]) => Self::ControlGranted {
+                grant: ControlGrant::decode(&mut bytes)?,
+            },
+            (Role::Host, [VERSION, 20]) => Self::ControlDenied {
+                target: ManagedTarget::decode(&mut bytes)?,
+                scope: ObserverScope::decode(&mut bytes)?,
+            },
+            (Role::Host, [VERSION, 21]) => Self::InputDisposition {
+                grant: ControlGrant::decode(&mut bytes)?,
+                sequence: u64::from_be_bytes(take(&mut bytes)?),
+                disposition: match take::<1>(&mut bytes)?[0] {
+                    1 => InputDisposition::Accepted,
+                    2 => InputDisposition::Rejected,
+                    3 => InputDisposition::Unknown,
+                    _ => return Err(WireError::Message),
+                },
+            },
             _ => return Err(WireError::Message),
         };
         if !bytes.is_empty() {
@@ -670,6 +863,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
         &self.codec.peer_static
     }
 
+    pub fn connection_epoch(&self) -> [u8; 32] {
+        self.codec.transcript
+    }
+
     pub fn fingerprint(&self) -> String {
         let hash = &self.codec.transcript;
         format!(
@@ -740,7 +937,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
         }
     }
 
-    fn observer_deadline(&self) -> Instant {
+    pub fn observer_deadline(&self) -> Instant {
         self.lifetime_deadline()
             .min(self.last_received + IDLE_TIMEOUT)
     }
@@ -894,6 +1091,107 @@ mod tests {
         assert_eq!(
             ObserverMessage::decode(Role::Host, &frame),
             Err(WireError::Length)
+        );
+    }
+
+    #[test]
+    fn control_wire_accepts_only_closed_typed_actions() {
+        let target = ManagedTarget {
+            session_id: [1; 16],
+            runtime_id: [2; 16],
+        };
+        let scope = ObserverScope {
+            view_id: [3; 16],
+            epoch: [4; 16],
+        };
+        let grant = ControlGrant {
+            target,
+            scope,
+            id: [5; 16],
+        };
+        let input = |action| ObserverMessage::TerminalInput {
+            grant,
+            sequence: 0,
+            action,
+        };
+        let round_trip = |role: Role, message: ObserverMessage| {
+            let mut plain = message.clone().encode(role).unwrap();
+            assert_eq!(ObserverMessage::decode(role, &plain), Ok(message));
+            assert_eq!(
+                ObserverMessage::decode(role.peer(), &plain),
+                Err(WireError::Message)
+            );
+            plain.push(0);
+            assert_eq!(
+                ObserverMessage::decode(role, &plain),
+                Err(WireError::Message)
+            );
+        };
+        for action in [
+            TerminalAction::Scalar('🦀'),
+            TerminalAction::Key(OrdinaryKey::Backspace),
+            TerminalAction::Key(OrdinaryKey::ArrowLeft),
+            TerminalAction::Key(OrdinaryKey::ArrowRight),
+            TerminalAction::Key(OrdinaryKey::ArrowUp),
+            TerminalAction::Key(OrdinaryKey::ArrowDown),
+            TerminalAction::Key(OrdinaryKey::Tab),
+            TerminalAction::Key(OrdinaryKey::Escape),
+            TerminalAction::Key(OrdinaryKey::Enter),
+        ] {
+            round_trip(Role::Phone, input(action));
+        }
+        round_trip(
+            Role::Phone,
+            ObserverMessage::RequestControl { target, scope },
+        );
+        round_trip(Role::Phone, ObserverMessage::RenewControl { grant });
+        round_trip(Role::Phone, ObserverMessage::ReleaseControl { grant });
+        round_trip(Role::Host, ObserverMessage::ControlGranted { grant });
+        round_trip(Role::Host, ObserverMessage::ControlDenied { target, scope });
+        for disposition in [
+            InputDisposition::Accepted,
+            InputDisposition::Rejected,
+            InputDisposition::Unknown,
+        ] {
+            round_trip(
+                Role::Host,
+                ObserverMessage::InputDisposition {
+                    grant,
+                    sequence: 0,
+                    disposition,
+                },
+            );
+        }
+
+        let scalar = input(TerminalAction::Scalar('a'))
+            .encode(Role::Phone)
+            .unwrap();
+        for value in [0x00, 0x1B, 0x7F, 0x9B, 0xD800, 0x11_0000_u32] {
+            let mut invalid = scalar.clone();
+            let scalar_start = invalid.len() - 4;
+            invalid[scalar_start..].copy_from_slice(&value.to_be_bytes());
+            assert_eq!(
+                ObserverMessage::decode(Role::Phone, &invalid),
+                Err(WireError::Message)
+            );
+        }
+        assert_eq!(
+            input(TerminalAction::Scalar('\n')).encode(Role::Phone),
+            Err(WireError::Message)
+        );
+        let mut key = input(TerminalAction::Key(OrdinaryKey::Enter))
+            .encode(Role::Phone)
+            .unwrap();
+        *key.last_mut().unwrap() = 9;
+        assert_eq!(
+            ObserverMessage::decode(Role::Phone, &key),
+            Err(WireError::Message)
+        );
+        let action_kind = key.len() - 2;
+        key[action_kind] = 3;
+        assert_eq!(
+            ObserverMessage::decode(Role::Phone, &key),
+            Err(WireError::Message)
         );
     }
 

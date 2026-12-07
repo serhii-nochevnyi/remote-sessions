@@ -25,6 +25,10 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[path = "wifi_control.rs"]
+mod wifi_control;
+use wifi_control::{ControlAuthority, ControlPeer, Grant};
+
 const PTY_POLL: Duration = Duration::from_millis(5);
 
 pub(super) struct InventoryPage {
@@ -50,12 +54,17 @@ pub(super) trait ObserverAuthority: Send + Sync + 'static {
     fn resolve(&self, target: ManagedTarget)
     -> impl Future<Output = Result<ProvenObserver>> + Send;
     fn open(&self, target: &ProvenObserver) -> Result<impl Read + Send + 'static>;
+
+    fn control(&self) -> Option<ControlAuthority<'_>> {
+        None
+    }
 }
 
 #[derive(Clone)]
 pub(super) struct InstalledObserver {
     engine: Arc<Engine>,
     catalog: CatalogLane,
+    listener: Option<Arc<crate::wifi_listener::ListenerControl>>,
 }
 
 impl InstalledObserver {
@@ -63,7 +72,19 @@ impl InstalledObserver {
     pub(super) fn for_listener(engine: Arc<Engine>, catalog: CatalogLane) -> Option<Self> {
         // @security: Only the reviewed activation in 04-09 can authorize real Runtime data.
         const REVIEWED_RUNTIME_ACCESS: bool = false;
-        REVIEWED_RUNTIME_ACCESS.then_some(Self { engine, catalog })
+        REVIEWED_RUNTIME_ACCESS.then_some(Self {
+            engine,
+            catalog,
+            listener: None,
+        })
+    }
+
+    pub(super) fn with_listener_control(
+        mut self,
+        listener: Arc<crate::wifi_listener::ListenerControl>,
+    ) -> Self {
+        self.listener = Some(listener);
+        self
     }
 }
 
@@ -83,6 +104,14 @@ impl ObserverAuthority for InstalledObserver {
             .wifi_observer_attachment(target)?
             .launch_observer()
     }
+
+    fn control(&self) -> Option<ControlAuthority<'_>> {
+        Some(ControlAuthority::installed(
+            &self.engine,
+            &self.catalog,
+            self.listener.as_deref()?,
+        ))
+    }
 }
 
 struct View {
@@ -93,6 +122,7 @@ struct View {
     overflow: Arc<AtomicBool>,
     output: mpsc::Receiver<Vec<u8>>,
     producer: JoinHandle<()>,
+    grant: Option<Grant>,
 }
 
 impl View {
@@ -140,6 +170,7 @@ impl View {
             overflow,
             output,
             producer,
+            grant: None,
         }
     }
 }
@@ -150,8 +181,8 @@ impl Drop for View {
     }
 }
 
-#[derive(Default)]
 struct Connection {
+    peer: ControlPeer,
     continuation: Option<(InventoryCursor, Uuid)>,
     view: Option<View>,
 }
@@ -168,7 +199,16 @@ impl Connection {
         &mut self,
         authority: &impl ObserverAuthority,
         message: ObserverMessage,
+        deadline: tokio::time::Instant,
     ) -> Result<ObserverMessage, WireError> {
+        if let Some(view) = &mut self.view
+            && view
+                .grant
+                .as_ref()
+                .is_some_and(|grant| grant.deadline().is_none())
+        {
+            view.grant = None;
+        }
         match message {
             ObserverMessage::ListManagedSessions { cursor } => {
                 let after = match (cursor, self.continuation) {
@@ -218,6 +258,20 @@ impl Connection {
                     Ok(status(Some(scope), ObserverStatus::StaleView))
                 }
             }
+            ObserverMessage::RequestControl { target, scope } => Ok(self
+                .request_control(authority, target, scope, deadline)
+                .await),
+            ObserverMessage::RenewControl { grant } => {
+                Ok(self.renew_control(authority, grant, deadline).await)
+            }
+            ObserverMessage::ReleaseControl { grant } => Ok(self.release_control(grant)),
+            ObserverMessage::TerminalInput {
+                grant,
+                sequence,
+                action,
+            } => Ok(self
+                .terminal_input(authority, grant, sequence, action, deadline)
+                .await),
             _ => Err(WireError::Message),
         }
     }
@@ -278,22 +332,66 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     mut channel: Channel<S>,
     authority: impl ObserverAuthority,
 ) -> Result<(), WireError> {
-    let mut connection = Connection::default();
+    let mut connection = Connection {
+        peer: ControlPeer {
+            key: *channel.peer_static(),
+            epoch: channel.connection_epoch(),
+        },
+        continuation: None,
+        view: None,
+    };
     loop {
         let event = channel
             .next_observer_event(async {
                 match &mut connection.view {
-                    Some(view) => view.output.recv().await,
+                    Some(view) => {
+                        let grant = view.grant.as_ref();
+                        tokio::select! {
+                            biased;
+                            _ = async {
+                                match grant {
+                                    Some(grant) => {
+                                        if let Some(deadline) = grant.deadline() {
+                                            tokio::time::sleep_until(deadline).await;
+                                        }
+                                    }
+                                    None => pending().await,
+                                }
+                            } => ViewEvent::ControlExpired,
+                            bytes = view.output.recv() => ViewEvent::Output(bytes),
+                        }
+                    }
                     None => pending().await,
                 }
             })
             .await?;
         let reply = match event {
-            ObserverEvent::Message(message) => connection.dispatch(&authority, message).await?,
-            ObserverEvent::Ready(bytes) => connection.output(&authority, bytes).await?,
+            ObserverEvent::Message(message) => {
+                let deadline = channel.observer_deadline();
+                tokio::time::timeout_at(
+                    deadline,
+                    connection.dispatch(&authority, message, deadline),
+                )
+                .await
+                .map_err(|_| WireError::Timeout)??
+            }
+            ObserverEvent::Ready(ViewEvent::Output(bytes)) => {
+                connection.output(&authority, bytes).await?
+            }
+            ObserverEvent::Ready(ViewEvent::ControlExpired) => {
+                if let Some(view) = &mut connection.view {
+                    view.grant = None;
+                }
+                continue;
+            }
         };
         channel.send_observer(reply).await?;
     }
+}
+
+enum ViewEvent {
+    Output(Option<Vec<u8>>),
+    ControlExpired,
 }
 
 #[cfg(test)]
@@ -301,13 +399,17 @@ mod tests {
     use super::*;
     use crate::{
         catalog::WifiPeerStore,
+        wifi_listener::ListenerControl,
         wifi_pairing::{Pairing, respond, respond_observer},
     };
     use remote_sessions_protocol::{
         wifi_keystore::{
             Add, KeyStore, KeyStoreError, KeyValue, Slot, StaticIdentity, load_or_create_identity,
         },
-        wifi_wire::{ManagedProvider, ManagedState, Message, PinStatus, Role},
+        wifi_wire::{
+            CONTROL_RENEW_INTERVAL, ControlGrant, InputDisposition, ManagedProvider, ManagedState,
+            Message, OrdinaryKey, PinStatus, Role, TerminalAction,
+        },
     };
     use std::{
         collections::HashMap,
@@ -345,6 +447,8 @@ mod tests {
         server_replaced: AtomicBool,
         reads: Arc<AtomicUsize>,
         views: Mutex<FixtureViews>,
+        writer: Option<Arc<Engine>>,
+        listener: ListenerControl,
     }
 
     #[derive(Default)]
@@ -444,7 +548,21 @@ mod tests {
                 server_replaced: AtomicBool::new(false),
                 reads: Arc::new(AtomicUsize::new(0)),
                 views: Mutex::default(),
+                writer: None,
+                listener: ListenerControl::new(),
             }))
+        }
+
+        fn with_writer(
+            mut self,
+            send: impl Fn(&[&str]) -> Result<String> + Send + Sync + 'static,
+        ) -> Self {
+            let state = Arc::get_mut(&mut self.0).unwrap();
+            state.writer = Some(Arc::new(
+                Engine::new("unused-tmux".into(), "unused-socket".into())
+                    .with_wifi_writer_fixture(&state.proof, send),
+            ));
+            self
         }
 
         fn mac_view(&self, target: ManagedTarget) -> MacAttachment {
@@ -509,6 +627,13 @@ mod tests {
                 _attachment: PhoneAttachment(self.clone(), id),
             })
         }
+
+        fn control(&self) -> Option<ControlAuthority<'_>> {
+            Some(ControlAuthority::fixture(
+                self.0.writer.as_ref()?,
+                &self.0.listener,
+            ))
+        }
     }
 
     async fn connect(
@@ -517,7 +642,17 @@ mod tests {
         authority: Option<Fixture>,
         pin: PinStatus,
     ) -> (Channel<DuplexStream>, JoinHandle<Result<(), WireError>>) {
-        let (phone_stream, host_stream) = duplex(256);
+        connect_buffered(pairing, host_identity, authority, pin, 256).await
+    }
+
+    async fn connect_buffered(
+        pairing: &Arc<Pairing>,
+        host_identity: &Arc<StaticIdentity>,
+        authority: Option<Fixture>,
+        pin: PinStatus,
+        capacity: usize,
+    ) -> (Channel<DuplexStream>, JoinHandle<Result<(), WireError>>) {
+        let (phone_stream, host_stream) = duplex(capacity);
         let host_identity = host_identity.clone();
         let pairing = pairing.clone();
         let task = tokio::spawn(async move {
@@ -538,6 +673,28 @@ mod tests {
         phone.send(Message::PhoneHello(pin)).await.unwrap();
         assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
         (phone, task)
+    }
+
+    async fn approve_fixture_phone(phone: &mut Channel<DuplexStream>, pairing: &Pairing) {
+        assert_eq!(
+            phone.next_pairing_message().await,
+            Ok(Message::PairingPending)
+        );
+        phone.send(Message::PhoneConfirmed).await.unwrap();
+        assert_eq!(
+            phone.next_pairing_message().await,
+            Ok(Message::PairingPending)
+        );
+        pairing
+            .decide(pairing.status().handle.unwrap(), &phone.fingerprint(), true)
+            .unwrap();
+        phone
+            .send(Message::PhoneHello(PinStatus::NeedsHostPin))
+            .await
+            .unwrap();
+        assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
+        phone.send(Message::PinStored).await.unwrap();
+        assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
     }
 
     async fn exchange(
@@ -586,6 +743,430 @@ mod tests {
         while !test() {
             tokio::time::sleep(PTY_POLL).await;
         }
+    }
+
+    #[tokio::test]
+    async fn w4_control_single_writer_no_replay() {
+        use crate::model::{Request, Response};
+        use std::time::Instant;
+
+        timeout(Duration::from_secs(8), async {
+            let effects = Arc::new(Mutex::new(Vec::new()));
+            let seen = effects.clone();
+            let fixture = Fixture::new().with_writer(move |args| {
+                assert_eq!(&args[..4], ["if-shell", "-F", "-t", "%5"]);
+                assert!(args[4].contains("pane_input_off"));
+                assert!(args[6].contains("rs-input-rejected"));
+                seen.lock().unwrap().push(args[5].to_owned());
+                anyhow::bail!("guarded sender reply lost after delivery")
+            });
+            let engine = fixture.0.writer.as_ref().unwrap();
+            let target = fixture.0.target;
+            let runtime_id = Uuid::from_bytes(target.runtime_id);
+            let mac = fixture.mac_view(target);
+            let mac_terminal = engine.wifi_terminal_view(&fixture.0.proof.terminal, Uuid::new_v4());
+            let acquire = || Request::AcquireTerminal {
+                terminal: mac_terminal.clone(),
+            };
+            let release = |token| Request::Release { runtime_id, token };
+            let renew = |token| Request::Renew { runtime_id, token };
+
+            let pairing = Arc::new(Pairing::new(WifiPeerStore::memory()));
+            let host = Arc::new(
+                load_or_create_identity(&Identity(Slot::HostStatic, 1), Slot::HostStatic).unwrap(),
+            );
+            let (mut phone, disconnected) = connect(
+                &pairing,
+                &host,
+                Some(fixture.clone()),
+                PinStatus::NeedsHostPin,
+            )
+            .await;
+            approve_fixture_phone(&mut phone, &pairing).await;
+
+            let scope = attach_phone(&mut phone, target).await;
+            let request = ObserverMessage::RequestControl { target, scope };
+            let denied = ObserverMessage::ControlDenied { target, scope };
+            let Response::TerminalControl {
+                token: mac_token, ..
+            } = engine.handle(acquire(), None).await.unwrap()
+            else {
+                panic!("Mac writer grant missing");
+            };
+            assert_eq!(exchange(&mut phone, request.clone()).await, denied);
+            engine.handle(release(mac_token), None).await.unwrap();
+
+            let started = Instant::now();
+            let clock = engine.fixture_clock();
+            *clock.lock().unwrap() = Some(started);
+            let ObserverMessage::ControlGranted { grant } =
+                exchange(&mut phone, request.clone()).await
+            else {
+                panic!("phone writer grant missing");
+            };
+            assert!(engine.handle(acquire(), None).await.is_err());
+
+            let stale = ControlGrant {
+                id: Uuid::new_v4().into_bytes(),
+                ..grant
+            };
+            assert_eq!(
+                exchange(&mut phone, ObserverMessage::ReleaseControl { grant: stale }).await,
+                denied
+            );
+            assert!(engine.handle(acquire(), None).await.is_err());
+            assert_eq!(
+                exchange(&mut phone, ObserverMessage::RenewControl { grant: stale }).await,
+                denied
+            );
+            *clock.lock().unwrap() = Some(started + CONTROL_RENEW_INTERVAL);
+            assert_eq!(
+                exchange(&mut phone, ObserverMessage::RenewControl { grant }).await,
+                ObserverMessage::ControlGranted { grant }
+            );
+            *clock.lock().unwrap() = Some(started + Duration::from_secs(16));
+            assert!(engine.handle(acquire(), None).await.is_err());
+
+            let wrong_epoch = ControlGrant {
+                scope: ObserverScope {
+                    epoch: Uuid::new_v4().into_bytes(),
+                    ..scope
+                },
+                ..grant
+            };
+            let wrong_target = ControlGrant {
+                target: ManagedTarget {
+                    runtime_id: Uuid::new_v4().into_bytes(),
+                    ..target
+                },
+                ..grant
+            };
+            let action = TerminalAction::Scalar('Ж');
+            let input = |grant, sequence| ObserverMessage::TerminalInput {
+                grant,
+                sequence,
+                action,
+            };
+            let disposition = |grant, sequence, disposition| ObserverMessage::InputDisposition {
+                grant,
+                sequence,
+                disposition,
+            };
+            for (invalid, sequence) in [(wrong_epoch, 0), (wrong_target, 0), (stale, 0), (grant, 1)]
+            {
+                assert_eq!(
+                    exchange(&mut phone, input(invalid, sequence)).await,
+                    disposition(invalid, sequence, InputDisposition::Rejected)
+                );
+            }
+            assert!(effects.lock().unwrap().is_empty());
+            assert_eq!(
+                exchange(&mut phone, input(grant, 0)).await,
+                disposition(grant, 0, InputDisposition::Unknown)
+            );
+            for sequence in [0, 1] {
+                assert_eq!(
+                    exchange(&mut phone, input(grant, sequence)).await,
+                    disposition(grant, sequence, InputDisposition::Rejected)
+                );
+            }
+            let sent = "send-keys -H -t %5 d0 96 ; display-message -p -l -t %5 rs-input-accepted";
+            assert_eq!(effects.lock().unwrap().as_slice(), [sent]);
+
+            let Response::TerminalControl {
+                token: mac_token, ..
+            } = engine.handle(acquire(), None).await.unwrap()
+            else {
+                panic!("Mac writer could not acquire after uncertainty");
+            };
+            assert_eq!(
+                exchange(&mut phone, ObserverMessage::ReleaseControl { grant }).await,
+                denied
+            );
+            assert!(matches!(
+                engine.handle(renew(mac_token), None).await.unwrap(),
+                Response::Accepted {}
+            ));
+            engine.handle(release(mac_token), None).await.unwrap();
+
+            let ObserverMessage::ControlGranted {
+                grant: changed_proof,
+            } = exchange(&mut phone, request.clone()).await
+            else {
+                panic!("phone could not obtain a fresh grant");
+            };
+            fixture.0.server_replaced.store(true, Ordering::SeqCst);
+            assert_eq!(
+                exchange(&mut phone, input(changed_proof, 0)).await,
+                disposition(changed_proof, 0, InputDisposition::Rejected)
+            );
+            fixture.0.server_replaced.store(false, Ordering::SeqCst);
+            assert_eq!(effects.lock().unwrap().as_slice(), [sent]);
+
+            let ObserverMessage::ControlGranted { grant: abandoned } =
+                exchange(&mut phone, request).await
+            else {
+                panic!("phone could not reacquire after the target was proven again");
+            };
+            assert!(engine.handle(acquire(), None).await.is_err());
+            drop(phone);
+            assert_eq!(disconnected.await.unwrap(), Err(WireError::Closed));
+            wait_until(|| fixture.cleanups() == [0]).await;
+
+            let Response::TerminalControl {
+                token: mac_token, ..
+            } = engine.handle(acquire(), None).await.unwrap()
+            else {
+                panic!("disconnect did not release the phone writer");
+            };
+            let (mut phone, reconnected) = connect(
+                &pairing,
+                &host,
+                Some(fixture.clone()),
+                PinStatus::PinnedMatch,
+            )
+            .await;
+            assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
+            let fresh = attach_phone(&mut phone, target).await;
+            assert_ne!(fresh, scope);
+            let delayed = ObserverMessage::TerminalInput {
+                grant: abandoned,
+                sequence: 0,
+                action: TerminalAction::Key(OrdinaryKey::ArrowLeft),
+            };
+            assert_eq!(
+                exchange(&mut phone, delayed).await,
+                disposition(abandoned, 0, InputDisposition::Rejected)
+            );
+            assert_eq!(effects.lock().unwrap().as_slice(), [sent]);
+            drop(phone);
+            assert_eq!(reconnected.await.unwrap(), Err(WireError::Closed));
+            wait_until(|| fixture.cleanups() == [0, 1]).await;
+            assert!(matches!(
+                engine.handle(renew(mac_token), None).await.unwrap(),
+                Response::Accepted {}
+            ));
+            fixture.emit(target, b"Mac still attached");
+            assert_eq!(mac.1.try_recv().unwrap(), b"Mac still attached");
+            assert_eq!(fixture.0.views.lock().unwrap().mac_cleanups, 0);
+            assert!(
+                fixture
+                    .resolve(target)
+                    .await
+                    .unwrap()
+                    .same_target(&fixture.0.proof)
+            );
+        })
+        .await
+        .expect("encrypted control fixture timed out");
+    }
+
+    #[tokio::test]
+    async fn w4_control_sequences_input_after_revocation_check() {
+        timeout(Duration::from_secs(8), async {
+            let effects = Arc::new(AtomicUsize::new(0));
+            let seen = effects.clone();
+            let fixture = Fixture::new().with_writer(move |args| {
+                let (hex, reply) = match seen.fetch_add(1, Ordering::SeqCst) {
+                    0 => ("61", "rs-input-accepted"),
+                    1 => ("62", "rs-input-rejected"),
+                    _ => panic!("stale input reached the sender"),
+                };
+                assert!(args[5].starts_with(&format!("send-keys -H -t %5 {hex} ; ")));
+                Ok(reply.into())
+            });
+            let pairing = Arc::new(Pairing::new(WifiPeerStore::memory()));
+            let host = Arc::new(
+                load_or_create_identity(&Identity(Slot::HostStatic, 1), Slot::HostStatic).unwrap(),
+            );
+            let (mut phone, disconnected) = connect(
+                &pairing,
+                &host,
+                Some(fixture.clone()),
+                PinStatus::NeedsHostPin,
+            )
+            .await;
+            approve_fixture_phone(&mut phone, &pairing).await;
+            let target = fixture.0.target;
+            let scope = attach_phone(&mut phone, target).await;
+            let ObserverMessage::ControlGranted { grant } = exchange(
+                &mut phone,
+                ObserverMessage::RequestControl { target, scope },
+            )
+            .await
+            else {
+                panic!("phone writer grant missing");
+            };
+            let input = |sequence, scalar| ObserverMessage::TerminalInput {
+                grant,
+                sequence,
+                action: TerminalAction::Scalar(scalar),
+            };
+            let disposition = |sequence, disposition| ObserverMessage::InputDisposition {
+                grant,
+                sequence,
+                disposition,
+            };
+
+            let revoke = fixture.0.listener.revocation.write().await;
+            let resolutions = fixture.0.resolutions.load(Ordering::SeqCst);
+            phone.send_observer(input(0, 'a')).await.unwrap();
+            wait_until(|| fixture.0.resolutions.load(Ordering::SeqCst) > resolutions).await;
+            assert_eq!(effects.load(Ordering::SeqCst), 0);
+            drop(revoke);
+            assert_eq!(
+                phone.next_observer_message().await.unwrap(),
+                disposition(0, InputDisposition::Accepted)
+            );
+            for sequence in [0, 2] {
+                assert_eq!(
+                    exchange(&mut phone, input(sequence, 'a')).await,
+                    disposition(sequence, InputDisposition::Rejected)
+                );
+            }
+            assert_eq!(effects.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                exchange(&mut phone, input(1, 'b')).await,
+                disposition(1, InputDisposition::Rejected)
+            );
+            assert_eq!(effects.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                exchange(&mut phone, input(1, 'b')).await,
+                disposition(1, InputDisposition::Rejected)
+            );
+            drop(phone);
+            assert_eq!(disconnected.await.unwrap(), Err(WireError::Closed));
+        })
+        .await
+        .expect("encrypted sequence fixture timed out");
+    }
+
+    #[tokio::test]
+    async fn w4_control_lost_disposition_releases_grant() {
+        use crate::model::{INPUT_LEASE_TTL, Request, Response};
+
+        timeout(Duration::from_secs(8), async {
+            let effects = Arc::new(AtomicUsize::new(0));
+            let seen = effects.clone();
+            let fixture = Fixture::new().with_writer(move |args| {
+                assert!(args[5].starts_with("send-keys -H -t %5 1b 5b 44 ; "));
+                assert_eq!(seen.fetch_add(1, Ordering::SeqCst), 0);
+                Ok("rs-input-accepted".into())
+            });
+            let engine = fixture.0.writer.as_ref().unwrap();
+            let target = fixture.0.target;
+            let mac = fixture.mac_view(target);
+            let mac_terminal = engine.wifi_terminal_view(&fixture.0.proof.terminal, Uuid::new_v4());
+            let acquire = || Request::AcquireTerminal {
+                terminal: mac_terminal.clone(),
+            };
+            let pairing = Arc::new(Pairing::new(WifiPeerStore::memory()));
+            let host = Arc::new(
+                load_or_create_identity(&Identity(Slot::HostStatic, 1), Slot::HostStatic).unwrap(),
+            );
+            let (mut phone, disconnected) = connect_buffered(
+                &pairing,
+                &host,
+                Some(fixture.clone()),
+                PinStatus::NeedsHostPin,
+                64,
+            )
+            .await;
+            approve_fixture_phone(&mut phone, &pairing).await;
+            let scope = attach_phone(&mut phone, target).await;
+            let request = ObserverMessage::RequestControl { target, scope };
+            let clock = engine.fixture_clock();
+            let started = std::time::Instant::now();
+            *clock.lock().unwrap() = Some(started);
+            let ObserverMessage::ControlGranted { grant: expired } =
+                exchange(&mut phone, request.clone()).await
+            else {
+                panic!("initial phone writer grant missing");
+            };
+            *clock.lock().unwrap() = Some(started + INPUT_LEASE_TTL);
+            assert_eq!(
+                exchange(&mut phone, ObserverMessage::RenewControl { grant: expired }).await,
+                ObserverMessage::ControlDenied { target, scope }
+            );
+            let ObserverMessage::ControlGranted { grant } = exchange(&mut phone, request).await
+            else {
+                panic!("phone writer grant missing");
+            };
+            assert_ne!(grant, expired);
+            assert!(engine.handle(acquire(), None).await.is_err());
+
+            let input = ObserverMessage::TerminalInput {
+                grant,
+                sequence: 0,
+                action: TerminalAction::Key(OrdinaryKey::ArrowLeft),
+            };
+            phone.send_observer(input.clone()).await.unwrap();
+            wait_until(|| effects.load(Ordering::SeqCst) == 1).await;
+            drop(phone);
+            assert_eq!(disconnected.await.unwrap(), Err(WireError::Io));
+            wait_until(|| fixture.cleanups() == [0]).await;
+            let Response::TerminalControl { token, .. } =
+                engine.handle(acquire(), None).await.unwrap()
+            else {
+                panic!("lost disposition did not release the phone writer");
+            };
+            engine
+                .handle(
+                    Request::Release {
+                        runtime_id: mac_terminal.target.runtime_id,
+                        token,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+
+            let (mut phone, reconnected) = connect(
+                &pairing,
+                &host,
+                Some(fixture.clone()),
+                PinStatus::PinnedMatch,
+            )
+            .await;
+            assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
+            let fresh = attach_phone(&mut phone, target).await;
+            assert_ne!(fresh, scope);
+            assert!(matches!(
+                exchange(
+                    &mut phone,
+                    ObserverMessage::RequestControl {
+                        target,
+                        scope: fresh
+                    }
+                )
+                .await,
+                ObserverMessage::ControlGranted { .. }
+            ));
+            assert_eq!(
+                exchange(&mut phone, input).await,
+                ObserverMessage::InputDisposition {
+                    grant,
+                    sequence: 0,
+                    disposition: InputDisposition::Rejected,
+                }
+            );
+            assert_eq!(effects.load(Ordering::SeqCst), 1);
+            assert!(engine.handle(acquire(), None).await.is_err());
+            pairing
+                .revoke(pairing.paired_phone().await.unwrap().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(reconnected.await.unwrap(), Err(WireError::Closed));
+            wait_until(|| fixture.cleanups() == [0, 1]).await;
+            assert!(matches!(
+                engine.handle(acquire(), None).await.unwrap(),
+                Response::TerminalControl { .. }
+            ));
+            fixture.emit(target, b"Mac still attached");
+            assert_eq!(mac.1.try_recv().unwrap(), b"Mac still attached");
+        })
+        .await
+        .expect("encrypted disposition fixture timed out");
     }
 
     #[tokio::test]
