@@ -234,31 +234,10 @@ def api(tools, resource):
     return decode(output(tools / "bin/gh", "api", "--hostname", "github.com", resource, env=env_for(tools)))
 
 
-def stage_tools(directory):
-    """Snapshot the installed canonical verifier and its fixed native entry points."""
-    tools = directory / "W4Verifier"
-    binaries = tools / "bin"
-    binaries.mkdir(parents=True)
-    for name in ("gh", "node"):
-        origin = Path("/usr/local/bin") / name
-        require(origin.is_file() and origin.resolve(strict=True) == origin,
-                f"Standalone release {name} is unavailable")
-        for path in (origin, *origin.parents):
-            metadata = path.stat()
-            require(metadata.st_uid == 0 and not metadata.st_mode & 0o022,
-                    f"Standalone release {name} must be administrator-managed")
-        target = binaries / name
-        shutil.copy2(origin, target)
-        linked = output("/usr/bin/otool", "-arch", "arm64", "-L", target).decode().splitlines()
-        require(len(linked) > 1 and all(line.strip().startswith(("/usr/lib/", "/System/Library/"))
-                    for line in linked[1:]), "Release verifier executable has external library dependencies")
-        verify_code(target)
-
-    codex = home_directory() / ".codex"
+def stage_verifier_bundle(codex, tools, expected_digest):
     install = codex / "shipyard"
     install_record = codex / "agents/.shipyard-manifest.json"
-    manifest_bytes = install_record.read_bytes()
-    manifest = decode(manifest_bytes)
+    manifest = load_retained(install_record, expected_digest, "release-authorized verifier installation")
     exact(manifest, "scriptsRoot", str(install.resolve(strict=True)))
     exact(manifest, "codexHome", str(codex.resolve(strict=True)))
     exact(manifest, "capabilities_file", "codex-capabilities.json")
@@ -282,10 +261,41 @@ def stage_tools(directory):
     scripts = tools / "scripts"
     require(all((scripts / name).is_file()
                 for name in ("gate-trailer.cjs", "phase-code-review.cjs")), "Canonical review scripts unavailable")
+
+
+def stage_tools(directory, expected_digest):
+    """Snapshot the authenticated verifier bundle and its fixed native entry points."""
+    tools = directory / "W4Verifier"
+    stage_verifier_bundle(home_directory() / ".codex", tools, expected_digest)
+    binaries = tools / "bin"
+    binaries.mkdir()
+    for name in ("gh", "node"):
+        origin = Path("/usr/local/bin") / name
+        require(origin.is_file() and origin.resolve(strict=True) == origin,
+                f"Standalone release {name} is unavailable")
+        for path in (origin, *origin.parents):
+            metadata = path.stat()
+            require(metadata.st_uid == 0 and not metadata.st_mode & 0o022,
+                    f"Standalone release {name} must be administrator-managed")
+        target = binaries / name
+        shutil.copy2(origin, target)
+        linked = output("/usr/bin/otool", "-arch", "arm64", "-L", target).decode().splitlines()
+        require(len(linked) > 1 and all(line.strip().startswith(("/usr/lib/", "/System/Library/"))
+                    for line in linked[1:]), "Release verifier executable has external library dependencies")
+        verify_code(target)
     digests = {path.relative_to(tools).as_posix(): sha256(path)
                for path in tools.rglob("*") if path.is_file()}
-    return tools, digests, hashlib.sha256(manifest_bytes).hexdigest()
+    return tools, digests
 
+
+def require_landed_w3(landed, base, head, git_effect):
+    for label, oid in (("live base", base), ("candidate head", head)):
+        try:
+            git_effect("merge-base", "--is-ancestor", landed, oid)
+        except subprocess.CalledProcessError as error:
+            if error.returncode == 1:
+                raise Hold(f"Landed W3 integration is missing from the {label}") from error
+            raise
 
 
 def live_source(worktree, tools):
@@ -323,8 +333,8 @@ def live_source(worktree, tools):
         hexadecimal(landed["merge_commit_sha"], 20, "landed W3 OID")
         if key == "w3":
             exact(landed["base"], "ref", base_ref)
-            git(worktree, env, "merge-base", "--is-ancestor", landed["merge_commit_sha"], base)
             w3_commit = landed["merge_commit_sha"]
+            require_landed_w3(w3_commit, base, head, lambda *args: git(worktree, env, *args))
         else:
             exact(landed["base"], "ref", W3_EPIC)
     archive = git(worktree, env, "archive", "--format=tar", head, timeout=60)
@@ -412,6 +422,8 @@ def build_phone(source, version, team):
 def stage_release(args):
     require(sys.platform == "darwin" and os.uname().machine == "arm64", "Use the arm64 Mac release host")
     team = string(args.team, "release team", r"[A-Z0-9]{10}")
+    verifier_install_sha256 = hexadecimal(args.expected_verifier_install_sha256, 32,
+                                          "release-authorized verifier installation SHA-256").hex()
     positive(args.reviewer_id, "authorized independent reviewer user ID")
     staging = private_directory(args.staging_dir)
     ledger = home_directory() / "Library/Application Support/Remote Sessions W4 Release"
@@ -427,7 +439,7 @@ def stage_release(args):
 
     with tempfile.TemporaryDirectory(prefix="w4-release-", dir=staging) as temporary:
         scratch = Path(temporary)
-        tools, tool_digests, verifier_install_sha256 = stage_tools(scratch)
+        tools, tool_digests = stage_tools(scratch, verifier_install_sha256)
         source, graph, archive, w3_commit = live_source(worktree, tools)
         w3 = validated_w3(args.w3_evidence, args.w3_evidence_sha256, args.w3_build_record)
         require(git(worktree, env_for(tools), "rev-parse", f"{w3['revision']}^{{tree}}").decode().strip()
@@ -443,7 +455,7 @@ def stage_release(args):
             tar.extractall(extracted, filter="data")
         settings = {"source": source, "review": None, "team": team, "reviewer_id": args.reviewer_id,
                     "worktree": str(worktree), "graph": str(graph), "tools": tool_digests,
-                    "verifier_install_sha256": verifier_install_sha256}
+                    "expected_verifier_install_sha256": verifier_install_sha256}
         preflight = build_swift(extracted, scratch, "preflight", settings, preflight=True)
 
         def snapshot():
@@ -504,6 +516,7 @@ def stage_release(args):
             digest = write_private(destination / "candidate.json", manifest)
             write_private(destination / "release-record.json", {
                 "candidate_manifest_sha256": digest, "mac_artifact_sha256": manifest["mac"]["artifact_sha256"],
+                "verifier_install_sha256": verifier_install_sha256,
             })
         except Exception:
             shutil.rmtree(destination)
@@ -640,6 +653,12 @@ def endpoint(value):
     return str(ipaddress.IPv4Address(address)) + ":" + port
 
 
+def observer_id(record, key):
+    identifier = string(field(record, key), key, r"[0-9a-f]{32}")
+    require(identifier != "0" * 32, f"Invalid {key}")
+    return identifier
+
+
 def validate_mac_samples(observations, mac, report):
     services = unique_records(field(observations, "services"), MAC_STAGES)
     pre, post = (validate_mac_identity(services[stage], mac) for stage in MAC_STAGES)
@@ -660,6 +679,7 @@ def validate_mac_samples(observations, mac, report):
         endpoints = field(report, "endpoints")
         require(isinstance(endpoints, dict) and set(endpoints) == ENABLED, "Incomplete owner bind record")
         exact(bind, "listeners", [endpoint(endpoints[stage])] if stage in ENABLED else [])
+    return bindings["claude_resumed"]
 
 
 def validate_phone_samples(observations, phone, report):
@@ -694,6 +714,20 @@ def validate_phone_samples(observations, phone, report):
     require(after["launch_identity"] != first["launch_identity"]
             and after["launch_pid"] != first["launch_pid"], "Phone app relaunch was not independently observed")
     exact(report, "iphone_app_restart", {"before": first["launch_identity"], "after": after["launch_identity"]})
+    return after
+
+
+def validate_post_restart_attachment(attachment, claude, phone, bind):
+    for key in ("session_id", "runtime_id"):
+        exact(attachment, key, claude[key])
+    for key, initial, reconnected in (("view_id", "initial_view", "reconnected_view"),
+                                      ("attachment_epoch", "initial_epoch", "reconnected_epoch")):
+        require(observer_id(attachment, key) not in (claude[initial], claude[reconnected]),
+                f"Post-restart attachment reused {key}")
+    exact(attachment, "phone_launch_identity", phone["launch_identity"])
+    exact(attachment, "mac_pid", bind["pid"])
+    exact(attachment, "mac_process_start", bind["process_start"])
+    exact(attachment, "endpoint", bind["listeners"][0])
 
 
 def validate_evidence(report, manifest, device_observations, mac_observations):
@@ -728,7 +762,7 @@ def validate_evidence(report, manifest, device_observations, mac_observations):
     hexadecimal(field(keychain, "log_sha256"), 32, "redacted native Keychain observation")
     recovery = field(report, "keychain_recovery")
     passed(recovery, "mac_native_key_recovered", "phone_native_key_recovered", "native_host_pin_match",
-           "no_new_pairing_prompt", "no_new_approval", "control_unclaimed", "fresh_view")
+           "no_new_pairing_prompt", "no_new_approval", "control_unclaimed")
     for key in ("host", "phone"):
         original = string(field(recovery, f"{key}_identity_before"), f"redacted {key} endpoint identity")
         exact(recovery, f"{key}_identity_after", original)
@@ -737,14 +771,14 @@ def validate_evidence(report, manifest, device_observations, mac_observations):
 
     journeys = unique_records(field(report, "providers"), PROVIDERS)
     for key in ("session_id", "runtime_id"):
-        require(len({string(field(journey, key), f"Mac {key}") for journey in journeys.values()})
+        require(len({observer_id(journey, key) for journey in journeys.values()})
                 == len(PROVIDERS), f"Both providers used the same {key}")
     for provider, journey in journeys.items():
         exact(journey, "reconnected_session_id", journey["session_id"])
         exact(journey, "reconnected_runtime_id", journey["runtime_id"])
-        original = string(field(journey, "initial_view"), "initial phone View")
-        require(string(field(journey, "reconnected_view"), "reconnected phone View") != original,
-                "Reconnect did not create a fresh View")
+        require(observer_id(journey, "reconnected_view") != observer_id(journey, "initial_view")
+                and observer_id(journey, "reconnected_epoch") != observer_id(journey, "initial_epoch"),
+                "Reconnect did not create a fresh View and attachment epoch")
         exact(journey, "preapproval_metadata_rows", 0)
         exact(journey, "non_submitting_marker", "x")
         exact(journey, "marker_deliveries", 1)
@@ -754,10 +788,9 @@ def validate_evidence(report, manifest, device_observations, mac_observations):
                "no_second_runtime", "no_input_replay", "no_automatic_control")
         if provider == "codex":
             passed(journey, "explicit_phone_repair")
-    exact(recovery, "session_id", journeys["claude"]["session_id"])
-    exact(recovery, "runtime_id", journeys["claude"]["runtime_id"])
-    validate_phone_samples(device_observations, manifest["phone"], report)
-    validate_mac_samples(mac_observations, manifest["mac"], report)
+    phone = validate_phone_samples(device_observations, manifest["phone"], report)
+    bind = validate_mac_samples(mac_observations, manifest["mac"], report)
+    validate_post_restart_attachment(field(recovery, "post_restart_attachment"), journeys["claude"], phone, bind)
 
 
 class ProcBSDInfo(ctypes.Structure):
@@ -992,6 +1025,52 @@ def self_test():
     for key in ("base", "head"):
         snapshots = iter([source, source, {**source, key: "0" * 40}])
         assert_holds(lambda: reviewed_stage(lambda: next(snapshots), good, stage))
+    landed = "1" * 40
+    ancestry = {source["base"], source["head"]}
+
+    def ancestry_git(*argv):
+        assert argv[:3] == ("merge-base", "--is-ancestor", landed)
+        if argv[3] not in ancestry:
+            raise subprocess.CalledProcessError(1, argv)
+
+    def snapshot_with_ancestry():
+        require_landed_w3(landed, source["base"], source["head"], ancestry_git)
+        return source.copy()
+
+    assert reviewed_stage(snapshot_with_ancestry, good, stage) == "candidate"
+    previous_stages = stages.copy()
+    for key in ("head", "base"):
+        ancestry.remove(source[key])
+        assert_holds(lambda: reviewed_stage(snapshot_with_ancestry, good, stage))
+        ancestry.add(source[key])
+    assert stages == previous_stages, "A candidate missing landed W3 reached staging"
+
+    with tempfile.TemporaryDirectory(prefix="w4-verifier-test-") as directory:
+        root = Path(directory).resolve()
+        codex = root / ".codex"
+        install = codex / "shipyard"
+        capabilities = install / "codex-capabilities.json"
+        scripts = ("scripts/gate-trailer.cjs", "scripts/phase-code-review.cjs")
+        (install / "scripts").mkdir(parents=True)
+        for name in scripts:
+            (install / name).write_bytes(b"fixture verifier")
+        capabilities.write_bytes(b"{}")
+        path = codex / "agents/.shipyard-manifest.json"
+        path.parent.mkdir(mode=0o700)
+        manifest = {"scriptsRoot": str(install), "codexHome": str(codex),
+                    "capabilities_file": capabilities.name, "capabilities_digest": sha256(capabilities),
+                    "bundle_files": list(scripts), "bundle_digests": {name: sha256(install / name) for name in scripts}}
+        trusted = write_private(path, manifest)
+        stage_verifier_bundle(codex, root / "trusted", trusted)
+        entry = install / scripts[0]
+        entry.write_bytes(b"substituted verifier")
+        assert_holds(lambda: stage_verifier_bundle(codex, root / "modified", trusted))
+        manifest["bundle_digests"][scripts[0]] = sha256(entry)
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        rejected = root / "substituted"
+        assert_holds(lambda: stage_verifier_bundle(codex, rejected, trusted))
+        assert not rejected.exists(), "Expectations were derived from an unauthenticated verifier manifest"
+
     with tempfile.TemporaryDirectory(prefix="w4-build-ledger-test-") as directory:
         first = reserve_build_number(Path(directory))
         second = reserve_build_number(Path(directory))
@@ -1067,15 +1146,17 @@ def evidence_fixture(artifact):
                   for name in BIND_STAGES],
     }
     journeys = [
-        {"stage": name, "session_id": f"{name}-session", "runtime_id": f"{name}-runtime",
-         "reconnected_session_id": f"{name}-session", "reconnected_runtime_id": f"{name}-runtime",
-         "initial_view": "initial-view", "reconnected_view": "fresh-view", "preapproval_metadata_rows": 0,
+        {"stage": name, "session_id": f"{i * 10 + 1:032x}", "runtime_id": f"{i * 10 + 2:032x}",
+         "reconnected_session_id": f"{i * 10 + 1:032x}", "reconnected_runtime_id": f"{i * 10 + 2:032x}",
+         "initial_view": f"{i * 10 + 3:032x}", "initial_epoch": f"{i * 10 + 4:032x}",
+         "reconnected_view": f"{i * 10 + 5:032x}", "reconnected_epoch": f"{i * 10 + 6:032x}",
+         "preapproval_metadata_rows": 0,
          "non_submitting_marker": "x", "marker_deliveries": 1,
          **dict.fromkeys(("selected_private_wifi", "reachable", "fingerprints_matched",
                           "exact_connection_approved", "read_only_redraw", "deliberately_acquired_control",
                           "mac_edit_after_disconnect", "mac_tmux_continued", "reconnect_redraw",
                           "no_second_runtime", "no_input_replay", "no_automatic_control",
-                          "explicit_phone_repair"), True)} for name in PROVIDERS
+                          "explicit_phone_repair"), True)} for i, name in enumerate(PROVIDERS)
     ]
     report = {
         "schema": 1, "review": review.copy(), "w3": w3.copy(),
@@ -1093,13 +1174,18 @@ def evidence_fixture(artifact):
         "keychain_denial": {"source": "installed_mac_native_host_static", "native_error": "AccessDenied",
                             "before_trusted_approval": True, "metadata_rows": 0, "views": 0, "grants": 0,
                             "listener_bound": False, "pid": 20, "log_sha256": "a" * 64},
-        "keychain_recovery": {"session_id": "claude-session", "runtime_id": "claude-runtime",
-                              "host_identity_before": "host", "host_identity_after": "host",
+        "keychain_recovery": {"host_identity_before": "host", "host_identity_after": "host",
                               "phone_identity_before": "phone", "phone_identity_after": "phone",
                               "phone_host_pin_before": "pin", "phone_host_pin_after": "pin",
+                              "post_restart_attachment": {
+                                  "session_id": journeys[0]["session_id"], "runtime_id": journeys[0]["runtime_id"],
+                                  "view_id": "d" * 32, "attachment_epoch": "e" * 32,
+                                  "phone_launch_identity": devices[-1]["launch_identity"],
+                                  "mac_pid": 21, "mac_process_start": 2100, "endpoint": binds["claude_resumed"],
+                              },
                               **dict.fromkeys(("mac_native_key_recovered", "phone_native_key_recovered",
                                                "native_host_pin_match", "no_new_pairing_prompt",
-                                               "no_new_approval", "control_unclaimed", "fresh_view"), True)},
+                                               "no_new_approval", "control_unclaimed"), True)},
         "providers": journeys,
     }
     return manifest, report, devices, mac_observations
@@ -1178,6 +1264,27 @@ def self_test_evidence():
             changed_report.pop(key)
             assert_holds(lambda: validate_evidence(changed_report, manifest, devices, mac_samples))
         changed_report = deepcopy(report)
+        recovery = changed_report["keychain_recovery"]
+        recovery.pop("post_restart_attachment")
+        recovery["fresh_view"] = True
+        assert_holds(lambda: validate_evidence(changed_report, manifest, devices, mac_samples))
+        wrong_restart = {"session_id": "9" * 32, "runtime_id": "9" * 32, "view_id": "0" * 32,
+                         "attachment_epoch": "0" * 32, "mac_pid": 20, "mac_process_start": 2000,
+                         "phone_launch_identity": devices[0]["launch_identity"], "endpoint": "10.0.0.1:49152"}
+        for key, wrong in wrong_restart.items():
+            changed_report = deepcopy(report)
+            attachment = changed_report["keychain_recovery"]["post_restart_attachment"]
+            attachment.pop(key)
+            assert_holds(lambda: validate_evidence(changed_report, manifest, devices, mac_samples))
+            attachment[key] = wrong
+            assert_holds(lambda: validate_evidence(changed_report, manifest, devices, mac_samples))
+        for stage in ("initial", "reconnected"):
+            for key, suffix in (("view_id", "view"), ("attachment_epoch", "epoch")):
+                changed_report = deepcopy(report)
+                attachment = changed_report["keychain_recovery"]["post_restart_attachment"]
+                attachment[key] = report["providers"][0][f"{stage}_{suffix}"]
+                assert_holds(lambda: validate_evidence(changed_report, manifest, devices, mac_samples))
+        changed_report = deepcopy(report)
         changed_report["providers"].pop()
         assert_holds(lambda: validate_evidence(changed_report, manifest, devices, mac_samples))
         changed_report = deepcopy(report)
@@ -1207,6 +1314,7 @@ def main():
     parser.add_argument("--w3-evidence", type=Path)
     parser.add_argument("--w3-evidence-sha256")
     parser.add_argument("--w3-build-record", type=Path)
+    parser.add_argument("--expected-verifier-install-sha256")
     parser.add_argument("--candidate-manifest", type=Path)
     parser.add_argument("--expected-candidate-manifest-sha256")
     parser.add_argument("--mac-candidate", type=Path)
@@ -1226,7 +1334,8 @@ def main():
             self_test_evidence()
         elif args.stage:
             require(all((args.staging_dir, args.team, args.reviewer_id, args.mac_signing_identity,
-                         args.w3_evidence, args.w3_evidence_sha256, args.w3_build_record)),
+                         args.w3_evidence, args.w3_evidence_sha256, args.w3_build_record,
+                         args.expected_verifier_install_sha256)),
                     "Incomplete release staging inputs")
             stage_release(args)
         else:

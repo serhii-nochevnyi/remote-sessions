@@ -316,6 +316,11 @@ function phoneActive(status: PhoneViewStatus): boolean {
     status.state === "awaiting_mac_approval" || status.state === "saving_host_pin" || status.state === "connected";
 }
 
+function canRepairPhone({ status, action }: WifiPhoneView) {
+  return action === null && (status.state === "disconnected" || status.state === "host_pin_changed" ||
+    status.state === "invalid_endpoint");
+}
+
 export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: WifiPhoneView) => void, client = wifiPhoneClient) {
   let view: WifiPhoneView = {
     status: initial, action: null, observer: emptyObserver, control: readOnlyControl, inputReceipt: null, canReconnect: false,
@@ -443,28 +448,34 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
     }
   }
 
+  async function startConnection(endpoint: string, start: typeof client.connect) {
+    if (view.action || phoneActive(view.status)) return;
+    if (!wifiEndpoint(endpoint)) {
+      update({ state: "invalid_endpoint" });
+      return;
+    }
+    remembered = null;
+    view = { ...view, observer: emptyObserver };
+    const started = update({ state: "connecting" }, "connect");
+    const connecting = start(endpoint);
+    starting = connecting;
+    try {
+      const status = await connecting;
+      if (view === started) update(status);
+    } catch (error) {
+      if (view === started) update({ state: error === "invalid_endpoint" ? "invalid_endpoint" : "status_unavailable" });
+    } finally {
+      if (starting === connecting) starting = null;
+    }
+  }
+
   return {
     get view() { return view; },
 
-    async connect(endpoint: string, mode: "connect" | "repair" = "connect") {
-      if (view.action || phoneActive(view.status) || (mode === "repair" && view.status.state !== "host_pin_changed")) return;
-      if (!wifiEndpoint(endpoint)) {
-        update({ state: "invalid_endpoint" });
-        return;
-      }
-      remembered = null;
-      view = { ...view, observer: emptyObserver };
-      const started = update({ state: "connecting" }, "connect");
-      const connecting = client[mode](endpoint);
-      starting = connecting;
-      try {
-        const status = await connecting;
-        if (view === started) update(status);
-      } catch (error) {
-        if (view === started) update({ state: error === "invalid_endpoint" ? "invalid_endpoint" : "status_unavailable" });
-      } finally {
-        if (starting === connecting) starting = null;
-      }
+    connect: (endpoint: string) => startConnection(endpoint, client.connect),
+
+    async repair(endpoint: string, gesture: WifiTrustedGesture) {
+      if (gesture.isTrusted && canRepairPhone(view)) await startConnection(endpoint, client.repair);
     },
 
     disconnect,
@@ -697,14 +708,15 @@ const inputMessages = {
   busy: "Mac ще обробляє попередній запит.",
 };
 
-export function wifiPhonePresentation({ status, action, observer, control, inputReceipt }: WifiPhoneView) {
+export function wifiPhonePresentation(view: WifiPhoneView) {
+  const { status, action, observer, control, inputReceipt } = view;
   const active = phoneActive(status);
   return {
     message: action === "disconnect" ? "Роз’єднуємо…" : action === "confirm" ? "Надсилаємо підтвердження…" : phoneMessages[status.state],
     connectLabel: status.state === "disconnected" ? "Підключитися" : "Повторити підключення",
     canConnect: !active && action === null,
     canDisconnect: active && action !== "connect",
-    canRepair: status.state === "host_pin_changed" && action === null,
+    canRepair: canRepairPhone(view),
     pollStatus: active && action === null,
     runtimeAccess: observer.page || observer.attachment ? "observer" : "pending_review",
     controlMessage: control.notice ? controlMessages[control.notice] : null,

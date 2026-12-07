@@ -78,7 +78,7 @@ test("W4 pairing keeps attempts and approval scoped", async () => {
   assert.equal(waiting.runtimeAccess, "pending_review");
 });
 
-test("W4 pairing renders approval, ended attempts, permission advice and manual retry", async () => {
+test("W4 pairing renders approval, ended attempts, permission advice and pin-mismatch re-pair", async () => {
   const calls: { command: string; args: Record<string, unknown> | undefined }[] = [];
   let status: unknown = closed;
   const client = createWifiPhoneClient(async (command, args) => {
@@ -113,7 +113,7 @@ test("W4 pairing renders approval, ended attempts, permission advice and manual 
   assert.equal(wifiPhonePresentation(flow.view).canRepair, true);
   assert.equal("fingerprint" in flow.view.status, false);
   status = attemptB;
-  await flow.connect(addressB, "repair");
+  await flow.repair(addressB, { isTrusted: true });
   status = waitingB;
   await flow.confirmationHandler(attemptB.attempt_id, attemptB.fingerprint)();
   status = { state: "saving_host_pin" };
@@ -132,6 +132,98 @@ test("W4 pairing renders approval, ended attempts, permission advice and manual 
     { command: "wifi_phone_connect", args: { request: { endpoint: addressB } } },
     { command: "wifi_phone_repair", args: { request: { endpoint: addressB } } },
   ]);
+});
+
+test("W4 deliberate same-Mac re-pair forces a fresh fingerprint after disconnect", async () => {
+  const connected = { state: "connected", connectionId: "1" } as const;
+  const calls: string[] = [];
+  const startingRepair = deferred();
+  let observed: unknown = waitingB;
+  const client = createWifiPhoneClient(async (command, args) => {
+    calls.push(command);
+    switch (command) {
+      case "wifi_phone_connect":
+      case "wifi_phone_repair":
+        assert.deepEqual(args, { request: { endpoint: addressA } });
+        return command === "wifi_phone_connect" ? connected : startingRepair.promise;
+      case "wifi_phone_disconnect": return closed;
+      case "wifi_phone_status": return observed;
+      case "wifi_phone_confirm_fingerprint":
+        assert.deepEqual(args, { attemptId: attemptB.attempt_id });
+        return waitingB;
+      default: throw new Error(command);
+    }
+  });
+  const flow = createWifiPhoneFlow(connected, () => {}, client);
+  const gesture = { isTrusted: true };
+  assert.equal(wifiPhonePresentation(flow.view).canRepair, false);
+  await flow.repair(addressA, gesture);
+  assert.deepEqual(calls, []);
+
+  await flow.disconnect();
+  assert.equal(wifiPhonePresentation(flow.view).canConnect, true);
+  assert.equal(wifiPhonePresentation(flow.view).canRepair, true);
+  await flow.repair(addressA, { isTrusted: false });
+  await flow.connect(addressA);
+  assert.deepEqual(flow.view.status, connected);
+  assert.deepEqual(calls, ["wifi_phone_disconnect", "wifi_phone_connect"]);
+
+  await flow.disconnect();
+  await flow.repair("invalid", gesture);
+  assert.equal(flow.view.status.state, "invalid_endpoint");
+  const repair = flow.repair(addressA, gesture);
+  assert.equal(wifiPhonePresentation(flow.view).canRepair, false);
+  await flow.repair(addressA, gesture);
+  startingRepair.resolve(attemptB);
+  await repair;
+  assert.deepEqual(flow.view.status, attemptB);
+  await flow.loadInitialPage(connected.connectionId);
+  await flow.confirmationHandler(attemptB.attempt_id, fingerprintA)();
+  assert.deepEqual(calls.slice(2), ["wifi_phone_disconnect", "wifi_phone_repair"]);
+
+  await flow.confirmationHandler(attemptB.attempt_id, attemptB.fingerprint)();
+  await flow.refresh();
+  assert.deepEqual(flow.view.status, waitingB);
+  assert.equal(wifiPhonePresentation(flow.view).runtimeAccess, "pending_review");
+  observed = { state: "connected", connectionId: "2" };
+  await flow.refresh();
+  assert.deepEqual(flow.view.status, observed);
+  assert.equal(flow.view.control.phase, "read_only");
+});
+
+test("W4 post-restart matching pin attaches to the same Session and Runtime with a fresh View", async () => {
+  const target = { sessionId: "a".repeat(32), runtimeId: "b".repeat(32) };
+  const row = { ...target, provider: "claude_code", state: "running" };
+  const originalScope = { viewId: "c".repeat(32), epoch: "d".repeat(32) };
+  const freshScope = { viewId: "e".repeat(32), epoch: "f".repeat(32) };
+  const calls: string[] = [];
+  const client = createWifiPhoneClient(async (command, args) => {
+    calls.push(command);
+    switch (command) {
+      case "wifi_phone_connect":
+        assert.deepEqual(args, { request: { endpoint: addressB } });
+        return { state: "connected", connectionId: "2" };
+      case "wifi_phone_inventory": return { rows: [row] };
+      case "wifi_phone_attach":
+        assert.deepEqual(args, { connectionId: "2", target });
+        return { target, scope: freshScope, rows: 24, cols: 80, readOnly: true };
+      default: throw new Error(command);
+    }
+  });
+  const relaunched = createWifiPhoneFlow(closed, () => {}, client);
+  assert.equal(relaunched.view.canReconnect, false);
+  await relaunched.connect(addressB);
+  await relaunched.loadInitialPage("2");
+  const selected = relaunched.view.observer.page?.rows[0];
+  assert.ok(selected);
+  await relaunched.select(selected);
+  const attached = relaunched.view.observer.attachment;
+  assert.deepEqual(attached?.target, target);
+  assert.deepEqual(attached?.scope, freshScope);
+  assert.notEqual(attached?.scope.viewId, originalScope.viewId);
+  assert.notEqual(attached?.scope.epoch, originalScope.epoch);
+  assert.equal(relaunched.view.control.phase, "read_only");
+  assert.deepEqual(calls, ["wifi_phone_connect", "wifi_phone_inventory", "wifi_phone_attach"]);
 });
 
 test("W4 pairing drops a late confirmation reply after disconnect", async () => {
