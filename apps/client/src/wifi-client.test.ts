@@ -501,6 +501,7 @@ test("W4 deliberate input rejects stale or untrusted actions", async () => {
     }
   });
   const flow = createWifiPhoneFlow({ state: "connected", connectionId: "1" }, () => {}, client);
+  const view = () => flow.view;
   const trusted = { isTrusted: true };
   const text = (data: string, inputType = "insertText") => ({ ...trusted, data, inputType, isComposing: false });
   const actions = () => calls.filter(({ command }) =>
@@ -517,12 +518,12 @@ test("W4 deliberate input rejects stale or untrusted actions", async () => {
     await request;
   };
   await flow.firstPage();
-  const row = flow.view.observer.page?.rows[0];
+  const row = view().observer.page?.rows[0];
   assert.ok(row);
   await flow.select(row);
-  const first = flow.view.observer.attachment;
+  const first = view().observer.attachment;
   assert.ok(first);
-  assert.equal(flow.view.control.phase, "read_only");
+  assert.equal(view().control.phase, "read_only");
   await flow.typeText(first, text("a"));
   await flow.requestControl(first, { isTrusted: false });
   assert.equal(actions().length, 0);
@@ -530,16 +531,16 @@ test("W4 deliberate input rejects stale or untrusted actions", async () => {
   const denied = flow.requestControl(first, trusted);
   grant.resolve(false);
   await denied;
-  assert.deepEqual(flow.view.control, { phase: "read_only", notice: "denied" });
+  assert.deepEqual(view().control, { phase: "read_only", notice: "denied" });
   grant = deferred();
   const taking = flow.requestControl(first, trusted);
-  assert.equal(flow.view.control.phase, "requesting");
+  assert.equal(view().control.phase, "requesting");
   await flow.requestControl(first, trusted);
   await flow.typeText(first, text("a"));
   assert.equal(sends().length, 0);
   grant.resolve(true);
   await taking;
-  assert.equal(flow.view.control.phase, "held");
+  assert.equal(view().control.phase, "held");
 
   for (const gesture of [
     { ...text("a"), isTrusted: false }, { ...text("a"), isComposing: true },
@@ -551,30 +552,33 @@ test("W4 deliberate input rejects stale or untrusted actions", async () => {
   await flow.typeKey(first, "Ctrl+C", trusted);
   await flow.releaseControl(first, { isTrusted: false });
   assert.equal(sends().length, 0);
-  assert.equal(flow.view.control.phase, "held");
+  assert.equal(view().control.phase, "held");
 
   const accepted = flow.typeText(first, text("🙂"));
-  assert.equal(flow.view.control.phase, "sending");
+  assert.equal(view().control.phase, "sending");
   await flow.typeText(first, text("b"));
   assert.deepEqual(sends(), [{
     command: "wifi_phone_type", args: { connectionId: "1", scope: first.scope, action: { kind: "scalar", value: "🙂" } },
   }]);
   receipt.resolve("accepted");
   await accepted;
-  assert.deepEqual(flow.view.control, { phase: "held", notice: "accepted" });
+  assert.equal(view().control.phase, "held");
+  assert.equal(view().inputReceipt, "accepted");
 
   receipt = deferred();
   const busy = flow.typeKey(first, "ArrowUp", trusted);
   receipt.resolve("busy");
   await busy;
-  assert.deepEqual(flow.view.control, { phase: "held", notice: "busy" });
+  assert.equal(view().control.phase, "held");
+  assert.equal(view().inputReceipt, "busy");
   assert.deepEqual(lastAction()?.args?.action, { kind: "key", value: "ArrowUp" });
 
   receipt = deferred();
   const rejected = flow.typeText(first, text("в"));
   receipt.resolve("rejected");
   await rejected;
-  assert.deepEqual(flow.view.control, { phase: "read_only", notice: "rejected" });
+  assert.equal(view().control.phase, "read_only");
+  assert.equal(view().inputReceipt, "rejected");
   await flow.typeText(first, text("c"));
   assert.equal(sends().length, 3);
 
@@ -583,13 +587,14 @@ test("W4 deliberate input rejects stale or untrusted actions", async () => {
   assert.deepEqual(lastAction(), {
     command: "wifi_phone_release_control", args: { connectionId: "1", scope: first.scope },
   });
-  assert.equal(flow.view.control.phase, "read_only");
+  assert.equal(view().control.phase, "read_only");
   await acquire(first);
   receipt = deferred();
   const unknown = flow.typeText(first, text("d"));
   receipt.resolve("unknown");
   await unknown;
-  assert.deepEqual(flow.view.control, { phase: "read_only", notice: "unknown" });
+  assert.equal(view().control.phase, "read_only");
+  assert.equal(view().inputReceipt, "unknown");
   assert.equal(sends().length, 4);
 
   await acquire(first);
@@ -603,7 +608,7 @@ test("W4 deliberate input rejects stale or untrusted actions", async () => {
   controlGranted = true;
   await terminal.pull();
   assert.deepEqual(rendered, [Uint8Array.of(27, 91, 54, 110)]);
-  assert.equal(flow.view.control.phase, "held");
+  assert.equal(view().control.phase, "held");
   assert.equal(sends().length, 4);
 
   pendingRead = deferred();
@@ -612,11 +617,13 @@ test("W4 deliberate input rejects stale or untrusted actions", async () => {
   const lost = flow.typeText(first, text("e"));
   pendingRead.resolve({ scope: first.scope, controlGranted: false, chunks: [] });
   await lossRead;
-  assert.deepEqual(flow.view.control, { phase: "read_only", notice: "unknown" });
+  assert.equal(view().control.phase, "read_only");
+  assert.equal(view().inputReceipt, "unknown");
   await flow.typeText(first, text("f"));
   receipt.resolve("accepted");
   await lost;
-  assert.deepEqual(flow.view.control, { phase: "read_only", notice: "unknown" });
+  assert.equal(view().control.phase, "read_only");
+  assert.equal(view().inputReceipt, "unknown");
   assert.equal(sends().length, 5);
 
   await acquire(first);
@@ -626,14 +633,14 @@ test("W4 deliberate input rejects stale or untrusted actions", async () => {
   await acquire(first);
   pendingRead.resolve({ scope: first.scope, controlGranted: false, chunks: [] });
   await staleRead;
-  assert.deepEqual(flow.view.control, { phase: "held", notice: null });
+  assert.deepEqual(view().control, { phase: "held", notice: null });
 
   receipt = deferred();
   const late = flow.typeText(first, text("g"));
   await flow.disconnect();
   const count = actions().length;
   await flow.reconnect(addressA);
-  const current = flow.view.observer.attachment;
+  const current = view().observer.attachment;
   assert.ok(current);
   assert.deepEqual(current.scope, fresh.scope);
   await flow.requestControl(first, trusted);
@@ -643,12 +650,107 @@ test("W4 deliberate input rejects stale or untrusted actions", async () => {
   receipt.resolve("accepted");
   await late;
   assert.equal(actions().length, count);
-  assert.deepEqual(flow.view.control, { phase: "read_only", notice: "unknown" });
+  assert.equal(view().control.phase, "read_only");
+  assert.equal(view().inputReceipt, "unknown");
   await acquire(current);
   assert.deepEqual(lastAction(), {
     command: "wifi_phone_request_control", args: { connectionId: "2", scope: fresh.scope },
   });
-  assert.deepEqual(flow.view.control, { phase: "held", notice: null });
+  assert.deepEqual(view().control, { phase: "held", notice: null });
+});
+
+test("W4 input receipt survives detach and disconnect, and idle grant loss stays read-only", async () => {
+  const hexId = (id: number) => id.toString(16).padStart(32, "0");
+  const target = { sessionId: hexId(1), runtimeId: hexId(2) };
+  let nextViewId = 3;
+  const attach = () => ({
+    target, scope: { viewId: hexId(nextViewId++), epoch: hexId(nextViewId++) }, cols: 80, rows: 24, readOnly: true,
+  });
+  let inputResponse: unknown = "accepted";
+  const sends: unknown[] = [];
+  const client = createWifiPhoneClient(async (command, args) => {
+    switch (command) {
+      case "wifi_phone_inventory": return { rows: [{ ...target, provider: "codex", state: "running" }] };
+      case "wifi_phone_attach": return attach();
+      case "wifi_phone_request_control": return true;
+      case "wifi_phone_read": return { scope: args?.scope, controlGranted: false, chunks: [] };
+      case "wifi_phone_type":
+        sends.push(args?.action);
+        return inputResponse;
+      case "wifi_phone_detach": return undefined;
+      case "wifi_phone_disconnect": return closed;
+      case "wifi_phone_reconnect": return { connectionId: "2", attachment: attach() };
+      default: throw new Error(command);
+    }
+  });
+  const flow = createWifiPhoneFlow({ state: "connected", connectionId: "1" }, () => {}, client);
+  const view = () => flow.view;
+  const trusted = { isTrusted: true };
+  const inputMessage = () => wifiPhonePresentation(view()).inputMessage;
+  const currentAttachment = () => {
+    const attachment = view().observer.attachment;
+    assert.ok(attachment);
+    return attachment;
+  };
+  await flow.firstPage();
+  const row = view().observer.page?.rows[0];
+  assert.ok(row);
+  await flow.select(row);
+  const first = currentAttachment();
+  const terminal = flow.bindTerminal(first, { reset() {}, async write() {}, dispose() {} });
+  assert.ok(terminal);
+
+  await flow.requestControl(first, trusted);
+  await terminal.pull();
+  assert.equal(view().control.phase, "read_only");
+  assert.equal(inputMessage(), null);
+  await flow.typeKey(first, "ArrowUp", trusted);
+  assert.equal(sends.length, 0);
+
+  await flow.requestControl(first, trusted);
+  await flow.typeKey(first, "ArrowUp", trusted);
+  assert.equal(inputMessage(), "Mac прийняв введення.");
+  await terminal.pull();
+  assert.equal(view().control.phase, "read_only");
+  assert.equal(inputMessage(), "Mac прийняв введення.");
+  await flow.requestControl(first, trusted);
+  assert.equal(view().control.phase, "held");
+  await flow.detach();
+  assert.equal(view().observer.attachment, null);
+  assert.equal(view().control.phase, "read_only");
+  assert.equal(inputMessage(), "Mac прийняв введення.");
+
+  await flow.select(row);
+  const second = currentAttachment();
+  assert.equal(view().control.phase, "read_only");
+  await flow.typeKey(second, "ArrowDown", trusted);
+  await flow.requestControl(second, trusted);
+  assert.equal(view().control.phase, "held");
+  assert.equal(sends.length, 1);
+  await flow.typeKey(second, "ArrowDown", trusted);
+  await flow.disconnect();
+  assert.equal(view().control.phase, "read_only");
+  assert.equal(inputMessage(), "Mac прийняв введення.");
+
+  await flow.reconnect(addressA);
+  const third = currentAttachment();
+  assert.equal(view().control.phase, "read_only");
+  await flow.typeKey(third, "ArrowLeft", trusted);
+  await flow.requestControl(third, trusted);
+  assert.equal(view().control.phase, "held");
+  assert.equal(sends.length, 2);
+  const pendingReceipt = deferred();
+  inputResponse = pendingReceipt.promise;
+  const unresolved = flow.typeKey(third, "ArrowLeft", trusted);
+  inputResponse = "accepted";
+  await flow.disconnect();
+  assert.equal(view().control.phase, "read_only");
+  assert.equal(inputMessage(), "Доставку попереднього введення не підтверджено.");
+  await flow.typeKey(third, "ArrowLeft", trusted);
+  pendingReceipt.resolve("accepted");
+  await unresolved;
+  assert.equal(inputMessage(), "Доставку попереднього введення не підтверджено.");
+  assert.equal(sends.length, 3);
 });
 
 test("W4 owner commands carry the live peer handle, fingerprint and paired device", async () => {

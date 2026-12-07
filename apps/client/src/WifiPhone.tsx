@@ -16,13 +16,6 @@ const controlLabels = {
   sending: "Надсилаємо введення…",
   releasing: "Відпускаємо керування…",
 };
-const inputNotices = {
-  denied: "Mac не надав керування.",
-  accepted: "Mac прийняв введення.",
-  rejected: "Mac відхилив введення. Візьміть керування знову.",
-  unknown: "Доставку введення не підтверджено. Щоб продовжити, знову візьміть керування.",
-  busy: "Mac ще обробляє попередній запит.",
-};
 const keyLabels = {
   Backspace: "⌫", ArrowLeft: "←", ArrowRight: "→", ArrowUp: "↑", ArrowDown: "↓",
   Tab: "Tab", Escape: "Esc", Enter: "Enter",
@@ -249,7 +242,8 @@ export function WifiPhone({ initialStatus }: { readonly initialStatus: WifiPhone
       </div>}
       {status.state === "awaiting_mac_approval" && <p>Відбиток <code>{status.fingerprint}</code></p>}
       {observer.issue && <p role="status">{observerIssues[observer.issue]}</p>}
-      {control.notice && <p role="status">{inputNotices[control.notice]}</p>}
+      {presentation.controlMessage && <p role="status">{presentation.controlMessage}</p>}
+      {presentation.inputMessage && <p role="status">{presentation.inputMessage}</p>}
       {presentation.runtimeAccess === "pending_review" && observer.issue !== "pending_review" &&
         <p className="input-note" style={{ paddingInline: 0 }}>{observerIssues.pending_review}</p>}
       {status.state === "connected" && (observer.attachment
