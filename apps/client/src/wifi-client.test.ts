@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createWifiOwnerClient, createWifiPhoneClient, createWifiPhoneFlow, wifiPhonePresentation } from "./wifi-client.ts";
-import type { WifiAttachment, WifiInvoke } from "./wifi-client.ts";
+import type { WifiAttachment, WifiInvoke, WifiPhoneView } from "./wifi-client.ts";
 
 const addressA = "192.168.1.12:7332";
 const addressB = "192.168.1.13:7332";
@@ -255,7 +255,8 @@ test("W4 observer reset discards stale View output", async () => {
     }
   };
   const bridge = createWifiPhoneClient(native);
-  const flow = createWifiPhoneFlow(closed, () => {}, bridge);
+  const updates: WifiPhoneView[] = [];
+  const flow = createWifiPhoneFlow(closed, value => updates.push(value), bridge);
   const view = () => flow.view;
   const lastCall = () => calls[calls.length - 1];
   const rendered: unknown[] = [];
@@ -266,7 +267,9 @@ test("W4 observer reset discards stale View output", async () => {
   });
 
   await flow.connect(addressA);
-  await flow.firstPage();
+  await flow.loadInitialPage(freshId);
+  await flow.loadInitialPage(firstId);
+  await flow.loadInitialPage(firstId);
   assert.deepEqual(view().observer.page?.rows, firstPage);
   assert.equal(view().observer.page?.nextCursor, nextCursor);
   await assert.rejects(bridge.inventory(firstId, nextCursor.toUpperCase()), /Invalid Wi-Fi inventory cursor/);
@@ -307,8 +310,13 @@ test("W4 observer reset discards stale View output", async () => {
   assert.equal(view().observer.page, null);
   assert.equal(view().observer.attachment, null);
   assert.equal(view().canReconnect, true);
+  const reconnectStart = updates.length;
   await flow.reconnect(addressA);
   assert.deepEqual(lastCall(), { command: "wifi_phone_reconnect", args: { request: { endpoint: addressA }, target } });
+  assert.deepEqual(updates.slice(reconnectStart).map(({ status, observer }) => [status.state, observer.attachment]), [
+    ["connecting", null],
+    ["connected", fresh],
+  ]);
   const reattached = view().observer.attachment;
   assert.ok(reattached);
   assert.deepEqual(reattached, fresh);
@@ -337,6 +345,10 @@ test("W4 observer reset discards stale View output", async () => {
   reconnectAttachment = { ...fresh, target: { ...target, runtimeId: hexId(134) } };
   await flow.reconnect(addressA);
   assert.equal(view().observer.attachment, null);
+  assert.equal(view().observer.issue, "runtime_unavailable");
+  const mismatchCall = lastCall();
+  await flow.loadInitialPage(freshId);
+  assert.equal(lastCall(), mismatchCall);
   assert.equal(view().observer.issue, "runtime_unavailable");
 
   holdInventory = true;

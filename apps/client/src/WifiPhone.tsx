@@ -119,7 +119,7 @@ export function WifiPhone({ initialStatus }: { readonly initialStatus: WifiPhone
   }, [flow]);
 
   useEffect(() => {
-    if (connectionId && document.visibilityState === "visible") void flow.firstPage();
+    if (connectionId && document.visibilityState === "visible") void flow.loadInitialPage(connectionId);
   }, [flow, connectionId]);
 
   return <div className="app">

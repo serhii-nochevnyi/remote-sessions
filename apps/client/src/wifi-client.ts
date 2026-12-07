@@ -276,16 +276,14 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
 
   const connection = () => view.status.state === "connected" ? view.status.connectionId : null;
 
-  function update(status: PhoneViewStatus, action: PhoneAction = null) {
+  function update(status: PhoneViewStatus, action: PhoneAction = null, observer: Partial<ObserverView> = {}) {
     const next = status.state === "connected" ? status.connectionId : null;
-    if (connection() !== next) {
-      retireTerminal();
-      view = { ...view, observer: emptyObserver };
-    }
-    return publish(status, action, view.observer);
+    const currentObserver = connection() === next ? view.observer : emptyObserver;
+    return publish(status, action, { ...currentObserver, ...observer });
   }
 
   function publish(status: PhoneViewStatus, action: PhoneAction, observer: ObserverView) {
+    if (observer.attachment !== view.observer.attachment) retireTerminal();
     view = { status, action, observer, canReconnect: remembered !== null && !action && !phoneActive(status) };
     onChange(view);
     return view;
@@ -315,17 +313,16 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
     }
   }
 
-  async function runtimeUnavailable(id: string, attachment: WifiAttachment) {
-    retireTerminal();
-    updateObserver({ attachment: null, busy: true, issue: "runtime_unavailable" });
+  async function runtimeUnavailable(id: string, attachment: WifiAttachment, status = view.status) {
+    update(status, null, { attachment: null, busy: true, issue: "runtime_unavailable" });
     try {
       await client.detach(id, attachment.scope);
     } catch {
       if (connection() !== id) return;
-      const status = await client.status().catch(() => ({ state: "status_unavailable" } as const));
+      const observed = await client.status().catch(() => ({ state: "status_unavailable" } as const));
       if (connection() !== id) return;
-      if (status.state !== "connected" || status.connectionId !== id) {
-        update(status);
+      if (observed.state !== "connected" || observed.connectionId !== id) {
+        update(observed, null, { issue: "runtime_unavailable" });
         return;
       }
     }
@@ -408,6 +405,10 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
       };
     },
 
+    async loadInitialPage(connectionId: string) {
+      if (connection() === connectionId && !view.observer.page && !view.observer.issue) await inventory();
+    },
+
     firstPage: () => inventory(),
 
     async moreSessions() {
@@ -440,7 +441,6 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
       const { attachment } = view.observer;
       if (!id || !attachment) return;
       remembered = null;
-      retireTerminal();
       updateObserver({ attachment: null, busy: true });
       try {
         await client.detach(id, attachment.scope);
@@ -464,18 +464,17 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
       try {
         const { connectionId, attachment } = await reconnecting;
         if (view !== started) return;
-        update({ state: "connected", connectionId });
+        const status = { state: "connected", connectionId } as const;
         if (!sameTarget(target, attachment.target)) {
-          await runtimeUnavailable(connectionId, attachment);
+          await runtimeUnavailable(connectionId, attachment, status);
           return;
         }
-        updateObserver({ attachment });
+        update(status, null, { attachment });
       } catch {
         if (view !== started) return;
         const status = await client.status().catch(() => ({ state: "status_unavailable" } as const));
         if (view !== started) return;
-        update(status);
-        updateObserver({ issue: "runtime_unavailable" });
+        update(status, null, { issue: "runtime_unavailable" });
       } finally {
         if (starting === reconnecting) starting = null;
       }
