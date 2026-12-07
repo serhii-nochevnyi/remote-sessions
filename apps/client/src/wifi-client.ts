@@ -338,9 +338,11 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
   let starting: Promise<unknown> | null = null;
   let stream: { readonly terminal: WifiTerminal; sequence: number; reading: boolean } | null = null;
   let controlAcquisition = 0;
-  let pendingInput: { readonly connectionId: string; readonly request: Promise<WifiInputReceipt> } | null = null;
+  const pendingInputs = new Set<WifiAttachment>();
+  let latestInput = 0;
 
   const connection = () => view.status.state === "connected" ? view.status.connectionId : null;
+  const isCurrentAction = (started: WifiPhoneView) => view.status === started.status && view.action === started.action;
 
   function update(status: PhoneViewStatus, action: PhoneAction = null, observer: Partial<ObserverView> = {}) {
     const next = status.state === "connected" ? status.connectionId : null;
@@ -374,25 +376,30 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
 
   async function type(attachment: WifiAttachment, action: WifiTypedAction) {
     const id = controlConnection(attachment);
-    if (!id || view.control.phase !== "held" || pendingInput?.connectionId === id) return;
-    const attempt = { connectionId: id, request: client.type(id, attachment.scope, action) };
-    pendingInput = attempt;
+    if (!id || view.control.phase !== "held" || pendingInputs.has(attachment)) return;
+    const attempt = ++latestInput;
+    pendingInputs.add(attachment);
+    const request = client.type(id, attachment.scope, action);
     const sending = updateControl({ phase: "sending", notice: null }, null);
+    let receipt: WifiInputReceipt;
+    let failed = false;
     try {
-      const receipt = await attempt.request;
-      if (pendingInput !== attempt) return;
-      pendingInput = null;
-      updateControl(view.control === sending ? {
+      receipt = await request;
+    } catch {
+      receipt = "unknown";
+      failed = true;
+    } finally {
+      pendingInputs.delete(attachment);
+    }
+    if (attempt === latestInput) {
+      const stillSending = controlConnection(attachment) === id && view.control === sending;
+      updateControl(stillSending ? {
         phase: receipt === "accepted" || receipt === "busy" ? "held" : "read_only",
         notice: null,
       } : view.control, receipt);
-    } catch {
-      if (pendingInput !== attempt) return;
-      pendingInput = null;
-      const stillSending = view.control === sending;
-      updateControl(stillSending ? readOnlyControl : view.control, "unknown");
-      if (stillSending) await disconnect();
+      if (failed && stillSending) await disconnect();
     }
+    return receipt;
   }
 
   function retireTerminal() {
@@ -451,9 +458,9 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
       const status = pendingStart
         ? await Promise.allSettled([closing, pendingStart]).then(() => client.disconnect())
         : await closing;
-      if (view === started) update(status.state === "disconnected" ? status : { state: "status_unavailable" });
+      if (isCurrentAction(started)) update(status.state === "disconnected" ? status : { state: "status_unavailable" });
     } catch {
-      if (view === started) update({ state: "status_unavailable" });
+      if (isCurrentAction(started)) update({ state: "status_unavailable" });
     }
   }
 
@@ -470,9 +477,9 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
     starting = connecting;
     try {
       const status = await connecting;
-      if (view === started) update(status);
+      if (isCurrentAction(started)) update(status);
     } catch (error) {
-      if (view === started) update({ state: error === "invalid_endpoint" ? "invalid_endpoint" : "status_unavailable" });
+      if (isCurrentAction(started)) update({ state: error === "invalid_endpoint" ? "invalid_endpoint" : "status_unavailable" });
     } finally {
       if (starting === connecting) starting = null;
     }
@@ -528,12 +535,12 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
     async typeText(attachment: WifiAttachment, gesture: WifiTextGesture) {
       const { isTrusted, isComposing, inputType, data } = gesture;
       if (isTrusted && !isComposing && inputType === "insertText" && typeof data === "string" && isSingleScalar(data)) {
-        await type(attachment, { kind: "scalar", value: data });
+        return type(attachment, { kind: "scalar", value: data });
       }
     },
 
     async typeKey(attachment: WifiAttachment, key: string, gesture: WifiTrustedGesture) {
-      if (gesture.isTrusted && isOrdinaryKey(key)) await type(attachment, { kind: "key", value: key });
+      if (gesture.isTrusted && isOrdinaryKey(key)) return type(attachment, { kind: "key", value: key });
     },
 
     async refresh() {
@@ -558,11 +565,11 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
         const confirming = update(status, "confirm");
         try {
           const result = await client.confirm(attemptId);
-          if (view !== confirming) return;
+          if (!isCurrentAction(confirming)) return;
           update(result.state === "awaiting_mac_approval" && result.fingerprint === displayedFingerprint
             ? result : { state: "status_unavailable" });
         } catch (error) {
-          if (view === confirming) update({ state: error === "stale_attempt" ? "pairing_ended" : "status_unavailable" });
+          if (isCurrentAction(confirming)) update({ state: error === "stale_attempt" ? "pairing_ended" : "status_unavailable" });
         }
       };
     },
@@ -627,7 +634,7 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
       starting = reconnecting;
       try {
         const { connectionId, attachment } = await reconnecting;
-        if (view !== started) return;
+        if (!isCurrentAction(started)) return;
         const status = { state: "connected", connectionId } as const;
         if (!sameTarget(target, attachment.target)) {
           await runtimeUnavailable(connectionId, attachment, status);
@@ -635,9 +642,9 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
         }
         update(status, null, { attachment });
       } catch {
-        if (view !== started) return;
+        if (!isCurrentAction(started)) return;
         const status = await client.status().catch(() => ({ state: "status_unavailable" } as const));
-        if (view !== started) return;
+        if (!isCurrentAction(started)) return;
         update(status, null, { issue: "runtime_unavailable" });
       } finally {
         if (starting === reconnecting) starting = null;
@@ -672,8 +679,15 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
             }
             for (const { sequence, bytes, geometry } of batch.chunks) {
               if (stream !== binding) return;
-              if (geometry) terminal.resize(geometry.cols, geometry.rows);
-              else await terminal.write(bytes);
+              if (geometry) {
+                // CAN ends any partial escape from the retired grid. RIS
+                // resets the existing terminal before the fresh PTY redraw.
+                await terminal.write(Uint8Array.of(0x18, 0x1b, 0x63));
+                if (stream !== binding) return;
+                terminal.resize(geometry.cols, geometry.rows);
+              } else {
+                await terminal.write(bytes);
+              }
               binding.sequence = sequence;
             }
           } catch (error) {
