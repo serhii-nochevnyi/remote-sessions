@@ -124,8 +124,7 @@ pub(crate) struct WriterAdmission<'a> {
 impl<'a> WriterAdmission<'a> {
     fn into_submission_guard(self) -> Result<Option<MutexGuard<'a, ()>>> {
         (self.revalidate_attachment)()?;
-        // EOF can become readable during revalidation. Buffered data must clear
-        // another read fence before the Engine can submit the action.
+        // @contract: EOF during revalidation requires a second read fence before submission.
         if !(self.probe_submission)()? {
             return Ok(None);
         }
