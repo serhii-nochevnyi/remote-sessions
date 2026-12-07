@@ -6,7 +6,7 @@ Keep the trial on HOLD until current review, the staged signatures, and both ins
 
 - Confirm the Phase 3 integration landed in the live integration base, including the original installed-service proof and installed acceptance tooling. Retain the actual passing W3 installed report, its independently retained SHA-256, and the matching build record for the tested revision and tree. The tracked W3 report can be a HOLD record. Use the installed acceptance procedure to obtain the real PASS. [Phase 3 integration](https://github.com/serhii-nochevnyi/remote-sessions/pull/190) · [Service proof](https://github.com/serhii-nochevnyi/remote-sessions/pull/184) · [Acceptance tooling](https://github.com/serhii-nochevnyi/remote-sessions/pull/189) · [Installed Mac workflow](LOCAL-DESKTOP-WORKFLOW.md)
 - Use full Xcode, the iPhoneOS SDK, the Rust arm64 iOS target, an authorized Apple signing team, its Mac signing identity, and a development provisioning profile for the selected arm64 iPhone. Confirm the phone is paired to Xcode with Developer Mode and record its model and iOS version/build. Use the release Mac's device help to confirm each devicectl flag and result field. [Apple device tooling](https://developer.apple.com/documentation/xcode/interacting-with-devices-using-the-command-line)
-- Use the authorized release account with read access to authenticated Shipyard architecture and code review records. Its canonical installation lives under ~/.codex/shipyard. Install signed standalone arm64-capable node and gh in /usr/local/bin with system library dependencies only. The builder checks the canonical installation manifest and seals the matching verifier snapshot with the candidate. Authenticate gh to the canonical GitHub repository through its normal account configuration. The source build uses Node 24, the checked-in npm lock and the pinned Rust toolchain.
+- Use the authorized release account with read access to authenticated Shipyard architecture and code review records. Its canonical installation lives under ~/.codex/shipyard. Use administrator-managed, signed standalone arm64-capable node and gh in /usr/local/bin with system library dependencies only. The builder checks the canonical installation manifest and seals the matching verifier snapshot with the candidate. Authenticate gh to the canonical GitHub repository through its normal account configuration. The source build uses Node 24, the checked-in npm lock and the pinned Rust toolchain.
 - Use one release account and retain its private ~/Library/Application Support/Remote Sessions W4 Release/iphone-build-numbers ledger across candidates. The 1000.* build namespace is reserved for this bundle's trial. Each allocation consumes a build number, including when a later validation fails.
 
 ~~~sh
@@ -21,7 +21,7 @@ xcrun devicectl device process launch --help
 
 Check out the live Phase 4 integration PR's exact head in the canonical epic worktree. The worktree must be clean and use the canonical origin and graph. The review binds the repository, PR number, exact head and base names and OIDs, Git tree OID, and SHA-256 of the Git archive. Obtain the canonical conform architecture verdict and complete passing independent code/security review for the exact tuple.
 
-The release authority designates the independent reviewer by GitHub numeric user ID. That reviewer approves the exact open PR head in GitHub with a JSON review body. Substitute the actual values and use a UTC ISO 8601 expiry. Obtain the artifact path from current code-review evidence and hash that sealed artifact. The reviewer attests to each listed area. The helper also verifies the canonical verdicts and the reviewer's current, non-dismissed approval.
+The release authority designates the independent reviewer by GitHub numeric user ID. That reviewer approves the exact open PR head in GitHub with a JSON review body. Substitute the actual values and use a UTC ISO 8601 expiry. Obtain the artifact path from current code-review evidence and hash that sealed artifact. The reviewer attests to each listed area. The helper verifies the canonical verdicts and the reviewer's current, non-dismissed approval. The approval must cover the full host guard lifetime at each check.
 
 ~~~json
 {
@@ -60,7 +60,8 @@ W4_STAGE=$(mktemp -d "${TMPDIR%/}/w4-stage.XXXXXXXX")
 python3 scripts/w4_wifi_trial.py --stage \
   --staging-dir "$W4_STAGE" --team "$APPLE_TEAM" \
   --reviewer-id "$APPROVED_REVIEWER_ID" --mac-signing-identity "$MAC_SIGNING_IDENTITY" \
-  --w3-evidence "$W3_REPORT" --w3-evidence-sha256 "$W3_REPORT_SHA256"
+  --w3-evidence "$W3_REPORT" --w3-evidence-sha256 "$W3_REPORT_SHA256" \
+  --w3-build-record "$W3_BUILD_RECORD"
 ~~~
 
 Set CANDIDATE and CANDIDATE_MANIFEST_SHA256 from the successful staging output. Independently retain the manifest digest together with the staged Mac artifact and private release record before installation. The stage builds the helper from the reviewed archive, verifies the live review, signs the helper, stamps the release host with its exact requirement, and builds and signs both candidates. The pinned Tauri iOS CLI generates the signed arm64 development IPA in the private source extraction. Staging rechecks the live review before publishing. Any ref movement, review change, expiry or missing evidence requires a fresh approved stage.
@@ -69,6 +70,11 @@ Set CANDIDATE and CANDIDATE_MANIFEST_SHA256 from the successful staging output. 
 W4_EVIDENCE=$(mktemp -d "${TMPDIR%/}/w4-evidence.XXXXXXXX")
 W4_SOURCE_CHECKOUT=$(mktemp -d "${TMPDIR%/}/w4-source.XXXXXXXX")
 shasum -a 256 "$CANDIDATE/source.tar" "$CANDIDATE/mac.zip" "$CANDIDATE/phone.ipa"
+~~~
+
+Compare the three hashes against the manifest and retained release record before extracting or installing.
+
+~~~sh
 tar -xf "$CANDIDATE/source.tar" -C "$W4_SOURCE_CHECKOUT"
 npm --prefix "$W4_SOURCE_CHECKOUT" ci
 make -C "$W4_SOURCE_CHECKOUT" check
@@ -79,9 +85,9 @@ fi
 CARGO_TARGET_DIR="$W4_SOURCE_CHECKOUT/target" make -C "$W4_SOURCE_CHECKOUT" check-runtime
 ~~~
 
-Compare the three hashes against the manifest and retained release record before extracting or installing. Keep the fresh source lifecycle report in the scratch tree or copy it to the private evidence directory. Record its digest and exit status under source_lifecycle as a disposable archive launchd/tmux check.
+Keep the fresh source lifecycle report in the scratch tree or copy it to the private evidence directory. Record its digest and exit status under source_lifecycle as a disposable archive launchd/tmux check.
 
-Unpack the staged Mac ZIP and install its app in /Applications/Remote Sessions.app using the installed-product setup. Open it from Finder. Use the normal service registration flow and the existing owner catalog. Unpack the IPA with ditto -x -k and select its sole signed Payload app. Set MAC_APP, PHONE_APP, and DEVICE to the installed Mac path, extracted phone app path and selected Xcode device identifier respectively.
+Unpack the staged Mac ZIP and install its app in /Applications/Remote Sessions.app. Open it from Finder in the logged-in release account and complete normal service Setup with the staged bundle. Use a disposable account without a pre-existing service registration for a different build. The W3 PASS report comes from the earlier installed baseline run. Setup reuses an existing service registration, so replacing an app bundle alone leaves an older running agent in place. Sample and match the actual live agent before continuing. Unpack the IPA with ditto -x -k and select its sole signed Payload app. Set MAC_APP, PHONE_APP, and DEVICE to the installed Mac path, extracted phone app path and selected Xcode device identifier respectively.
 
 ~~~sh
 codesign --verify --deep --strict "$MAC_APP"
@@ -167,16 +173,21 @@ w4 --capture-phone "$PHONE_STAGE" \
 
 The capture reads the installed bundle ID and bundle build from the device inventory and correlates the launch with the still-running process from the same device. Use device-reported team and CDHash when the listing provides both for arm64. Otherwise attach Xcode's LLDB to that same launched process on the selected iPhone with the approved development provisioning. Match the launch PID in the device JSON with LLDB's PID and confirm the executable is the installed bundle's executable. Read the file at NSBundle.mainBundle.executableURL through an NSData expression. Export only that buffer and detach before continuing. [Apple code signature hashes](https://developer.apple.com/documentation/technotes/tn3126-inside-code-signing-hashes) · [LLDB process memory API](https://lldb.llvm.org/python_api/lldb.SBProcess.html)
 
-Save this collector as w4_phone_export.py in private scratch and load it with command script import in LLDB. Call the capture function from LLDB's Python interpreter with lldb.debugger, the launch PID, the app executable name, and a fresh absolute private output prefix.
+Save this collector as w4_phone_export.py in private scratch and load it with command script import in LLDB. Call the capture function from LLDB's Python interpreter with lldb.debugger, the raw device launch JSON path, and a fresh absolute private output prefix.
 
 ~~~python
 import hashlib
 import json
 import lldb
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 
-def capture(debugger, launch_pid, executable_name, prefix):
+def capture(debugger, launch_json, prefix):
+    launch_bytes = Path(launch_json).read_bytes()
+    launch = json.loads(launch_bytes)["result"]
+    launch_pid = launch["process"]["processIdentifier"]
+    executable_path = unquote(urlsplit(launch["process"]["executable"]).path)
     process = debugger.GetSelectedTarget().GetProcess()
     if process.GetProcessID() != launch_pid or process.GetState() != lldb.eStateStopped:
         raise RuntimeError("The selected installed app is not stopped at the observed PID")
@@ -192,8 +203,8 @@ def capture(debugger, launch_pid, executable_name, prefix):
         return value
 
     evaluate("id $w4Data = [[NSData alloc] initWithContentsOfURL:[[NSBundle mainBundle] executableURL]]")
-    name = evaluate("(id)[[[NSBundle mainBundle] executableURL] lastPathComponent]").GetObjectDescription()
-    if name != executable_name:
+    path = evaluate("(id)[[[NSBundle mainBundle] executableURL] path]").GetObjectDescription()
+    if path != executable_path:
         raise RuntimeError("Unexpected installed bundle executable")
     length = evaluate("(unsigned long long)[(NSData *)$w4Data length]").GetValueAsUnsigned()
     address = evaluate("(unsigned long long)[(NSData *)$w4Data bytes]").GetValueAsUnsigned()
@@ -213,7 +224,9 @@ def capture(debugger, launch_pid, executable_name, prefix):
     if not process.Detach().Success():
         raise RuntimeError("Debugger did not detach")
     with Path(prefix + ".json").open("x") as receipt:
-        json.dump({"pid": launch_pid, "executable_name": executable_name, "size": length,
+        json.dump({"pid": launch_pid, "executable_path": executable_path, "size": length,
+                   "device_identifier": launch["deviceIdentifier"],
+                   "launch_sha256": hashlib.sha256(launch_bytes).hexdigest(),
                    "sha256": digest.hexdigest(), "detached": True,
                    "method": "NSBundle.mainBundle.executableURL + SBProcess.ReadMemory"}, receipt)
 ~~~
@@ -222,7 +235,7 @@ Check the export with codesign --display --verbose=4 --arch arm64. Repeat --capt
 
 ## Perform both owner journeys
 
-1. **Keychain denial before trust.** Start the signed helper with the listener disabled. For a cold load, lock the login Keychain before a fresh enable attempt, while the signed guard is active, and attempt to connect from the signed iPhone. Confirm the installed PID emitted “Wi-Fi trial host-static native Keychain read: AccessDenied”. Retain the redacted line, its digest, and the checked PID. Verify zero Session/Runtime metadata, Views and grants, and no active listener. Restore normal login Keychain access and use a fresh connection.
+1. **Keychain denial before trust.** Start the signed helper with the listener disabled. For a cold load, lock the login Keychain before a fresh enable attempt, while the signed guard is active, and attempt to connect from the signed iPhone. Confirm the installed PID emitted “Wi-Fi trial host-static native Keychain read: AccessDenied”. Retain the redacted line, its digest, and the checked PID. Verify zero Session/Runtime metadata, Views and grants. Run `capture_mac keychain_denied` to tie the absence of a listener to that PID. Restore normal login Keychain access and use a fresh connection.
 2. **Claude Code.** Use a disposable Runtime already created on Mac. Record the original Session and Runtime identity. Capture the claude phone observation and claude_before Mac bind. Enable the selected private Wi-Fi address and capture claude_enabled. The foreground phone enters the displayed address. Record local-network permission, reachability and no inventory before approval. Compare both live fingerprints. Confirm on iPhone, then use Mac's exact pending connection approval. Open a read-only View of that existing Runtime and observe redraw. Deliberately acquire control. On an empty disposable line type one x without Enter and observe it once as delivery evidence.
 3. **Disconnect and reconnect.** Confirm the Mac View and managed tmux Runtime survive. Edit the unsent line locally without submitting. Reconnect from iPhone to the same Session and Runtime. Record a fresh View/attachment epoch, redraw, no second Runtime, no replay, and control still unclaimed.
 4. **Restart and recover the same trust.** Keep both native Keychain states and the Mac's approved phone record intact. Record the original redacted approved phone identity and the persisted host pin match. Restart the installed agent with the command below. Capture after_restart before restarting the signed helper and enabling the listener. The new PID and start time must match the same staged agent and the existing tmux Runtime must survive. Fully terminate and relaunch the iPhone app and capture after_relaunch from that phone. Reactivate the helper, explicitly enable Wi-Fi, and capture claude_resumed. Observe native identity recovery by successful encrypted reconnect with the same Mac-approved phone identity and the phone accepting its original stored host pin without a new prompt or approval. Record the redacted before/after identities and matching pin status. Verify the exact Claude Code Session/Runtime, fresh View and unclaimed control. Disable Wi-Fi and capture claude_disabled.
@@ -237,7 +250,7 @@ Hold on a missing prerequisite, unsigned or changed artifact, stale review, unex
 
 ## Assemble and grade the evidence
 
-Combine the private phone-*.json normalized observations into one array with stages claude, after_relaunch and codex. Assemble the Mac observations as an object with services containing the before_restart and after_restart captures, and binds containing the nine helper_*, claude_* and codex_* captures. Preserve the collector's process recheck and provenance fields.
+Combine the private phone-*.json normalized observations into one array with stages claude, after_relaunch and codex. Assemble the Mac observations as an object with services containing the before_restart and after_restart captures, and binds containing keychain_denied and the helper_*, claude_* and codex_* captures. Preserve the collector's process recheck and provenance fields.
 
 Write a redacted report with schema set to 1 and the fields below. Set a boolean only after witnessing the corresponding outcome. Record opaque identifiers and connection states, with no terminal content or key material.
 

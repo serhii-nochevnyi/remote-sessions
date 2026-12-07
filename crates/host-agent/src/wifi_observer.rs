@@ -84,7 +84,7 @@ impl InstalledObserver {
     fn listener_live(&self) -> bool {
         self.listener
             .as_ref()
-            .is_some_and(|listener| listener.listening.load(Ordering::Acquire))
+            .is_some_and(|listener| listener.runtime_live())
     }
 
     pub(super) fn with_listener_control(

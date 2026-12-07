@@ -18,10 +18,16 @@ mod wifi_pairing {
         listening: &AtomicBool,
         authority: impl crate::wifi_observer::ObserverAuthority,
     ) -> Result<(), WireError> {
+        if !authority.live() {
+            return Err(WireError::Closed);
+        }
         let mut channel = Channel::handshake(stream, Role::Host, identity).await?;
         let Message::PhoneHello(pin) = channel.next_pairing_message().await? else {
             return Err(WireError::Message);
         };
+        if !authority.live() {
+            return Err(WireError::Closed);
+        }
         let id = Uuid::new_v4();
         let expires = channel.approval_deadline();
         let (cancel, mut retired) = oneshot::channel();
@@ -66,6 +72,9 @@ mod wifi_pairing {
             } => result?,
         }
         let deadline = channel.lifetime_deadline();
+        if !authority.live() {
+            return Err(WireError::Closed);
+        }
         {
             let mut live = pairing.live.lock().unwrap();
             let peer = current(&mut live, id, Stage::Authorized).ok_or(WireError::Closed)?;
@@ -595,13 +604,19 @@ mod w4_review_gate {
         #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
         enum Request {
             Refresh {},
-            Verified { nonce: [u8; 32], review: Review },
+            Verified {
+                nonce: [u8; 32],
+                review: Box<Review>,
+            },
         }
 
         #[derive(Serialize)]
         #[serde(tag = "op", rename_all = "snake_case")]
         enum Reply {
-            Challenge { nonce: [u8; 32], review: Review },
+            Challenge {
+                nonce: [u8; 32],
+                review: Box<Review>,
+            },
             Active {},
         }
 
@@ -658,7 +673,7 @@ mod w4_review_gate {
                     stream,
                     Reply::Challenge {
                         nonce: challenge.nonce,
-                        review: challenge.review,
+                        review: Box::new(challenge.review),
                     },
                 )
                 .await?;
@@ -667,8 +682,15 @@ mod w4_review_gate {
                 let Request::Verified { nonce, review } = serde_json::from_slice(&response)? else {
                     anyhow::bail!("Expected a verified review response");
                 };
-                gate.admit(id, Instant::now(), Challenge { nonce, review })
-                    .context("Review response denied")?;
+                gate.admit(
+                    id,
+                    Instant::now(),
+                    Challenge {
+                        nonce,
+                        review: *review,
+                    },
+                )
+                .context("Review response denied")?;
                 write(stream, Reply::Active {}).await?;
                 let request =
                     read_frame_within(stream, super::super::REQUEST_LIMIT, REFRESH_START).await?;

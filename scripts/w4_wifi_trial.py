@@ -21,7 +21,7 @@ import sys
 import tarfile
 import tempfile
 
-from build_installed_mac import bundle_executable, sha256, write_private
+from build_installed_mac import APP, bundle_executable, sha256, write_private
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,6 +32,7 @@ BUNDLE = "dev.remotesessions.app"
 SERVICE = BUNDLE + ".host-agent"
 HELPER = "dev.remotesessions.w4-review-helper"
 AGENT = "dev.remotesessions.w4-host-agent"
+INSTALLED_APP = Path("/Applications") / APP
 PURPOSE = "Connect to your Mac over Wi-Fi to view and control your existing Remote Sessions."
 PROVIDERS = ("claude", "codex")
 PHONE_STAGES = (*PROVIDERS, "after_relaunch")
@@ -104,8 +105,22 @@ def decode(data):
 
 
 def load(path):
-    require(path.is_file() and path.stat().st_size <= 16 * 1024 * 1024, "Evidence file unavailable")
-    return decode(path.read_bytes())
+    return decode(read_evidence(path))
+
+
+def read_evidence(path):
+    limit = 16 * 1024 * 1024
+    require(path.is_file(), "Evidence file unavailable")
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    require(len(data) <= limit, "Evidence file exceeds its limit")
+    return data
+
+
+def load_retained(path, expected, label):
+    data = read_evidence(path)
+    match_hash(hashlib.sha256(data).hexdigest(), expected, 32, label)
+    return decode(data)
 
 
 def reviewed_tuple(review):
@@ -205,6 +220,8 @@ def env_for(tools):
         "HOME": str(home), "PATH": f"{tools / 'bin'}:/usr/bin:/bin",
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_NO_REPLACE_OBJECTS": "1",
         "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C",
+        "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false",
+        "GIT_CONFIG_KEY_1": "core.hooksPath", "GIT_CONFIG_VALUE_1": "/dev/null",
         "GH_HOST": "github.com", "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1",
     }
 
@@ -224,7 +241,12 @@ def stage_tools(directory):
     binaries.mkdir(parents=True)
     for name in ("gh", "node"):
         origin = Path("/usr/local/bin") / name
-        require(origin.is_file(), f"Standalone release {name} is unavailable")
+        require(origin.is_file() and origin.resolve(strict=True) == origin,
+                f"Standalone release {name} is unavailable")
+        for path in (origin, *origin.parents):
+            metadata = path.stat()
+            require(metadata.st_uid == 0 and not metadata.st_mode & 0o022,
+                    f"Standalone release {name} must be administrator-managed")
         target = binaries / name
         shutil.copy2(origin, target)
         linked = output("/usr/bin/otool", "-arch", "arm64", "-L", target).decode().splitlines()
@@ -296,6 +318,8 @@ def live_source(worktree, tools):
         landed = api(tools, f"repos/{REPO}/pulls/{number}")
         exact(landed, "merged", True)
         exact(landed["head"], "ref", branch)
+        for leg in ("head", "base"):
+            exact(landed[leg]["repo"], "full_name", REPO)
         hexadecimal(landed["merge_commit_sha"], 20, "landed W3 OID")
         if key == "w3":
             exact(landed["base"], "ref", base_ref)
@@ -363,8 +387,9 @@ def build_phone(source, version, team):
     for key in ("RS_W4_REVIEW_STAMP", "RS_W4_HELPER_REQUIREMENT", "TAURI_CONFIG"):
         env.pop(key, None)
     cli = source / "node_modules/@tauri-apps/cli/tauri.js"
-    run("node", cli, "ios", "init", "--skip-targets-install", cwd=ios, env=env)
-    run("node", cli, "ios", "build", "--target", "aarch64", "--export-method", "debugging", "--ci", cwd=ios, env=env)
+    run("node", cli, "ios", "init", "--skip-targets-install", "--ci", cwd=ios, env=env)
+    run("node", cli, "ios", "build", "--target", "aarch64", "--export-method", "debugging", "--ci",
+        "--", "--locked", cwd=ios, env=env)
     archives = list((ios / "gen/apple").rglob("*.ipa"))
     require(len(archives) == 1, "Expected one signed physical-device IPA")
     payload = source / "phone-payload"
@@ -404,8 +429,7 @@ def stage_release(args):
         scratch = Path(temporary)
         tools, tool_digests, verifier_install_sha256 = stage_tools(scratch)
         source, graph, archive, w3_commit = live_source(worktree, tools)
-        w3 = validated_w3(load(args.w3_evidence), args.w3_evidence_sha256)
-        match_hash(sha256(args.w3_evidence), w3["evidence_sha256"], 32, "retained W3 evidence")
+        w3 = validated_w3(args.w3_evidence, args.w3_evidence_sha256, args.w3_build_record)
         require(git(worktree, env_for(tools), "rev-parse", f"{w3['revision']}^{{tree}}").decode().strip()
                 == w3["tree"], "W3 evidence tree does not match the observed revision")
         git(worktree, env_for(tools), "merge-base", "--is-ancestor", w3_commit, w3["revision"])
@@ -488,16 +512,24 @@ def stage_release(args):
         print(f"W4_CANDIDATE_MANIFEST_SHA256={digest}")
 
 
-def validated_w3(report, digest):
+def validated_w3(report_path, digest, build_path):
+    report = load_retained(report_path, digest, "retained W3 evidence")
     exact(report, "schema", 1)
     exact(report, "outcome", "PASS")
     exact(report, "hold", [])
     exact(report, "fail", [])
-    require(bool(field(report, "events")) and bool(field(report, "lifecycle")),
+    events = field(report, "events")
+    require(type(events) is list and type(field(report, "lifecycle")) is dict and report["lifecycle"],
             "Missing actual W3 installed events and lifecycle")
+    names = [string(field(event, "event"), "W3 installed event") for event in events]
+    require(len(names) == len(set(names)) and {"setup", "w1_open", "relaunch", "claude_code_open", "codex_open"}
+            <= set(names), "Incomplete or ambiguous W3 installed events")
     tested = field(report, "tested_build")
-    source = field(tested, "source")
-    bundle = field(tested, "bundle")
+    producer_digest = field(tested, "producer_sha256")
+    build = load_retained(build_path, producer_digest, "W3 build record SHA-256")
+    require(tested == {**build, "producer_sha256": producer_digest}, "W3 report and build record differ")
+    source = field(build, "source")
+    bundle = field(build, "bundle")
     exact(bundle, "bundle_id", BUNDLE)
     hexadecimal(field(bundle, "helper_sha256"), 32, "W3 packaged agent hash")
     hexadecimal(field(tested, "producer_sha256"), 32, "W3 producer digest")
@@ -545,9 +577,7 @@ def validate_manifest(manifest):
 
 
 def retained_manifest(path, expected, mac_candidate):
-    data = path.read_bytes()
-    match_hash(hashlib.sha256(data).hexdigest(), expected, 32, "retained manifest SHA-256")
-    manifest = decode(data)
+    manifest = load_retained(path, expected, "retained manifest SHA-256")
     validate_manifest(manifest)
     match_hash(sha256(mac_candidate), manifest["mac"]["artifact_sha256"], 32, "staged Mac artifact SHA-256")
     return manifest
@@ -589,14 +619,14 @@ def validate_mac_identity(record, mac):
     key = process_key(record)
     recheck = field(record, "recheck")
     require(process_key(recheck) == key, "Process changed during bind and identity capture")
-    for name in ("kernel_cdhash", "executable_locator"):
-        exact(recheck, name, record[name])
+    match_hash(field(recheck, "kernel_cdhash"), record["kernel_cdhash"], 20, "rechecked kernel CDHash")
+    exact(recheck, "executable_locator", record["executable_locator"])
     return key
 
 
-BIND_STAGES = ("helper_enabled", "helper_terminated", "claude_before", "claude_enabled", "claude_resumed", "claude_disabled",
-               "codex_before", "codex_enabled", "codex_disabled")
-BEFORE_RESTART_BINDS = {"helper_enabled", "helper_terminated", "claude_before", "claude_enabled"}
+BIND_STAGES = ("helper_enabled", "helper_terminated", "keychain_denied", "claude_before", "claude_enabled",
+               "claude_resumed", "claude_disabled", "codex_before", "codex_enabled", "codex_disabled")
+BEFORE_RESTART_BINDS = {"helper_enabled", "helper_terminated", "keychain_denied", "claude_before", "claude_enabled"}
 ENABLED = {"helper_enabled", "claude_enabled", "claude_resumed", "codex_enabled"}
 PRIVATE_IPV4 = re.compile(r"(?:10\.[0-9.]+|172\.(?:1[6-9]|2[0-9]|3[01])\.[0-9.]+|192\.168\.[0-9.]+)")
 
@@ -706,9 +736,10 @@ def validate_evidence(report, manifest, device_observations, mac_observations):
     exact(recovery, "phone_host_pin_after", pin)
 
     journeys = unique_records(field(report, "providers"), PROVIDERS)
+    for key in ("session_id", "runtime_id"):
+        require(len({string(field(journey, key), f"Mac {key}") for journey in journeys.values()})
+                == len(PROVIDERS), f"Both providers used the same {key}")
     for provider, journey in journeys.items():
-        string(field(journey, "session_id"), "Mac Session identity")
-        string(field(journey, "runtime_id"), "Mac Runtime identity")
         exact(journey, "reconnected_session_id", journey["session_id"])
         exact(journey, "reconnected_runtime_id", journey["runtime_id"])
         original = string(field(journey, "initial_view"), "initial phone View")
@@ -769,9 +800,14 @@ def listening_addresses(pid):
     return sorted(line[1:] for line in result.stdout.splitlines() if line.startswith("n"))
 
 
+def installed_app(path):
+    require(path.resolve(strict=True) == INSTALLED_APP, "Use the app installed at /Applications/Remote Sessions.app")
+    return INSTALLED_APP
+
+
 def collect_mac(args, manifest):
     mac = manifest["mac"]
-    app = args.installed_mac.resolve(strict=True)
+    app = installed_app(args.installed_mac)
     pid, start, live_path, kernel = process_identity(launchd_pid())
     host = mac["host_agent"]
     helpers = home_directory() / f"Library/Application Support/{BUNDLE}/helpers"
@@ -813,8 +849,7 @@ def collect_mac(args, manifest):
     write_private(args.observation_output, sample)
 
 
-def devicectl_result(path, kind):
-    record = load(path)
+def devicectl_result(record, kind):
     exact(field(record, "info"), "commandType", f"devicectl.device.{kind}")
     exact(record["info"], "outcome", "success")
     return field(record, "result")
@@ -824,8 +859,11 @@ def collect_phone(args, manifest):
     from urllib.parse import unquote, urlsplit
 
     phone = manifest["phone"]
-    listing = devicectl_result(args.device_apps, "info.apps")
-    launch = devicectl_result(args.device_launch, "process.launch")
+    raw_listing = read_evidence(args.device_apps)
+    listing = devicectl_result(decode(raw_listing), "info.apps")
+    raw_launch = read_evidence(args.device_launch)
+    launch_digest = hashlib.sha256(raw_launch).hexdigest()
+    launch = devicectl_result(decode(raw_launch), "process.launch")
     device = string(field(listing, "deviceIdentifier"), "Xcode physical device identifier",
                     r"[a-fA-F0-9-]{20,64}")
     exact(launch, "deviceIdentifier", device)
@@ -860,7 +898,9 @@ def collect_phone(args, manifest):
                 "Device listing lacks arm64 signing fields and the LLDB capture is missing")
         receipt = load(args.lldb_receipt)
         exact(receipt, "pid", pid)
-        exact(receipt, "executable_name", launch_path.name)
+        exact(receipt, "device_identifier", device)
+        exact(receipt, "executable_path", str(launch_path))
+        match_hash(field(receipt, "launch_sha256"), launch_digest, 32, "device launch of LLDB capture")
         exact(receipt, "method", "NSBundle.mainBundle.executableURL + SBProcess.ReadMemory")
         exact(receipt, "detached", True)
         size = positive(field(receipt, "size"), "device executable capture size")
@@ -881,7 +921,7 @@ def collect_phone(args, manifest):
         path = Path(scratch) / "processes.json"
         output("/usr/bin/xcrun", "devicectl", "device", "info", "processes",
                "--device", device, "--json-output", path)
-        live = devicectl_result(path, "info.processes")
+        live = devicectl_result(load(path), "info.processes")
         exact(live, "deviceIdentifier", device)
         running = [item for item in field(live, "runningProcesses") if item.get("processIdentifier") == pid]
         require(len(running) == 1 and absolute_file_url(field(running[0], "executable")) == launch_path,
@@ -892,8 +932,8 @@ def collect_phone(args, manifest):
         "bundle_version": field(app, "bundleVersion"), "team": team, "cdhash": cdhash,
         "device": "iphone-" + hashlib.sha256(device.casefold().encode()).hexdigest()[:24],
         "physical": True, "xcode": "; ".join(output("/usr/bin/xcodebuild", "-version").decode().splitlines()),
-        "launch_pid": pid, "launch_identity": sha256(args.device_launch),
-        "inventory_sha256": sha256(args.device_apps), "processes_sha256": processes_digest,
+        "launch_pid": pid, "launch_identity": launch_digest,
+        "inventory_sha256": hashlib.sha256(raw_listing).hexdigest(), "processes_sha256": processes_digest,
         "inventory_method": "devicectl device info apps",
         "launch_method": "devicectl device process launch + device info processes",
         "signature_method": method, **extra,
@@ -905,7 +945,7 @@ def collect_phone(args, manifest):
 def start_installed(args, manifest):
     mac = manifest["mac"]
     helper = mac["review_helper"]
-    app = args.installed_mac.resolve(strict=True)
+    app = installed_app(args.installed_mac)
     require(bundle_identity(app) == {key: mac[key] for key in ("bundle_id", "bundle_version")},
             "Installed Mac app has a different bundle or build identity")
     verify_code(app, deep=True, requirement=apple_requirement(BUNDLE, helper["team"]))
@@ -956,6 +996,21 @@ def self_test():
         first = reserve_build_number(Path(directory))
         second = reserve_build_number(Path(directory))
         assert first != second
+    with tempfile.TemporaryDirectory(prefix="w4-baseline-test-") as directory:
+        root = Path(directory)
+        build_path = root / "build.json"
+        report_path = root / "report.json"
+        baseline = {"source": {"revision": "1" * 40, "tree": "2" * 40},
+                    "bundle": {"bundle_id": BUNDLE, "helper_sha256": "3" * 64}}
+        producer = write_private(build_path, baseline)
+        report_digest = write_private(report_path, {
+            "schema": 1, "outcome": "PASS", "hold": [], "fail": [],
+            "events": [{"event": name} for name in ("setup", "w1_open", "relaunch", "claude_code_open", "codex_open")],
+            "lifecycle": {"fixture": True}, "tested_build": {**baseline, "producer_sha256": producer},
+        })
+        assert validated_w3(report_path, report_digest, build_path)["producer_sha256"] == producer
+        build_path.write_text(json.dumps({**baseline, "source": {**baseline["source"], "tree": "4" * 40}}))
+        assert_holds(lambda: validated_w3(report_path, report_digest, build_path))
     print("W4 Wi-Fi trial self-test: PASS")
 
 
@@ -1125,6 +1180,13 @@ def self_test_evidence():
         changed_report = deepcopy(report)
         changed_report["providers"].pop()
         assert_holds(lambda: validate_evidence(changed_report, manifest, devices, mac_samples))
+        changed_report = deepcopy(report)
+        changed_report["providers"][1]["runtime_id"] = changed_report["providers"][0]["runtime_id"]
+        changed_report["providers"][1]["reconnected_runtime_id"] = changed_report["providers"][1]["runtime_id"]
+        assert_holds(lambda: validate_evidence(changed_report, manifest, devices, mac_samples))
+        changed = deepcopy(mac_samples)
+        next(bind for bind in changed["binds"] if bind["stage"] == "keychain_denied")["listeners"] = ["10.0.0.1:49152"]
+        assert_holds(lambda: validate_evidence(report, manifest, devices, changed))
     print("W4 Wi-Fi trial evidence self-test: PASS")
 
 
@@ -1144,6 +1206,7 @@ def main():
     parser.add_argument("--mac-signing-identity")
     parser.add_argument("--w3-evidence", type=Path)
     parser.add_argument("--w3-evidence-sha256")
+    parser.add_argument("--w3-build-record", type=Path)
     parser.add_argument("--candidate-manifest", type=Path)
     parser.add_argument("--expected-candidate-manifest-sha256")
     parser.add_argument("--mac-candidate", type=Path)
@@ -1163,7 +1226,8 @@ def main():
             self_test_evidence()
         elif args.stage:
             require(all((args.staging_dir, args.team, args.reviewer_id, args.mac_signing_identity,
-                         args.w3_evidence, args.w3_evidence_sha256)), "Incomplete release staging inputs")
+                         args.w3_evidence, args.w3_evidence_sha256, args.w3_build_record)),
+                    "Incomplete release staging inputs")
             stage_release(args)
         else:
             require(all((args.candidate_manifest, args.expected_candidate_manifest_sha256, args.mac_candidate)),

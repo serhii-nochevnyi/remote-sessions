@@ -339,6 +339,10 @@ impl ListenerControl {
             submission: Mutex::new(()),
         }
     }
+
+    pub(super) fn runtime_live(&self) -> bool {
+        self.listening.review.is_some() && self.listening.load(Ordering::Acquire)
+    }
 }
 
 pub(super) struct ListenerAdmission {
@@ -353,14 +357,6 @@ impl ListenerAdmission {
                 .review
                 .as_ref()
                 .is_none_or(|(gate, id)| gate.current(Instant::now()) == Some(*id))
-    }
-}
-
-impl std::ops::Deref for ListenerAdmission {
-    type Target = AtomicBool;
-
-    fn deref(&self) -> &AtomicBool {
-        &self.enabled
     }
 }
 
@@ -393,7 +389,7 @@ impl Connections {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         while self.tasks.try_join_next().is_some() {}
-        if self.tasks.len() >= 2 {
+        if self.tasks.len() >= 2 || !self.control.listening.load(Ordering::Acquire) {
             return;
         }
         let pairing = self.pairing.clone();
@@ -402,9 +398,16 @@ impl Connections {
         self.tasks.spawn(async move {
             let _ = if let Some(authority) = observer {
                 let authority = authority.with_listener_control(control.clone());
-                respond_observer(stream, &identity, pairing, &control.listening, authority).await
+                respond_observer(
+                    stream,
+                    &identity,
+                    pairing,
+                    &control.listening.enabled,
+                    authority,
+                )
+                .await
             } else {
-                respond(stream, &identity, pairing, &control.listening).await
+                respond(stream, &identity, pairing, &control.listening.enabled).await
             };
         });
     }
@@ -414,7 +417,10 @@ impl Drop for Connections {
     fn drop(&mut self) {
         {
             let _submission = self.control.submission.lock().unwrap();
-            self.control.listening.store(false, Ordering::Release);
+            self.control
+                .listening
+                .enabled
+                .store(false, Ordering::Release);
         }
         self.pairing.close();
         self.tasks.abort_all();
@@ -964,6 +970,7 @@ pub(crate) mod tests {
         let id = Uuid::from_u128(91);
         let gate = fixture_gate();
         let (mut supervisor, selection) = fixture();
+        assert!(!ListenerControl::new().runtime_live());
         supervisor.review = Some(gate.clone());
         let mac_local = supervisor.platform.socket("mac-local-view");
         let runtime = supervisor.platform.socket("runtime");
@@ -983,6 +990,7 @@ pub(crate) mod tests {
         );
         let trial = &mut supervisor.active.as_mut().unwrap().connections;
         let control = trial.control.clone();
+        assert!(control.runtime_live());
         struct PhoneEffect(Option<tokio::sync::oneshot::Sender<()>>);
         impl Drop for PhoneEffect {
             fn drop(&mut self) {
@@ -998,7 +1006,7 @@ pub(crate) mod tests {
             std::future::pending::<()>().await;
         });
         gate.close(id);
-        assert!(!control.listening.load(Ordering::Acquire));
+        assert!(!control.runtime_live());
         supervisor.retire_review();
         assert!(
             owner(&mut supervisor, WifiOwnerRequest::Status {}, now)

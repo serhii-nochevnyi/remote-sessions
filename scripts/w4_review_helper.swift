@@ -148,6 +148,7 @@ private struct Hold: Error {
 private let repository = "serhii-nochevnyi/remote-sessions"
 private let epic = "feat/direct-wi-fi-session-trial"
 private let helperID = "dev.remotesessions.w4-review-helper"
+private let hostGuardLifetime: TimeInterval = 30
 private let deviceCoverage: Set<String> = [
     "snow_pin_and_transitive_lock", "upstream_vectors_and_bounded_framing",
     "apple_keychain_storage", "first_and_lost_pin_approval", "typed_lease_input", "default_denial",
@@ -248,6 +249,8 @@ private final class Verifier {
             "GH_HOST": "github.com", "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1",
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_NO_REPLACE_OBJECTS": "1",
             "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C",
+            "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false",
+            "GIT_CONFIG_KEY_1": "core.hooksPath", "GIT_CONFIG_VALUE_1": "/dev/null",
         ]
         let output = Pipe()
         child.standardOutput = output
@@ -307,6 +310,7 @@ private final class Verifier {
         #if !W4_PREFLIGHT
         let contents = executable.deletingLastPathComponent().deletingLastPathComponent()
         let app = contents.deletingLastPathComponent()
+        try require(app.path == "/Applications/Remote Sessions.app", "Use the installed Mac application")
         let anchor = "anchor apple generic and certificate leaf[subject.OU] = \"\(settings.team)\""
         try validateCode(app, requirement: "\(anchor) and identifier \"dev.remotesessions.app\"",
             flags: kSecCSStrictValidate | kSecCSCheckNestedCode)
@@ -323,7 +327,7 @@ private final class Verifier {
         try validateLive(pull, repo: repo)
         let w3: MergedPull = try api("repos/\(repository)/pulls/190")
         try require(w3.merged && w3.base.ref == source.base_ref && w3.base.repo.full_name == repository
-            && w3.head.ref == "feat/reliable-local-mac-product-release-clean"
+            && w3.head.ref == "feat/reliable-local-mac-product-release-clean" && w3.head.repo.full_name == repository
             && matches(w3.merge_commit_sha, #"\A[0-9a-f]{40}\z"#), "Installed-service integration is not landed")
         let _ = try git(["merge-base", "--is-ancestor", w3.merge_commit_sha, source.base])
         let actualHead = try git(["rev-parse", "HEAD"])
@@ -376,9 +380,13 @@ private final class Verifier {
         else { throw Hold("Independent approval changed during verification") }
         try require(latestApproval.state == approval.state && latestApproval.body == approval.body
             && latestApproval.user.id == approval.user.id && latestApproval.commit_id == approval.commit_id
-            && approvalData.expires_at > Date(), "Independent approval changed during verification")
+            && latestApproval.author_association == approval.author_association
+            && latestApproval.submitted_at == approval.submitted_at,
+            "Independent approval changed during verification")
         let lastDigest = try hash(artifact, max: 16 * 1024 * 1024)
         try require(lastDigest == sealed, "The sealed review changed during verification")
+        try require(approvalData.expires_at.timeIntervalSinceNow > hostGuardLifetime,
+            "Independent approval cannot cover the host guard lifetime")
         return reviewed
     }
 }
@@ -394,6 +402,7 @@ private final class Socket {
         var kept = false
         defer { if !kept { close(fd) } }
         var address = sockaddr_un()
+        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
         address.sun_family = sa_family_t(AF_UNIX)
         let bytes = path.utf8CString
         try require(bytes.count <= MemoryLayout.size(ofValue: address.sun_path), "Private socket path is too long")
