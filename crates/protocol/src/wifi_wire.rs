@@ -77,7 +77,6 @@ pub enum Message {
 }
 
 pub type ObserverId = [u8; 16];
-/// Echo unchanged on the authenticated connection that issued this continuation.
 pub type InventoryCursor = [u8; 32];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -86,7 +85,6 @@ pub struct ManagedTarget {
     pub runtime_id: ObserverId,
 }
 
-/// Fresh on every attachment. Discard output whose scope differs from the active View.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ObserverScope {
     pub view_id: ObserverId,
@@ -148,7 +146,6 @@ pub enum ObserverMessage {
     },
     TerminalOutput {
         scope: ObserverScope,
-        /// Starts at one and advances by one per output chunk.
         sequence: u64,
         bytes: Vec<u8>,
     },
@@ -772,7 +769,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
     }
 
     // @invariant: Competing work can win only before the first byte of a frame is consumed.
-    // Once a frame starts, finish it under the frame deadline or retire the channel.
     pub async fn next_observer_event<T>(
         &mut self,
         ready: impl Future<Output = T>,

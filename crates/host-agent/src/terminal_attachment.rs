@@ -7,7 +7,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Launch specification for a local tmux client on the dedicated service socket.
 pub struct AttachmentSpec {
     grid: PtySize,
     command: CommandBuilder,
@@ -51,7 +50,6 @@ impl AttachmentSpec {
                 .master
                 .as_raw_fd()
                 .context("Attachment PTY descriptor unavailable")?;
-            // The master owns the descriptor for the duration of this call.
             set_local_pty_nonblocking(unsafe { BorrowedFd::borrow_raw(fd) })?;
             let reader = pair.master.try_clone_reader()?;
             let child = pair.slave.spawn_command(command)?;
@@ -78,7 +76,6 @@ pub fn pty_size(size: TerminalSize) -> PtySize {
     }
 }
 
-/// Signal an attachment client once, and report when it has been reaped.
 pub fn poll_child(child: &mut dyn Child, signalled: &mut bool) -> bool {
     match child.try_wait() {
         Ok(Some(_)) => return true,

@@ -54,7 +54,6 @@ pub(super) trait ObserverAuthority: Send + Sync + 'static {
     fn open(&self, target: &ProvenObserver) -> Result<ObserverReader>;
 }
 
-/// Owns a read handle and the disposable observer it belongs to.
 pub(super) struct ObserverReader {
     reader: Box<dyn Read + Send>,
     _attachment: Box<dyn Send>,
@@ -144,7 +143,6 @@ impl View {
         let producer = tokio::spawn(async move {
             let mut buffer = [0; MAX_OUTPUT_BYTES];
             loop {
-                // A short-lived PTY startup can report WouldBlock before its first redraw.
                 match reader.reader.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(count) => match sender.try_send(buffer[..count].to_vec()) {
@@ -164,7 +162,6 @@ impl View {
                     Err(_) => break,
                 }
             }
-            // Own cleanup until every producer exit, including overflow and abort.
             drop(reader);
         });
         Self {
@@ -774,7 +771,6 @@ mod tests {
             drop(phone);
             assert_eq!(reconnected.await.unwrap(), Err(WireError::Closed));
 
-            // Independently overflow an open phone connection while the existing Mac View drains.
             let (mut phone, overloaded) =
                 connect(&pair, &host, Some(fixture.clone()), PinStatus::PinnedMatch).await;
             assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
@@ -785,8 +781,6 @@ mod tests {
             let first_output = [b'X'; MAX_OUTPUT_BYTES];
             fixture.emit(target, &first_output);
             assert_eq!(mac.1.try_recv().unwrap(), first_output);
-            // This frame exceeds the in-memory pipe. Leave it in flight so the dispatcher
-            // cannot pull any of the next 16 queued chunks.
             wait_until(|| fixture.0.resolutions.load(Ordering::SeqCst) == resolved + 1).await;
             let reads = fixture.0.reads.load(Ordering::SeqCst);
             for index in 0..MAX_VIEW_OUTPUT_CHUNKS {

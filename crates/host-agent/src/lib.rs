@@ -11,8 +11,6 @@ mod wifi_listener;
 mod wifi_observer;
 #[cfg(any(target_os = "macos", test))]
 mod wifi_pairing {
-    // Use the same pairing state, catalog transactions and revocation guard as the
-    // pairing-only responder. The observer dispatcher starts after the final HostHello.
     pub(super) async fn respond_observer<S: AsyncRead + AsyncWrite + Unpin>(
         stream: S,
         identity: &StaticIdentity,
