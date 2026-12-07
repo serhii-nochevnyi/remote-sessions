@@ -1,0 +1,1263 @@
+#!/usr/bin/env python3
+"""Stage and verify the review-bound installed Wi-Fi trial."""
+
+import argparse
+import base64
+from copy import deepcopy
+import ctypes
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import plistlib
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+from build_installed_mac import APP, bundle_executable, sha256, write_private
+
+
+ROOT = Path(__file__).resolve().parents[1]
+REPO = "serhii-nochevnyi/remote-sessions"
+EPIC = "feat/direct-wi-fi-session-trial"
+W3_EPIC = "feat/reliable-local-mac-product-release-clean"
+BUNDLE = "dev.remotesessions.app"
+SERVICE = BUNDLE + ".host-agent"
+HELPER = "dev.remotesessions.w4-review-helper"
+AGENT = "dev.remotesessions.w4-host-agent"
+INSTALLED_APP = Path("/Applications") / APP
+PURPOSE = "Connect to your Mac over Wi-Fi to view and control your existing Remote Sessions."
+PROVIDERS = ("claude", "codex")
+PHONE_STAGES = (*PROVIDERS, "after_relaunch")
+MAC_STAGES = ("before_restart", "after_restart")
+SOURCE_KEYS = ("repository", "pr", "base_ref", "base", "head_ref", "head", "tree", "archive_sha256")
+REVIEW_KEYS = (*SOURCE_KEYS, "artifact_ref", "artifact_sha256")
+APP_FIELDS = ("bundle_id", "bundle_version", "team", "cdhash")
+GIT = "/usr/bin/git"
+
+
+class Hold(ValueError):
+    """Admission or evidence is incomplete."""
+
+
+def require(condition, reason):
+    if not condition:
+        raise Hold(reason)
+
+
+def field(record, key):
+    require(isinstance(record, dict) and key in record, f"Missing {key}")
+    return record[key]
+
+
+def string(value, label, pattern=r"[^\x00-\x1f\x7f]{1,2048}"):
+    require(type(value) is str and re.fullmatch(pattern, value) is not None, f"Invalid {label}")
+    return value
+
+
+def positive(value, label):
+    require(type(value) is int and value > 0, f"Invalid {label}")
+    return value
+
+
+def hexadecimal(value, count, label):
+    return bytes.fromhex(string(value, label, f"[0-9a-fA-F]{{{count * 2}}}"))
+
+
+def match_hash(actual, expected, count, label):
+    require(hexadecimal(actual, count, label) == hexadecimal(expected, count, label),
+            f"{label} mismatch")
+
+
+def passed(record, *keys):
+    for key in keys:
+        require(field(record, key) is True, f"Missing observed {key}")
+
+
+def exact(record, key, expected):
+    require(type(field(record, key)) is type(expected) and record[key] == expected, f"{key} mismatch")
+
+
+def unique_records(items, names):
+    require(type(items) is list and len(items) == len(names), "Missing or duplicate observations")
+    records = {string(field(item, "stage"), "observation stage"): item for item in items}
+    require(set(records) == set(names), "Missing or duplicate observation stages")
+    return records
+
+
+def no_duplicate_keys(pairs):
+    data = {}
+    for key, value in pairs:
+        require(key not in data, "Duplicate JSON field")
+        data[key] = value
+    return data
+
+
+def decode(data):
+    return json.loads(data, object_pairs_hook=no_duplicate_keys)
+
+
+def load(path):
+    return decode(read_evidence(path))
+
+
+def read_evidence(path):
+    limit = 16 * 1024 * 1024
+    require(path.is_file(), "Evidence file unavailable")
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    require(len(data) <= limit, "Evidence file exceeds its limit")
+    return data
+
+
+def load_retained(path, expected, label):
+    data = read_evidence(path)
+    match_hash(hashlib.sha256(data).hexdigest(), expected, 32, label)
+    return decode(data)
+
+
+def reviewed_tuple(review):
+    require(isinstance(review, dict) and set(review) == set(REVIEW_KEYS), "Incomplete reviewed tuple")
+    exact(review, "repository", REPO)
+    exact(review, "head_ref", EPIC)
+    positive(review["pr"], "integration PR")
+    string(review["base_ref"], "base ref", r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+    for key in ("head", "base", "tree"):
+        hexadecimal(review[key], 20, key)
+    hexadecimal(review["archive_sha256"], 32, "archive digest")
+    require(Path(string(review["artifact_ref"], "sealed review reference")).is_absolute(),
+            "Invalid sealed review reference")
+    hexadecimal(review["artifact_sha256"], 32, "sealed review digest")
+
+
+def reviewed_stage(snapshot, review_effect, stage_effect):
+    """Preflight and validate again before publishing any result."""
+    source = snapshot()
+    review = review_effect(source, None)
+    reviewed_tuple(review)
+    require(source == {key: review[key] for key in SOURCE_KEYS}, "Helper approved different source")
+    require(snapshot() == source, "Source or live PR changed before staging")
+    result = stage_effect(review)
+    require(snapshot() == source and review_effect(source, review) == review,
+            "Source or live review changed during staging")
+    require(snapshot() == source, "Source or live PR changed after staging")
+    return result
+
+
+def output(*argv, cwd=None, env=None, timeout=30):
+    return subprocess.check_output(argv, cwd=cwd, env=env, stderr=subprocess.PIPE, timeout=timeout)
+
+
+def run(*argv, cwd=None, env=None, timeout=3600):
+    subprocess.run(argv, cwd=cwd, env=env, check=True, timeout=timeout)
+
+
+def sign_info(path):
+    executable = path
+    if path.is_dir():
+        if (path / "Contents").is_dir():
+            executable, _ = bundle_executable(path)
+        else:
+            with (path / "Info.plist").open("rb") as stream:
+                info = plistlib.load(stream)
+            executable = path / string(info["CFBundleExecutable"], "bundle executable", r"[^/]+")
+            require(executable.is_file() and executable.resolve(strict=True) == executable,
+                    "Unexpected physical app executable")
+    require("arm64" in output("/usr/bin/lipo", "-archs", executable).decode().split(),
+            "Signed executable has no arm64 slice")
+    result = subprocess.run(
+        ["/usr/bin/codesign", "--display", "--verbose=4", "--arch", "arm64", path],
+        check=True, capture_output=True, text=True, timeout=30,
+    )
+    fields = {}
+    for key, label in (("identifier", "Identifier"), ("team", "TeamIdentifier"), ("cdhash", "CDHash")):
+        values = re.findall(rf"^{label}=(.+)$", result.stderr, re.MULTILINE)
+        require(len(values) == 1, f"Missing or ambiguous arm64 {label}")
+        fields[key] = values[0]
+    string(fields["identifier"], "code identifier", r"[A-Za-z0-9.-]+")
+    string(fields["team"], "signing team", r"[A-Z0-9]{10}")
+    hexadecimal(fields["cdhash"], 20, "arm64 CDHash")
+    return fields
+
+
+def verify_code(path, *, deep=False, requirement=None):
+    flags = ["--deep"] if deep else []
+    if requirement is not None:
+        flags.append(f"-R={requirement}")
+    output("/usr/bin/codesign", "--verify", "--strict", *flags, path)
+
+
+def apple_requirement(identifier, team, cdhash=None):
+    string(team, "signing team", r"[A-Z0-9]{10}")
+    requirement = f'anchor apple generic and identifier "{identifier}" and certificate leaf[subject.OU] = "{team}"'
+    if cdhash is not None:
+        requirement += f' and cdhash H"{hexadecimal(cdhash, 20, "arm64 CDHash").hex()}"'
+    return requirement
+
+
+def home_directory():
+    return Path(pwd.getpwuid(os.geteuid()).pw_dir)
+
+
+def private_directory(path):
+    path = path.resolve(strict=True)
+    metadata = path.stat()
+    require(path.is_dir() and metadata.st_uid == os.geteuid() and stat.S_IMODE(metadata.st_mode) == 0o700
+            and path != ROOT and ROOT not in path.parents, "Use a private 0700 directory outside the source checkout")
+    return path
+
+
+def env_for(tools):
+    home = home_directory()
+    return {
+        "HOME": str(home), "PATH": f"{tools / 'bin'}:/usr/bin:/bin",
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C",
+        "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false",
+        "GIT_CONFIG_KEY_1": "core.hooksPath", "GIT_CONFIG_VALUE_1": "/dev/null",
+        "GH_HOST": "github.com", "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1",
+    }
+
+
+def git(worktree, env, *args, **kwargs):
+    return output(GIT, "-c", "core.attributesFile=/dev/null", *args, cwd=worktree, env=env, **kwargs)
+
+
+def api(tools, resource):
+    return decode(output(tools / "bin/gh", "api", "--hostname", "github.com", resource, env=env_for(tools)))
+
+
+def stage_tools(directory):
+    """Snapshot the installed canonical verifier and its fixed native entry points."""
+    tools = directory / "W4Verifier"
+    binaries = tools / "bin"
+    binaries.mkdir(parents=True)
+    for name in ("gh", "node"):
+        origin = Path("/usr/local/bin") / name
+        require(origin.is_file() and origin.resolve(strict=True) == origin,
+                f"Standalone release {name} is unavailable")
+        for path in (origin, *origin.parents):
+            metadata = path.stat()
+            require(metadata.st_uid == 0 and not metadata.st_mode & 0o022,
+                    f"Standalone release {name} must be administrator-managed")
+        target = binaries / name
+        shutil.copy2(origin, target)
+        linked = output("/usr/bin/otool", "-arch", "arm64", "-L", target).decode().splitlines()
+        require(len(linked) > 1 and all(line.strip().startswith(("/usr/lib/", "/System/Library/"))
+                    for line in linked[1:]), "Release verifier executable has external library dependencies")
+        verify_code(target)
+
+    codex = home_directory() / ".codex"
+    install = codex / "shipyard"
+    install_record = codex / "agents/.shipyard-manifest.json"
+    manifest_bytes = install_record.read_bytes()
+    manifest = decode(manifest_bytes)
+    exact(manifest, "scriptsRoot", str(install.resolve(strict=True)))
+    exact(manifest, "codexHome", str(codex.resolve(strict=True)))
+    exact(manifest, "capabilities_file", "codex-capabilities.json")
+    match_hash(sha256(install / "codex-capabilities.json"), field(manifest, "capabilities_digest"),
+               32, "installed verifier capabilities")
+    bundle_digests = field(manifest, "bundle_digests")
+    require(isinstance(bundle_digests, dict), "Missing installed verifier bundle digests")
+    for name in field(manifest, "bundle_files"):
+        relative = Path(string(name, "installed verifier file"))
+        require(not relative.is_absolute() and ".." not in relative.parts,
+                "Invalid installed verifier file")
+        if relative.parts[0] not in ("scripts", "references"):
+            continue
+        origin = install / relative
+        target = tools / relative
+        require(origin.is_file() and origin.resolve(strict=True) == origin and not target.exists(),
+                "Invalid installed verifier bundle entry")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(origin, target)
+        match_hash(sha256(target), field(bundle_digests, name), 32, "installed verifier file")
+    scripts = tools / "scripts"
+    require(all((scripts / name).is_file()
+                for name in ("gate-trailer.cjs", "phase-code-review.cjs")), "Canonical review scripts unavailable")
+    digests = {path.relative_to(tools).as_posix(): sha256(path)
+               for path in tools.rglob("*") if path.is_file()}
+    return tools, digests, hashlib.sha256(manifest_bytes).hexdigest()
+
+
+
+def live_source(worktree, tools):
+    env = env_for(tools)
+    graph = Path(git(worktree, env, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip())
+    graph = graph.parent / ".planning/graph"
+    exact(load(graph / "tickets.json")["epics"]["04-direct-wi-fi-session-trial"], "branch", EPIC)
+    repo = api(tools, f"repos/{REPO}")
+    exact(repo, "full_name", REPO)
+    base_ref = string(field(repo, "default_branch"), "integration branch", r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+    pulls = api(tools, f"repos/{REPO}/pulls?state=open&head={REPO.split('/')[0]}:{EPIC}&base={base_ref}")
+    require(isinstance(pulls, list) and len(pulls) == 1, "Expected the exact open Phase 4 integration PR")
+    pull = pulls[0]
+    exact(pull, "state", "open")
+    exact(pull["head"], "ref", EPIC)
+    exact(pull["base"], "ref", base_ref)
+    for leg in ("head", "base"):
+        exact(pull[leg]["repo"], "full_name", REPO)
+        hexadecimal(pull[leg]["sha"], 20, f"{leg} OID")
+    head, base = pull["head"]["sha"], pull["base"]["sha"]
+    require(git(worktree, env, "symbolic-ref", "--short", "HEAD").decode().strip() == EPIC
+            and git(worktree, env, "rev-parse", "HEAD").decode().strip() == head
+            and not git(worktree, env, "status", "--porcelain", "--untracked-files=all"),
+            "Expected a clean checkout of the live integration head")
+    origin = git(worktree, env, "remote", "get-url", "origin").decode().strip()
+    require(origin in {f"git@github.com:{REPO}.git", f"https://github.com/{REPO}.git",
+                       f"https://github.com/{REPO}"}, "Unexpected canonical Git remote")
+    for key, number, branch in (("w3", 190, W3_EPIC), ("service", 184, "feat/persistent-mac-services-clean"),
+                                ("acceptance", 189, "feat/installed-mac-lifecycle-clean")):
+        landed = api(tools, f"repos/{REPO}/pulls/{number}")
+        exact(landed, "merged", True)
+        exact(landed["head"], "ref", branch)
+        for leg in ("head", "base"):
+            exact(landed[leg]["repo"], "full_name", REPO)
+        hexadecimal(landed["merge_commit_sha"], 20, "landed W3 OID")
+        if key == "w3":
+            exact(landed["base"], "ref", base_ref)
+            git(worktree, env, "merge-base", "--is-ancestor", landed["merge_commit_sha"], base)
+            w3_commit = landed["merge_commit_sha"]
+        else:
+            exact(landed["base"], "ref", W3_EPIC)
+    archive = git(worktree, env, "archive", "--format=tar", head, timeout=60)
+    source = {"repository": REPO, "pr": positive(pull["number"], "integration PR"),
+              "head_ref": EPIC, "head": head, "base_ref": base_ref, "base": base,
+              "tree": git(worktree, env, "rev-parse", f"{head}^{{tree}}").decode().strip(),
+              "archive_sha256": hashlib.sha256(archive).hexdigest()}
+    return source, graph, archive, w3_commit
+
+
+def reserve_build_number(ledger):
+    """One durable ledger for this bundle across all release staging runs."""
+    path = ledger / "iphone-build-numbers"
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600), "r+") as stream:
+        metadata = os.fstat(stream.fileno())
+        require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.geteuid()
+                and stat.S_IMODE(metadata.st_mode) == 0o600 and metadata.st_nlink == 1,
+                "Invalid exclusive build number ledger")
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        entries = stream.read().splitlines()
+        require(all(entry == str(index) for index, entry in enumerate(entries, start=1)),
+                "Damaged build number ledger")
+        number = len(entries) + 1
+        require(number < 90000000, "Build number ledger exhausted")
+        stream.write(f"{number}\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    return f"{1000 + number // 10000}.{number // 100 % 100}.{number % 100}"
+
+
+def build_swift(source, scratch, name, settings, *, preflight=False):
+    compiled = scratch / name
+    config = scratch / "Settings.swift"
+    encoded = base64.b64encode(json.dumps(settings, sort_keys=True).encode()).decode("ascii")
+    config.write_text(f'let reviewSettingsBase64 = "{encoded}"\n', encoding="utf-8")
+    flags = ["-D", "W4_PREFLIGHT"] if preflight else []
+    run("/usr/bin/xcrun", "swiftc", "-O", "-target", "arm64-apple-macos13.0",
+        "-module-cache-path", scratch / "swift-cache", *flags,
+        source / "scripts/w4_review_helper.swift", config, "-o", compiled)
+    return compiled
+
+
+def bundle_identity(app, *, phone=False):
+    if phone:
+        with (app / "Info.plist").open("rb") as stream:
+            info = plistlib.load(stream)
+    else:
+        _, info = bundle_executable(app)
+    return {"bundle_id": string(info["CFBundleIdentifier"], "bundle ID"),
+            "bundle_version": string(info["CFBundleVersion"], "build number", r"[0-9]+(?:\.[0-9]+){0,2}")}
+
+
+def build_phone(source, version, team):
+    ios = source / "apps/client/src-tauri"
+    config_path = ios / "tauri.conf.json"
+    config = load(config_path)
+    config["bundle"].setdefault("iOS", {}).update(bundleVersion=version, developmentTeam=team)
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    env = {**os.environ, "APPLE_DEVELOPMENT_TEAM": team, "CARGO_TARGET_DIR": str(source / "target")}
+    for key in ("RS_W4_REVIEW_STAMP", "RS_W4_HELPER_REQUIREMENT", "TAURI_CONFIG"):
+        env.pop(key, None)
+    cli = source / "node_modules/@tauri-apps/cli/tauri.js"
+    run("node", cli, "ios", "init", "--skip-targets-install", "--ci", cwd=ios, env=env)
+    run("node", cli, "ios", "build", "--target", "aarch64", "--export-method", "debugging", "--ci",
+        "--", "--locked", cwd=ios, env=env)
+    archives = list((ios / "gen/apple").rglob("*.ipa"))
+    require(len(archives) == 1, "Expected one signed physical-device IPA")
+    payload = source / "phone-payload"
+    payload.mkdir()
+    run("/usr/bin/ditto", "-x", "-k", archives[0], payload)
+    apps = list((payload / "Payload").glob("*.app"))
+    require(len(apps) == 1, "Expected one signed iPhone app in the staged IPA")
+    app = apps[0]
+    verify_code(app, deep=True, requirement=apple_requirement(BUNDLE, team))
+    identity = {**bundle_identity(app, phone=True), **sign_info(app)}
+    exact(identity, "bundle_id", BUNDLE)
+    exact(identity, "bundle_version", version)
+    exact(identity, "team", team)
+    require(output("/usr/libexec/PlistBuddy", "-c", "Print :NSLocalNetworkUsageDescription",
+                   app / "Info.plist").decode().strip() == PURPOSE,
+            "Signed iPhone app has the wrong local network purpose")
+    return archives[0], identity
+
+
+def stage_release(args):
+    require(sys.platform == "darwin" and os.uname().machine == "arm64", "Use the arm64 Mac release host")
+    team = string(args.team, "release team", r"[A-Z0-9]{10}")
+    positive(args.reviewer_id, "authorized independent reviewer user ID")
+    staging = private_directory(args.staging_dir)
+    ledger = home_directory() / "Library/Application Support/Remote Sessions W4 Release"
+    ledger.mkdir(mode=0o700, exist_ok=True)
+    require(not ledger.is_symlink(), "Invalid release build number ledger path")
+    ledger = private_directory(ledger)
+    worktree = ROOT.resolve()
+    run("/usr/bin/xcodebuild", "-version")
+    run("/usr/bin/xcrun", "--sdk", "iphoneos", "--show-sdk-path")
+    installed = output("rustup", "target", "list", "--installed", cwd=worktree).decode().splitlines()
+    require("aarch64-apple-ios" in installed, "Missing Apple iOS arm64 Rust target")
+    require(output("node", "--version").startswith(b"v24."), "Use Node 24 for the locked product build")
+
+    with tempfile.TemporaryDirectory(prefix="w4-release-", dir=staging) as temporary:
+        scratch = Path(temporary)
+        tools, tool_digests, verifier_install_sha256 = stage_tools(scratch)
+        source, graph, archive, w3_commit = live_source(worktree, tools)
+        w3 = validated_w3(args.w3_evidence, args.w3_evidence_sha256, args.w3_build_record)
+        require(git(worktree, env_for(tools), "rev-parse", f"{w3['revision']}^{{tree}}").decode().strip()
+                == w3["tree"], "W3 evidence tree does not match the observed revision")
+        git(worktree, env_for(tools), "merge-base", "--is-ancestor", w3_commit, w3["revision"])
+        git(worktree, env_for(tools), "merge-base", "--is-ancestor", w3["revision"], source["base"])
+
+        archive_path = scratch / "source.tar"
+        archive_path.write_bytes(archive)
+        extracted = scratch / "source"
+        extracted.mkdir()
+        with tarfile.open(archive_path) as tar:
+            tar.extractall(extracted, filter="data")
+        settings = {"source": source, "review": None, "team": team, "reviewer_id": args.reviewer_id,
+                    "worktree": str(worktree), "graph": str(graph), "tools": tool_digests,
+                    "verifier_install_sha256": verifier_install_sha256}
+        preflight = build_swift(extracted, scratch, "preflight", settings, preflight=True)
+
+        def snapshot():
+            actual, actual_graph, _, actual_w3 = live_source(worktree, tools)
+            require(actual_graph == graph and actual_w3 == w3_commit, "Canonical graph or landed service base changed")
+            return actual
+
+        def helper_review(actual, expected):
+            require(actual == source, "The extracted reviewed archive became stale")
+            result = decode(output(preflight, cwd=scratch, env=env_for(tools), timeout=90))
+            require(expected is None or result == expected, "Sealed review changed")
+            return result
+
+        def candidates(review):
+            match_hash(sha256(archive_path), review["archive_sha256"], 32, "immutable build source")
+            helper = build_swift(extracted, scratch, "w4-review-helper", {**settings, "review": review})
+            run("/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp",
+                "--identifier", HELPER, "--sign", args.mac_signing_identity, helper)
+            helper_signature = sign_info(helper)
+            exact(helper_signature, "team", team)
+            exact(helper_signature, "identifier", HELPER)
+            requirement = apple_requirement(HELPER, team, helper_signature["cdhash"])
+            verify_code(helper, requirement=requirement)
+
+            run("npm", "ci", cwd=extracted)
+            spec = importlib.util.spec_from_file_location("w4_archive_mac_builder",
+                                                         extracted / "scripts/build_installed_mac.py")
+            builder = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(builder)
+            app = builder.build(reviewed={"review": review, "helper": helper, "verifier": tools,
+                                          "requirement": requirement,
+                                          "signing_identity": args.mac_signing_identity})
+            host = app / "Contents/Resources/host-agent"
+            verify_code(app, deep=True, requirement=apple_requirement(BUNDLE, team))
+            verify_code(host, requirement=apple_requirement(AGENT, team))
+            host_identity = {**sign_info(host), "executable_sha256": sha256(host)}
+            exact(host_identity, "team", team)
+            exact(host_identity, "identifier", AGENT)
+            mac_archive = scratch / "mac.zip"
+            run("/usr/bin/ditto", "-c", "-k", "--keepParent", app, mac_archive)
+            build = reserve_build_number(ledger)
+            ipa, phone_identity = build_phone(extracted, build, team)
+            phone_archive = scratch / "phone.ipa"
+            shutil.copyfile(ipa, phone_archive)
+            return {"schema": 1, "review": review, "w3": {**w3, "integration_commit": w3_commit},
+                    "mac": {**bundle_identity(app), "artifact_sha256": sha256(mac_archive),
+                            "host_agent": host_identity, "review_helper": helper_signature},
+                    "phone": {**phone_identity, "artifact_sha256": sha256(phone_archive)}}
+
+        manifest = reviewed_stage(snapshot, helper_review, candidates)
+        validate_manifest(manifest)
+        destination = staging / ("candidate-" + manifest["phone"]["bundle_version"])
+        destination.mkdir(mode=0o700)
+        try:
+            for filename in ("mac.zip", "phone.ipa", "source.tar"):
+                (scratch / filename).rename(destination / filename)
+                (destination / filename).chmod(0o600)
+            digest = write_private(destination / "candidate.json", manifest)
+            write_private(destination / "release-record.json", {
+                "candidate_manifest_sha256": digest, "mac_artifact_sha256": manifest["mac"]["artifact_sha256"],
+            })
+        except Exception:
+            shutil.rmtree(destination)
+            raise
+        print(f"W4_CANDIDATE={destination}")
+        print(f"W4_CANDIDATE_MANIFEST_SHA256={digest}")
+
+
+def validated_w3(report_path, digest, build_path):
+    report = load_retained(report_path, digest, "retained W3 evidence")
+    exact(report, "schema", 1)
+    exact(report, "outcome", "PASS")
+    exact(report, "hold", [])
+    exact(report, "fail", [])
+    events = field(report, "events")
+    require(type(events) is list and type(field(report, "lifecycle")) is dict and report["lifecycle"],
+            "Missing actual W3 installed events and lifecycle")
+    names = [string(field(event, "event"), "W3 installed event") for event in events]
+    require(len(names) == len(set(names)) and {"setup", "w1_open", "relaunch", "claude_code_open", "codex_open"}
+            <= set(names), "Incomplete or ambiguous W3 installed events")
+    tested = field(report, "tested_build")
+    producer_digest = field(tested, "producer_sha256")
+    build = load_retained(build_path, producer_digest, "W3 build record SHA-256")
+    require(tested == {**build, "producer_sha256": producer_digest}, "W3 report and build record differ")
+    source = field(build, "source")
+    bundle = field(build, "bundle")
+    exact(bundle, "bundle_id", BUNDLE)
+    hexadecimal(field(bundle, "helper_sha256"), 32, "W3 packaged agent hash")
+    hexadecimal(field(tested, "producer_sha256"), 32, "W3 producer digest")
+    hexadecimal(field(source, "revision"), 20, "W3 tested revision")
+    hexadecimal(field(source, "tree"), 20, "W3 tested tree")
+    hexadecimal(digest, 32, "W3 installed report digest")
+    return {"revision": source["revision"], "tree": source["tree"],
+            "producer_sha256": tested["producer_sha256"], "evidence_sha256": digest}
+
+
+def validate_app(record, expected):
+    for key in APP_FIELDS[:3]:
+        exact(record, key, string(field(expected, key), key))
+    match_hash(field(record, "cdhash"), field(expected, "cdhash"), 20, "arm64 CDHash")
+
+
+def validated_signing(signature, identifier):
+    exact(signature, "identifier", identifier)
+    string(field(signature, "team"), "Apple signing team", r"[A-Z0-9]{10}")
+    hexadecimal(field(signature, "cdhash"), 20, "arm64 CDHash")
+
+
+def validate_manifest(manifest):
+    exact(manifest, "schema", 1)
+    reviewed_tuple(field(manifest, "review"))
+    w3 = field(manifest, "w3")
+    for key in ("revision", "tree", "integration_commit"):
+        hexadecimal(field(w3, key), 20, key)
+    for key in ("producer_sha256", "evidence_sha256"):
+        hexadecimal(field(w3, key), 32, key)
+    mac = field(manifest, "mac")
+    phone = field(manifest, "phone")
+    for item in (mac, phone):
+        exact(item, "bundle_id", BUNDLE)
+        string(field(item, "bundle_version"), "bundle version", r"[0-9]+(?:\.[0-9]+){0,2}")
+        hexadecimal(field(item, "artifact_sha256"), 32, "staged artifact SHA-256")
+    validated_signing(phone, BUNDLE)
+    host = field(mac, "host_agent")
+    validated_signing(host, AGENT)
+    hexadecimal(field(host, "executable_sha256"), 32, "staged agent executable SHA-256")
+    helper = field(mac, "review_helper")
+    validated_signing(helper, HELPER)
+    exact(phone, "team", host["team"])
+    exact(helper, "team", host["team"])
+
+
+def retained_manifest(path, expected, mac_candidate):
+    manifest = load_retained(path, expected, "retained manifest SHA-256")
+    validate_manifest(manifest)
+    match_hash(sha256(mac_candidate), manifest["mac"]["artifact_sha256"], 32, "staged Mac artifact SHA-256")
+    return manifest
+
+
+PID_SOURCE = f"launchctl print gui/<uid>/{SERVICE}"
+PROCESS_PROVENANCE = {
+    "pid_method": PID_SOURCE,
+    "start_method": "proc_pidinfo PROC_PIDTBSDINFO",
+    "executable_method": "proc_pidpath",
+    "kernel_method": "csops CS_OPS_CDHASH",
+    "signature_method": "codesign --verify --strict; codesign --display --verbose=4 --arch arm64",
+    "bundle_signature_method": "codesign --verify --deep --strict",
+}
+
+
+def process_key(record):
+    return (positive(field(record, "pid"), "installed PID"),
+            positive(field(record, "process_start"), "installed process start"))
+
+
+def validate_mac_identity(record, mac):
+    host = mac["host_agent"]
+    exact(record, "source", "installed_launchd")
+    exact(record, "service_label", SERVICE)
+    exact(record, "bundle_id", mac["bundle_id"])
+    exact(record, "bundle_version", mac["bundle_version"])
+    exact(record, "identifier", host["identifier"])
+    exact(record, "team", host["team"])
+    exact(record, "architecture", "arm64")
+    exact(record, "executable_locator", f"helpers/host-agent-{host['executable_sha256']}")
+    exact(record, "provenance", PROCESS_PROVENANCE)
+    passed(record, "bundle_signature_verified", "agent_signature_verified", "stable_process")
+    match_hash(field(record, "kernel_cdhash"), host["cdhash"], 20, "running service kernel CDHash")
+    match_hash(field(record, "cdhash"), host["cdhash"], 20, "installed executable arm64 CDHash")
+    for key in ("executable_sha256", "packaged_executable_sha256"):
+        match_hash(field(record, key), host["executable_sha256"], 32, key)
+    match_hash(field(record, "mac_artifact_sha256"), mac["artifact_sha256"], 32, "staged Mac artifact")
+    key = process_key(record)
+    recheck = field(record, "recheck")
+    require(process_key(recheck) == key, "Process changed during bind and identity capture")
+    match_hash(field(recheck, "kernel_cdhash"), record["kernel_cdhash"], 20, "rechecked kernel CDHash")
+    exact(recheck, "executable_locator", record["executable_locator"])
+    return key
+
+
+BIND_STAGES = ("helper_enabled", "helper_terminated", "keychain_denied", "claude_before", "claude_enabled",
+               "claude_resumed", "claude_disabled", "codex_before", "codex_enabled", "codex_disabled")
+BEFORE_RESTART_BINDS = {"helper_enabled", "helper_terminated", "keychain_denied", "claude_before", "claude_enabled"}
+ENABLED = {"helper_enabled", "claude_enabled", "claude_resumed", "codex_enabled"}
+PRIVATE_IPV4 = re.compile(r"(?:10\.[0-9.]+|172\.(?:1[6-9]|2[0-9]|3[01])\.[0-9.]+|192\.168\.[0-9.]+)")
+
+
+def endpoint(value):
+    import ipaddress
+
+    address, separator, port = string(value, "private IPv4 listener").partition(":")
+    require(separator and PRIVATE_IPV4.fullmatch(address) and re.fullmatch(r"[1-9][0-9]{0,4}", port)
+            and int(port) <= 65535, "Expected the selected private Wi-Fi address and port")
+    return str(ipaddress.IPv4Address(address)) + ":" + port
+
+
+def validate_mac_samples(observations, mac, report):
+    services = unique_records(field(observations, "services"), MAC_STAGES)
+    pre, post = (validate_mac_identity(services[stage], mac) for stage in MAC_STAGES)
+    require(pre[0] != post[0] and pre[1] < post[1], "Installed Mac agent restart was not observed")
+    exact(field(report, "keychain_denial"), "pid", pre[0])
+    exact(report, "mac_service_restart", {"before_pid": pre[0], "before_start": pre[1],
+                                         "after_pid": post[0], "after_start": post[1]})
+    for stage in MAC_STAGES:
+        exact(services[stage], "listeners", [])
+        exact(services[stage], "bind_method", "lsof installed PID TCP LISTEN")
+
+    bindings = unique_records(field(observations, "binds"), BIND_STAGES)
+    for stage, bind in bindings.items():
+        key = validate_mac_identity(bind, mac)
+        require(key == (pre if stage in BEFORE_RESTART_BINDS else post),
+                "Bind sampled a different service process")
+        exact(bind, "bind_method", "lsof installed PID TCP LISTEN")
+        endpoints = field(report, "endpoints")
+        require(isinstance(endpoints, dict) and set(endpoints) == ENABLED, "Incomplete owner bind record")
+        exact(bind, "listeners", [endpoint(endpoints[stage])] if stage in ENABLED else [])
+
+
+def validate_phone_samples(observations, phone, report):
+    device = field(report, "phone")
+    exact(device, "physical", True)
+    for key in ("model", "ios_version"):
+        string(field(device, key), key)
+    alias = string(field(device, "device"), "redacted device alias", r"iphone-[0-9a-f]{24}")
+    observations = unique_records(observations, PHONE_STAGES)
+    captures = set()
+    for item in observations.values():
+        validate_app(item, phone)
+        exact(item, "device", alias)
+        exact(item, "physical", True)
+        string(field(item, "xcode"), "Xcode version")
+        positive(field(item, "launch_pid"), "phone app launch PID")
+        hexadecimal(field(item, "launch_identity"), 32, "phone launch identity")
+        hexadecimal(field(item, "inventory_sha256"), 32, "device inventory capture")
+        hexadecimal(field(item, "processes_sha256"), 32, "device process capture")
+        exact(item, "inventory_method", "devicectl device info apps")
+        exact(item, "launch_method", "devicectl device process launch + device info processes")
+        method = field(item, "signature_method")
+        require(method in ("devicectl device info apps arm64",
+                           "LLDB SBProcess.ReadMemory + codesign arm64"), "Missing device signing provenance")
+        if method.startswith("LLDB"):
+            hexadecimal(field(item, "device_executable_sha256"), 32, "device executable capture")
+            exact(item, "detached_before_trial", True)
+        captures.add(item["inventory_sha256"])
+    require(len(captures) == len(PHONE_STAGES), "Reused device inventory capture")
+    first = observations["claude"]
+    after = observations["after_relaunch"]
+    require(after["launch_identity"] != first["launch_identity"]
+            and after["launch_pid"] != first["launch_pid"], "Phone app relaunch was not independently observed")
+    exact(report, "iphone_app_restart", {"before": first["launch_identity"], "after": after["launch_identity"]})
+
+
+def validate_evidence(report, manifest, device_observations, mac_observations):
+    exact(report, "schema", 1)
+    exact(report, "review", manifest["review"])
+    exact(report, "w3", manifest["w3"])
+    exact(report, "artifacts", {"mac": manifest["mac"]["artifact_sha256"],
+                               "phone": manifest["phone"]["artifact_sha256"]})
+    exact(report, "local_network_purpose", PURPOSE)
+    passed(report, "foreground_privacy_permission", "listener_disabled_after_each_run",
+           "trial_pairing_revoked", "mac_local_use_after_revoke")
+    validation = field(report, "source_lifecycle")
+    exact(validation, "source", "disposable_archive_launchd_tmux")
+    exact(validation, "command", "make check-runtime")
+    exact(validation, "exit", 0)
+    match_hash(field(validation, "archive_sha256"), manifest["review"]["archive_sha256"], 32, "source lifecycle archive")
+    hexadecimal(field(validation, "evidence_sha256"), 32, "separate source lifecycle evidence")
+    helper = field(report, "signed_helper")
+    validated_signing(helper, HELPER)
+    exact(helper, "team", manifest["mac"]["review_helper"]["team"])
+    match_hash(helper["cdhash"], manifest["mac"]["review_helper"]["cdhash"], 20, "installed helper arm64 CDHash")
+    passed(helper, "same_uid_non_helper_denied", "fresh_activation", "refreshed", "termination_retired_guard",
+           "termination_closed_listener", "termination_preserved_mac_view")
+    keychain = field(report, "keychain_denial")
+    exact(keychain, "source", "installed_mac_native_host_static")
+    exact(keychain, "native_error", "AccessDenied")
+    exact(keychain, "before_trusted_approval", True)
+    exact(keychain, "metadata_rows", 0)
+    exact(keychain, "views", 0)
+    exact(keychain, "grants", 0)
+    exact(keychain, "listener_bound", False)
+    hexadecimal(field(keychain, "log_sha256"), 32, "redacted native Keychain observation")
+    recovery = field(report, "keychain_recovery")
+    passed(recovery, "mac_native_key_recovered", "phone_native_key_recovered", "native_host_pin_match",
+           "no_new_pairing_prompt", "no_new_approval", "control_unclaimed", "fresh_view")
+    for key in ("host", "phone"):
+        original = string(field(recovery, f"{key}_identity_before"), f"redacted {key} endpoint identity")
+        exact(recovery, f"{key}_identity_after", original)
+    pin = string(field(recovery, "phone_host_pin_before"), "redacted persisted native phone pin")
+    exact(recovery, "phone_host_pin_after", pin)
+
+    journeys = unique_records(field(report, "providers"), PROVIDERS)
+    for key in ("session_id", "runtime_id"):
+        require(len({string(field(journey, key), f"Mac {key}") for journey in journeys.values()})
+                == len(PROVIDERS), f"Both providers used the same {key}")
+    for provider, journey in journeys.items():
+        exact(journey, "reconnected_session_id", journey["session_id"])
+        exact(journey, "reconnected_runtime_id", journey["runtime_id"])
+        original = string(field(journey, "initial_view"), "initial phone View")
+        require(string(field(journey, "reconnected_view"), "reconnected phone View") != original,
+                "Reconnect did not create a fresh View")
+        exact(journey, "preapproval_metadata_rows", 0)
+        exact(journey, "non_submitting_marker", "x")
+        exact(journey, "marker_deliveries", 1)
+        passed(journey, "selected_private_wifi", "reachable", "fingerprints_matched",
+               "exact_connection_approved", "read_only_redraw", "deliberately_acquired_control",
+               "mac_edit_after_disconnect", "mac_tmux_continued", "reconnect_redraw",
+               "no_second_runtime", "no_input_replay", "no_automatic_control")
+        if provider == "codex":
+            passed(journey, "explicit_phone_repair")
+    exact(recovery, "session_id", journeys["claude"]["session_id"])
+    exact(recovery, "runtime_id", journeys["claude"]["runtime_id"])
+    validate_phone_samples(device_observations, manifest["phone"], report)
+    validate_mac_samples(mac_observations, manifest["mac"], report)
+
+
+class ProcBSDInfo(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint32) for name in (
+        "flags", "status", "xstatus", "pid", "ppid", "uid", "gid", "ruid", "rgid", "svuid", "svgid", "rfu",
+    )] + [("comm", ctypes.c_char * 16), ("name", ctypes.c_char * 32)] + [
+        (name, ctypes.c_uint32) for name in ("nfiles", "pgid", "pjobc", "tdev", "tpgid", "nice")
+    ] + [("start_sec", ctypes.c_uint64), ("start_usec", ctypes.c_uint64)]
+
+
+def launchd_pid():
+    job = output("/bin/launchctl", "print", f"gui/{os.getuid()}/{SERVICE}").decode()
+    values = re.findall(r"^\s*pid = ([1-9][0-9]*)$", job, re.MULTILINE)
+    require(len(values) == 1, "The installed launchd job has no unambiguous live PID")
+    return int(values[0])
+
+
+def process_identity(pid):
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+    lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    lib.csops.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_void_p, ctypes.c_size_t]
+    info = ProcBSDInfo()
+    size = ctypes.sizeof(info)
+    require(lib.proc_pidinfo(pid, 3, 0, ctypes.byref(info), size) == size
+            and info.pid == pid and info.uid == os.geteuid()
+            and info.start_sec > 0 and info.start_usec < 1_000_000, "Live process start unavailable")
+    path = ctypes.create_string_buffer(4096)
+    require(lib.proc_pidpath(pid, path, len(path)) > 0, "Live process executable unavailable")
+    cdhash = ctypes.create_string_buffer(20)
+    require(lib.csops(pid, 5, cdhash, len(cdhash)) == 0, "Live kernel CDHash unavailable")
+    return pid, info.start_sec * 1_000_000 + info.start_usec, Path(os.fsdecode(path.value)), cdhash.raw.hex()
+
+
+def listening_addresses(pid):
+    result = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), "-iTCP",
+                             "-sTCP:LISTEN", "-Fn"], text=True, capture_output=True, timeout=15)
+    require(result.returncode in (0, 1) and not result.stderr
+            and (result.returncode == 0 or not result.stdout), "Installed bind observation unavailable")
+    return sorted(line[1:] for line in result.stdout.splitlines() if line.startswith("n"))
+
+
+def installed_app(path):
+    require(path.resolve(strict=True) == INSTALLED_APP, "Use the app installed at /Applications/Remote Sessions.app")
+    return INSTALLED_APP
+
+
+def collect_mac(args, manifest):
+    mac = manifest["mac"]
+    app = installed_app(args.installed_mac)
+    pid, start, live_path, kernel = process_identity(launchd_pid())
+    host = mac["host_agent"]
+    helpers = home_directory() / f"Library/Application Support/{BUNDLE}/helpers"
+    require(live_path == helpers / f"host-agent-{host['executable_sha256']}"
+            and live_path.resolve(strict=True) == live_path
+            and live_path.stat().st_uid == os.geteuid()
+            and stat.S_IMODE(live_path.stat().st_mode) == 0o500,
+            "The live executable is not the installed content-addressed service")
+    with live_path.open("rb") as stream:
+        require(stream.read(4) == bytes.fromhex("cffaedfe")
+                and int.from_bytes(stream.read(4), "little") == 0x0100000C,
+                "The installed service is not a thin arm64 executable")
+    verify_code(app, deep=True, requirement=apple_requirement(BUNDLE, host["team"]))
+    verify_code(live_path, requirement=apple_requirement(AGENT, host["team"]))
+    packaged = app / "Contents/Resources/host-agent"
+    verify_code(packaged, requirement=apple_requirement(AGENT, host["team"]))
+    identity = bundle_identity(app)
+    live_signature = sign_info(live_path)
+    live_digest, bundled_digest = sha256(live_path), sha256(packaged)
+    listeners = listening_addresses(pid)
+    require(process_identity(launchd_pid()) == (pid, start, live_path, kernel),
+            "Installed agent changed during identity or bind capture")
+    locator = "helpers/" + live_path.name
+    sample = {**identity, **live_signature, "stage": args.capture_mac, "source": "installed_launchd",
+              "service_label": SERVICE, "architecture": "arm64", "pid": pid, "process_start": start,
+              "kernel_cdhash": kernel, "executable_sha256": live_digest,
+              "packaged_executable_sha256": bundled_digest, "executable_locator": locator,
+              "mac_artifact_sha256": sha256(args.mac_candidate), "provenance": PROCESS_PROVENANCE,
+              "bundle_signature_verified": True, "agent_signature_verified": True,
+              "stable_process": True, "listeners": listeners, "bind_method": "lsof installed PID TCP LISTEN",
+              "recheck": {"pid": pid, "process_start": start, "kernel_cdhash": kernel,
+                          "executable_locator": locator}}
+    validate_mac_identity(sample, mac)
+    if args.capture_mac in ENABLED:
+        require(len(listeners) == 1 and endpoint(listeners[0]) == listeners[0],
+                "Installed agent did not bind exactly one private Wi-Fi endpoint")
+    else:
+        require(not listeners, "Installed agent still has a TCP listener")
+    write_private(args.observation_output, sample)
+
+
+def devicectl_result(record, kind):
+    exact(field(record, "info"), "commandType", f"devicectl.device.{kind}")
+    exact(record["info"], "outcome", "success")
+    return field(record, "result")
+
+
+def collect_phone(args, manifest):
+    from urllib.parse import unquote, urlsplit
+
+    phone = manifest["phone"]
+    raw_listing = read_evidence(args.device_apps)
+    listing = devicectl_result(decode(raw_listing), "info.apps")
+    raw_launch = read_evidence(args.device_launch)
+    launch_digest = hashlib.sha256(raw_launch).hexdigest()
+    launch = devicectl_result(decode(raw_launch), "process.launch")
+    device = string(field(listing, "deviceIdentifier"), "Xcode physical device identifier",
+                    r"[a-fA-F0-9-]{20,64}")
+    exact(launch, "deviceIdentifier", device)
+    apps = field(listing, "apps")
+    require(isinstance(apps, list) and len(apps) == 1, "Missing or ambiguous installed app")
+    app = apps[0]
+    exact(app, "bundleIdentifier", phone["bundle_id"])
+    process = field(launch, "process")
+    pid = positive(field(process, "processIdentifier"), "device launch PID")
+
+    def absolute_file_url(value):
+        parts = urlsplit(string(value, "device-reported file URL"))
+        require(parts.scheme == "file" and not parts.netloc and not parts.query and not parts.fragment,
+                "Invalid installed app URL")
+        path = Path("/" + unquote(parts.path).lstrip("/"))
+        require(path.is_absolute() and ".." not in path.parts, "Invalid installed app path")
+        return path
+
+    app_path = absolute_file_url(field(app, "url"))
+    launch_path = absolute_file_url(field(process, "executable"))
+    require(launch_path.parent == app_path and app_path.suffix == ".app"
+            and str(app_path).startswith("/private/var/containers/Bundle/Application/"),
+            "The launch did not name the reported installed iPhone app")
+
+    signed_fields = (app.get("teamIdentifier"), app.get("cdHash"))
+    extra = {}
+    if all(value is not None for value in signed_fields) and app.get("architecture") == "arm64":
+        team, cdhash = signed_fields
+        method = "devicectl device info apps arm64"
+    else:
+        require(args.device_executable is not None and args.lldb_receipt is not None,
+                "Device listing lacks arm64 signing fields and the LLDB capture is missing")
+        receipt = load(args.lldb_receipt)
+        exact(receipt, "pid", pid)
+        exact(receipt, "device_identifier", device)
+        exact(receipt, "executable_path", str(launch_path))
+        match_hash(field(receipt, "launch_sha256"), launch_digest, 32, "device launch of LLDB capture")
+        exact(receipt, "method", "NSBundle.mainBundle.executableURL + SBProcess.ReadMemory")
+        exact(receipt, "detached", True)
+        size = positive(field(receipt, "size"), "device executable capture size")
+        require(size == args.device_executable.stat().st_size, "Device executable transfer was incomplete")
+        digest = sha256(args.device_executable)
+        match_hash(digest, field(receipt, "sha256"), 32, "device executable transfer")
+        identity = sign_info(args.device_executable)
+        exact(identity, "identifier", phone["bundle_id"])
+        team, cdhash = identity["team"], identity["cdhash"]
+        if signed_fields[0] is not None:
+            require(signed_fields[0] == team, "Device inventory and LLDB signing team differ")
+        if signed_fields[1] is not None and app.get("architecture") == "arm64":
+            match_hash(signed_fields[1], cdhash, 20, "device inventory and LLDB arm64 CDHash")
+        method = "LLDB SBProcess.ReadMemory + codesign arm64"
+        extra = {"device_executable_sha256": digest, "detached_before_trial": True}
+    directory = private_directory(args.observation_output.parent)
+    with tempfile.TemporaryDirectory(prefix="w4-phone-", dir=directory) as scratch:
+        path = Path(scratch) / "processes.json"
+        output("/usr/bin/xcrun", "devicectl", "device", "info", "processes",
+               "--device", device, "--json-output", path)
+        live = devicectl_result(load(path), "info.processes")
+        exact(live, "deviceIdentifier", device)
+        running = [item for item in field(live, "runningProcesses") if item.get("processIdentifier") == pid]
+        require(len(running) == 1 and absolute_file_url(field(running[0], "executable")) == launch_path,
+                "The installed app launch changed during observation")
+        processes_digest = sha256(path)
+    record = {
+        "stage": args.capture_phone, "bundle_id": app["bundleIdentifier"],
+        "bundle_version": field(app, "bundleVersion"), "team": team, "cdhash": cdhash,
+        "device": "iphone-" + hashlib.sha256(device.casefold().encode()).hexdigest()[:24],
+        "physical": True, "xcode": "; ".join(output("/usr/bin/xcodebuild", "-version").decode().splitlines()),
+        "launch_pid": pid, "launch_identity": launch_digest,
+        "inventory_sha256": hashlib.sha256(raw_listing).hexdigest(), "processes_sha256": processes_digest,
+        "inventory_method": "devicectl device info apps",
+        "launch_method": "devicectl device process launch + device info processes",
+        "signature_method": method, **extra,
+    }
+    validate_app(record, phone)
+    write_private(args.observation_output, record)
+
+
+def start_installed(args, manifest):
+    mac = manifest["mac"]
+    helper = mac["review_helper"]
+    app = installed_app(args.installed_mac)
+    require(bundle_identity(app) == {key: mac[key] for key in ("bundle_id", "bundle_version")},
+            "Installed Mac app has a different bundle or build identity")
+    verify_code(app, deep=True, requirement=apple_requirement(BUNDLE, helper["team"]))
+    host = app / "Contents/Resources/host-agent"
+    match_hash(sha256(host), mac["host_agent"]["executable_sha256"], 32, "installed packaged host agent")
+    executable = app / "Contents/Helpers/w4-review-helper"
+    verify_code(executable, requirement=apple_requirement(HELPER, helper["team"], helper["cdhash"]))
+    os.execve(executable, [str(executable)], {"PATH": "/usr/bin:/bin", "HOME": str(home_directory())})
+
+
+def staging_fixture():
+    source = {"repository": REPO, "pr": 123, "base_ref": "main", "base": "a" * 40,
+              "head_ref": EPIC, "head": "b" * 40, "tree": "c" * 40, "archive_sha256": "d" * 64}
+    review = {**source, "artifact_ref": "/sealed/code-review.json", "artifact_sha256": "e" * 64}
+    return source, review
+
+
+def self_test():
+    source, review = staging_fixture()
+    stages = []
+    calls = []
+
+    def good(actual, expected):
+        assert actual == source
+        calls.append(expected)
+        return review.copy()
+
+    def stage(passing):
+        stages.append(passing)
+        return "candidate"
+
+    assert reviewed_stage(source.copy, good, stage) == "candidate"
+    assert stages == [review] and calls == [None, review]
+    for wrong in ({}, {**review, "blocking_count": 1}, {**review, "archive_sha256": "0" * 64},
+                  {**review, "tree": "0" * 40}, {**review, "artifact_sha256": ""}):
+        assert_holds(lambda: reviewed_stage(source.copy, lambda _source, _previous: wrong, stage))
+    for key in ("base", "head", "head_ref", "base_ref", "archive_sha256"):
+        snapshots = iter([source, {**source, key: "changed"}])
+        assert_holds(lambda: reviewed_stage(lambda: next(snapshots), good, stage))
+    assert stages == [review], "Rejected inputs reached staging"
+    assert_holds(lambda: reviewed_stage(
+        source.copy, lambda _source, previous: review if previous is None
+        else {**review, "artifact_sha256": "f" * 64}, stage))
+    for key in ("base", "head"):
+        snapshots = iter([source, source, {**source, key: "0" * 40}])
+        assert_holds(lambda: reviewed_stage(lambda: next(snapshots), good, stage))
+    with tempfile.TemporaryDirectory(prefix="w4-build-ledger-test-") as directory:
+        first = reserve_build_number(Path(directory))
+        second = reserve_build_number(Path(directory))
+        assert first != second
+    with tempfile.TemporaryDirectory(prefix="w4-baseline-test-") as directory:
+        root = Path(directory)
+        build_path = root / "build.json"
+        report_path = root / "report.json"
+        baseline = {"source": {"revision": "1" * 40, "tree": "2" * 40},
+                    "bundle": {"bundle_id": BUNDLE, "helper_sha256": "3" * 64}}
+        producer = write_private(build_path, baseline)
+        report_digest = write_private(report_path, {
+            "schema": 1, "outcome": "PASS", "hold": [], "fail": [],
+            "events": [{"event": name} for name in ("setup", "w1_open", "relaunch", "claude_code_open", "codex_open")],
+            "lifecycle": {"fixture": True}, "tested_build": {**baseline, "producer_sha256": producer},
+        })
+        assert validated_w3(report_path, report_digest, build_path)["producer_sha256"] == producer
+        build_path.write_text(json.dumps({**baseline, "source": {**baseline["source"], "tree": "4" * 40}}))
+        assert_holds(lambda: validated_w3(report_path, report_digest, build_path))
+    print("W4 Wi-Fi trial self-test: PASS")
+
+
+def assert_holds(operation):
+    try:
+        operation()
+    except Hold:
+        return
+    raise AssertionError("Invalid trial input was accepted")
+
+
+def evidence_fixture(artifact):
+    _, review = staging_fixture()
+    team = "TEAMID0001"
+    w3 = {"revision": "1" * 40, "tree": "2" * 40, "integration_commit": "3" * 40,
+          "producer_sha256": "4" * 64, "evidence_sha256": "5" * 64}
+    mac = {"bundle_id": BUNDLE, "bundle_version": "0.1.0", "artifact_sha256": sha256(artifact),
+           "host_agent": {"team": team, "identifier": AGENT, "cdhash": "6a" * 20,
+                          "executable_sha256": "7" * 64},
+           "review_helper": {"team": team, "identifier": HELPER, "cdhash": "8" * 40}}
+    phone = {"bundle_id": BUNDLE, "bundle_version": "1000.0.1", "team": team, "identifier": BUNDLE,
+             "cdhash": "9a" * 20, "artifact_sha256": "b" * 64}
+    manifest = {"schema": 1, "review": review, "w3": w3, "mac": mac, "phone": phone}
+    binds = dict.fromkeys(ENABLED, "192.168.42.8:49152")
+    devices = [
+        {**{key: phone[key] for key in APP_FIELDS}, "cdhash": phone["cdhash"].upper(),
+         "stage": name, "device": "iphone-" + "0" * 24, "physical": True, "xcode": "Xcode fixture",
+         "launch_pid": pid, "launch_identity": f"{pid:064x}",
+         "inventory_sha256": f"{pid + 1:064x}", "processes_sha256": f"{pid + 2:064x}",
+         "inventory_method": "devicectl device info apps", "launch_method":
+             "devicectl device process launch + device info processes",
+         "signature_method": "LLDB SBProcess.ReadMemory + codesign arm64",
+         "device_executable_sha256": "4" * 64, "detached_before_trial": True}
+        for name, pid in zip(PHONE_STAGES, (11, 12, 13))
+    ]
+
+    def mac_sample(name, pid):
+        host = mac["host_agent"]
+        locator = "helpers/host-agent-" + host["executable_sha256"]
+        return {**host, "stage": name, "source": "installed_launchd", "service_label": SERVICE,
+                "bundle_id": BUNDLE, "bundle_version": mac["bundle_version"],
+                "architecture": "arm64", "pid": pid, "process_start": pid * 100,
+                "kernel_cdhash": host["cdhash"], "packaged_executable_sha256": host["executable_sha256"],
+                "executable_locator": locator, "mac_artifact_sha256": mac["artifact_sha256"],
+                "provenance": PROCESS_PROVENANCE.copy(), "bundle_signature_verified": True,
+                "agent_signature_verified": True, "stable_process": True,
+                "bind_method": "lsof installed PID TCP LISTEN", "listeners": [binds[name]] if name in ENABLED else [],
+                "recheck": {"pid": pid, "process_start": pid * 100,
+                            "kernel_cdhash": host["cdhash"], "executable_locator": locator}}
+
+    mac_observations = {
+        "services": [mac_sample(name, pid) for name, pid in zip(MAC_STAGES, (20, 21))],
+        "binds": [mac_sample(name, 20 if name in BEFORE_RESTART_BINDS else 21)
+                  for name in BIND_STAGES],
+    }
+    journeys = [
+        {"stage": name, "session_id": f"{name}-session", "runtime_id": f"{name}-runtime",
+         "reconnected_session_id": f"{name}-session", "reconnected_runtime_id": f"{name}-runtime",
+         "initial_view": "initial-view", "reconnected_view": "fresh-view", "preapproval_metadata_rows": 0,
+         "non_submitting_marker": "x", "marker_deliveries": 1,
+         **dict.fromkeys(("selected_private_wifi", "reachable", "fingerprints_matched",
+                          "exact_connection_approved", "read_only_redraw", "deliberately_acquired_control",
+                          "mac_edit_after_disconnect", "mac_tmux_continued", "reconnect_redraw",
+                          "no_second_runtime", "no_input_replay", "no_automatic_control",
+                          "explicit_phone_repair"), True)} for name in PROVIDERS
+    ]
+    report = {
+        "schema": 1, "review": review.copy(), "w3": w3.copy(),
+        "artifacts": {"mac": mac["artifact_sha256"], "phone": phone["artifact_sha256"]},
+        "local_network_purpose": PURPOSE, "foreground_privacy_permission": True, "endpoints": binds,
+        "listener_disabled_after_each_run": True, "trial_pairing_revoked": True, "mac_local_use_after_revoke": True,
+        "source_lifecycle": {"source": "disposable_archive_launchd_tmux", "command": "make check-runtime",
+                             "exit": 0, "archive_sha256": review["archive_sha256"], "evidence_sha256": "1" * 64},
+        "phone": {"device": devices[0]["device"], "physical": True, "model": "iPhone fixture", "ios_version": "26"},
+        "iphone_app_restart": {"before": devices[0]["launch_identity"], "after": devices[-1]["launch_identity"]},
+        "mac_service_restart": {"before_pid": 20, "before_start": 2000, "after_pid": 21, "after_start": 2100},
+        "signed_helper": {**mac["review_helper"], **dict.fromkeys(
+            ("same_uid_non_helper_denied", "fresh_activation", "refreshed", "termination_retired_guard",
+             "termination_closed_listener", "termination_preserved_mac_view"), True)},
+        "keychain_denial": {"source": "installed_mac_native_host_static", "native_error": "AccessDenied",
+                            "before_trusted_approval": True, "metadata_rows": 0, "views": 0, "grants": 0,
+                            "listener_bound": False, "pid": 20, "log_sha256": "a" * 64},
+        "keychain_recovery": {"session_id": "claude-session", "runtime_id": "claude-runtime",
+                              "host_identity_before": "host", "host_identity_after": "host",
+                              "phone_identity_before": "phone", "phone_identity_after": "phone",
+                              "phone_host_pin_before": "pin", "phone_host_pin_after": "pin",
+                              **dict.fromkeys(("mac_native_key_recovered", "phone_native_key_recovered",
+                                               "native_host_pin_match", "no_new_pairing_prompt",
+                                               "no_new_approval", "control_unclaimed", "fresh_view"), True)},
+        "providers": journeys,
+    }
+    return manifest, report, devices, mac_observations
+
+
+def self_test_evidence():
+    with tempfile.TemporaryDirectory(prefix="w4-evidence-test-") as scratch:
+        root = Path(scratch)
+        artifact = root / "mac.zip"
+        artifact.write_bytes(b"fixture signed Mac artifact")
+        manifest, report, devices, mac_samples = evidence_fixture(artifact)
+        path = root / "candidate.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        digest = sha256(path)
+        retained = retained_manifest(path, digest, artifact)
+        validate_evidence(report, retained, devices, mac_samples)
+
+        alternate = root / "alternate.zip"
+        alternate.write_bytes(b"another fixture signed Mac artifact")
+        assert_holds(lambda: retained_manifest(path, digest, alternate))
+        substitute = deepcopy(manifest)
+        substitute["mac"]["artifact_sha256"] = sha256(alternate)
+        substitute["mac"]["host_agent"]["cdhash"] = "2" * 40
+        path.write_text(json.dumps(substitute), encoding="utf-8")
+        assert_holds(lambda: retained_manifest(path, digest, alternate))
+
+        mismatches = dict(bundle_id="dev.other.app", bundle_version="1000.0.2",
+                          team="OTHER00001", cdhash="e" * 40)
+        for stage in range(len(PHONE_STAGES)):
+            for key, wrong in mismatches.items():
+                changed = deepcopy(devices)
+                changed[stage].pop(key)
+                assert_holds(lambda: validate_evidence(report, manifest, changed, mac_samples))
+                changed[stage][key] = wrong
+                assert_holds(lambda: validate_evidence(report, manifest, changed, mac_samples))
+                changed[stage][key] = []
+                assert_holds(lambda: validate_evidence(report, manifest, changed, mac_samples))
+        for key in APP_FIELDS:
+            changed = deepcopy(manifest)
+            changed["phone"].pop(key)
+            assert_holds(lambda: validate_manifest(changed))
+            changed["phone"][key] = []
+            assert_holds(lambda: validate_manifest(changed))
+
+        mismatches.update(kernel_cdhash="a" * 40, executable_sha256="b" * 64, identifier="other.host",
+                          pid=99, process_start=9999, provenance={"executable_method": "proc_pidpath"},
+                          architecture="x86_64", packaged_executable_sha256="b" * 64)
+        for stage in range(len(MAC_STAGES)):
+            for key, wrong in mismatches.items():
+                changed = deepcopy(mac_samples)
+                changed["services"][stage].pop(key)
+                assert_holds(lambda: validate_evidence(report, manifest, devices, changed))
+                changed["services"][stage][key] = wrong
+                assert_holds(lambda: validate_evidence(report, manifest, devices, changed))
+        for field_name in ("binds", "services"):
+            changed = deepcopy(mac_samples)
+            changed[field_name].pop()
+            assert_holds(lambda: validate_evidence(report, manifest, devices, changed))
+            changed[field_name].append(changed[field_name][0])
+            assert_holds(lambda: validate_evidence(report, manifest, devices, changed))
+        changed = deepcopy(mac_samples)
+        for name in ("pid", "process_start", "recheck"):
+            changed["binds"][0][name] = changed["services"][1][name]
+        assert_holds(lambda: validate_evidence(report, manifest, devices, changed))
+        changed = deepcopy(mac_samples)
+        changed["services"][0]["source"] = report["source_lifecycle"]["source"]
+        assert_holds(lambda: validate_evidence(report, manifest, devices, changed))
+        changed = deepcopy(devices)
+        changed[2]["device"] = "iphone-" + "2" * 24
+        assert_holds(lambda: validate_evidence(report, manifest, changed, mac_samples))
+        changed[2] = deepcopy(changed[0])
+        assert_holds(lambda: validate_evidence(report, manifest, changed, mac_samples))
+        assert_holds(lambda: validate_evidence(report, manifest, changed[:2], mac_samples))
+        for key in ("keychain_denial", "keychain_recovery", "iphone_app_restart", "mac_service_restart"):
+            changed_report = deepcopy(report)
+            changed_report.pop(key)
+            assert_holds(lambda: validate_evidence(changed_report, manifest, devices, mac_samples))
+        changed_report = deepcopy(report)
+        changed_report["providers"].pop()
+        assert_holds(lambda: validate_evidence(changed_report, manifest, devices, mac_samples))
+        changed_report = deepcopy(report)
+        changed_report["providers"][1]["runtime_id"] = changed_report["providers"][0]["runtime_id"]
+        changed_report["providers"][1]["reconnected_runtime_id"] = changed_report["providers"][1]["runtime_id"]
+        assert_holds(lambda: validate_evidence(changed_report, manifest, devices, mac_samples))
+        changed = deepcopy(mac_samples)
+        next(bind for bind in changed["binds"] if bind["stage"] == "keychain_denied")["listeners"] = ["10.0.0.1:49152"]
+        assert_holds(lambda: validate_evidence(report, manifest, devices, changed))
+    print("W4 Wi-Fi trial evidence self-test: PASS")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--self-test", action="store_true")
+    mode.add_argument("--self-test-evidence", action="store_true")
+    mode.add_argument("--stage", action="store_true")
+    mode.add_argument("--validate-evidence", type=Path, metavar="REPORT")
+    mode.add_argument("--capture-mac", choices=MAC_STAGES + BIND_STAGES)
+    mode.add_argument("--capture-phone", choices=PHONE_STAGES)
+    mode.add_argument("--start-installed", action="store_true")
+    parser.add_argument("--staging-dir", type=Path)
+    parser.add_argument("--team")
+    parser.add_argument("--reviewer-id", type=int)
+    parser.add_argument("--mac-signing-identity")
+    parser.add_argument("--w3-evidence", type=Path)
+    parser.add_argument("--w3-evidence-sha256")
+    parser.add_argument("--w3-build-record", type=Path)
+    parser.add_argument("--candidate-manifest", type=Path)
+    parser.add_argument("--expected-candidate-manifest-sha256")
+    parser.add_argument("--mac-candidate", type=Path)
+    parser.add_argument("--mac-service-observations", type=Path)
+    parser.add_argument("--device-observations", type=Path)
+    parser.add_argument("--installed-mac", type=Path)
+    parser.add_argument("--observation-output", type=Path)
+    parser.add_argument("--device-apps", type=Path)
+    parser.add_argument("--device-launch", type=Path)
+    parser.add_argument("--device-executable", type=Path)
+    parser.add_argument("--lldb-receipt", type=Path)
+    args = parser.parse_args()
+    try:
+        if args.self_test:
+            self_test()
+        elif args.self_test_evidence:
+            self_test_evidence()
+        elif args.stage:
+            require(all((args.staging_dir, args.team, args.reviewer_id, args.mac_signing_identity,
+                         args.w3_evidence, args.w3_evidence_sha256, args.w3_build_record)),
+                    "Incomplete release staging inputs")
+            stage_release(args)
+        else:
+            require(all((args.candidate_manifest, args.expected_candidate_manifest_sha256, args.mac_candidate)),
+                    "Missing retained release manifest, expected digest or signed Mac artifact")
+            manifest = retained_manifest(args.candidate_manifest, args.expected_candidate_manifest_sha256,
+                                         args.mac_candidate)
+            if args.validate_evidence:
+                require(args.device_observations and args.mac_service_observations,
+                        "Missing independent device or Mac service observations")
+                validate_evidence(load(args.validate_evidence), manifest, load(args.device_observations),
+                                  load(args.mac_service_observations))
+                print("W4 Wi-Fi trial evidence: PASS")
+            elif args.capture_mac:
+                require(args.installed_mac and args.observation_output, "Missing installed Mac or capture path")
+                collect_mac(args, manifest)
+            elif args.capture_phone:
+                require(all((args.device_apps, args.device_launch, args.observation_output)),
+                        "Missing device inventory, successful launch or capture path")
+                collect_phone(args, manifest)
+            else:
+                require(args.installed_mac, "Missing installed Mac bundle")
+                start_installed(args, manifest)
+    except Hold as error:
+        print(f"W4 Wi-Fi trial HOLD ({error})", file=sys.stderr)
+        return 2
+    except (OSError, KeyError, TypeError, ValueError, tarfile.TarError, subprocess.SubprocessError):
+        print("W4 Wi-Fi trial HOLD (required artifact, tool, or observation unavailable or invalid)", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

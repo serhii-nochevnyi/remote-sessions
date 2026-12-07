@@ -1,4 +1,5 @@
 use crate::{
+    w4_review_gate::Gate,
     wifi_observer::InstalledObserver,
     wifi_pairing::{Pairing, respond, respond_observer},
 };
@@ -124,6 +125,7 @@ struct Supervisor<P: Platform> {
     observer: Option<InstalledObserver>,
     active: Option<Generation<P::Listener>>,
     issue: Option<WifiListenerIssue>,
+    review: Option<Arc<Gate>>,
 }
 
 impl<P: Platform> Supervisor<P> {
@@ -134,7 +136,28 @@ impl<P: Platform> Supervisor<P> {
             observer: None,
             active: None,
             issue: None,
+            review: None,
         }
+    }
+
+    fn retire_review(&mut self) {
+        if let Some(active) = &self.active
+            && !active.connections.control.listening.load(Ordering::Acquire)
+        {
+            self.active = None;
+            self.issue = Some(WifiListenerIssue::PairingUnavailable);
+        }
+    }
+
+    fn review_admission(&self, now: Instant) -> Option<(Arc<Gate>, Uuid)> {
+        let gate = self.review.as_ref()?;
+        gate.current(now).map(|id| (gate.clone(), id))
+    }
+
+    fn requires_review(&self) -> bool {
+        self.review
+            .as_ref()
+            .is_some_and(|gate| gate.reviewed_build())
     }
 
     fn refresh(&mut self, now: Instant) -> Vec<InterfaceAddress> {
@@ -167,6 +190,7 @@ impl<P: Platform> Supervisor<P> {
         request: OwnerEnvelope<WifiOwnerRequest>,
         now: Instant,
     ) -> OwnerEnvelope<WifiOwnerReply> {
+        self.retire_review();
         let request = request.wifi_owner;
         if matches!(request, WifiOwnerRequest::Disable {}) {
             self.active = None;
@@ -176,7 +200,10 @@ impl<P: Platform> Supervisor<P> {
         let mut eligible = self.refresh(now);
         let mut request_issue = None;
         if let WifiOwnerRequest::Enable { selection } = &request {
-            if let Some(active) = &self.active {
+            let admission = self.review_admission(now);
+            if self.requires_review() && admission.is_none() {
+                request_issue = Some(WifiListenerIssue::PairingUnavailable);
+            } else if let Some(active) = &self.active {
                 if selection != &active.interface.selection {
                     request_issue = Some(WifiListenerIssue::AlreadyEnabled);
                 }
@@ -195,6 +222,7 @@ impl<P: Platform> Supervisor<P> {
                             connections: Connections::new(
                                 self.pairing.clone(),
                                 self.observer.clone(),
+                                admission,
                             ),
                         });
                         self.issue = None;
@@ -264,6 +292,7 @@ impl<P: Platform> Supervisor<P> {
     ) -> Option<C> {
         match result {
             Ok((connection, peer)) => {
+                self.retire_review();
                 self.refresh(now);
                 let SocketAddr::V4(peer) = peer else {
                     return None;
@@ -294,7 +323,7 @@ fn selected_interface<'a>(
 }
 
 pub(super) struct ListenerControl {
-    pub listening: AtomicBool,
+    pub listening: ListenerAdmission,
     pub revocation: tokio::sync::RwLock<()>,
     pub submission: Mutex<()>,
 }
@@ -302,10 +331,32 @@ pub(super) struct ListenerControl {
 impl ListenerControl {
     pub(super) fn new() -> Self {
         Self {
-            listening: AtomicBool::new(true),
+            listening: ListenerAdmission {
+                enabled: AtomicBool::new(true),
+                review: None,
+            },
             revocation: tokio::sync::RwLock::new(()),
             submission: Mutex::new(()),
         }
+    }
+
+    pub(super) fn runtime_live(&self) -> bool {
+        self.listening.review.is_some() && self.listening.load(Ordering::Acquire)
+    }
+}
+
+pub(super) struct ListenerAdmission {
+    enabled: AtomicBool,
+    review: Option<(Arc<Gate>, Uuid)>,
+}
+
+impl ListenerAdmission {
+    pub(super) fn load(&self, ordering: Ordering) -> bool {
+        self.enabled.load(ordering)
+            && self
+                .review
+                .as_ref()
+                .is_none_or(|(gate, id)| gate.current(Instant::now()) == Some(*id))
     }
 }
 
@@ -317,12 +368,19 @@ struct Connections {
 }
 
 impl Connections {
-    fn new(pairing: Arc<Pairing>, observer: Option<InstalledObserver>) -> Self {
+    fn new(
+        pairing: Arc<Pairing>,
+        observer: Option<InstalledObserver>,
+        admission: Option<(Arc<Gate>, Uuid)>,
+    ) -> Self {
+        let mut control = ListenerControl::new();
+        let observer = if admission.is_some() { observer } else { None };
+        control.listening.review = admission;
         Self {
             tasks: JoinSet::new(),
             pairing,
             observer,
-            control: Arc::new(ListenerControl::new()),
+            control: Arc::new(control),
         }
     }
 
@@ -331,7 +389,7 @@ impl Connections {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         while self.tasks.try_join_next().is_some() {}
-        if self.tasks.len() >= 2 {
+        if self.tasks.len() >= 2 || !self.control.listening.load(Ordering::Acquire) {
             return;
         }
         let pairing = self.pairing.clone();
@@ -340,9 +398,16 @@ impl Connections {
         self.tasks.spawn(async move {
             let _ = if let Some(authority) = observer {
                 let authority = authority.with_listener_control(control.clone());
-                respond_observer(stream, &identity, pairing, &control.listening, authority).await
+                respond_observer(
+                    stream,
+                    &identity,
+                    pairing,
+                    &control.listening.enabled,
+                    authority,
+                )
+                .await
             } else {
-                respond(stream, &identity, pairing, &control.listening).await
+                respond(stream, &identity, pairing, &control.listening.enabled).await
             };
         });
     }
@@ -352,7 +417,10 @@ impl Drop for Connections {
     fn drop(&mut self) {
         {
             let _submission = self.control.submission.lock().unwrap();
-            self.control.listening.store(false, Ordering::Release);
+            self.control
+                .listening
+                .enabled
+                .store(false, Ordering::Release);
         }
         self.pairing.close();
         self.tasks.abort_all();
@@ -367,7 +435,9 @@ mod macos {
     use super::*;
     use anyhow::{Context, Result};
     use nix::libc;
-    use remote_sessions_protocol::wifi_keystore::{AppleKeyStore, Slot, load_or_create_identity};
+    use remote_sessions_protocol::wifi_keystore::{
+        Add, AppleKeyStore, KeyStore, KeyStoreError, KeyValue, Slot, load_or_create_identity,
+    };
     use std::{
         collections::HashMap,
         ffi::{CStr, c_void},
@@ -636,6 +706,7 @@ mod macos {
     pub(crate) struct OwnerListener {
         sender: OwnerHandle,
         task: JoinHandle<()>,
+        review: Arc<Gate>,
     }
 
     impl OwnerListener {
@@ -644,6 +715,7 @@ mod macos {
             engine: Arc<crate::engine::Engine>,
         ) -> Self {
             let observer = InstalledObserver::for_listener(engine, catalog.clone());
+            let review = crate::w4_review_gate::mac::gate();
             let (sender, receiver) = mpsc::channel(16);
             Self {
                 sender: OwnerHandle(sender),
@@ -653,8 +725,14 @@ mod macos {
                         catalog,
                     ))),
                     observer,
+                    review.clone(),
                 )),
+                review,
             }
+        }
+
+        pub(crate) fn review_gate(&self) -> Arc<Gate> {
+            self.review.clone()
         }
 
         pub(crate) fn handle(&self) -> OwnerHandle {
@@ -673,20 +751,59 @@ mod macos {
         }
     }
 
+    struct HostIdentityStore(AppleKeyStore);
+
+    impl KeyStore for HostIdentityStore {
+        fn read(&self, slot: Slot) -> Result<Option<KeyValue>, KeyStoreError> {
+            let result = self.0.read(slot);
+            if matches!(result, Err(KeyStoreError::AccessDenied)) {
+                unsafe {
+                    libc::syslog(
+                        libc::LOG_NOTICE,
+                        c"%s".as_ptr(),
+                        c"Wi-Fi trial host-static native Keychain read: AccessDenied".as_ptr(),
+                    );
+                }
+            }
+            result
+        }
+
+        fn add(&self, slot: Slot, value: &KeyValue) -> Result<Add, KeyStoreError> {
+            self.0.add(slot, value)
+        }
+    }
+
     async fn supervise(
         mut requests: mpsc::Receiver<OwnerCall>,
         pairing: Arc<Pairing>,
-        observer: Option<InstalledObserver>,
+        observer: InstalledObserver,
+        review: Arc<Gate>,
     ) {
         let mut supervisor = Supervisor::new(MacWifi, pairing);
-        supervisor.observer = observer;
+        supervisor.observer = Some(observer);
+        supervisor.review = Some(review.clone());
         let mut identity: Option<Arc<StaticIdentity>> = None;
+        let mut guest_watch = tokio::time::interval(Duration::from_millis(100));
+        guest_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let active = supervisor.active.as_ref();
             tokio::select! {
                 biased;
+                _ = review.retired() => supervisor.retire_review(),
+                _ = guest_watch.tick(), if active.is_some() && review.reviewed_build() => {
+                    supervisor.retire_review();
+                }
                 call = requests.recv() => {
                     let Some(call) = call else { break };
+                    supervisor.retire_review();
+                    if matches!(call.request.wifi_owner, WifiOwnerRequest::Enable { .. })
+                        && supervisor.requires_review()
+                        && supervisor.review_admission(Instant::now()).is_none()
+                    {
+                        let reply = supervisor.handle_owner(call.request, Instant::now()).await;
+                        let _ = call.reply.send(reply);
+                        continue;
+                    }
                     if let WifiOwnerRequest::Enable { selection } = &call.request.wifi_owner
                         && supervisor.active.is_none()
                     {
@@ -701,7 +818,7 @@ mod macos {
                             continue;
                         }
                         identity = match spawn_blocking(|| {
-                            load_or_create_identity(&AppleKeyStore::new()?, Slot::HostStatic)
+                            load_or_create_identity(&HostIdentityStore(AppleKeyStore::new()?), Slot::HostStatic)
                         }).await {
                             Ok(Ok(key)) => Some(Arc::new(key)),
                             _ => None,
@@ -742,7 +859,7 @@ mod macos {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{cell::RefCell, rc::Rc};
 
@@ -845,6 +962,69 @@ mod tests {
             .handle_owner(serde_json::from_slice(&frame).unwrap(), now)
             .await
             .wifi_owner
+    }
+
+    pub(crate) async fn review_loss_only_retires_trial() {
+        use crate::w4_review_gate::tests::{activate, fixture_gate};
+        let now = Instant::now();
+        let id = Uuid::from_u128(91);
+        let gate = fixture_gate();
+        let (mut supervisor, selection) = fixture();
+        assert!(!ListenerControl::new().runtime_live());
+        supervisor.review = Some(gate.clone());
+        let mac_local = supervisor.platform.socket("mac-local-view");
+        let runtime = supervisor.platform.socket("runtime");
+        let enable = |selection| WifiOwnerRequest::Enable { selection };
+        assert!(
+            owner(&mut supervisor, enable(selection.clone()), now)
+                .await
+                .endpoint
+                .is_none()
+        );
+        activate(&gate, id, now);
+        assert!(
+            owner(&mut supervisor, enable(selection.clone()), now)
+                .await
+                .endpoint
+                .is_some()
+        );
+        let trial = &mut supervisor.active.as_mut().unwrap().connections;
+        let control = trial.control.clone();
+        assert!(control.runtime_live());
+        struct PhoneEffect(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for PhoneEffect {
+            fn drop(&mut self) {
+                let _ = self.0.take().unwrap().send(());
+            }
+        }
+        let (view, view_retired) = tokio::sync::oneshot::channel();
+        let (grant, grant_released) = tokio::sync::oneshot::channel();
+        let view = PhoneEffect(Some(view));
+        let grant = PhoneEffect(Some(grant));
+        trial.tasks.spawn(async move {
+            let _attachments = (view, grant);
+            std::future::pending::<()>().await;
+        });
+        gate.close(id);
+        assert!(!control.runtime_live());
+        supervisor.retire_review();
+        assert!(
+            owner(&mut supervisor, WifiOwnerRequest::Status {}, now)
+                .await
+                .endpoint
+                .is_none()
+        );
+        let (view_retired, grant_released) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(view_retired, grant_released)
+        })
+        .await
+        .expect("trial cleanup completed");
+        view_retired.unwrap();
+        grant_released.unwrap();
+        let observations = supervisor.platform.observations.borrow();
+        assert!(observations.closes.contains(&"listener"));
+        assert!(!observations.closes.contains(&mac_local.name));
+        assert!(!observations.closes.contains(&runtime.name));
     }
 
     #[tokio::test]
