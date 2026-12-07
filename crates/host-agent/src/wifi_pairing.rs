@@ -13,7 +13,7 @@ use std::sync::{
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::oneshot,
-    time::Instant,
+    time::{Instant, sleep_until},
 };
 use uuid::Uuid;
 
@@ -287,6 +287,7 @@ pub(super) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let id = Uuid::new_v4();
     let key = *channel.peer_static();
+    let expires = channel.approval_deadline();
     let (cancel, retired) = oneshot::channel();
     {
         let mut live = pairing.live.lock().unwrap();
@@ -297,7 +298,7 @@ pub(super) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
             id,
             key,
             fingerprint: channel.fingerprint(),
-            expires: channel.approval_deadline(),
+            expires,
             stage: Stage::Checking,
             _cancel_on_remove: cancel,
         });
@@ -306,6 +307,8 @@ pub(super) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     tokio::select! {
         biased;
         _ = retired => Err(WireError::Closed),
+        // The channel's frame deadlines do not cover time spent waiting on the catalog.
+        _ = sleep_until(expires) => Err(WireError::Timeout),
         result = async {
             let stage = pairing.admit(id, pin).await?;
             channel.send(Message::HostHello).await?;
@@ -338,6 +341,32 @@ pub(super) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn expired_pin_acknowledgment_retires_handle_without_approval() {
+        let pairing = Arc::new(Pairing::new(WifiPeerStore::memory()));
+        let id = Uuid::new_v4();
+        let (cancel, mut retired) = oneshot::channel();
+        *pairing.live.lock().unwrap() = Some(LivePeer {
+            id,
+            key: [2; 32],
+            fingerprint: "fixture fingerprint".into(),
+            expires: Instant::now(),
+            stage: Stage::AwaitingPin,
+            _cancel_on_remove: cancel,
+        });
+
+        assert_eq!(pairing.finish(id).await, Err(WireError::Closed));
+        assert_eq!(
+            retired.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        assert_eq!(pairing.paired_phone().await.unwrap(), None);
+        assert_eq!(
+            pairing.dispatch(id, INVENTORY_PROBE_REQUEST),
+            Err(WireError::Closed)
+        );
+    }
 
     #[tokio::test]
     async fn failed_pin_commit_retires_handle_and_preserves_approval() {
