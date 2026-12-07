@@ -73,6 +73,7 @@ impl PeerAdmission<'_> {
     }
 
     async fn fence_read(&self) -> Result<()> {
+        self.check()?;
         if let Some(fence) = self.read_fence {
             let (request, read_checked) = oneshot::channel();
             fence
@@ -81,7 +82,7 @@ impl PeerAdmission<'_> {
                 .map_err(|_| anyhow::anyhow!("Wi-Fi read fence unavailable"))?;
             timeout_at(self.deadline, read_checked).await??;
         }
-        Ok(())
+        self.check()
     }
 
     fn probe_submission(&self, control: &ControlAuthority<'_>) -> Result<bool> {
@@ -258,11 +259,16 @@ impl View {
                 && server == self.proof.server
                 && committed == self.proof.committed;
             Box::pin(async move {
-                admission.check()?;
-                admission.fence_read().await?;
+                let retire = move |_: &anyhow::Error| {
+                    self.attachment_lost.store(true, Ordering::Release);
+                };
+                admission.fence_read().await.inspect_err(retire)?;
                 let verified = tokio::select! {
                     biased;
-                    _ = admission.ended() => anyhow::bail!("Wi-Fi peer admission ended"),
+                    _ = admission.ended() => {
+                        self.attachment_lost.store(true, Ordering::Release);
+                        anyhow::bail!("Wi-Fi peer admission ended");
+                    }
                     verified = async {
                         exact && authority
                             .verify_writer_binding(
@@ -287,17 +293,13 @@ impl View {
                         committed,
                         lost: &self.attachment_lost,
                     }),
-                    revalidate_attachment: Box::new(move || {
+                    ready_to_submit: Box::new(move || {
                         self.require_attachment(
                             authority
                                 .revalidate_writer_binding(&self.client, &self.proof)
                                 .is_ok(),
-                        )
-                    }),
-                    probe_peer: Box::new(move || {
-                        admission.probe_submission(control).inspect_err(|_| {
-                            self.attachment_lost.store(true, Ordering::Release);
-                        })
+                        )?;
+                        admission.probe_submission(control).inspect_err(retire)
                     }),
                 })
             })
@@ -558,11 +560,11 @@ mod tests {
         io::{self, Read},
         pin::Pin,
         sync::atomic::AtomicUsize,
-        task::Poll,
+        task::{Context, Poll, Waker},
         time::Duration,
     };
     use tokio::{
-        io::{AsyncRead, DuplexStream, ReadBuf, duplex},
+        io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf, duplex},
         sync::mpsc,
     };
 
@@ -582,6 +584,7 @@ mod tests {
         listener: ListenerControl,
         peer: Arc<Mutex<Option<DuplexStream>>>,
         revalidations_until_close: AtomicUsize,
+        buffered_close: bool,
     }
 
     impl ObserverAuthority for WriterFixture {
@@ -637,7 +640,15 @@ mod tests {
             client.verify_pty(proof.committed.size)?;
             let remaining = self.revalidations_until_close.load(Ordering::SeqCst);
             if remaining == 1 {
-                drop(self.peer.lock().unwrap().take().unwrap());
+                let mut peer = self.peer.lock().unwrap().take().unwrap();
+                if self.buffered_close {
+                    let mut cx = Context::from_waker(Waker::noop());
+                    assert!(matches!(
+                        Pin::new(&mut peer).poll_write(&mut cx, &[0]),
+                        Poll::Ready(Ok(1))
+                    ));
+                }
+                drop(peer);
             }
             self.revalidations_until_close
                 .store(remaining.saturating_sub(1), Ordering::SeqCst);
@@ -656,17 +667,30 @@ mod tests {
 
     #[derive(Clone, Copy)]
     enum WriterAction {
-        Acquire,
+        Acquire { close_on_check: usize },
         Renew,
         Input(Option<&'static str>),
+        InputWithBufferedClose,
     }
 
     #[tokio::test]
     async fn w4_transport_close_during_revalidation_is_fenced_at_writer_submission() {
         for (action, disposition) in [
-            (WriterAction::Acquire, InputDisposition::Rejected),
+            // Close during epoch rotation, then during the lease grant after rotation.
+            (
+                WriterAction::Acquire { close_on_check: 2 },
+                InputDisposition::Rejected,
+            ),
+            (
+                WriterAction::Acquire { close_on_check: 3 },
+                InputDisposition::Rejected,
+            ),
             (WriterAction::Renew, InputDisposition::Rejected),
             (WriterAction::Input(None), InputDisposition::Rejected),
+            (
+                WriterAction::InputWithBufferedClose,
+                InputDisposition::Rejected,
+            ),
             (
                 WriterAction::Input(Some("rs-input-accepted")),
                 InputDisposition::Accepted,
@@ -682,6 +706,7 @@ mod tests {
                 _ => None,
             };
             let close_during_revalidation = engine_reply.is_none();
+            let buffered_close = matches!(action, WriterAction::InputWithBufferedClose);
             let (phone, host) = duplex(64);
             let mut host = PeerTransport::new(host);
             let probe = host.admission_probe();
@@ -694,11 +719,20 @@ mod tests {
             .await;
             assert!(matches!(probe(), ReadState::Idle));
             let (requests, mut fences) = mpsc::channel::<oneshot::Sender<()>>(1);
-            // Acknowledge read fences while leaving the transport to the final probe.
+            let read_probe = host.admission_probe();
             let fence_reader = tokio::spawn(async move {
                 while let Some(fence) = fences.recv().await {
+                    // The initial fence passes before revalidation injects a byte and EOF.
+                    // The retry lets the reader drain that byte and encounter EOF.
+                    if buffered_close && matches!(read_probe(), ReadState::Data) {
+                        let mut byte = [0];
+                        assert_eq!(host.read(&mut byte).await.unwrap(), 1);
+                        assert_eq!(host.read(&mut byte).await.unwrap(), 0);
+                        return true;
+                    }
                     let _ = fence.send(());
                 }
+                false
             });
             let runtime_id = Uuid::new_v4();
             let generation = Uuid::new_v4();
@@ -750,6 +784,7 @@ mod tests {
                 listener,
                 peer,
                 revalidations_until_close: AtomicUsize::new(0),
+                buffered_close,
             };
             let (_lifetime, retired) = PeerLifetime::new(Some(&fixture.listener.submission));
             let view = attach(&fixture, target, retired.clone()).await.unwrap();
@@ -769,16 +804,20 @@ mod tests {
             };
             let deadline = Instant::now() + Duration::from_secs(3);
             let denied = ObserverMessage::ControlDenied { target, scope };
-            let token = if matches!(action, WriterAction::Acquire) {
-                // Let the preflight pass and close during the epoch submission proof.
-                fixture.revalidations_until_close.store(2, Ordering::SeqCst);
+            let token = if let WriterAction::Acquire { close_on_check } = action {
+                fixture
+                    .revalidations_until_close
+                    .store(close_on_check, Ordering::SeqCst);
                 assert_eq!(
                     connection
                         .request_control(&fixture, target, scope, deadline)
                         .await,
                     denied
                 );
-                assert!(fixture.engine.wifi_writer_fixture_epoch().is_none());
+                assert_eq!(
+                    fixture.engine.wifi_writer_fixture_epoch().is_some(),
+                    close_on_check == 3
+                );
                 None
             } else {
                 let ObserverMessage::ControlGranted { grant } = connection
@@ -869,7 +908,7 @@ mod tests {
                         .is_none()
                 );
             }
-            fence_reader.await.unwrap();
+            assert_eq!(fence_reader.await.unwrap(), buffered_close);
         }
     }
 }

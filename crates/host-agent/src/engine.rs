@@ -117,9 +117,8 @@ impl InputOutcome {
 pub(crate) struct WriterAdmission<'a> {
     pub submission: MutexGuard<'a, ()>,
     pub observer: Option<WifiWriterAttachment<'a>>,
-    pub revalidate_attachment: Box<dyn FnOnce() -> Result<()> + Send + 'a>,
-    // Buffered transport data requires a new read fence before trying again.
-    pub probe_peer: Box<dyn FnOnce() -> Result<bool> + Send + 'a>,
+    // Revalidate the attachment and then check the peer. Buffered data requires a new read fence.
+    pub ready_to_submit: Box<dyn FnOnce() -> Result<bool> + Send + 'a>,
 }
 
 #[derive(Clone, Copy)]
@@ -192,14 +191,11 @@ async fn with_wifi_submission<'a, Prepared, Submitted>(
         let WriterAdmission {
             submission,
             observer,
-            revalidate_attachment,
-            probe_peer,
+            ready_to_submit,
         } = check(&read.target, read.server, read.committed).await?;
         let prepared = prepare(observer);
-        revalidate_attachment()?;
-        // EOF can become readable during revalidation. A buffered byte needs
-        // another read fence before the action can be submitted.
-        if !probe_peer()? {
+        // Keep the final check adjacent to submission while the guard is held.
+        if !ready_to_submit()? {
             continue;
         }
         let submitted = submit(prepared);
@@ -8553,8 +8549,7 @@ mod tests {
                 Ok(WriterAdmission {
                     submission: listener.submission.try_lock().unwrap(),
                     observer: None,
-                    revalidate_attachment: Box::new(|| Ok(())),
-                    probe_peer: Box::new(|| {
+                    ready_to_submit: Box::new(|| {
                         ensure!(
                             listener.listening.load(Ordering::Acquire),
                             "listener retired"
