@@ -771,7 +771,6 @@ mod tests {
             drop(phone);
             assert_eq!(reconnected.await.unwrap(), Err(WireError::Closed));
 
-            // Block one in-flight frame in the duplex pipe while the phone's queue fills.
             let (mut phone, overloaded) =
                 connect(&pair, &host, Some(fixture.clone()), PinStatus::PinnedMatch).await;
             assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));

@@ -77,7 +77,6 @@ pub enum Message {
 }
 
 pub type ObserverId = [u8; 16];
-/// Echo unchanged on the authenticated connection that issued this cursor.
 pub type InventoryCursor = [u8; 32];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -88,7 +87,6 @@ pub struct ManagedTarget {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ObserverScope {
-    /// A reconnect creates both a fresh View and a fresh output epoch.
     pub view_id: ObserverId,
     pub epoch: ObserverId,
 }
@@ -148,7 +146,6 @@ pub enum ObserverMessage {
     },
     TerminalOutput {
         scope: ObserverScope,
-        /// Starts at one for every new scope.
         sequence: u64,
         bytes: Vec<u8>,
     },
