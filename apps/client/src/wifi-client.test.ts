@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createWifiOwnerClient, createWifiPhoneClient, createWifiPhoneFlow, wifiPhonePresentation } from "./wifi-client.ts";
-import type { WifiInvoke } from "./wifi-client.ts";
+import type { WifiAttachment, WifiInvoke } from "./wifi-client.ts";
 
 const addressA = "192.168.1.12:7332";
 const addressB = "192.168.1.13:7332";
@@ -119,7 +119,7 @@ test("W4 pairing renders approval, ended attempts, permission advice and manual 
   status = { state: "saving_host_pin" };
   await flow.refresh();
   assert.equal(flow.view.status.state, "saving_host_pin");
-  status = { state: "connected" };
+  status = { state: "connected", connectionId: "2" };
   await flow.refresh();
   assert.match(wifiPhonePresentation(flow.view).message, /Пару підтверджено/);
   assert.equal(wifiPhonePresentation(flow.view).runtimeAccess, "pending_review");
@@ -194,6 +194,140 @@ test("W4 pairing validates the private Mac endpoint before connecting", async ()
     await flow.connect(endpoint);
     assert.deepEqual(endpoints[endpoints.length - 1], { endpoint });
   }
+});
+
+test("W4 observer reset discards stale View output", async () => {
+  const firstId = "10";
+  const freshId = "11";
+  const connected = { state: "connected", connectionId: firstId };
+  const hexId = (id: number) => id.toString(16).padStart(32, "0");
+  const nextCursor = "0123456789abcdef".repeat(4);
+  const firstPage = Array.from({ length: 32 }, (_, index) => ({
+    sessionId: hexId(index + 1), runtimeId: hexId(index + 101), provider: "codex", state: "running",
+  }));
+  const target = { sessionId: hexId(33), runtimeId: hexId(133) };
+  const oldScope = { viewId: hexId(201), epoch: hexId(202) };
+  const freshScope = { viewId: hexId(203), epoch: hexId(204) };
+  const attached = { target, scope: oldScope, cols: 120, rows: 36, readOnly: true };
+  const fresh = { ...attached, scope: freshScope };
+  const nextPage = deferred();
+  const lateInventory = deferred();
+  const oldPull = deferred();
+  const calls: { command: string; args: Record<string, unknown> | undefined }[] = [];
+  let holdInventory = false;
+  let reconnectAttachment = fresh;
+  let freshRead = 0;
+  const chunk = (scope: typeof oldScope, sequence: number, bytes: number[]) =>
+    ({ scope, chunks: [{ sequence, bytes }] });
+  const native: WifiInvoke = async (command, args) => {
+    calls.push({ command, args });
+    switch (command) {
+      case "wifi_phone_connect": return connected;
+      case "wifi_phone_inventory":
+        if (holdInventory) return lateInventory.promise;
+        return args?.cursor === undefined ? { rows: firstPage, nextCursor } : nextPage.promise;
+      case "wifi_phone_attach": return attached;
+      case "wifi_phone_read":
+        if (args?.connectionId === firstId) return oldPull.promise;
+        return ++freshRead === 1 ? chunk(freshScope, 1, [27, 91, 72, 0xc3, 0xa9]) : chunk(oldScope, 2, [255]);
+      case "wifi_phone_detach": return null;
+      case "wifi_phone_disconnect": return closed;
+      case "wifi_phone_reconnect": return { connectionId: freshId, attachment: reconnectAttachment };
+      default: throw new Error(command);
+    }
+  };
+  const bridge = createWifiPhoneClient(native);
+  const flow = createWifiPhoneFlow(closed, () => {}, bridge);
+  const view = () => flow.view;
+  const lastCall = () => calls[calls.length - 1];
+  const rendered: unknown[] = [];
+  const terminal = (label: string) => ({
+    reset(view: WifiAttachment) { rendered.push([label, "reset", view]); },
+    async write(bytes: Uint8Array) { rendered.push([label, "bytes", bytes]); },
+    dispose() { rendered.push([label, "dispose"]); },
+  });
+
+  await flow.connect(addressA);
+  await flow.firstPage();
+  assert.deepEqual(view().observer.page?.rows, firstPage);
+  assert.equal(view().observer.page?.nextCursor, nextCursor);
+  await assert.rejects(bridge.inventory(firstId, nextCursor.toUpperCase()), /Invalid Wi-Fi inventory cursor/);
+  const more = flow.moreSessions();
+  await flow.moreSessions();
+  assert.deepEqual(calls.filter(({ command }) => command === "wifi_phone_inventory"), [
+    { command: "wifi_phone_inventory", args: { connectionId: firstId } },
+    { command: "wifi_phone_inventory", args: { connectionId: firstId, cursor: nextCursor } },
+  ]);
+  nextPage.resolve({ rows: [{ ...target, provider: "claude_code", state: "running" }] });
+  await more;
+  const page = view().observer.page;
+  assert.equal(page?.rows.length, 1);
+  assert.equal(page?.nextCursor, undefined);
+  assert.equal(view().observer.laterPage, true);
+  await flow.firstPage();
+  assert.equal(view().observer.page?.rows.length, 32);
+  assert.equal(view().observer.laterPage, false);
+  await flow.moreSessions();
+  const row = view().observer.page?.rows[0];
+  assert.ok(row);
+  await flow.select(row);
+  assert.deepEqual(lastCall(), { command: "wifi_phone_attach", args: { connectionId: firstId, target } });
+  const firstAttachment = view().observer.attachment;
+  assert.ok(firstAttachment);
+  assert.deepEqual(firstAttachment, attached);
+  const old = flow.bindTerminal(firstAttachment, terminal("old"));
+  assert.ok(old);
+  const stale = old.pull();
+  await old.pull();
+  assert.deepEqual(calls.filter(({ command }) => command === "wifi_phone_read"), [
+    { command: "wifi_phone_read", args: { connectionId: firstId, scope: oldScope } },
+  ]);
+
+  await flow.disconnect();
+  assert.equal(view().observer.page, null);
+  assert.equal(view().observer.attachment, null);
+  assert.equal(view().canReconnect, true);
+  await flow.reconnect(addressA);
+  assert.deepEqual(lastCall(), { command: "wifi_phone_reconnect", args: { request: { endpoint: addressA }, target } });
+  const reattached = view().observer.attachment;
+  assert.ok(reattached);
+  assert.deepEqual(reattached, fresh);
+  const current = flow.bindTerminal(reattached, terminal("fresh"));
+  assert.ok(current);
+  await current.pull();
+  assert.deepEqual(lastCall(), { command: "wifi_phone_read", args: { connectionId: freshId, scope: freshScope } });
+  oldPull.resolve(chunk(oldScope, 1, [255]));
+  await stale;
+  assert.deepEqual(rendered, [
+    ["old", "reset", attached],
+    ["old", "dispose"],
+    ["fresh", "reset", fresh],
+    ["fresh", "bytes", Uint8Array.of(27, 91, 72, 0xc3, 0xa9)],
+  ]);
+
+  await current.pull();
+  assert.equal(view().observer.attachment, null);
+  assert.equal(view().observer.issue, "runtime_unavailable");
+  assert.deepEqual(rendered[rendered.length - 1], ["fresh", "dispose"]);
+  assert.deepEqual(lastCall(), { command: "wifi_phone_detach", args: { connectionId: freshId, scope: freshScope } });
+  assert.equal(rendered.filter(entry => Array.isArray(entry) && entry[1] === "bytes").length, 1);
+
+  await flow.disconnect();
+  reconnectAttachment = { ...fresh, target: { ...target, runtimeId: hexId(134) } };
+  await flow.reconnect(addressA);
+  assert.equal(view().observer.attachment, null);
+  assert.equal(view().observer.issue, "runtime_unavailable");
+
+  holdInventory = true;
+  const stalePage = flow.firstPage();
+  assert.deepEqual(lastCall(), { command: "wifi_phone_inventory", args: { connectionId: freshId } });
+  await flow.disconnect();
+  await flow.connect(addressA);
+  lateInventory.resolve({ rows: firstPage, nextCursor });
+  await stalePage;
+  assert.equal(view().observer.page, null);
+  assert.equal(view().canReconnect, false);
+  assert.equal(wifiPhonePresentation(view()).runtimeAccess, "pending_review");
 });
 
 test("W4 owner commands carry the live peer handle, fingerprint and paired device", async () => {
