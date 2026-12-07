@@ -131,6 +131,7 @@ type WifiOrdinaryKey = typeof wifiOrdinaryKeys[number];
 type WifiTypedAction =
   | { readonly kind: "scalar"; readonly value: string }
   | { readonly kind: "key"; readonly value: WifiOrdinaryKey };
+type WifiInputReceipt = "accepted" | "rejected" | "unknown" | "busy";
 type WifiTextGesture = Pick<InputEvent, "isTrusted" | "isComposing" | "inputType" | "data">;
 type WifiTrustedGesture = Pick<Event, "isTrusted">;
 
@@ -257,7 +258,7 @@ export function createWifiPhoneClient(call: WifiInvoke = invokeNative) {
     async releaseControl(connectionId: string, scope: WifiScope) {
       await call("wifi_phone_release_control", { connectionId, scope });
     },
-    async type(connectionId: string, scope: WifiScope, action: WifiTypedAction) {
+    async type(connectionId: string, scope: WifiScope, action: WifiTypedAction): Promise<WifiInputReceipt> {
       const receipt = await call("wifi_phone_type", { connectionId, scope, action }).catch((error: unknown) => {
         if (error === "busy") return "busy";
         throw error;
@@ -289,16 +290,16 @@ type ObserverView = {
 const emptyObserver: ObserverView = { page: null, laterPage: false, attachment: null, busy: false, issue: null };
 export type WifiControlView = {
   readonly phase: "read_only" | "requesting" | "held" | "sending" | "releasing";
-  readonly notice: "denied" | "accepted" | "rejected" | "unknown" | "busy" | null;
+  readonly notice: "denied" | "busy" | null;
 };
 const readOnlyControl: WifiControlView = { phase: "read_only", notice: null };
-const unknownControl: WifiControlView = { phase: "read_only", notice: "unknown" };
 
 export type WifiPhoneView = {
   readonly status: PhoneViewStatus;
   readonly action: PhoneAction;
   readonly observer: ObserverView;
   readonly control: WifiControlView;
+  readonly inputReceipt: WifiInputReceipt | null;
   readonly canReconnect: boolean;
 };
 
@@ -317,7 +318,7 @@ function phoneActive(status: PhoneViewStatus): boolean {
 
 export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: WifiPhoneView) => void, client = wifiPhoneClient) {
   let view: WifiPhoneView = {
-    status: initial, action: null, observer: emptyObserver, control: readOnlyControl, canReconnect: false,
+    status: initial, action: null, observer: emptyObserver, control: readOnlyControl, inputReceipt: null, canReconnect: false,
   };
   let remembered: WifiTarget | null = null;
   let starting: Promise<unknown> | null = null;
@@ -332,12 +333,18 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
     return publish(status, action, { ...currentObserver, ...observer });
   }
 
-  function publish(status: PhoneViewStatus, action: PhoneAction, observer: ObserverView, control = view.control) {
+  function receiptAfterControlLoss() {
+    return view.control.phase === "sending" ? "unknown" : view.inputReceipt;
+  }
+
+  function publish(status: PhoneViewStatus, action: PhoneAction, observer: ObserverView,
+    control = view.control, inputReceipt = view.inputReceipt) {
     if (observer.attachment !== view.observer.attachment) {
       retireTerminal();
-      control = view.control.phase !== "read_only" || view.control.notice === "unknown" ? unknownControl : readOnlyControl;
+      control = readOnlyControl;
+      inputReceipt = receiptAfterControlLoss();
     }
-    view = { status, action, observer, control, canReconnect: remembered !== null && !action && !phoneActive(status) };
+    view = { status, action, observer, control, inputReceipt, canReconnect: remembered !== null && !action && !phoneActive(status) };
     onChange(view);
     return view;
   }
@@ -346,8 +353,8 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
     return publish(view.status, view.action, { ...view.observer, ...patch });
   }
 
-  function updateControl(control: WifiControlView) {
-    publish(view.status, view.action, view.observer, control);
+  function updateControl(control: WifiControlView, inputReceipt = view.inputReceipt) {
+    publish(view.status, view.action, view.observer, control, inputReceipt);
     return control;
   }
 
@@ -358,17 +365,17 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
   async function type(attachment: WifiAttachment, action: WifiTypedAction) {
     const id = controlConnection(attachment);
     if (!id || view.control.phase !== "held") return;
-    const sending = updateControl({ phase: "sending", notice: null });
+    const sending = updateControl({ phase: "sending", notice: null }, null);
     try {
       const receipt = await client.type(id, attachment.scope, action);
       if (controlConnection(attachment) !== id || view.control !== sending) return;
       updateControl({
         phase: receipt === "accepted" || receipt === "busy" ? "held" : "read_only",
-        notice: receipt,
-      });
+        notice: null,
+      }, receipt);
     } catch {
       if (controlConnection(attachment) === id && view.control === sending) {
-        updateControl(unknownControl);
+        updateControl(readOnlyControl, "unknown");
         await disconnect();
       }
     }
@@ -466,7 +473,7 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
       const id = controlConnection(attachment);
       if (!gesture.isTrusted || !id || view.control.phase !== "read_only") return;
       controlAcquisition += 1;
-      const requesting = updateControl({ phase: "requesting", notice: view.control.notice });
+      const requesting = updateControl({ phase: "requesting", notice: null });
       try {
         const granted = await client.requestControl(id, attachment.scope);
         if (controlConnection(attachment) !== id || view.control !== requesting) return;
@@ -476,7 +483,6 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
         if (error === "busy") {
           updateControl({ phase: "read_only", notice: "busy" });
         } else {
-          updateControl(unknownControl);
           await disconnect();
         }
       }
@@ -494,7 +500,6 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
         if (error === "busy") {
           updateControl({ phase: "held", notice: "busy" });
         } else {
-          updateControl(unknownControl);
           await disconnect();
         }
       }
@@ -643,7 +648,7 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
             }
             if (!batch.controlGranted && observedAcquisition === controlAcquisition &&
               (view.control.phase === "held" || view.control.phase === "sending")) {
-              updateControl(unknownControl);
+              updateControl(readOnlyControl, receiptAfterControlLoss());
             }
             for (const { sequence, bytes } of batch.chunks) {
               if (stream !== binding) return;
@@ -681,7 +686,18 @@ const phoneMessages = {
   status_unavailable: "Стан підключення не підтверджено. Повторіть підключення за поточною адресою Mac.",
 } satisfies Record<PhoneViewStatus["state"], string>;
 
-export function wifiPhonePresentation({ status, action, observer }: WifiPhoneView) {
+const controlMessages = {
+  denied: "Mac не надав керування.",
+  busy: "Mac ще обробляє попередній запит керування.",
+};
+const inputMessages = {
+  accepted: "Mac прийняв введення.",
+  rejected: "Mac відхилив введення.",
+  unknown: "Доставку попереднього введення не підтверджено.",
+  busy: "Mac ще обробляє попередній запит.",
+};
+
+export function wifiPhonePresentation({ status, action, observer, control, inputReceipt }: WifiPhoneView) {
   const active = phoneActive(status);
   return {
     message: action === "disconnect" ? "Роз’єднуємо…" : action === "confirm" ? "Надсилаємо підтвердження…" : phoneMessages[status.state],
@@ -691,5 +707,7 @@ export function wifiPhonePresentation({ status, action, observer }: WifiPhoneVie
     canRepair: status.state === "host_pin_changed" && action === null,
     pollStatus: active && action === null,
     runtimeAccess: observer.page || observer.attachment ? "observer" : "pending_review",
+    controlMessage: control.notice ? controlMessages[control.notice] : null,
+    inputMessage: inputReceipt ? inputMessages[inputReceipt] : null,
   } as const;
 }
