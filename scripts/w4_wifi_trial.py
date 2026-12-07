@@ -739,6 +739,12 @@ def retained_mac_capture(directory, stage):
     return decode(data), hashlib.sha256(data).hexdigest()
 
 
+def retained_mac_prefix(directory):
+    stages = tuple(stage for stage in MAC_CAPTURE_ORDER if os.path.lexists(mac_capture_path(directory, stage)))
+    require(stages == MAC_CAPTURE_ORDER[:len(stages)], "Retained Mac collector sequence has a gap")
+    return [retained_mac_capture(directory, stage) for stage in stages]
+
+
 def mac_listener_state(record, mac):
     pid, start = process_key(record)
     listener_sample, listener_recheck = (field(record, key) for key in ("collector_output", "collector_recheck"))
@@ -776,7 +782,8 @@ def mac_listener_state(record, mac):
     guard, agent_sockets = review_channel_from_capture(guard_sample, pid, helper, owner_socket)
     rechecked_guard, rechecked_sockets = review_channel_from_capture(guard_recheck, pid, helper, owner_socket)
     require(guard == rechecked_guard, "Installed review guard channel changed during capture")
-    state = {"pid": pid, "process_start": start, "listener": listener, "issue": after["issue"],
+    state = {"pid": pid, "process_start": start, "kernel_cdhash": record["kernel_cdhash"],
+             "capture_id": record["capture_id"], "listener": listener, "issue": after["issue"],
              "helper": helper, "guard": guard, "owner_socket": owner_socket, "observed_ns": after["observed_ns"]}
     return state, agent_sockets | rechecked_sockets
 
@@ -827,14 +834,16 @@ def mac_event_anchor(record, previous, previous_digest, mac):
         require(before is not None and before["helper"] is not None and after["helper"] is None
                 and exited_helper == before["helper"], "Helper exit belongs to a different process")
     event = observed_mac_event(before, after, exited_helper, agent_sockets)
+    if before is not None and after["guard"] and after["guard"] != before["guard"]:
+        require(process_key(after["helper"])[1] >= previous["capture_end_unix_us"],
+                "Observed review guard helper predates the preceding capture")
     return {"event": event, "capture_id": record["capture_id"], "previous_capture_sha256": previous_digest,
-            "before": before, "after": after}
+            "boot_session": record["boot_session"], "before": before, "after": after}
 
 
 def validate_mac_capture(record, stage, index, previous, previous_digest, mac):
-    exact(record, "stage", stage)
-    exact(record, "collector_sequence", index + 1)
     require("transition_error" not in record, "Mac collector retained a failed transition observation")
+    exact(record, "collector_sequence", index + 1)
     capture = observer_id(record, "capture_id")
     observer_id(record, "boot_session")
     begin = positive(field(record, "capture_begin_ns"), "collector monotonic start")
@@ -854,10 +863,12 @@ def validate_mac_capture(record, stage, index, previous, previous_digest, mac):
     require(json.dumps(field(record, "event_anchor"), sort_keys=True) == json.dumps(anchor, sort_keys=True),
             "Retained Mac event anchor mismatch")
     require(anchor["event"] == MAC_EVENTS[stage], f"Observed {anchor['event']} for {stage}")
+    require(field(record, "stage") == stage, f"Observed {anchor['event']} at {stage}, received a different stage")
     return capture, anchor["after"]["listener"]
 
 
 def validate_mac_capture_chain(captures, mac):
+    require(len(captures) <= len(MAC_CAPTURE_ORDER), "Too many retained Mac collector observations")
     seen, generations = set(), set()
     previous, digest = None, None
     for index, (record, retained_digest) in enumerate(captures):
@@ -1115,7 +1126,7 @@ def review_channel_from_capture(capture, pid, helper, owner_socket):
         for device, name in sockets.get(helper["pid"], {}).values():
             if name.startswith("->") and SOCKET_ID.fullmatch(name[2:]):
                 peer = int(name[2:], 16)
-                if agent.count(peer) == 2:
+                if device != peer and agent.count(peer) == 2 and any(item != peer for item in agent):
                     channels.append({"helper_socket": f"{device:016x}", "agent_socket": f"{peer:016x}"})
     require(len(channels) <= 1, "Ambiguous installed review guard channel")
     return channels[0] if channels else None, {f"{device:016x}" for device, _ in agent_sockets}
@@ -1196,14 +1207,16 @@ def installed_mac_identity(app, mac, process, artifact):
 def collect_mac(args, manifest):
     mac = manifest["mac"]
     stage = args.capture_mac
-    index = MAC_CAPTURE_ORDER.index(stage)
     capture_path = private_path(args.observation_output)
     require(capture_path == mac_capture_path(capture_path.parent, stage),
             "Use mac-<stage>.json in one private directory for all Mac captures")
     sample = {"stage": stage, "source": "installed_launchd", "capture_id": uuid.uuid4().hex,
-              "collector_sequence": index + 1, "capture_begin_ns": time.monotonic_ns(),
+              "capture_begin_ns": time.monotonic_ns(),
               "capture_begin_unix_us": time.time_ns() // 1000, "bind_method": "lsof installed PID TCP LISTEN"}
     try:
+        captures = retained_mac_prefix(capture_path.parent)
+        previous, digest = captures[-1] if captures else (None, None)
+        sample["collector_sequence"] = len(captures) + 1
         boot = output("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid").decode().strip()
         sample["boot_session"] = uuid.UUID(boot).hex
         app = installed_app(args.installed_mac)
@@ -1226,9 +1239,7 @@ def collect_mac(args, manifest):
                              "executable_locator": sample["executable_locator"]}
         sample["listeners"] = [listener["endpoint"] for listener in
                                listeners_from_capture(sample["collector_output"], pid)]
-        captures = [retained_mac_capture(capture_path.parent, name) for name in MAC_CAPTURE_ORDER[:index]]
-        previous, digest = captures[-1] if captures else (None, None)
-        sample["helper_exit"] = collect_helper_exit(field(previous, "helper_process") if captures else None,
+        sample["helper_exit"] = collect_helper_exit(field(previous, "helper_process") if previous else None,
                                                    sample["helper_process"])
         sample["capture_end_ns"] = time.monotonic_ns()
         sample["capture_end_unix_us"] = time.time_ns() // 1000
@@ -1237,8 +1248,9 @@ def collect_mac(args, manifest):
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
         sample["transition_error"] = (str(error) if isinstance(error, Hold)
                                       else "Installed transition collector unavailable or invalid")
-        sample.setdefault("capture_end_ns", time.monotonic_ns())
-        sample.setdefault("capture_end_unix_us", time.time_ns() // 1000)
+        if "capture_end_ns" not in sample:
+            sample["capture_end_ns"] = time.monotonic_ns()
+            sample["capture_end_unix_us"] = time.time_ns() // 1000
         write_private(capture_path, sample)
         raise
     write_private(capture_path, sample)
@@ -1595,11 +1607,11 @@ def evidence_fixture(artifact):
     return manifest, report, devices, mac_observations
 
 
-def retain_fixture_mac_captures(directory, observations):
+def retain_fixture_mac_captures(directory, observations, stages=MAC_CAPTURE_ORDER):
     directory.mkdir(mode=0o700)
     entries = {item["stage"]: item for item in observations["services"] + observations["binds"]}
     previous_digest = None
-    for stage in MAC_CAPTURE_ORDER:
+    for stage in stages:
         record = entries[stage]
         if "event_anchor" in record:
             record["event_anchor"]["previous_capture_sha256"] = previous_digest
@@ -1690,6 +1702,8 @@ def self_test_evidence():
         guard_cases = (
             ("helper_enabled", lambda sample: sample.replace("n->0x11e\n", "n->(none)\n")),
             ("helper_enabled", lambda sample: sample.replace("/Users/fixture", "/Users/other")),
+            ("helper_enabled", lambda sample: sample.replace("d0x21e\nn->0x11e", "d0x11e\nn->0x11e")),
+            ("helper_enabled", lambda sample: re.sub(r"^f7\nd0x100\nn[^\n]+\n", "", sample, flags=re.MULTILINE)),
             ("claude_disabled", lambda sample: sample.replace("0x120", "0x172").replace("0x220", "0x272")),
             ("helper_terminated", lambda sample: sample + "f8\nd0x11e\nn->(none)\n"),
         )
@@ -1715,6 +1729,15 @@ def self_test_evidence():
         retain_fixture_mac_captures(directory, unchanged_guard)
         with unittest.TestCase().assertRaisesRegex(Hold, "Missing or inconsistent installed listener"):
             validate(report, retained, devices, unchanged_guard, directory=directory)
+
+        stale_helper = deepcopy(mac_samples)
+        previous, current = stale_helper["binds"][6:8]
+        for key in ("helper_process", "helper_recheck"):
+            current[key]["process_start"] = previous["capture_end_unix_us"] - 1
+        directory = root / "stale-guard-helper"
+        retain_fixture_mac_captures(directory, stale_helper)
+        with unittest.TestCase().assertRaisesRegex(Hold, "helper predates the preceding capture"):
+            validate(report, retained, devices, stale_helper, directory=directory)
 
         relabeled_disable = deepcopy(mac_samples)
         enabled, termination = relabeled_disable["binds"][:2]
@@ -1889,6 +1912,47 @@ class TrialTests(unittest.TestCase):
 
     def test_retained_evidence(self):
         self_test_evidence()
+
+    def test_collector_keeps_observed_transition_when_requested_stage_is_wrong(self):
+        with tempfile.TemporaryDirectory(prefix="w4-observed-transition-") as directory:
+            root = Path(directory).resolve()
+            artifact = root / "mac.zip"
+            artifact.write_bytes(b"fixture signed Mac artifact")
+            manifest, _, _, observations = evidence_fixture(artifact)
+            captures = root / "captures"
+            retain_fixture_mac_captures(captures, observations, MAC_CAPTURE_ORDER[:2])
+            _, previous_digest = retained_mac_capture(captures, "helper_enabled")
+            sample = observations["binds"][1]  # @invariant: native state after helper termination.
+            stage = "claude_disabled"
+            args = argparse.Namespace(capture_mac=stage, installed_mac=root / "fake.app", mac_candidate=artifact,
+                                      observation_output=mac_capture_path(captures, stage))
+            identity = {key: sample[key] for key in (*APP_FIELDS, "identifier", "pid", "process_start",
+                        "kernel_cdhash", "service_label", "architecture", "executable_locator", "provenance",
+                        "executable_sha256", "packaged_executable_sha256", "mac_artifact_sha256",
+                        "bundle_signature_verified", "agent_signature_verified")}
+            process = (sample["pid"], sample["process_start"], root / "agent", sample["kernel_cdhash"])
+            statuses = iter(sample[key] for key in ("owner_status", "owner_status_recheck"))
+            sockets = iter(sample[key] for key in ("guard_output", "collector_output", "collector_recheck",
+                                                  "guard_recheck"))
+            ticks = (sample["capture_begin_ns"], sample["helper_exit"]["observed_ns"], sample["capture_end_ns"])
+            wall = (sample["capture_begin_unix_us"] * 1000, sample["capture_end_unix_us"] * 1000)
+            with (patch.multiple(
+                    sys.modules[__name__], output=lambda *_: str(uuid.UUID(sample["boot_session"])).encode(),
+                    installed_app=lambda path: path, launchd_pid=lambda: sample["pid"],
+                    process_identity=lambda _: process, installed_mac_identity=lambda *_: identity,
+                    collect_helper_process=lambda _: None, collect_owner_status=lambda _: next(statuses),
+                    collect_sockets=lambda *_: next(sockets)),
+                  patch.object(os, "kill", side_effect=ProcessLookupError) as probe,
+                  patch.object(time, "monotonic_ns", side_effect=ticks),
+                  patch.object(time, "time_ns", side_effect=wall)):
+                with self.assertRaisesRegex(Hold, "Observed helper_termination at helper_terminated"):
+                    collect_mac(args, manifest)
+            probe.assert_called_once_with(observations["binds"][0]["helper_process"]["pid"], 0)
+            retained, _ = retained_mac_capture(captures, stage)
+            self.assertEqual(retained["collector_sequence"], 3)
+            self.assertEqual(retained["event_anchor"]["event"], "helper_termination")
+            self.assertEqual(retained["event_anchor"]["previous_capture_sha256"], previous_digest)
+            self.assertIn("transition_error", retained)
 
     def test_failed_mac_capture_is_retained(self):
         with tempfile.TemporaryDirectory(prefix="w4-failed-capture-") as directory:
