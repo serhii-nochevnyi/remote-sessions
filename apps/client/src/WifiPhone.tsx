@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Terminal } from "@xterm/xterm";
-import "@xterm/xterm/css/xterm.css";
+import type { Terminal as XTerm } from "@xterm/xterm";
 import { createWifiPhoneFlow, wifiPhonePresentation } from "./wifi-client.ts";
 import type { WifiAttachment, WifiPhoneStatus, WifiPhoneView } from "./wifi-client.ts";
 
@@ -20,49 +19,67 @@ function PhoneTerminal({ attachment, flow }: {
   useEffect(() => {
     const element = container.current;
     if (!element) return;
-    let terminal: Terminal | undefined;
+    let terminal: XTerm | undefined;
     let finishWrite: (() => void) | undefined;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const binding = flow.bindTerminal(attachment, {
-      reset({ cols, rows }) {
-        terminal = new Terminal({
-          cols, rows, disableStdin: true, fontSize: 13, lineHeight: 1.25, scrollback: 2000,
-          fontFamily: "Menlo, Monaco, monospace", screenReaderMode: true,
-          theme: { background: "#111a21", foreground: "#d9e6e2" },
-          linkHandler: { activate() {} },
-        });
-        terminal.open(element);
-      },
-      write(bytes) {
-        return new Promise<void>(resolve => {
-          if (!terminal) {
-            resolve();
-            return;
-          }
-          finishWrite = resolve;
-          terminal.write(bytes, () => {
-            finishWrite = undefined;
-            resolve();
+    let disposeBinding: (() => void) | undefined;
+    const mount = async () => {
+      const [{ Terminal }] = await Promise.all([
+        import("@xterm/xterm"),
+        import("@xterm/xterm/css/xterm.css"),
+      ]);
+      if (disposed) return;
+      const binding = flow.bindTerminal(attachment, {
+        reset({ cols, rows }) {
+          terminal = new Terminal({
+            cols, rows, disableStdin: true, fontSize: 13, lineHeight: 1.25, scrollback: 2000,
+            fontFamily: "Menlo, Monaco, monospace", screenReaderMode: true,
+            theme: { background: "#111a21", foreground: "#d9e6e2" },
+            linkHandler: { activate() {} },
           });
-        });
-      },
-      dispose() {
-        disposed = true;
-        clearTimeout(timer);
-        terminal?.dispose();
-        terminal = undefined;
-        finishWrite?.();
-        finishWrite = undefined;
-      },
-    });
-    if (!binding) return;
-    const pull = async () => {
-      await binding.pull();
-      if (!disposed) timer = setTimeout(pull, 50);
+          terminal.open(element);
+        },
+        write(bytes) {
+          return new Promise<void>(resolve => {
+            if (!terminal) {
+              resolve();
+              return;
+            }
+            finishWrite = resolve;
+            terminal.write(bytes, () => {
+              finishWrite = undefined;
+              resolve();
+            });
+          });
+        },
+        dispose() {
+          disposed = true;
+          clearTimeout(timer);
+          terminal?.dispose();
+          terminal = undefined;
+          finishWrite?.();
+          finishWrite = undefined;
+        },
+      });
+      if (!binding) return;
+      disposeBinding = binding.dispose;
+      const pull = async () => {
+        await binding.pull();
+        if (!disposed) timer = setTimeout(pull, 50);
+      };
+      timer = setTimeout(pull, 0);
     };
-    timer = setTimeout(pull, 0);
-    return binding.dispose;
+    void mount();
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      disposeBinding?.();
+      terminal?.dispose();
+      terminal = undefined;
+      finishWrite?.();
+      finishWrite = undefined;
+    };
   }, [attachment, flow]);
 
   return <section aria-label="Термінал у режимі перегляду">
