@@ -585,8 +585,15 @@ mod tests {
         engine: Arc<Engine>,
         listener: ListenerControl,
         peer: Arc<Mutex<Option<DuplexStream>>>,
-        revalidations_until_close: AtomicUsize,
-        buffered_close: bool,
+        revalidations_until_transport_change: AtomicUsize,
+        transport_change: TransportChange,
+    }
+
+    #[derive(Clone, Copy)]
+    enum TransportChange {
+        Close,
+        BufferAndClose,
+        Buffer,
     }
 
     impl ObserverAuthority for WriterFixture {
@@ -640,19 +647,29 @@ mod tests {
         ) -> Result<()> {
             assert!(self.listener.submission.try_lock().is_err());
             client.verify_pty(proof.committed.size)?;
-            let remaining = self.revalidations_until_close.load(Ordering::SeqCst);
+            let remaining = self
+                .revalidations_until_transport_change
+                .load(Ordering::SeqCst);
             if remaining == 1 {
-                let mut peer = self.peer.lock().unwrap().take().unwrap();
-                if self.buffered_close {
+                let mut peer = self.peer.lock().unwrap();
+                if matches!(
+                    self.transport_change,
+                    TransportChange::BufferAndClose | TransportChange::Buffer
+                ) {
                     let mut cx = Context::from_waker(Waker::noop());
                     assert!(matches!(
-                        Pin::new(&mut peer).poll_write(&mut cx, &[0]),
+                        Pin::new(peer.as_mut().unwrap()).poll_write(&mut cx, &[0]),
                         Poll::Ready(Ok(1))
                     ));
                 }
-                drop(peer);
+                if matches!(
+                    self.transport_change,
+                    TransportChange::Close | TransportChange::BufferAndClose
+                ) {
+                    drop(peer.take().unwrap());
+                }
             }
-            self.revalidations_until_close
+            self.revalidations_until_transport_change
                 .store(remaining.saturating_sub(1), Ordering::SeqCst);
             assert_eq!(client.start, 5);
             Ok(())
@@ -673,6 +690,7 @@ mod tests {
         Renew,
         Input(Option<&'static str>),
         InputWithBufferedClose,
+        InputWithBufferedData,
     }
 
     #[tokio::test]
@@ -697,6 +715,10 @@ mod tests {
                 InputDisposition::Rejected,
             ),
             (
+                WriterAction::InputWithBufferedData,
+                InputDisposition::Accepted,
+            ),
+            (
                 WriterAction::Input(Some("rs-input-accepted")),
                 InputDisposition::Accepted,
             ),
@@ -708,10 +730,17 @@ mod tests {
         ] {
             let engine_reply = match action {
                 WriterAction::Input(reply) => reply,
+                WriterAction::InputWithBufferedData => Some("rs-input-accepted"),
                 _ => None,
             };
             let close_during_revalidation = engine_reply.is_none();
             let buffered_close = matches!(action, WriterAction::InputWithBufferedClose);
+            let transport_change = match action {
+                WriterAction::InputWithBufferedClose => TransportChange::BufferAndClose,
+                WriterAction::InputWithBufferedData => TransportChange::Buffer,
+                _ => TransportChange::Close,
+            };
+            let buffered_data = !matches!(transport_change, TransportChange::Close);
             let (phone, host) = duplex(64);
             let mut host = PeerTransport::new(host);
             let probe = host.admission_probe();
@@ -727,16 +756,20 @@ mod tests {
             let read_probe = host.admission_probe();
             let inspect_transport = host.admission_probe();
             let fence_reader = tokio::spawn(async move {
+                let mut drained = 0;
                 while let Some(fence) = fences.recv().await {
-                    if buffered_close && matches!(read_probe(), ReadState::Data) {
+                    if buffered_data && matches!(read_probe(), ReadState::Data) {
                         let mut byte = [0];
                         assert_eq!(host.read(&mut byte).await.unwrap(), 1);
-                        assert_eq!(host.read(&mut byte).await.unwrap(), 0);
-                        return true;
+                        drained += 1;
+                        if buffered_close {
+                            assert_eq!(host.read(&mut byte).await.unwrap(), 0);
+                            break;
+                        }
                     }
                     let _ = fence.send(());
                 }
-                false
+                drained
             });
             let runtime_id = Uuid::new_v4();
             let generation = Uuid::new_v4();
@@ -788,8 +821,8 @@ mod tests {
                 engine: Arc::new(engine),
                 listener,
                 peer,
-                revalidations_until_close: AtomicUsize::new(0),
-                buffered_close,
+                revalidations_until_transport_change: AtomicUsize::new(0),
+                transport_change,
             };
             let (_lifetime, retired) = PeerLifetime::new(Some(&fixture.listener.submission));
             let view = attach(&fixture, target, retired.clone()).await.unwrap();
@@ -817,7 +850,7 @@ mod tests {
             let denied = ObserverMessage::ControlDenied { target, scope };
             let token = if let WriterAction::Acquire { close_on_check } = action {
                 fixture
-                    .revalidations_until_close
+                    .revalidations_until_transport_change
                     .store(close_on_check, Ordering::SeqCst);
                 assert_eq!(
                     connection
@@ -845,9 +878,10 @@ mod tests {
                     .as_ref()
                     .unwrap()
                     .token;
-                fixture
-                    .revalidations_until_close
-                    .store(usize::from(close_during_revalidation), Ordering::SeqCst);
+                fixture.revalidations_until_transport_change.store(
+                    usize::from(close_during_revalidation || buffered_data),
+                    Ordering::SeqCst,
+                );
                 if matches!(action, WriterAction::Renew) {
                     assert_eq!(
                         connection.renew_control(&fixture, grant, deadline).await,
@@ -916,7 +950,7 @@ mod tests {
                         .is_none()
                 );
             }
-            assert_eq!(fence_reader.await.unwrap(), buffered_close);
+            assert_eq!(fence_reader.await.unwrap(), usize::from(buffered_data));
         }
     }
 }

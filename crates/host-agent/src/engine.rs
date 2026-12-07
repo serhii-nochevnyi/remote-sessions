@@ -121,6 +121,18 @@ pub(crate) struct WriterAdmission<'a> {
     pub probe_submission: Box<dyn FnOnce() -> Result<bool> + Send + 'a>,
 }
 
+impl<'a> WriterAdmission<'a> {
+    fn into_submission_guard(self) -> Result<Option<MutexGuard<'a, ()>>> {
+        (self.revalidate_attachment)()?;
+        // EOF can become readable during revalidation. Buffered data must clear
+        // another read fence before the Engine can submit the action.
+        if !(self.probe_submission)()? {
+            return Ok(None);
+        }
+        Ok(Some(self.submission))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct WifiWriterAttachment<'a> {
     pub pid: u32,
@@ -188,17 +200,11 @@ async fn with_wifi_submission<'a, Prepared, Submitted>(
         return submit(prepare(None));
     };
     loop {
-        let WriterAdmission {
-            submission,
-            observer,
-            revalidate_attachment,
-            probe_submission,
-        } = check(&read.target, read.server, read.committed).await?;
-        let prepared = prepare(observer);
-        revalidate_attachment()?;
-        if !probe_submission()? {
+        let admission = check(&read.target, read.server, read.committed).await?;
+        let prepared = prepare(admission.observer);
+        let Some(submission) = admission.into_submission_guard()? else {
             continue;
-        }
+        };
         let submitted = submit(prepared);
         drop(submission);
         return submitted;
