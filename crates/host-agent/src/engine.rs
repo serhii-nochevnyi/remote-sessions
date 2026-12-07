@@ -117,8 +117,9 @@ impl InputOutcome {
 pub(crate) struct WriterAdmission<'a> {
     pub submission: MutexGuard<'a, ()>,
     pub observer: Option<WifiWriterAttachment<'a>>,
+    // Revalidate the attachment and check peer admission after preparing the mutation.
     // Buffered transport data requires a new read fence before trying again.
-    pub ready_to_submit: Box<dyn FnOnce() -> Result<bool> + Send + 'a>,
+    pub final_check: Box<dyn FnOnce() -> Result<bool> + Send + 'a>,
 }
 
 #[derive(Clone, Copy)]
@@ -184,13 +185,12 @@ async fn prepare_wifi_submission<'a, T>(
         let WriterAdmission {
             submission,
             observer,
-            ready_to_submit,
+            final_check,
         } = check(&read.target, read.server, read.committed).await?;
         let prepared = prepare(observer);
-        // Finish command and lock preparation before taking the admission
-        // decision. Callers hold the guard through the Engine mutation and
-        // use its result even if the peer disconnects afterward.
-        if ready_to_submit()? {
+        // Callers hold the guard through the Engine mutation and use its
+        // result even if the peer disconnects afterward.
+        if final_check()? {
             return Ok((prepared, Some(submission)));
         }
     }
@@ -8508,7 +8508,7 @@ mod tests {
                 Ok(WriterAdmission {
                     submission: listener.submission.try_lock().unwrap(),
                     observer: None,
-                    ready_to_submit: Box::new(|| {
+                    final_check: Box::new(|| {
                         ensure!(
                             listener.listening.load(Ordering::Acquire),
                             "listener retired"

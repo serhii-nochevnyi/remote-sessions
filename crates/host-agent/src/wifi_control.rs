@@ -272,11 +272,6 @@ impl View {
                     .map_err(|_| anyhow::anyhow!("Wi-Fi submission unavailable"))?;
                 self.require_attachment(verified && queue_generation == self.grid.generation)?;
                 ensure!(scope_matches(), "Wi-Fi writer scope changed");
-                self.require_attachment(
-                    authority
-                        .revalidate_writer_binding(&self.client, &self.proof)
-                        .is_ok(),
-                )?;
                 Ok(WriterAdmission {
                     submission,
                     observer: Some(WifiWriterAttachment {
@@ -285,7 +280,13 @@ impl View {
                         committed,
                         lost: &self.attachment_lost,
                     }),
-                    ready_to_submit: Box::new(move || {
+                    final_check: Box::new(move || {
+                        self.require_attachment(
+                            authority
+                                .revalidate_writer_binding(&self.client, &self.proof)
+                                .is_ok(),
+                        )?;
+                        // EOF can become readable during the synchronous proof.
                         admission.ready_to_submit(control).inspect_err(|_| {
                             self.attachment_lost.store(true, Ordering::Release);
                         })
@@ -543,6 +544,7 @@ mod tests {
             InventoryPage, ObserverClient, OpenObserver, PeerTransport, ProvenObserver, attach,
         },
     };
+    use remote_sessions_protocol::wifi_wire::ObserverStatus;
     use std::{
         future::poll_fn,
         io::{self, Read},
@@ -643,7 +645,12 @@ mod tests {
 
     #[tokio::test]
     async fn w4_transport_close_during_revalidation_is_fenced_at_input_submission() {
-        for close_during_revalidation in [true, false] {
+        for (engine_reply, disposition) in [
+            (None, InputDisposition::Rejected),
+            (Some("rs-input-accepted"), InputDisposition::Accepted),
+            (Some("rs-input-rejected"), InputDisposition::Rejected),
+        ] {
+            let close_during_revalidation = engine_reply.is_none();
             let (phone, host) = duplex(64);
             let mut host = PeerTransport::new(host);
             let probe = host.admission_probe();
@@ -697,13 +704,14 @@ mod tests {
             let submission = listener.submission.clone();
             let engine = Engine::new("unused-tmux".into(), "unused-socket".into())
                 .with_wifi_writer_fixture(&proof, move |_| {
+                    let reply = engine_reply.expect("pre-admission EOF must prevent submission");
                     assert!(matches!(
                         submission.try_lock(),
                         Err(std::sync::TryLockError::WouldBlock)
                     ));
                     sent.fetch_add(1, Ordering::SeqCst);
                     drop(submitted_peer.lock().unwrap().take().unwrap());
-                    Ok("rs-input-accepted".into())
+                    Ok(reply.into())
                 });
             let fixture = WriterFixture {
                 proof,
@@ -746,11 +754,6 @@ mod tests {
             fixture
                 .close_on_revalidation
                 .store(close_during_revalidation, Ordering::SeqCst);
-            let disposition = if close_during_revalidation {
-                InputDisposition::Rejected
-            } else {
-                InputDisposition::Accepted
-            };
             assert_eq!(
                 connection
                     .terminal_input(&fixture, grant, 0, TerminalAction::Scalar('x'), deadline)
@@ -772,7 +775,7 @@ mod tests {
             );
             assert_eq!(
                 view.grant.as_ref().map(|grant| grant.next_sequence),
-                (!close_during_revalidation).then_some(1)
+                (disposition == InputDisposition::Accepted).then_some(1)
             );
             assert_eq!(
                 submissions.load(Ordering::SeqCst),
@@ -783,8 +786,18 @@ mod tests {
                     .engine
                     .wifi_writer_deadline(runtime_id, token)
                     .is_none(),
-                close_during_revalidation
+                disposition == InputDisposition::Rejected
             );
+            if close_during_revalidation {
+                assert_eq!(
+                    connection.retire_view().unwrap(),
+                    ObserverMessage::Status {
+                        scope: Some(scope),
+                        status: ObserverStatus::Unavailable,
+                    }
+                );
+                assert!(connection.view.is_none());
+            }
             drop(connection);
             fence_reader.await.unwrap();
         }
