@@ -348,7 +348,7 @@ mod tests {
                 let tx = wifi_peers::transaction(db)?;
                 assert!(wifi_peers::approve(&tx, &APPROVED_KEY)?);
                 wifi_peers::commit(tx)?;
-                // @invariant: SQL writes succeed, then the deferred constraint fails at commit.
+                // @invariant: Deferred SQL constraint is exercised after the writes.
                 db.execute_batch(
                     "PRAGMA foreign_keys = ON;
                      CREATE TABLE fixture_parent (id INTEGER PRIMARY KEY);
