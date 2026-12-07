@@ -1,4 +1,7 @@
-use crate::wifi_pairing::{Pairing, respond};
+use crate::{
+    wifi_observer::InstalledObserver,
+    wifi_pairing::{Pairing, respond, respond_observer},
+};
 use remote_sessions_protocol::wifi_keystore::StaticIdentity;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -118,6 +121,7 @@ struct Generation<L> {
 struct Supervisor<P: Platform> {
     platform: P,
     pairing: Arc<Pairing>,
+    observer: Option<InstalledObserver>,
     active: Option<Generation<P::Listener>>,
     issue: Option<WifiListenerIssue>,
 }
@@ -127,6 +131,7 @@ impl<P: Platform> Supervisor<P> {
         Self {
             platform,
             pairing,
+            observer: None,
             active: None,
             issue: None,
         }
@@ -187,7 +192,10 @@ impl<P: Platform> Supervisor<P> {
                             endpoint,
                             listener,
                             revalidate_at: now + REVALIDATE_INTERVAL,
-                            connections: Connections::new(self.pairing.clone()),
+                            connections: Connections::new(
+                                self.pairing.clone(),
+                                self.observer.clone(),
+                            ),
                         });
                         self.issue = None;
                         eligible = self.refresh(now);
@@ -282,14 +290,16 @@ fn selected_interface<'a>(
 struct Connections {
     tasks: JoinSet<()>,
     pairing: Arc<Pairing>,
+    observer: Option<InstalledObserver>,
     listening: Arc<AtomicBool>,
 }
 
 impl Connections {
-    fn new(pairing: Arc<Pairing>) -> Self {
+    fn new(pairing: Arc<Pairing>, observer: Option<InstalledObserver>) -> Self {
         Self {
             tasks: JoinSet::new(),
             pairing,
+            observer,
             listening: Arc::new(AtomicBool::new(true)),
         }
     }
@@ -303,9 +313,14 @@ impl Connections {
             return;
         }
         let pairing = self.pairing.clone();
+        let observer = self.observer.clone();
         let listening = self.listening.clone();
         self.tasks.spawn(async move {
-            let _ = respond(stream, &identity, pairing, &listening).await;
+            let _ = if let Some(authority) = observer {
+                respond_observer(stream, &identity, pairing, &listening, authority).await
+            } else {
+                respond(stream, &identity, pairing, &listening).await
+            };
         });
     }
 }
@@ -598,7 +613,11 @@ mod macos {
     }
 
     impl OwnerListener {
-        pub(crate) fn start(catalog: crate::catalog::CatalogLane) -> Self {
+        pub(crate) fn start(
+            catalog: crate::catalog::CatalogLane,
+            engine: Arc<crate::engine::Engine>,
+        ) -> Self {
+            let observer = InstalledObserver::for_listener(engine, catalog.clone());
             let (sender, receiver) = mpsc::channel(16);
             Self {
                 sender: OwnerHandle(sender),
@@ -607,6 +626,7 @@ mod macos {
                     Arc::new(Pairing::new(crate::catalog::WifiPeerStore::Installed(
                         catalog,
                     ))),
+                    observer,
                 )),
             }
         }
@@ -627,8 +647,13 @@ mod macos {
         }
     }
 
-    async fn supervise(mut requests: mpsc::Receiver<OwnerCall>, pairing: Arc<Pairing>) {
+    async fn supervise(
+        mut requests: mpsc::Receiver<OwnerCall>,
+        pairing: Arc<Pairing>,
+        observer: Option<InstalledObserver>,
+    ) {
         let mut supervisor = Supervisor::new(MacWifi, pairing);
+        supervisor.observer = observer;
         let mut identity: Option<Arc<StaticIdentity>> = None;
         loop {
             let active = supervisor.active.as_ref();
