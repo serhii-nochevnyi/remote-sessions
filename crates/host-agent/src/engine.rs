@@ -3323,11 +3323,25 @@ impl Engine {
         catalog: &CatalogLane,
         after: Option<Uuid>,
     ) -> Result<crate::wifi_observer::InventoryPage> {
-        use remote_sessions_protocol::wifi_wire::{ManagedProvider, ManagedSession, ManagedState};
+        use crate::model::HISTORY_PAGE_LIMIT;
+        use remote_sessions_protocol::wifi_wire::{
+            MAX_INVENTORY_ROWS, ManagedProvider, ManagedSession, ManagedState,
+        };
 
         let cursor = after.map(|id| id.simple().to_string());
         let page = catalog
-            .run(move |db, _| db.history(cursor.as_deref()))
+            .run(move |db, _| {
+                let mut page = db.history(cursor.as_deref())?;
+                for _ in 1..MAX_INVENTORY_ROWS / HISTORY_PAGE_LIMIT {
+                    let Some(cursor) = page.next_cursor.as_deref() else {
+                        break;
+                    };
+                    let next = db.history(Some(cursor))?;
+                    page.rows.extend(next.rows);
+                    page.next_cursor = next.next_cursor;
+                }
+                Ok(page)
+            })
             .await
             .map_err(|issue| anyhow::anyhow!("Managed inventory unavailable: {issue:?}"))?;
         let mut rows = Vec::new();

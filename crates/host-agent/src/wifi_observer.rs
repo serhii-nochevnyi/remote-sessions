@@ -771,6 +771,7 @@ mod tests {
             drop(phone);
             assert_eq!(reconnected.await.unwrap(), Err(WireError::Closed));
 
+            // Block one in-flight frame in the duplex pipe while the phone's queue fills.
             let (mut phone, overloaded) =
                 connect(&pair, &host, Some(fixture.clone()), PinStatus::PinnedMatch).await;
             assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
@@ -820,15 +821,30 @@ mod tests {
             drop(phone);
             assert_eq!(overloaded.await.unwrap(), Err(WireError::Closed));
 
-            let (mut denied, denied_task) =
-                connect(&pair, &host, None, PinStatus::PinnedMatch).await;
-            assert_eq!(denied.next_pairing_message().await, Ok(Message::HostHello));
-            denied
-                .send_observer(ObserverMessage::ListManagedSessions { cursor: None })
+            for request in [
+                ObserverMessage::ListManagedSessions { cursor: None },
+                ObserverMessage::AttachObserver { target },
+            ] {
+                let (mut denied, denied_task) =
+                    connect(&pair, &host, None, PinStatus::PinnedMatch).await;
+                assert_eq!(denied.next_pairing_message().await, Ok(Message::HostHello));
+                denied.send_observer(request).await.unwrap();
+                assert_eq!(denied.next_observer_message().await, Err(WireError::Closed));
+                assert_eq!(denied_task.await.unwrap(), Err(WireError::Message));
+            }
+
+            let (mut phone, revoked) =
+                connect(&pair, &host, Some(fixture.clone()), PinStatus::PinnedMatch).await;
+            assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
+            attach_phone(&mut phone, target).await;
+            pair.revoke(pair.paired_phone().await.unwrap().unwrap())
                 .await
                 .unwrap();
-            assert_eq!(denied.next_observer_message().await, Err(WireError::Closed));
-            assert_eq!(denied_task.await.unwrap(), Err(WireError::Message));
+            assert_eq!(phone.next_observer_message().await, Err(WireError::Closed));
+            assert_eq!(revoked.await.unwrap(), Err(WireError::Closed));
+            wait_until(|| fixture.cleanups() == [0, 1, 2, 3]).await;
+            fixture.emit(target, b"Mac continues after revocation");
+            assert_eq!(mac.1.try_recv().unwrap(), b"Mac continues after revocation");
         })
         .await
         .expect("encrypted observer fixture timed out");
