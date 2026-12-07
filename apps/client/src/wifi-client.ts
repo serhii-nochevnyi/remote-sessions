@@ -202,7 +202,6 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
       return async () => {
         const { status, action } = view;
         if (action || status.state !== "pairing_pending" || status.attempt_id !== attemptId) return;
-        // Update synchronously because a second click can arrive before React renders the disabled button.
         const confirming = update(status, "confirm");
         try {
           const result = await client.confirm(attemptId);
