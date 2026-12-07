@@ -245,6 +245,7 @@ mod w4_review_gate {
                 .flatten()
         }
 
+        #[cfg(target_os = "macos")]
         pub(super) async fn retired(&self) {
             self.retired.notified().await;
         }
