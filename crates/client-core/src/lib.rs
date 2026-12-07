@@ -1,4 +1,4 @@
-//! Trusted client boundary for pairing and scoped read-only phone Views.
+//! Trusted client boundary for pairing and scoped phone Views.
 pub use remote_sessions_protocol::{Status, scaffold_status};
 
 #[cfg(any(target_os = "ios", feature = "wifi-test-fixtures", test))]
@@ -6,20 +6,23 @@ pub mod wifi {
     use remote_sessions_protocol::{
         wifi_keystore::{KeyStoreError, StaticIdentity},
         wifi_wire::{
-            Channel, InventoryCursor, MAX_VIEW_OUTPUT_CHUNKS, ManagedProvider, ManagedSession,
-            ManagedState, ManagedTarget, Message, ObserverEvent, ObserverMessage, ObserverScope,
-            ObserverStatus, PinStatus, Role, WireError,
+            CONTROL_RENEW_INTERVAL, Channel, ControlGrant, InputDisposition, InventoryCursor,
+            MAX_VIEW_OUTPUT_CHUNKS, ManagedProvider, ManagedSession, ManagedState, ManagedTarget,
+            Message, ObserverEvent, ObserverMessage, ObserverScope, ObserverStatus, OrdinaryKey,
+            PinStatus, Role, TerminalAction, WireError,
         },
     };
     use serde::{Deserialize, Serialize};
     use std::{
         fmt::Write,
+        future,
+        sync::Arc,
         sync::atomic::{AtomicU64, Ordering},
         time::Duration,
     };
     use tokio::{
         io::{AsyncRead, AsyncWrite},
-        sync::{mpsc, oneshot, watch},
+        sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
         task::JoinHandle,
         time::{Instant, sleep, timeout_at},
     };
@@ -63,6 +66,7 @@ pub mod wifi {
         Unavailable,
         Busy,
         PendingReview,
+        InvalidInput,
     }
 
     #[derive(Serialize)]
@@ -210,9 +214,11 @@ pub mod wifi {
     }
 
     #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
     pub struct PhoneOutput {
         scope: PhoneViewScope,
         chunks: Vec<OutputChunk>,
+        control_granted: bool,
     }
 
     #[derive(Serialize)]
@@ -223,11 +229,100 @@ pub mod wifi {
 
     type Reply<T> = oneshot::Sender<Result<T, PhoneCommandError>>;
 
+    #[derive(Deserialize)]
+    #[serde(
+        tag = "kind",
+        content = "value",
+        rename_all = "snake_case",
+        deny_unknown_fields
+    )]
+    pub enum PhoneTypedAction {
+        Scalar(char),
+        Key(PhoneOrdinaryKey),
+    }
+
+    #[derive(Deserialize)]
+    pub enum PhoneOrdinaryKey {
+        Backspace,
+        ArrowLeft,
+        ArrowRight,
+        ArrowUp,
+        ArrowDown,
+        Tab,
+        Escape,
+        Enter,
+    }
+
+    impl From<PhoneOrdinaryKey> for OrdinaryKey {
+        fn from(key: PhoneOrdinaryKey) -> Self {
+            match key {
+                PhoneOrdinaryKey::Backspace => Self::Backspace,
+                PhoneOrdinaryKey::ArrowLeft => Self::ArrowLeft,
+                PhoneOrdinaryKey::ArrowRight => Self::ArrowRight,
+                PhoneOrdinaryKey::ArrowUp => Self::ArrowUp,
+                PhoneOrdinaryKey::ArrowDown => Self::ArrowDown,
+                PhoneOrdinaryKey::Tab => Self::Tab,
+                PhoneOrdinaryKey::Escape => Self::Escape,
+                PhoneOrdinaryKey::Enter => Self::Enter,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum PhoneInputReceipt {
+        Accepted,
+        Rejected,
+        Unknown,
+    }
+
+    struct ControlReply<T> {
+        reply: Reply<T>,
+        _slot: OwnedSemaphorePermit,
+    }
+
+    impl<T> ControlReply<T> {
+        fn send(self, result: Result<T, PhoneCommandError>) -> Result<(), WireError> {
+            self.reply.send(result).map_err(|_| WireError::Closed)
+        }
+    }
+
+    enum ControlRequest {
+        Acquire(ControlReply<bool>),
+        Release(ControlReply<()>),
+        Input(TerminalAction, ControlReply<PhoneInputReceipt>),
+    }
+
+    impl ControlRequest {
+        fn is_closed(&self) -> bool {
+            match self {
+                Self::Acquire(reply) => reply.reply.is_closed(),
+                Self::Release(reply) => reply.reply.is_closed(),
+                Self::Input(_, reply) => reply.reply.is_closed(),
+            }
+        }
+
+        fn reject(self, error: PhoneCommandError) {
+            match self {
+                Self::Acquire(reply) => {
+                    let _ = reply.send(Err(error));
+                }
+                Self::Release(reply) => {
+                    let _ = reply.send(Err(error));
+                }
+                Self::Input(_, reply) => {
+                    let _ = reply.send(Err(error));
+                }
+            }
+        }
+    }
+
     enum ObserverRequest {
         Inventory(Option<InventoryCursor>, Reply<PhoneInventory>),
         Attach(ManagedTarget, Reply<PhoneAttachment>),
         Read(ObserverScope, Reply<PhoneOutput>),
         Detach(ObserverScope, Reply<()>),
+        Control(ObserverScope, ControlRequest),
     }
 
     enum PendingRequest {
@@ -237,9 +332,36 @@ pub mod wifi {
     }
 
     struct CurrentView {
+        target: ManagedTarget,
         scope: ObserverScope,
         sequence: u64,
         chunks: Vec<OutputChunk>,
+        writer: Option<PhoneWriter>,
+    }
+
+    struct PhoneWriter {
+        grant: ControlGrant,
+        next_sequence: u64,
+        renew_at: Instant,
+    }
+
+    struct PendingControl {
+        target: ManagedTarget,
+        scope: ObserverScope,
+        deadline: Instant,
+        operation: ControlOperation,
+    }
+
+    enum ControlOperation {
+        Acquire(ControlReply<bool>),
+        Renew(ControlGrant),
+        Release(ControlReply<()>),
+        Input(ControlGrant, u64, ControlReply<PhoneInputReceipt>),
+    }
+
+    enum ObserverWork {
+        Request(Option<ObserverRequest>),
+        Timer,
     }
 
     #[cfg(target_os = "ios")]
@@ -272,6 +394,7 @@ pub mod wifi {
         updates: watch::Sender<ConnectionState>,
         confirm: mpsc::Sender<Confirmation>,
         observer: mpsc::Sender<ObserverRequest>,
+        control_slot: Arc<Semaphore>,
         task: Option<JoinHandle<()>>,
         #[cfg(target_os = "ios")]
         cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -411,6 +534,7 @@ pub mod wifi {
                 updates,
                 confirm,
                 observer,
+                control_slot: Arc::new(Semaphore::new(1)),
                 task: Some(task),
                 #[cfg(target_os = "ios")]
                 cancelled: None,
@@ -468,6 +592,54 @@ pub mod wifi {
             scope: PhoneViewScope,
         ) -> impl Future<Output = Result<(), PhoneCommandError>> + use<> {
             self.submit(move |reply| Ok(ObserverRequest::Detach(scope.decode()?, reply)))
+        }
+
+        pub fn request_control(
+            &self,
+            scope: PhoneViewScope,
+        ) -> impl Future<Output = Result<bool, PhoneCommandError>> + use<> {
+            self.submit_control(scope, |reply| Ok(ControlRequest::Acquire(reply)))
+        }
+
+        pub fn release_control(
+            &self,
+            scope: PhoneViewScope,
+        ) -> impl Future<Output = Result<(), PhoneCommandError>> + use<> {
+            self.submit_control(scope, |reply| Ok(ControlRequest::Release(reply)))
+        }
+
+        pub fn type_action(
+            &self,
+            scope: PhoneViewScope,
+            action: PhoneTypedAction,
+        ) -> impl Future<Output = Result<PhoneInputReceipt, PhoneCommandError>> + use<> {
+            let action = match action {
+                PhoneTypedAction::Scalar(value) if !value.is_control() => {
+                    Ok(TerminalAction::Scalar(value))
+                }
+                PhoneTypedAction::Scalar(_) => Err(PhoneCommandError::InvalidInput),
+                PhoneTypedAction::Key(key) => Ok(TerminalAction::Key(key.into())),
+            };
+            self.submit_control(scope, move |reply| {
+                Ok(ControlRequest::Input(action?, reply))
+            })
+        }
+
+        fn submit_control<T, F>(
+            &self,
+            scope: PhoneViewScope,
+            request: F,
+        ) -> impl Future<Output = Result<T, PhoneCommandError>> + use<T, F>
+        where
+            F: FnOnce(ControlReply<T>) -> Result<ControlRequest, PhoneCommandError>,
+        {
+            let slot = self.control_slot.clone().try_acquire_owned();
+            self.submit(move |reply| {
+                let scope = scope.decode()?;
+                let _slot = slot.map_err(|_| PhoneCommandError::Busy)?;
+                let request = request(ControlReply { reply, _slot })?;
+                Ok(ObserverRequest::Control(scope, request))
+            })
         }
 
         fn submit<T, F>(
@@ -651,10 +823,54 @@ pub mod wifi {
         mut requests: mpsc::Receiver<ObserverRequest>,
     ) -> Result<(), WireError> {
         let mut pending = None;
+        let mut pending_control: Option<PendingControl> = None;
         let mut view: Option<CurrentView> = None;
         loop {
-            match channel.next_observer_event(requests.recv()).await? {
-                ObserverEvent::Ready(Some(ObserverRequest::Inventory(cursor, reply))) => {
+            let deadline = pending_control
+                .as_ref()
+                .map(|control| control.deadline)
+                .or_else(|| view.as_ref()?.writer.as_ref().map(|writer| writer.renew_at));
+            let work = async {
+                tokio::select! {
+                    biased;
+                    () = wait_for_control(deadline) => ObserverWork::Timer,
+                    request = requests.recv() => ObserverWork::Request(request),
+                }
+            };
+            let request = match channel.next_observer_event(work).await? {
+                ObserverEvent::Ready(ObserverWork::Request(Some(request))) => request,
+                ObserverEvent::Ready(ObserverWork::Request(None)) => return Err(WireError::Closed),
+                ObserverEvent::Ready(ObserverWork::Timer) => {
+                    if pending_control.is_some() {
+                        return Err(WireError::Timeout);
+                    }
+                    let current = view.as_ref().ok_or(WireError::Message)?;
+                    let grant = current.writer.as_ref().ok_or(WireError::Message)?.grant;
+                    let control = current.pending_control(ControlOperation::Renew(grant));
+                    control
+                        .send(channel, ObserverMessage::RenewControl { grant })
+                        .await?;
+                    pending_control = Some(control);
+                    continue;
+                }
+                ObserverEvent::Message(
+                    message @ (ObserverMessage::ControlGranted { .. }
+                    | ObserverMessage::ControlDenied { .. }
+                    | ObserverMessage::InputDisposition { .. }),
+                ) => {
+                    pending_control
+                        .take()
+                        .ok_or(WireError::Message)?
+                        .receive(message, view.as_mut())?;
+                    continue;
+                }
+                ObserverEvent::Message(message) => {
+                    receive_observer(message, &mut pending, &mut view)?;
+                    continue;
+                }
+            };
+            match request {
+                ObserverRequest::Inventory(cursor, reply) => {
                     if pending.is_some() {
                         let _ = reply.send(Err(PhoneCommandError::Busy));
                         continue;
@@ -664,7 +880,7 @@ pub mod wifi {
                         .await?;
                     pending = Some(PendingRequest::Inventory(reply));
                 }
-                ObserverEvent::Ready(Some(ObserverRequest::Attach(target, reply))) => {
+                ObserverRequest::Attach(target, reply) => {
                     if pending.is_some() || view.is_some() {
                         let _ = reply.send(Err(PhoneCommandError::Busy));
                         continue;
@@ -674,18 +890,19 @@ pub mod wifi {
                         .await?;
                     pending = Some(PendingRequest::Attach(target, reply));
                 }
-                ObserverEvent::Ready(Some(ObserverRequest::Read(scope, reply))) => {
+                ObserverRequest::Read(scope, reply) => {
                     let result = view
                         .as_mut()
                         .filter(|current| current.scope == scope)
                         .map(|current| PhoneOutput {
                             scope: scope.into(),
                             chunks: std::mem::take(&mut current.chunks),
+                            control_granted: current.writer.is_some(),
                         })
                         .ok_or(PhoneCommandError::Unavailable);
                     let _ = reply.send(result);
                 }
-                ObserverEvent::Ready(Some(ObserverRequest::Detach(scope, reply))) => {
+                ObserverRequest::Detach(scope, reply) => {
                     if pending.is_some() {
                         let _ = reply.send(Err(PhoneCommandError::Busy));
                         continue;
@@ -700,10 +917,182 @@ pub mod wifi {
                         .await?;
                     pending = Some(PendingRequest::Detach(scope, reply));
                 }
-                ObserverEvent::Ready(None) => return Err(WireError::Closed),
-                ObserverEvent::Message(message) => {
-                    receive_observer(message, &mut pending, &mut view)?
+                ObserverRequest::Control(scope, request) => {
+                    if request.is_closed() {
+                        continue;
+                    }
+                    if pending_control.is_some() {
+                        request.reject(PhoneCommandError::Busy);
+                    } else if let Some(current) =
+                        view.as_mut().filter(|current| current.scope == scope)
+                    {
+                        if let Some((message, control)) = current.prepare_control(request)? {
+                            control.send(channel, message).await?;
+                            pending_control = Some(control);
+                        }
+                    } else {
+                        request.reject(PhoneCommandError::Unavailable);
+                    }
                 }
+            }
+        }
+    }
+
+    async fn wait_for_control(deadline: Option<Instant>) {
+        match deadline {
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
+            None => future::pending().await,
+        }
+    }
+
+    impl CurrentView {
+        fn pending_control(&self, operation: ControlOperation) -> PendingControl {
+            PendingControl {
+                target: self.target,
+                scope: self.scope,
+                deadline: Instant::now() + CONTROL_RENEW_INTERVAL,
+                operation,
+            }
+        }
+
+        fn prepare_control(
+            &mut self,
+            request: ControlRequest,
+        ) -> Result<Option<(ObserverMessage, PendingControl)>, WireError> {
+            let (message, operation) = match request {
+                ControlRequest::Acquire(reply) => {
+                    if self.writer.is_some() {
+                        reply.send(Err(PhoneCommandError::Busy))?;
+                        return Ok(None);
+                    }
+                    (
+                        ObserverMessage::RequestControl {
+                            target: self.target,
+                            scope: self.scope,
+                        },
+                        ControlOperation::Acquire(reply),
+                    )
+                }
+                ControlRequest::Release(reply) => {
+                    let Some(writer) = self.writer.take() else {
+                        reply.send(Ok(()))?;
+                        return Ok(None);
+                    };
+                    (
+                        ObserverMessage::ReleaseControl {
+                            grant: writer.grant,
+                        },
+                        ControlOperation::Release(reply),
+                    )
+                }
+                ControlRequest::Input(action, reply) => {
+                    let Some(writer) = self.writer.as_ref() else {
+                        reply.send(Ok(PhoneInputReceipt::Rejected))?;
+                        return Ok(None);
+                    };
+                    let grant = writer.grant;
+                    let sequence = writer.next_sequence;
+                    (
+                        ObserverMessage::TerminalInput {
+                            grant,
+                            sequence,
+                            action,
+                        },
+                        ControlOperation::Input(grant, sequence, reply),
+                    )
+                }
+            };
+            Ok(Some((message, self.pending_control(operation))))
+        }
+    }
+
+    impl PendingControl {
+        async fn send<S: AsyncRead + AsyncWrite + Unpin>(
+            &self,
+            channel: &mut Channel<S>,
+            message: ObserverMessage,
+        ) -> Result<(), WireError> {
+            timeout_at(self.deadline, channel.send_observer(message))
+                .await
+                .map_err(|_| WireError::Timeout)?
+        }
+
+        fn receive(
+            self,
+            message: ObserverMessage,
+            view: Option<&mut CurrentView>,
+        ) -> Result<(), WireError> {
+            if Instant::now() >= self.deadline {
+                return Err(WireError::Timeout);
+            }
+            let view = view.filter(|view| view.target == self.target && view.scope == self.scope);
+            let denied = ObserverMessage::ControlDenied {
+                target: self.target,
+                scope: self.scope,
+            };
+            match (self.operation, message) {
+                (ControlOperation::Acquire(reply), ObserverMessage::ControlGranted { grant })
+                    if grant.target == self.target && grant.scope == self.scope =>
+                {
+                    let Some(view) = view else {
+                        return reply.send(Err(PhoneCommandError::Unavailable));
+                    };
+                    view.writer = Some(PhoneWriter {
+                        grant,
+                        next_sequence: 0,
+                        renew_at: Instant::now() + CONTROL_RENEW_INTERVAL,
+                    });
+                    reply.send(Ok(true))
+                }
+                (ControlOperation::Acquire(reply), message) if message == denied => {
+                    reply.send(Ok(false))
+                }
+                (ControlOperation::Renew(expected), ObserverMessage::ControlGranted { grant })
+                    if grant == expected =>
+                {
+                    if let Some(writer) = view.and_then(|view| view.writer.as_mut()) {
+                        writer.renew_at = Instant::now() + CONTROL_RENEW_INTERVAL;
+                    }
+                    Ok(())
+                }
+                (ControlOperation::Renew(_), message) if message == denied => {
+                    if let Some(view) = view {
+                        view.writer = None;
+                    }
+                    Ok(())
+                }
+                (ControlOperation::Release(reply), message) if message == denied => {
+                    reply.send(Ok(()))
+                }
+                (
+                    ControlOperation::Input(expected, sent, reply),
+                    ObserverMessage::InputDisposition {
+                        grant,
+                        sequence,
+                        disposition,
+                    },
+                ) if grant == expected && sequence == sent => {
+                    let Some(view) = view else {
+                        return reply.send(Ok(PhoneInputReceipt::Unknown));
+                    };
+                    let receipt = match disposition {
+                        InputDisposition::Accepted => {
+                            let writer = view.writer.as_mut().ok_or(WireError::Message)?;
+                            writer.next_sequence = sent.checked_add(1).ok_or(WireError::Message)?;
+                            PhoneInputReceipt::Accepted
+                        }
+                        InputDisposition::Rejected => {
+                            view.writer = None;
+                            PhoneInputReceipt::Rejected
+                        }
+                        InputDisposition::Unknown => {
+                            view.writer = None;
+                            PhoneInputReceipt::Unknown
+                        }
+                    };
+                    reply.send(Ok(receipt))
+                }
+                _ => Err(WireError::Message),
             }
         }
     }
@@ -737,9 +1126,11 @@ pub mod wifi {
                     return Err(WireError::Message);
                 }
                 *view = Some(CurrentView {
+                    target,
                     scope,
                     sequence: 0,
                     chunks: Vec::new(),
+                    writer: None,
                 });
                 reply
                     .send(Ok(PhoneAttachment {
@@ -1175,6 +1566,140 @@ pub mod wifi {
                 Err(PhoneCommandError::Unavailable)
             ));
             phone.disconnect().await;
+            host.await.unwrap();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn phone_control_renews_exact_grant_and_discards_uncertain_input() {
+            let phone_identity = load_or_create_identity(&FixtureKeys, Slot::PhoneStatic).unwrap();
+            let host_identity = load_or_create_identity(&FixtureKeys, Slot::HostStatic).unwrap();
+            let (phone_stream, host_stream) = duplex(8192);
+            let target = ManagedTarget {
+                session_id: [1; 16],
+                runtime_id: [2; 16],
+            };
+            let scope = ObserverScope {
+                view_id: [3; 16],
+                epoch: [4; 16],
+            };
+            let grant = ControlGrant {
+                target,
+                scope,
+                id: [5; 16],
+            };
+            let (renewed, renewal_received) = mpsc::channel(1);
+            let mut renewal_received = renewal_received;
+            let host = tokio::spawn(async move {
+                let mut host = Channel::handshake(host_stream, Role::Host, &host_identity)
+                    .await
+                    .unwrap();
+                expect(&mut host, Message::PhoneHello(PinStatus::PinnedMatch))
+                    .await
+                    .unwrap();
+                host.send(Message::HostHello).await.unwrap();
+                host.send(Message::HostHello).await.unwrap();
+                assert_eq!(
+                    host.next_observer_message().await,
+                    Ok(ObserverMessage::AttachObserver { target })
+                );
+                host.send_observer(ObserverMessage::ViewAttached {
+                    target,
+                    scope,
+                    cols: 80,
+                    rows: 24,
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    host.next_observer_message().await,
+                    Ok(ObserverMessage::RequestControl { target, scope })
+                );
+                host.send_observer(ObserverMessage::ControlGranted { grant })
+                    .await
+                    .unwrap();
+                for (sequence, disposition) in [
+                    (0, InputDisposition::Accepted),
+                    (1, InputDisposition::Unknown),
+                ] {
+                    if sequence == 1 {
+                        assert_eq!(
+                            host.next_observer_message().await,
+                            Ok(ObserverMessage::RenewControl { grant })
+                        );
+                        host.send_observer(ObserverMessage::ControlGranted { grant })
+                            .await
+                            .unwrap();
+                        renewed.try_send(()).unwrap();
+                    }
+                    assert_eq!(
+                        host.next_observer_message().await,
+                        Ok(ObserverMessage::TerminalInput {
+                            grant,
+                            sequence,
+                            action: TerminalAction::Scalar('é'),
+                        })
+                    );
+                    host.send_observer(ObserverMessage::InputDisposition {
+                        grant,
+                        sequence,
+                        disposition,
+                    })
+                    .await
+                    .unwrap();
+                }
+                assert_eq!(
+                    host.next_observer_message().await,
+                    Ok(ObserverMessage::DetachView { scope })
+                );
+                host.send_observer(ObserverMessage::Status {
+                    scope: Some(scope),
+                    status: ObserverStatus::Detached,
+                })
+                .await
+                .unwrap();
+            });
+            let phone = PhoneConnection::start(move |task| {
+                drive(
+                    phone_stream,
+                    phone_identity,
+                    task,
+                    true,
+                    |_, _| async { Ok(PinStatus::PinnedMatch) },
+                    |_, _| async { unreachable!() },
+                )
+            });
+            phone
+                .subscribe()
+                .wait_for(|state| *state == ConnectionState::Connected)
+                .await
+                .unwrap();
+            phone
+                .attach(PhoneTarget {
+                    session_id: encode_hex(target.session_id),
+                    runtime_id: encode_hex(target.runtime_id),
+                })
+                .await
+                .unwrap();
+            let type_scalar = || phone.type_action(scope.into(), PhoneTypedAction::Scalar('é'));
+            assert_eq!(type_scalar().await, Ok(PhoneInputReceipt::Rejected));
+            assert!(!phone.read(scope.into()).await.unwrap().control_granted);
+            assert!(phone.request_control(scope.into()).await.unwrap());
+            assert!(phone.read(scope.into()).await.unwrap().control_granted);
+            assert_eq!(
+                phone
+                    .type_action(scope.into(), PhoneTypedAction::Scalar('\u{1b}'))
+                    .await,
+                Err(PhoneCommandError::InvalidInput)
+            );
+            let first = type_scalar();
+            assert_eq!(type_scalar().await, Err(PhoneCommandError::Busy));
+            assert_eq!(first.await, Ok(PhoneInputReceipt::Accepted));
+            tokio::time::advance(CONTROL_RENEW_INTERVAL).await;
+            renewal_received.recv().await.unwrap();
+            assert_eq!(type_scalar().await, Ok(PhoneInputReceipt::Unknown));
+            assert!(!phone.read(scope.into()).await.unwrap().control_granted);
+            assert_eq!(type_scalar().await, Ok(PhoneInputReceipt::Rejected));
+            phone.detach(scope.into()).await.unwrap();
             host.await.unwrap();
         }
 

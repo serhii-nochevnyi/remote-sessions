@@ -123,6 +123,23 @@ function parseWifiPhoneStatus(value: unknown): WifiPhoneStatus {
 
 export type WifiTarget = { readonly sessionId: string; readonly runtimeId: string };
 type WifiScope = { readonly viewId: string; readonly epoch: string };
+export const wifiOrdinaryKeys = ["Backspace", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Tab", "Escape", "Enter"] as const;
+type WifiOrdinaryKey = typeof wifiOrdinaryKeys[number];
+type WifiTypedAction =
+  | { readonly kind: "scalar"; readonly value: string }
+  | { readonly kind: "key"; readonly value: WifiOrdinaryKey };
+type WifiTextGesture = Pick<InputEvent, "isTrusted" | "isComposing" | "inputType" | "data">;
+type WifiTrustedGesture = Pick<Event, "isTrusted">;
+
+function isOrdinaryKey(value: string): value is WifiOrdinaryKey {
+  return wifiOrdinaryKeys.some(key => key === value);
+}
+
+function isSingleScalar(value: string): boolean {
+  const scalar = value.codePointAt(0);
+  return scalar !== undefined && String.fromCodePoint(scalar) === value && !/[\p{Cc}\p{Cs}]/u.test(value);
+}
+
 export type WifiInventoryRow = {
   readonly sessionId: string;
   readonly runtimeId: string | null;
@@ -187,10 +204,13 @@ function parseWifiAttachment(value: unknown): WifiAttachment {
 }
 
 function parseWifiOutput(value: unknown) {
-  const { scope, chunks } = record(value);
-  if (!Array.isArray(chunks) || chunks.length > 16) throw new Error("Invalid Wi-Fi output batch");
+  const { scope, chunks, controlGranted } = record(value);
+  if (!Array.isArray(chunks) || chunks.length > 16 || typeof controlGranted !== "boolean") {
+    throw new Error("Invalid Wi-Fi output batch");
+  }
   return {
     scope: parseWifiScope(scope),
+    controlGranted,
     chunks: chunks.map((chunk: unknown) => {
       const { sequence, bytes } = record(chunk);
       if (!boundedInt(sequence, 1, Number.MAX_SAFE_INTEGER) || !Array.isArray(bytes) || !boundedInt(bytes.length, 1, 8192)
@@ -226,6 +246,22 @@ export function createWifiPhoneClient(call: WifiInvoke = invoke) {
     async detach(connectionId: string, scope: WifiScope) {
       await call("wifi_phone_detach", { connectionId, scope });
     },
+    async requestControl(connectionId: string, scope: WifiScope) {
+      const granted = await call("wifi_phone_request_control", { connectionId, scope });
+      if (typeof granted !== "boolean") throw new Error("Invalid Wi-Fi control receipt");
+      return granted;
+    },
+    async releaseControl(connectionId: string, scope: WifiScope) {
+      await call("wifi_phone_release_control", { connectionId, scope });
+    },
+    async type(connectionId: string, scope: WifiScope, action: WifiTypedAction) {
+      const receipt = await call("wifi_phone_type", { connectionId, scope, action }).catch((error: unknown) => {
+        if (error === "busy") return "busy";
+        throw error;
+      });
+      if (receipt === "accepted" || receipt === "rejected" || receipt === "unknown" || receipt === "busy") return receipt;
+      throw new Error("Invalid Wi-Fi input receipt");
+    },
     async reconnect(endpoint: string, target: WifiTarget) {
       const { connectionId, attachment } = record(await call("wifi_phone_reconnect", { request: { endpoint }, target }));
       if (!matches(connectionId, attempt)) throw new Error("Invalid Wi-Fi connection ID");
@@ -248,10 +284,18 @@ type ObserverView = {
   readonly issue: "inventory_unavailable" | "runtime_unavailable" | "pending_review" | null;
 };
 const emptyObserver: ObserverView = { page: null, laterPage: false, attachment: null, busy: false, issue: null };
+export type WifiControlView = {
+  readonly phase: "read_only" | "requesting" | "held" | "sending" | "releasing";
+  readonly notice: "denied" | "accepted" | "rejected" | "unknown" | "busy" | null;
+};
+const readOnlyControl: WifiControlView = { phase: "read_only", notice: null };
+const unknownControl: WifiControlView = { phase: "read_only", notice: "unknown" };
+
 export type WifiPhoneView = {
   readonly status: PhoneViewStatus;
   readonly action: PhoneAction;
   readonly observer: ObserverView;
+  readonly control: WifiControlView;
   readonly canReconnect: boolean;
 };
 
@@ -269,10 +313,13 @@ function phoneActive(status: PhoneViewStatus): boolean {
 }
 
 export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: WifiPhoneView) => void, client = wifiPhoneClient) {
-  let view: WifiPhoneView = { status: initial, action: null, observer: emptyObserver, canReconnect: false };
+  let view: WifiPhoneView = {
+    status: initial, action: null, observer: emptyObserver, control: readOnlyControl, canReconnect: false,
+  };
   let remembered: WifiTarget | null = null;
   let starting: Promise<unknown> | null = null;
   let stream: { readonly terminal: WifiTerminal; sequence: number; reading: boolean } | null = null;
+  let controlAcquisition = 0;
 
   const connection = () => view.status.state === "connected" ? view.status.connectionId : null;
 
@@ -282,15 +329,46 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
     return publish(status, action, { ...currentObserver, ...observer });
   }
 
-  function publish(status: PhoneViewStatus, action: PhoneAction, observer: ObserverView) {
-    if (observer.attachment !== view.observer.attachment) retireTerminal();
-    view = { status, action, observer, canReconnect: remembered !== null && !action && !phoneActive(status) };
+  function publish(status: PhoneViewStatus, action: PhoneAction, observer: ObserverView, control = view.control) {
+    if (observer.attachment !== view.observer.attachment) {
+      retireTerminal();
+      control = view.control.phase !== "read_only" || view.control.notice === "unknown" ? unknownControl : readOnlyControl;
+    }
+    view = { status, action, observer, control, canReconnect: remembered !== null && !action && !phoneActive(status) };
     onChange(view);
     return view;
   }
 
   function updateObserver(patch: Partial<ObserverView>) {
     return publish(view.status, view.action, { ...view.observer, ...patch });
+  }
+
+  function updateControl(control: WifiControlView) {
+    publish(view.status, view.action, view.observer, control);
+    return control;
+  }
+
+  function controlConnection(attachment: WifiAttachment) {
+    return !view.action && view.observer.attachment === attachment ? connection() : null;
+  }
+
+  async function type(attachment: WifiAttachment, action: WifiTypedAction) {
+    const id = controlConnection(attachment);
+    if (!id || view.control.phase !== "held") return;
+    const sending = updateControl({ phase: "sending", notice: null });
+    try {
+      const receipt = await client.type(id, attachment.scope, action);
+      if (controlConnection(attachment) !== id || view.control !== sending) return;
+      updateControl({
+        phase: receipt === "accepted" || receipt === "busy" ? "held" : "read_only",
+        notice: receipt,
+      });
+    } catch {
+      if (controlConnection(attachment) === id && view.control === sending) {
+        updateControl(unknownControl);
+        await disconnect();
+      }
+    }
   }
 
   function retireTerminal() {
@@ -317,8 +395,12 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
     update(status, null, { attachment: null, busy: true, issue: "runtime_unavailable" });
     try {
       await client.detach(id, attachment.scope);
-    } catch {
+    } catch (error) {
       if (connection() !== id) return;
+      if (error === "busy") {
+        await disconnect();
+        return;
+      }
       const observed = await client.status().catch(() => ({ state: "status_unavailable" } as const));
       if (connection() !== id) return;
       if (observed.state !== "connected" || observed.connectionId !== id) {
@@ -332,6 +414,22 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
   async function terminalUnavailable(attachment: WifiAttachment) {
     const id = connection();
     if (id && view.observer.attachment === attachment) await runtimeUnavailable(id, attachment);
+  }
+
+  async function disconnect() {
+    if (view.action === "disconnect") return;
+    if (!phoneActive(view.status) && view.status.state === "disconnected") return;
+    const pendingStart = starting;
+    const started = update(disconnected, "disconnect");
+    try {
+      const closing = client.disconnect();
+      const status = pendingStart
+        ? await Promise.allSettled([closing, pendingStart]).then(() => client.disconnect())
+        : await closing;
+      if (view === started) update(status.state === "disconnected" ? status : { state: "status_unavailable" });
+    } catch {
+      if (view === started) update({ state: "status_unavailable" });
+    }
   }
 
   return {
@@ -358,20 +456,55 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
       }
     },
 
-    async disconnect() {
-      if (view.action === "disconnect") return;
-      if (!phoneActive(view.status) && view.status.state === "disconnected") return;
-      const pendingStart = starting;
-      const started = update(disconnected, "disconnect");
+    disconnect,
+
+    async requestControl(attachment: WifiAttachment, gesture: WifiTrustedGesture) {
+      const id = controlConnection(attachment);
+      if (!gesture.isTrusted || !id || view.control.phase !== "read_only") return;
+      controlAcquisition += 1;
+      const requesting = updateControl({ phase: "requesting", notice: view.control.notice });
       try {
-        const closing = client.disconnect();
-        const status = pendingStart
-          ? await Promise.allSettled([closing, pendingStart]).then(() => client.disconnect())
-          : await closing;
-        if (view === started) update(status.state === "disconnected" ? status : { state: "status_unavailable" });
-      } catch {
-        if (view === started) update({ state: "status_unavailable" });
+        const granted = await client.requestControl(id, attachment.scope);
+        if (controlConnection(attachment) !== id || view.control !== requesting) return;
+        updateControl(granted ? { phase: "held", notice: null } : { phase: "read_only", notice: "denied" });
+      } catch (error) {
+        if (controlConnection(attachment) !== id || view.control !== requesting) return;
+        if (error === "busy") {
+          updateControl({ phase: "read_only", notice: "busy" });
+        } else {
+          updateControl(unknownControl);
+          await disconnect();
+        }
       }
+    },
+
+    async releaseControl(attachment: WifiAttachment, gesture: WifiTrustedGesture) {
+      const id = controlConnection(attachment);
+      if (!gesture.isTrusted || !id || view.control.phase !== "held") return;
+      const releasing = updateControl({ phase: "releasing", notice: null });
+      try {
+        await client.releaseControl(id, attachment.scope);
+        if (controlConnection(attachment) === id && view.control === releasing) updateControl(readOnlyControl);
+      } catch (error) {
+        if (controlConnection(attachment) !== id || view.control !== releasing) return;
+        if (error === "busy") {
+          updateControl({ phase: "held", notice: "busy" });
+        } else {
+          updateControl(unknownControl);
+          await disconnect();
+        }
+      }
+    },
+
+    async typeText(attachment: WifiAttachment, gesture: WifiTextGesture) {
+      const { isTrusted, isComposing, inputType, data } = gesture;
+      if (isTrusted && !isComposing && inputType === "insertText" && typeof data === "string" && isSingleScalar(data)) {
+        await type(attachment, { kind: "scalar", value: data });
+      }
+    },
+
+    async typeKey(attachment: WifiAttachment, key: string, gesture: WifiTrustedGesture) {
+      if (gesture.isTrusted && isOrdinaryKey(key)) await type(attachment, { kind: "key", value: key });
     },
 
     async refresh() {
@@ -445,8 +578,10 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
       try {
         await client.detach(id, attachment.scope);
         if (connection() === id) updateObserver({ busy: false });
-      } catch {
-        if (connection() === id) updateObserver({ busy: false, issue: "runtime_unavailable" });
+      } catch (error) {
+        if (connection() !== id) return;
+        if (error === "busy") await disconnect();
+        else updateObserver({ busy: false, issue: "runtime_unavailable" });
       }
     },
 
@@ -492,6 +627,8 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
         async pull() {
           if (stream !== binding || binding.reading) return;
           binding.reading = true;
+          const observedAcquisition = view.control.phase === "held" || view.control.phase === "sending"
+            ? controlAcquisition : null;
           try {
             const batch = await client.read(id, attachment.scope);
             if (stream !== binding) return;
@@ -500,13 +637,17 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
               await runtimeUnavailable(id, attachment);
               return;
             }
+            if (!batch.controlGranted && observedAcquisition === controlAcquisition &&
+              (view.control.phase === "held" || view.control.phase === "sending")) {
+              updateControl(unknownControl);
+            }
             for (const { sequence, bytes } of batch.chunks) {
               if (stream !== binding) return;
               await terminal.write(bytes);
               binding.sequence = sequence;
             }
-          } catch {
-            if (stream === binding) await runtimeUnavailable(id, attachment);
+          } catch (error) {
+            if (stream === binding && error !== "busy") await runtimeUnavailable(id, attachment);
           } finally {
             binding.reading = false;
           }

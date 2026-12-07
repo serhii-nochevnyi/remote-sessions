@@ -223,7 +223,7 @@ test("W4 observer reset discards stale View output", async () => {
   let oldRead = 0;
   let freshRead = 0;
   const chunk = (scope: typeof oldScope, sequence: number, bytes: number[]) =>
-    ({ scope, chunks: [{ sequence, bytes }] });
+    ({ scope, chunks: [{ sequence, bytes }], controlGranted: false });
   const native: WifiInvoke = async (command, args) => {
     calls.push({ command, args });
     switch (command) {
@@ -237,6 +237,7 @@ test("W4 observer reset discards stale View output", async () => {
         if (args?.connectionId === bufferedId) {
           return {
             scope: bufferedScope,
+            controlGranted: false,
             chunks: [{ sequence: 1, bytes: [65] }, { sequence: 2, bytes: [66] }],
           };
         }
@@ -424,6 +425,192 @@ test("W4 observer reset discards stale View output", async () => {
   });
   assert.equal(view().observer.attachment, null);
   assert.equal(flow.bindTerminal(closingAttachment, terminal("remount")), undefined);
+});
+
+test("W4 deliberate input rejects stale or untrusted actions", async () => {
+  const hexId = (id: number) => id.toString(16).padStart(32, "0");
+  const target = { sessionId: hexId(1), runtimeId: hexId(2) };
+  const attached = { target, scope: { viewId: hexId(3), epoch: hexId(4) }, cols: 80, rows: 24, readOnly: true };
+  const fresh = { ...attached, scope: { viewId: hexId(5), epoch: hexId(6) } };
+  const calls: { command: string; args: Record<string, unknown> | undefined }[] = [];
+  let grant = deferred();
+  let receipt = deferred();
+  let controlGranted = false;
+  let outputRead = false;
+  let pendingRead: ReturnType<typeof deferred> | undefined;
+  const client = createWifiPhoneClient(async (command, args) => {
+    calls.push({ command, args });
+    switch (command) {
+      case "wifi_phone_inventory": return { rows: [{ ...target, provider: "codex", state: "running" }] };
+      case "wifi_phone_attach": return attached;
+      case "wifi_phone_request_control": return grant.promise;
+      case "wifi_phone_type": {
+        const result = await receipt.promise;
+        if (result === "busy") throw result;
+        return result;
+      }
+      case "wifi_phone_release_control":
+      case "wifi_phone_detach": return undefined;
+      case "wifi_phone_read": {
+        if (pendingRead) return pendingRead.promise;
+        const chunks = outputRead ? [] : [{ sequence: 1, bytes: [27, 91, 54, 110] }];
+        outputRead = true;
+        return { scope: attached.scope, controlGranted, chunks };
+      }
+      case "wifi_phone_disconnect": return closed;
+      case "wifi_phone_reconnect": return { connectionId: "2", attachment: fresh };
+      default: throw new Error(command);
+    }
+  });
+  const flow = createWifiPhoneFlow({ state: "connected", connectionId: "1" }, () => {}, client);
+  const trusted = { isTrusted: true };
+  const text = (data: string, inputType = "insertText") => ({ ...trusted, data, inputType, isComposing: false });
+  const actions = () => calls.filter(({ command }) =>
+    ["wifi_phone_request_control", "wifi_phone_type", "wifi_phone_release_control"].includes(command));
+  const lastAction = () => {
+    const recorded = actions();
+    return recorded[recorded.length - 1];
+  };
+  const sends = () => actions().filter(({ command }) => command === "wifi_phone_type");
+  const acquire = async (attachment: WifiAttachment) => {
+    grant = deferred();
+    const request = flow.requestControl(attachment, trusted);
+    grant.resolve(true);
+    await request;
+  };
+  await flow.firstPage();
+  const row = flow.view.observer.page?.rows[0];
+  assert.ok(row);
+  await flow.select(row);
+  const first = flow.view.observer.attachment;
+  assert.ok(first);
+  assert.equal(flow.view.control.phase, "read_only");
+  await flow.typeText(first, text("a"));
+  await flow.requestControl(first, { isTrusted: false });
+  assert.equal(actions().length, 0);
+
+  const denied = flow.requestControl(first, trusted);
+  grant.resolve(false);
+  await denied;
+  assert.deepEqual(flow.view.control, { phase: "read_only", notice: "denied" });
+  grant = deferred();
+  const taking = flow.requestControl(first, trusted);
+  assert.equal(flow.view.control.phase, "requesting");
+  await flow.requestControl(first, trusted);
+  await flow.typeText(first, text("a"));
+  assert.equal(sends().length, 0);
+  grant.resolve(true);
+  await taking;
+  assert.equal(flow.view.control.phase, "held");
+
+  for (const gesture of [
+    { ...text("a"), isTrusted: false }, { ...text("a"), isComposing: true },
+    text("a", "insertFromPaste"), text("a", "insertFromDrop"), text("a", "insertCompositionText"),
+    text("a", "insertFromComposition"), text("a", "insertReplacementText"),
+    text(""), text("ab"), text("\u001b"), text("\u0085"), text("\ud800"),
+  ]) await flow.typeText(first, gesture);
+  await flow.typeKey(first, "ArrowUp", { isTrusted: false });
+  await flow.typeKey(first, "Ctrl+C", trusted);
+  await flow.releaseControl(first, { isTrusted: false });
+  assert.equal(sends().length, 0);
+  assert.equal(flow.view.control.phase, "held");
+
+  const accepted = flow.typeText(first, text("🙂"));
+  assert.equal(flow.view.control.phase, "sending");
+  await flow.typeText(first, text("b"));
+  assert.deepEqual(sends(), [{
+    command: "wifi_phone_type", args: { connectionId: "1", scope: first.scope, action: { kind: "scalar", value: "🙂" } },
+  }]);
+  receipt.resolve("accepted");
+  await accepted;
+  assert.deepEqual(flow.view.control, { phase: "held", notice: "accepted" });
+
+  receipt = deferred();
+  const busy = flow.typeKey(first, "ArrowUp", trusted);
+  receipt.resolve("busy");
+  await busy;
+  assert.deepEqual(flow.view.control, { phase: "held", notice: "busy" });
+  assert.deepEqual(lastAction()?.args?.action, { kind: "key", value: "ArrowUp" });
+
+  receipt = deferred();
+  const rejected = flow.typeText(first, text("в"));
+  receipt.resolve("rejected");
+  await rejected;
+  assert.deepEqual(flow.view.control, { phase: "read_only", notice: "rejected" });
+  await flow.typeText(first, text("c"));
+  assert.equal(sends().length, 3);
+
+  await acquire(first);
+  await flow.releaseControl(first, trusted);
+  assert.deepEqual(lastAction(), {
+    command: "wifi_phone_release_control", args: { connectionId: "1", scope: first.scope },
+  });
+  assert.equal(flow.view.control.phase, "read_only");
+  await acquire(first);
+  receipt = deferred();
+  const unknown = flow.typeText(first, text("d"));
+  receipt.resolve("unknown");
+  await unknown;
+  assert.deepEqual(flow.view.control, { phase: "read_only", notice: "unknown" });
+  assert.equal(sends().length, 4);
+
+  await acquire(first);
+  const rendered: Uint8Array[] = [];
+  const terminal = flow.bindTerminal(first, {
+    reset() {},
+    async write(bytes) { rendered.push(bytes); },
+    dispose() {},
+  });
+  assert.ok(terminal);
+  controlGranted = true;
+  await terminal.pull();
+  assert.deepEqual(rendered, [Uint8Array.of(27, 91, 54, 110)]);
+  assert.equal(flow.view.control.phase, "held");
+  assert.equal(sends().length, 4);
+
+  pendingRead = deferred();
+  const lossRead = terminal.pull();
+  receipt = deferred();
+  const lost = flow.typeText(first, text("e"));
+  pendingRead.resolve({ scope: first.scope, controlGranted: false, chunks: [] });
+  await lossRead;
+  assert.deepEqual(flow.view.control, { phase: "read_only", notice: "unknown" });
+  await flow.typeText(first, text("f"));
+  receipt.resolve("accepted");
+  await lost;
+  assert.deepEqual(flow.view.control, { phase: "read_only", notice: "unknown" });
+  assert.equal(sends().length, 5);
+
+  await acquire(first);
+  pendingRead = deferred();
+  const staleRead = terminal.pull();
+  await flow.releaseControl(first, trusted);
+  await acquire(first);
+  pendingRead.resolve({ scope: first.scope, controlGranted: false, chunks: [] });
+  await staleRead;
+  assert.deepEqual(flow.view.control, { phase: "held", notice: null });
+
+  receipt = deferred();
+  const late = flow.typeText(first, text("g"));
+  await flow.disconnect();
+  const count = actions().length;
+  await flow.reconnect(addressA);
+  const current = flow.view.observer.attachment;
+  assert.ok(current);
+  assert.deepEqual(current.scope, fresh.scope);
+  await flow.requestControl(first, trusted);
+  await flow.releaseControl(first, trusted);
+  await flow.typeText(first, text("g"));
+  await flow.typeText(current, text("h"));
+  receipt.resolve("accepted");
+  await late;
+  assert.equal(actions().length, count);
+  assert.deepEqual(flow.view.control, { phase: "read_only", notice: "unknown" });
+  await acquire(current);
+  assert.deepEqual(lastAction(), {
+    command: "wifi_phone_request_control", args: { connectionId: "2", scope: fresh.scope },
+  });
+  assert.deepEqual(flow.view.control, { phase: "held", notice: null });
 });
 
 test("W4 owner commands carry the live peer handle, fingerprint and paired device", async () => {
