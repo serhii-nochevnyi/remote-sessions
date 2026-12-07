@@ -353,7 +353,6 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
       const started = update(disconnected, "disconnect");
       try {
         const closing = client.disconnect();
-        // A start invoke submitted before backgrounding may reach native after the close.
         const status = pendingStart
           ? await Promise.allSettled([closing, pendingStart]).then(() => client.disconnect())
           : await closing;

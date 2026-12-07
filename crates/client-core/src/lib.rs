@@ -470,7 +470,6 @@ pub mod wifi {
             self.submit(move |reply| Ok(ObserverRequest::Detach(scope.decode()?, reply)))
         }
 
-        // Enqueue while the native owner still holds the matching connection.
         fn submit<T, F>(
             &self,
             request: F,
@@ -761,7 +760,6 @@ pub mod wifi {
                 bytes,
             } => {
                 let Some(current) = view.as_mut().filter(|current| current.scope == scope) else {
-                    // Output already in transit for a View being detached is discarded.
                     return Ok(());
                 };
                 if current.sequence.checked_add(1) != Some(sequence) {
