@@ -6,6 +6,8 @@ pub mod ownership;
 pub mod product_launch;
 #[cfg(any(target_os = "macos", test))]
 mod wifi_listener;
+#[cfg(any(target_os = "macos", test))]
+mod wifi_pairing;
 #[cfg(test)]
 mod w1_create_tests {
     include!("w1_create_tests.rs");
@@ -4505,12 +4507,13 @@ pub async fn serve_with_catalog(directory: PathBuf, tmux: PathBuf, catalog: Path
             move || product_catalog_directory(&catalog),
             ServiceProfiles::new(service_path.as_deref()),
         );
+        let wifi = wifi_listener::OwnerListener::start(lane.clone());
         return serve_local_with_check_in(
             Engine::new(tmux, directory.join("tmux.sock")),
             guard,
             Some(lane),
             Some(Arc::new(check_in)),
-            Some(wifi_listener::OwnerListener::start()),
+            Some(wifi),
         )
         .await;
     }

@@ -3,6 +3,9 @@ fn scaffold_status() -> remote_sessions_core::Status {
     remote_sessions_core::scaffold_status()
 }
 
+#[cfg(target_os = "ios")]
+mod wifi_trial;
+
 #[cfg(target_os = "macos")]
 mod desktop {
     use remote_sessions_desktop_bridge::{
@@ -1100,6 +1103,9 @@ pub fn run() {
                 desktop::terminal_paste_ack
             ])
     };
+    #[cfg(target_os = "ios")]
+    let builder = wifi_trial::register_ios_handler(builder);
+    #[cfg(not(target_os = "ios"))]
     #[cfg(not(target_os = "macos"))]
     let builder = builder.invoke_handler(tauri::generate_handler![scaffold_status]);
     builder
