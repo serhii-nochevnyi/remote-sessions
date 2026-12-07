@@ -1,4 +1,4 @@
-use super::{Connection, ObserverAuthority, View};
+use super::{Connection, ObserverAuthority, ReadFence, ReadState, View};
 use crate::{
     catalog::{CatalogLane, ServerGeneration},
     engine::{Engine, InputOutcome, WriterCheckFuture},
@@ -12,7 +12,7 @@ use remote_sessions_protocol::wifi_wire::{
 };
 use std::sync::{Arc, Mutex, atomic::Ordering};
 use tokio::{
-    sync::{RwLockReadGuard, mpsc, oneshot, watch},
+    sync::{RwLockReadGuard, oneshot, watch},
     time::{Instant, sleep_until, timeout_at},
 };
 use uuid::Uuid;
@@ -25,7 +25,7 @@ pub(super) struct ControlPeer {
 
 struct PeerAdmission<'a> {
     retired: &'a watch::Receiver<()>,
-    read_fence: Option<&'a mpsc::Sender<oneshot::Sender<()>>>,
+    read_fence: Option<&'a ReadFence>,
     deadline: Instant,
 }
 
@@ -73,9 +73,10 @@ impl PeerAdmission<'_> {
     }
 
     async fn fence_read(&self) -> Result<()> {
-        if let Some(requests) = self.read_fence {
+        if let Some(fence) = self.read_fence {
             let (request, read_checked) = oneshot::channel();
-            requests
+            fence
+                .requests
                 .try_send(request)
                 .map_err(|_| anyhow::anyhow!("Wi-Fi read fence unavailable"))?;
             timeout_at(self.deadline, read_checked).await??;
@@ -190,9 +191,13 @@ impl View {
         !self.grid.overflow.load(Ordering::Acquire) && !self.grid.output.is_closed()
     }
 
+    fn grid_matches_proof(&self) -> bool {
+        self.client.verify_grid(self.proof.committed.size).is_ok()
+    }
+
     fn require_attachment(&self, verified: bool) -> Result<()> {
         if !verified || !self.attachment_live() {
-            self.client_lost.store(true, Ordering::Release);
+            self.attachment_lost.store(true, Ordering::Release);
             anyhow::bail!("Wi-Fi writer attachment changed");
         }
         Ok(())
@@ -206,9 +211,11 @@ impl View {
         let verified = tokio::select! {
             biased;
             _ = admission.ended() => anyhow::bail!("Wi-Fi peer admission ended"),
-            fresh = self.reconcile_attachment(authority) => fresh.is_some(),
+            fresh = self.reconcile_attachment(authority) => {
+                fresh.is_some_and(|fresh| fresh.committed == self.proof.committed)
+            },
         };
-        self.require_attachment(verified)?;
+        self.require_attachment(verified && self.grid_matches_proof())?;
         admission.check()
     }
 
@@ -231,27 +238,40 @@ impl View {
         move |terminal, server| {
             let exact = terminal == &self.proof.terminal && server == self.proof.server;
             Box::pin(async move {
-                admission.check()?;
-                let verified = exact
-                    && authority
-                        .verify_writer_binding(
-                            self.target,
-                            &self.client,
-                            &self.proof,
-                            admission.deadline,
-                        )
-                        .await
-                        .is_ok();
-                self.require_attachment(verified)?;
-                admission.fence_read().await?;
-                let submission = control.listener.submission.lock().unwrap();
-                ensure!(
-                    control.listening() && scope_matches(),
-                    "Wi-Fi writer scope changed"
-                );
-                // Peer retirement cannot overtake this guard through submission.
-                admission.check()?;
-                Ok(submission)
+                loop {
+                    admission.check()?;
+                    admission.fence_read().await?;
+                    let verified = tokio::select! {
+                        biased;
+                        _ = admission.ended() => anyhow::bail!("Wi-Fi peer admission ended"),
+                        verified = async {
+                            exact && authority
+                                .verify_writer_binding(
+                                    self.target, &self.client, &self.proof, admission.deadline,
+                                )
+                                .await
+                                .is_ok()
+                        } => verified,
+                    };
+                    let submission = control.listener.submission.try_lock();
+                    self.require_attachment(verified && self.grid_matches_proof())?;
+                    let submission =
+                        submission.map_err(|_| anyhow::anyhow!("Wi-Fi submission unavailable"))?;
+                    ensure!(
+                        control.listening() && scope_matches(),
+                        "Wi-Fi writer scope changed"
+                    );
+                    // The async proof can outlive the fence acknowledgment.
+                    // Poll again under the Engine's submission guard.
+                    match admission.read_fence.map(|fence| (fence.probe)()) {
+                        Some(ReadState::Data) => continue,
+                        Some(ReadState::Closed) => anyhow::bail!("Wi-Fi peer closed"),
+                        Some(ReadState::Idle) | None => {}
+                    }
+                    self.require_attachment(true)?;
+                    admission.check()?;
+                    return Ok(submission);
+                }
             })
         }
     }
