@@ -75,12 +75,618 @@ mod wifi_pairing {
             biased;
             _ = retired => Err(WireError::Closed),
             _ = sleep_until(deadline) => Err(WireError::Timeout),
-            result = crate::wifi_observer::serve(channel, authority) => result,
+            result = crate::wifi_observer::serve(channel, authority, || {
+                listening.load(Ordering::Acquire)
+                    && current(&mut pairing.live.lock().unwrap(), id, Stage::Authorized).is_some()
+            }) => result,
         }
     }
 
     include!("wifi_pairing.rs");
 }
+#[cfg(any(target_os = "macos", test))]
+mod w4_review_gate {
+    use serde::{Deserialize, Serialize};
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    use tokio::{sync::Notify, time::Instant};
+    use uuid::Uuid;
+
+    const LIFETIME: Duration = Duration::from_secs(30);
+    const REFRESH_START: Duration = Duration::from_secs(10);
+
+    #[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct Review {
+        repository: String,
+        pr: u64,
+        base_ref: String,
+        base: String,
+        head_ref: String,
+        head: String,
+        tree: String,
+        archive_sha256: String,
+        artifact_ref: String,
+        artifact_sha256: String,
+    }
+
+    #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Challenge {
+        nonce: [u8; 32],
+        review: Review,
+    }
+
+    // The audit token includes the process incarnation. The verifier must also check
+    // the dynamic code on every call, even if the kernel's socket token is unchanged.
+    type Guest = [u32; 8];
+    type Verify = Arc<dyn Fn() -> Option<Guest> + Send + Sync>;
+
+    struct Pending {
+        challenge: Challenge,
+        deadline: Instant,
+    }
+
+    struct Connection {
+        id: Uuid,
+        guest: Guest,
+        verify: Verify,
+        pending: Option<Pending>,
+        active: Option<(Instant, Instant)>, // expiry, latest start of the next refresh
+    }
+
+    pub(super) struct Gate {
+        review: Option<Review>,
+        connection: Mutex<Option<Connection>>,
+        retired: Notify,
+        clock: fn(Instant, Instant) -> Instant,
+    }
+
+    impl Gate {
+        fn new(review: Option<Review>) -> Self {
+            Self {
+                review,
+                connection: Mutex::new(None),
+                retired: Notify::new(),
+                clock: |sample, started| sample + started.elapsed(),
+            }
+        }
+
+        fn connect(&self, id: Uuid, verify: Verify) -> Option<()> {
+            self.review.as_ref()?;
+            let mut slot = self.connection.lock().unwrap();
+            if slot.is_some() {
+                return None;
+            }
+            let guest = verify()?;
+            *slot = Some(Connection {
+                id,
+                guest,
+                verify,
+                pending: None,
+                active: None,
+            });
+            Some(())
+        }
+
+        fn update<T>(
+            &self,
+            id: Uuid,
+            now: Instant,
+            operation: impl FnOnce(&mut Connection, Instant) -> Option<T>,
+        ) -> Option<T> {
+            let started = Instant::now();
+            let mut slot = self.connection.lock().unwrap();
+            let connection = slot.as_mut().filter(|connection| connection.id == id)?;
+            let same_guest = (connection.verify)() == Some(connection.guest);
+            // Security.framework can block. Its result cannot admit traffic on
+            // a lease that expired while the kernel check was in flight.
+            let now = (self.clock)(now, started);
+            if same_guest
+                && connection.active.is_none_or(|(expiry, _)| now < expiry)
+                && let Some(result) = operation(connection, now)
+            {
+                return Some(result);
+            }
+            *slot = None;
+            self.retired.notify_one();
+            None
+        }
+
+        fn challenge(
+            &self,
+            id: Uuid,
+            now: Instant,
+            random: impl FnOnce() -> [u8; 32],
+        ) -> Option<Challenge> {
+            self.update(id, now, |connection, now| {
+                if connection.pending.is_some()
+                    || connection.active.is_some_and(|(_, latest)| now >= latest)
+                {
+                    return None;
+                }
+                let challenge = Challenge {
+                    nonce: random(),
+                    review: self.review.clone()?,
+                };
+                connection.pending = Some(Pending {
+                    challenge: challenge.clone(),
+                    deadline: now + LIFETIME,
+                });
+                Some(challenge)
+            })
+        }
+
+        fn admit(&self, id: Uuid, now: Instant, response: Challenge) -> Option<()> {
+            self.update(id, now, |connection, now| {
+                let pending = connection.pending.take()?;
+                if now >= pending.deadline || response != pending.challenge {
+                    return None;
+                }
+                connection.active = Some((pending.deadline, now + REFRESH_START));
+                Some(())
+            })
+        }
+
+        pub(super) fn reviewed_build(&self) -> bool {
+            self.review.is_some()
+        }
+
+        pub(super) fn current(&self, now: Instant) -> Option<Uuid> {
+            let id = self.connection.lock().unwrap().as_ref()?.id;
+            self.update(id, now, |connection, _| Some(connection.active.map(|_| id)))
+                .flatten()
+        }
+
+        pub(super) async fn retired(&self) {
+            self.retired.notified().await;
+        }
+
+        pub(super) fn close(&self, id: Uuid) {
+            let mut slot = self.connection.lock().unwrap();
+            if slot.as_ref().is_some_and(|connection| connection.id == id) {
+                *slot = None;
+                self.retired.notify_one();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) mod tests {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        pub(crate) fn fixture_gate() -> Arc<Gate> {
+            let mut gate = Gate::new(Some(Review {
+                repository: "owner/repository".into(),
+                pr: 13,
+                base_ref: "main".into(),
+                base: "base".into(),
+                head_ref: "trial".into(),
+                head: "head".into(),
+                tree: "tree".into(),
+                archive_sha256: "archive".into(),
+                artifact_ref: "sealed".into(),
+                artifact_sha256: "artifact digest".into(),
+            }));
+            gate.clock = |sample, _| sample;
+            Arc::new(gate)
+        }
+
+        // A refusing injected verifier represents the same result returned by
+        // Security.framework for a non-helper or any failed requirement clause.
+        pub(crate) fn activate(gate: &Gate, id: Uuid, now: Instant) {
+            gate.connect(id, Arc::new(|| Some([1; 8]))).unwrap();
+            let challenge = gate.challenge(id, now, || [3; 32]).unwrap();
+            gate.admit(id, now, challenge).unwrap();
+        }
+
+        #[tokio::test]
+        async fn w4_review_gate_denies_runtime_by_default() {
+            let time = Instant::now();
+            let id = Uuid::from_u128(1);
+            let other = Uuid::from_u128(2);
+            let ordinary = Gate::new(None);
+            assert!(
+                ordinary
+                    .connect(
+                        id,
+                        Arc::new(|| panic!("ordinary build verified an IPC guest"))
+                    )
+                    .is_none()
+            );
+            assert!(ordinary.current(time).is_none());
+            assert!(
+                ordinary
+                    .challenge(id, time, || panic!("ordinary build created a challenge"))
+                    .is_none()
+            );
+            let gate = fixture_gate();
+            let expected = (
+                "dev.remotesessions.w4-review-helper",
+                "approved team",
+                "staged CDHash",
+            );
+            for (identity, denied) in [
+                (None, "same-UID process with unverifiable credentials"),
+                (
+                    Some(("other identifier", expected.1, expected.2)),
+                    "wrong identifier",
+                ),
+                (Some((expected.0, "another team", expected.2)), "wrong team"),
+                (
+                    Some((expected.0, expected.1, "another CDHash")),
+                    "wrong candidate",
+                ),
+            ] {
+                let verify = Arc::new(move || (identity == Some(expected)).then_some([1; 8]));
+                assert!(gate.connect(id, verify).is_none(), "{denied}");
+                assert!(gate.current(time).is_none(), "{denied}");
+            }
+            let calls = Arc::new(AtomicUsize::new(0));
+            let guest = Arc::new(AtomicUsize::new(1));
+            let verifier: Verify = {
+                let (calls, guest) = (calls.clone(), guest.clone());
+                Arc::new(move || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let value = guest.load(Ordering::SeqCst);
+                    (value > 0).then_some([value as u32; 8])
+                })
+            };
+            gate.connect(id, verifier.clone()).unwrap();
+            assert!(gate.connect(other, verifier.clone()).is_none());
+            let initial = gate.challenge(id, time, || [1; 32]).unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            assert!(gate.admit(other, time, initial.clone()).is_none());
+            assert_eq!(gate.admit(id, time, initial.clone()), Some(()));
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            assert_eq!(gate.current(time), Some(id));
+            let refresh_time = time + Duration::from_secs(8);
+            let next = gate.challenge(id, refresh_time, || [2; 32]).unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 5);
+            assert_eq!(gate.admit(id, refresh_time, next), Some(()));
+            assert_eq!(calls.load(Ordering::SeqCst), 6);
+            assert_eq!(gate.current(time + LIFETIME), Some(id));
+            assert!(gate.admit(id, refresh_time, initial).is_none());
+            assert!(gate.current(refresh_time).is_none());
+
+            gate.connect(id, verifier.clone()).unwrap();
+            let old_connection = gate.challenge(id, time, || [3; 32]).unwrap();
+            gate.close(id);
+            gate.connect(other, verifier.clone()).unwrap();
+            assert!(gate.challenge(other, time, || [4; 32]).is_some());
+            assert!(gate.admit(other, time, old_connection).is_none());
+            assert!(gate.current(time).is_none());
+
+            for field in [
+                "base_ref",
+                "head_ref",
+                "base",
+                "head",
+                "tree",
+                "archive",
+                "artifact",
+                "artifact_digest",
+                "nonce",
+            ] {
+                gate.connect(id, verifier.clone()).unwrap();
+                let mut changed = gate.challenge(id, time, || [4; 32]).unwrap();
+                match field {
+                    "base_ref" => changed.review.base_ref.push('x'),
+                    "head_ref" => changed.review.head_ref.push('x'),
+                    "base" => changed.review.base.push('x'),
+                    "head" => changed.review.head.push('x'),
+                    "tree" => changed.review.tree.push('x'),
+                    "archive" => changed.review.archive_sha256.push('x'),
+                    "artifact" => changed.review.artifact_ref.push('x'),
+                    "artifact_digest" => changed.review.artifact_sha256.push('x'),
+                    "nonce" => changed.nonce[0] ^= 1,
+                    _ => unreachable!(),
+                }
+                assert!(gate.admit(id, time, changed).is_none(), "{field}");
+                assert!(gate.current(time).is_none(), "{field}");
+            }
+            gate.connect(id, verifier.clone()).unwrap();
+            let stale = gate.challenge(id, time, || [5; 32]).unwrap();
+            assert!(gate.admit(id, time + LIFETIME, stale).is_none());
+            activate(&gate, id, time);
+            assert!(
+                gate.challenge(id, time + REFRESH_START, || [6; 32])
+                    .is_none()
+            );
+            activate(&gate, id, time);
+            let renewal = gate.challenge(id, refresh_time, || [7; 32]).unwrap();
+            assert!(
+                gate.admit(id, time + LIFETIME, renewal).is_none(),
+                "expired guard renewed"
+            );
+
+            gate.connect(id, verifier.clone()).unwrap();
+            let before_exec = gate.challenge(id, time, || [8; 32]).unwrap();
+            guest.store(2, Ordering::SeqCst);
+            assert!(
+                gate.admit(id, time, before_exec).is_none(),
+                "changed guest on same connection"
+            );
+            gate.connect(other, verifier.clone()).unwrap();
+            let challenge = gate.challenge(other, time, || [9; 32]).unwrap();
+            gate.admit(other, time, challenge).unwrap();
+            guest.store(0, Ordering::SeqCst);
+            assert!(gate.current(time).is_none(), "helper process exited");
+
+            activate(&gate, id, time);
+            gate.close(id);
+            assert!(gate.current(time).is_none(), "helper channel EOF");
+            activate(&gate, other, time);
+            gate.close(id);
+            assert_eq!(
+                gate.current(time),
+                Some(other),
+                "old connection retired a new guard"
+            );
+
+            crate::wifi_listener::tests::review_loss_only_retires_trial().await;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) mod mac {
+        use super::*;
+        use crate::{IO_TIMEOUT, read_frame_within};
+        use anyhow::{Context, Result, ensure};
+        use nix::libc;
+        use std::{
+            ffi::c_void,
+            os::fd::{AsRawFd, FromRawFd, OwnedFd},
+            ptr,
+        };
+        use tokio::{io::AsyncWriteExt, net::UnixStream, time::timeout};
+
+        const STAMP: Option<&str> = option_env!("RS_W4_REVIEW_STAMP");
+        const REQUIREMENT: Option<&str> = option_env!("RS_W4_HELPER_REQUIREMENT");
+        const LOCAL_PEERTOKEN: libc::c_int = 0x006; // Darwin sys/un.h
+
+        type Cf = *const c_void;
+
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            fn CFStringCreateWithBytes(
+                a: Cf,
+                bytes: *const u8,
+                len: isize,
+                encoding: u32,
+                external: u8,
+            ) -> Cf;
+            fn CFDataCreate(a: Cf, bytes: *const u8, len: isize) -> Cf;
+            fn CFDictionaryCreate(
+                a: Cf,
+                keys: *const Cf,
+                values: *const Cf,
+                count: isize,
+                key_callbacks: Cf,
+                value_callbacks: Cf,
+            ) -> Cf;
+            fn CFRelease(value: Cf);
+        }
+
+        #[link(name = "Security", kind = "framework")]
+        unsafe extern "C" {
+            static kSecGuestAttributeAudit: Cf;
+            fn SecRequirementCreateWithString(string: Cf, flags: u32, requirement: *mut Cf) -> i32;
+            fn SecCodeCopyGuestWithAttributes(
+                host: Cf,
+                attributes: Cf,
+                flags: u32,
+                guest: *mut Cf,
+            ) -> i32;
+            fn SecCodeCheckValidity(guest: Cf, flags: u32, requirement: Cf) -> i32;
+        }
+
+        struct OwnedCf(Cf);
+
+        impl OwnedCf {
+            fn new(value: Cf) -> Option<Self> {
+                (!value.is_null()).then_some(Self(value))
+            }
+        }
+
+        impl Drop for OwnedCf {
+            fn drop(&mut self) {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+
+        fn verify_peer(fd: &OwnedFd) -> Option<Guest> {
+            let requirement = REQUIREMENT?;
+            let fd = fd.as_raw_fd();
+            let mut peek = 0u8;
+            let alive = unsafe {
+                libc::recv(
+                    fd,
+                    (&mut peek as *mut u8).cast(),
+                    1,
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if alive <= 0
+                && (alive == 0
+                    || std::io::Error::last_os_error().raw_os_error() != Some(libc::EAGAIN))
+            {
+                return None;
+            }
+            let mut token: Guest = [0; 8];
+            let mut uid = 0;
+            let mut gid = 0;
+            let mut pid: libc::pid_t = 0;
+            let mut token_len = size_of::<Guest>() as libc::socklen_t;
+            let mut pid_len = size_of::<libc::pid_t>() as libc::socklen_t;
+            unsafe {
+                if libc::getpeereid(fd, &mut uid, &mut gid) != 0
+                    || uid != libc::geteuid()
+                    || libc::getsockopt(
+                        fd,
+                        0,
+                        libc::LOCAL_PEERPID,
+                        (&mut pid as *mut libc::pid_t).cast(),
+                        &mut pid_len,
+                    ) != 0
+                    || pid_len as usize != size_of::<libc::pid_t>()
+                    || libc::getsockopt(
+                        fd,
+                        0,
+                        LOCAL_PEERTOKEN,
+                        token.as_mut_ptr().cast(),
+                        &mut token_len,
+                    ) != 0
+                    || token_len as usize != size_of::<Guest>()
+                    || pid <= 0
+                    || token[1] != uid
+                    || token[2] != gid
+                    || token[5] != pid as u32
+                {
+                    return None;
+                }
+                let requirement_string = OwnedCf::new(CFStringCreateWithBytes(
+                    ptr::null(),
+                    requirement.as_ptr(),
+                    requirement.len() as isize,
+                    0x0800_0100,
+                    0,
+                ))?;
+                let mut compiled = ptr::null();
+                if SecRequirementCreateWithString(requirement_string.0, 0, &mut compiled) != 0 {
+                    return None;
+                }
+                let compiled = OwnedCf::new(compiled)?;
+                let data = OwnedCf::new(CFDataCreate(
+                    ptr::null(),
+                    token.as_ptr().cast(),
+                    size_of::<Guest>() as isize,
+                ))?;
+                let attrs = OwnedCf::new(CFDictionaryCreate(
+                    ptr::null(),
+                    &kSecGuestAttributeAudit,
+                    &data.0,
+                    1,
+                    ptr::null(),
+                    ptr::null(),
+                ))?;
+                let mut guest = ptr::null();
+                if SecCodeCopyGuestWithAttributes(ptr::null(), attrs.0, 0, &mut guest) != 0 {
+                    return None;
+                }
+                let guest = OwnedCf::new(guest)?;
+                if SecCodeCheckValidity(guest.0, 0, compiled.0) != 0 {
+                    return None;
+                }
+            }
+            Some(token)
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub(crate) struct Envelope {
+            w4_review: Begin,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+        enum Begin {
+            Guard {},
+        }
+
+        #[derive(Deserialize)]
+        #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+        enum Request {
+            Refresh {},
+            Verified { nonce: [u8; 32], review: Review },
+        }
+
+        #[derive(Serialize)]
+        #[serde(tag = "op", rename_all = "snake_case")]
+        enum Reply {
+            Challenge { nonce: [u8; 32], review: Review },
+            Active {},
+        }
+
+        pub(crate) fn gate() -> Arc<Gate> {
+            let review = match (STAMP, REQUIREMENT) {
+                (Some(stamp), Some(_)) => serde_json::from_str(stamp).ok(),
+                _ => None,
+            };
+            Arc::new(Gate::new(review))
+        }
+
+        struct CloseOnDrop(Arc<Gate>, Uuid);
+
+        impl Drop for CloseOnDrop {
+            fn drop(&mut self) {
+                self.0.close(self.1);
+            }
+        }
+
+        async fn write(stream: &mut UnixStream, reply: Reply) -> Result<()> {
+            let mut frame = serde_json::to_vec(&reply)?;
+            frame.push(b'\n');
+            timeout(IO_TIMEOUT, stream.write_all(&frame)).await??;
+            Ok(())
+        }
+
+        pub(crate) async fn serve(
+            stream: &mut UnixStream,
+            gate: Arc<Gate>,
+            envelope: Envelope,
+        ) -> Result<Vec<u8>> {
+            let Begin::Guard {} = envelope.w4_review;
+            ensure!(
+                gate.review.is_some(),
+                "Reviewed Wi-Fi Runtime access is unavailable"
+            );
+            let fd = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            ensure!(fd >= 0, "Review peer descriptor unavailable");
+            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            let id = Uuid::new_v4();
+            gate.connect(id, Arc::new(move || verify_peer(&fd)))
+                .context("Review helper denied")?;
+            let _retire = CloseOnDrop(gate.clone(), id);
+            loop {
+                let now = Instant::now();
+                let challenge = gate
+                    .challenge(id, now, || {
+                        let mut nonce = [0u8; 32];
+                        unsafe { libc::arc4random_buf(nonce.as_mut_ptr().cast(), nonce.len()) };
+                        nonce
+                    })
+                    .context("Review challenge denied")?;
+                write(
+                    stream,
+                    Reply::Challenge {
+                        nonce: challenge.nonce,
+                        review: challenge.review,
+                    },
+                )
+                .await?;
+                let response =
+                    read_frame_within(stream, super::super::REQUEST_LIMIT, LIFETIME).await?;
+                let Request::Verified { nonce, review } = serde_json::from_slice(&response)? else {
+                    anyhow::bail!("Expected a verified review response");
+                };
+                gate.admit(id, Instant::now(), Challenge { nonce, review })
+                    .context("Review response denied")?;
+                write(stream, Reply::Active {}).await?;
+                let request =
+                    read_frame_within(stream, super::super::REQUEST_LIMIT, REFRESH_START).await?;
+                ensure!(
+                    matches!(serde_json::from_slice(&request)?, Request::Refresh {}),
+                    "Expected a review refresh"
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod w1_create_tests {
     include!("w1_create_tests.rs");
@@ -4367,9 +4973,17 @@ impl Drop for AgentLock {
 }
 
 async fn read_frame<R: AsyncRead + Unpin>(stream: &mut R, limit: usize) -> Result<Vec<u8>> {
+    read_frame_within(stream, limit, IO_TIMEOUT).await
+}
+
+async fn read_frame_within<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    limit: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
     let mut frame = Vec::new();
     let mut reader = BufReader::new(stream.take((limit + 1) as u64));
-    tokio::time::timeout(IO_TIMEOUT, reader.read_until(b'\n', &mut frame))
+    tokio::time::timeout(timeout, reader.read_until(b'\n', &mut frame))
         .await
         .context("IPC read timeout")??;
     ensure!(
@@ -6000,7 +6614,7 @@ async fn dispatch(
 ) -> Result<Vec<u8>> {
     let envelope = serde_json::from_slice::<serde_json::Value>(bytes)?;
     ensure!(
-        envelope.get("wifi_owner").is_none(),
+        envelope.get("wifi_owner").is_none() && envelope.get("w4_review").is_none(),
         "invalid or unavailable Wi-Fi owner request"
     );
     #[cfg(debug_assertions)]
@@ -6126,6 +6740,8 @@ async fn serve_local_with_check_in(
     let shutdown = Arc::new(tokio::sync::Notify::new());
     #[cfg(target_os = "macos")]
     let wifi_owner = wifi.as_ref().map(wifi_listener::OwnerListener::handle);
+    #[cfg(target_os = "macos")]
+    let review_gate = wifi.as_ref().map(wifi_listener::OwnerListener::review_gate);
     eprintln!("local runtime spike listening; remote execution disabled");
     loop {
         tokio::select! {
@@ -6150,6 +6766,8 @@ async fn serve_local_with_check_in(
                 let shutdown = shutdown.clone();
                 #[cfg(target_os = "macos")]
                 let wifi_owner = wifi_owner.clone();
+                #[cfg(target_os = "macos")]
+                let review_gate = review_gate.clone();
                 jobs.spawn(async move {
                     let _permit = permit;
                     let result: Result<Vec<u8>> = async {
@@ -6161,6 +6779,13 @@ async fn serve_local_with_check_in(
                             return check_in
                                 .respond(&mut stream, &bytes, _registration_socket, &creations, &engine.stops, &shutdown)
                                 .await;
+                        }
+                        #[cfg(target_os = "macos")]
+                        if !_registration_socket
+                            && let Some(gate) = review_gate
+                            && let Ok(request) = serde_json::from_slice::<w4_review_gate::mac::Envelope>(&bytes)
+                        {
+                            return w4_review_gate::mac::serve(&mut stream, gate, request).await;
                         }
                         #[cfg(target_os = "macos")]
                         if !_registration_socket

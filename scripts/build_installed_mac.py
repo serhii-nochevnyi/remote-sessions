@@ -280,9 +280,11 @@ def self_test() -> None:
     print("W3 installed builder self-test: PASS")
 
 
-def build(record_path=None, w1_debug_app=None) -> None:
+def build(record_path=None, w1_debug_app=None, *, reviewed=None) -> Path:
     if sys.platform != "darwin":
         raise ValueError("The installed macOS build requires a Mac")
+    if reviewed is not None and record_path is not None:
+        raise ValueError("Reviewed trials use their own staging record")
     if record_path is not None:
         record_path = private_path(record_path)
         source = source_identity()
@@ -294,12 +296,24 @@ def build(record_path=None, w1_debug_app=None) -> None:
     run_id = str(uuid.uuid4()) if record_path is not None else None
     target = build_root / run_id if run_id else ROOT / "target"
     env = {**os.environ, "CARGO_TARGET_DIR": str(target)}
+    for key in ("RS_W4_REVIEW_STAMP", "RS_W4_HELPER_REQUIREMENT"):
+        env.pop(key, None)
+    if reviewed is not None:
+        for key in ("APPLE_SIGNING_IDENTITY", "APPLE_CERTIFICATE", "APPLE_CERTIFICATE_PASSWORD"):
+            env.pop(key, None)
+    host_env = env if reviewed is None else {
+        **env,
+        "RS_W4_REVIEW_STAMP": json.dumps(reviewed["review"], separators=(",", ":"), sort_keys=True),
+        "RS_W4_HELPER_REQUIREMENT": reviewed["requirement"],
+    }
+    host_target = ["--target", "aarch64-apple-darwin"] if reviewed is not None else []
+    host_profile = target / "aarch64-apple-darwin/release" if reviewed is not None else target / "release"
     with tempfile.TemporaryDirectory(prefix="build-", dir=build_root) as scratch:
         subprocess.run(
-            ["cargo", "build", "--locked", "--release", "-p", "remote-sessions-host", "--bin", "host-agent"],
-            cwd=ROOT, env=env, check=True,
+            ["cargo", "build", "--locked", "--release", "-p", "remote-sessions-host", "--bin", "host-agent", *host_target],
+            cwd=ROOT, env=host_env, check=True,
         )
-        overlay = stage(Path(scratch), target / "release/host-agent", ROOT / "config/tmux.conf")
+        overlay = stage(Path(scratch), host_profile / "host-agent", ROOT / "config/tmux.conf")
         app_env = env if record_path is None else {
             **env, "CARGO_PROFILE_RELEASE_DEBUG": "2", "CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO": "packed",
             "CARGO_PROFILE_RELEASE_STRIP": "none", "RS_INSTALLED_VIEW_WITNESS": "1",
@@ -310,6 +324,21 @@ def build(record_path=None, w1_debug_app=None) -> None:
         )
         app = target / "release/bundle/macos" / APP
         validate_bundle(app, overlay)
+        if reviewed is not None:
+            contents = app / "Contents"
+            helper = contents / "Helpers/w4-review-helper"
+            helper.parent.mkdir()
+            shutil.copy2(reviewed["helper"], helper)
+            shutil.copytree(reviewed["verifier"], contents / "Resources/W4Verifier")
+            agent = contents / "Resources/host-agent"
+            sign = ["/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp",
+                    "--sign", reviewed["signing_identity"]]
+            subprocess.run([*sign, "--identifier", "dev.remotesessions.w4-host-agent", agent], check=True)
+            subprocess.run([*sign, app], check=True)
+            for binary in (app, agent, helper):
+                subprocess.run(["/usr/bin/codesign", "--verify", "--strict", binary], check=True)
+            subprocess.run(["/usr/bin/codesign", "--verify", "--strict",
+                            f"-R={reviewed['requirement']}", helper], check=True)
         if record_path is not None:
             if source_identity() != source:
                 raise ValueError("Product source changed during the build")
@@ -346,6 +375,7 @@ def build(record_path=None, w1_debug_app=None) -> None:
             })
             print(f"W3_BUILD_RECORD_SHA256={digest}")
     print(app)
+    return app
 
 
 if __name__ == "__main__":

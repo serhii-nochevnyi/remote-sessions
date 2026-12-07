@@ -58,6 +58,10 @@ pub(super) trait ObserverAuthority: Send + Sync + 'static {
     fn control(&self) -> Option<ControlAuthority<'_>> {
         None
     }
+
+    fn live(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Clone)]
@@ -69,14 +73,18 @@ pub(super) struct InstalledObserver {
 
 impl InstalledObserver {
     #[cfg(target_os = "macos")]
-    pub(super) fn for_listener(engine: Arc<Engine>, catalog: CatalogLane) -> Option<Self> {
-        // @security: Only the reviewed activation in 04-09 can authorize real Runtime data.
-        const REVIEWED_RUNTIME_ACCESS: bool = false;
-        REVIEWED_RUNTIME_ACCESS.then_some(Self {
+    pub(super) fn for_listener(engine: Arc<Engine>, catalog: CatalogLane) -> Self {
+        Self {
             engine,
             catalog,
             listener: None,
-        })
+        }
+    }
+
+    fn listener_live(&self) -> bool {
+        self.listener
+            .as_ref()
+            .is_some_and(|listener| listener.listening.load(Ordering::Acquire))
     }
 
     pub(super) fn with_listener_control(
@@ -90,27 +98,37 @@ impl InstalledObserver {
 
 impl ObserverAuthority for InstalledObserver {
     async fn inventory(&self, after: Option<Uuid>) -> Result<InventoryPage> {
+        ensure!(self.listener_live(), "Reviewed Wi-Fi listener unavailable");
         self.engine.wifi_inventory(&self.catalog, after).await
     }
 
     async fn resolve(&self, target: ManagedTarget) -> Result<ProvenObserver> {
+        ensure!(self.listener_live(), "Reviewed Wi-Fi listener unavailable");
         self.engine
             .wifi_observer_target(&self.catalog, target)
             .await
     }
 
     fn open(&self, target: &ProvenObserver) -> Result<impl Read + Send + 'static> {
+        ensure!(self.listener_live(), "Reviewed Wi-Fi listener unavailable");
         self.engine
             .wifi_observer_attachment(target)?
             .launch_observer()
     }
 
     fn control(&self) -> Option<ControlAuthority<'_>> {
+        if !self.listener_live() {
+            return None;
+        }
         Some(ControlAuthority::installed(
             &self.engine,
             &self.catalog,
             self.listener.as_deref()?,
         ))
+    }
+
+    fn live(&self) -> bool {
+        self.listener_live()
     }
 }
 
@@ -331,6 +349,7 @@ fn status(scope: Option<ObserverScope>, status: ObserverStatus) -> ObserverMessa
 pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     mut channel: Channel<S>,
     authority: impl ObserverAuthority,
+    approved: impl Fn() -> bool + Send,
 ) -> Result<(), WireError> {
     let mut connection = Connection {
         peer: ControlPeer {
@@ -365,6 +384,9 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             })
             .await?;
+        if !approved() || !authority.live() {
+            return Err(WireError::Closed);
+        }
         let reply = match event {
             ObserverEvent::Message(message) => {
                 let deadline = channel.observer_deadline();
@@ -385,6 +407,9 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 continue;
             }
         };
+        if !approved() || !authority.live() {
+            return Err(WireError::Closed);
+        }
         channel.send_observer(reply).await?;
     }
 }
