@@ -307,7 +307,7 @@ pub(super) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     tokio::select! {
         biased;
         _ = retired => Err(WireError::Closed),
-        // The channel's frame deadlines do not cover time spent waiting on the catalog.
+        // @invariant: Channel frame deadlines do not cover time spent waiting on the catalog.
         _ = sleep_until(expires) => Err(WireError::Timeout),
         result = async {
             let stage = pairing.admit(id, pin).await?;
