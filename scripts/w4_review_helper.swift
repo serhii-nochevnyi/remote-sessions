@@ -56,6 +56,26 @@ private struct Settings: Decodable {
     let expected_verifier_install_sha256: String
 }
 
+private struct InstalledAppIdentity {
+    let cdhash: String
+    let executableSHA256: String
+
+    init(environment: [String: String]) throws {
+        guard let cdhash = environment["RS_W4_OUTER_APP_CDHASH"],
+              let executableSHA256 = environment["RS_W4_OUTER_APP_EXECUTABLE_SHA256"],
+              matches(cdhash, #"\A[0-9a-f]{40}\z"#),
+              matches(executableSHA256, #"\A[0-9a-f]{64}\z"#)
+        else { throw Hold("The installed trial launcher must supply the staged Mac app identity") }
+        self.cdhash = cdhash
+        self.executableSHA256 = executableSHA256
+    }
+
+    func verifyExecutable(_ executable: URL) throws {
+        let digest = try hash(executable, max: Int.max)
+        try require(digest == executableSHA256, "Installed outer Mac executable differs from the staged app")
+    }
+}
+
 private struct Gate: Decodable {
     struct Architecture: Decodable { let verdict: String }
     struct Code: Decodable {
@@ -179,9 +199,17 @@ private func hash(_ url: URL, max: Int) throws -> String {
     var info = stat()
     try require(fstat(fd, &info) == 0 && info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG)
         && info.st_size > 0 && info.st_size <= max, "Invalid verifier input file")
-    let data = try file.read(upToCount: max + 1) ?? Data()
-    try require(data.count == info.st_size, "Verifier input size changed")
-    return hex(SHA256.hash(data: data))
+    var digest = SHA256()
+    var remaining = Int(info.st_size)
+    while remaining > 0 {
+        guard let data = try file.read(upToCount: min(remaining, 1024 * 1024)), !data.isEmpty
+        else { throw Hold("Verifier input size changed") }
+        digest.update(data: data)
+        remaining -= data.count
+    }
+    let trailing = try file.read(upToCount: 1)
+    try require(trailing?.isEmpty ?? true, "Verifier input size changed")
+    return hex(digest.finalize())
 }
 
 private func codeRequirement(_ expression: String) throws -> SecRequirement {
@@ -398,7 +426,34 @@ private final class Verifier {
         }
     }
 
-    func verify(executable: URL) throws -> Review {
+    func verifyInstalledApp(executable: URL, expected: InstalledAppIdentity) throws {
+        let contents = executable.deletingLastPathComponent().deletingLastPathComponent()
+        let app = contents.deletingLastPathComponent()
+        try require(app.path == "/Applications/Remote Sessions.app", "Use the installed Mac application")
+        let host = contents.appendingPathComponent("Resources/host-agent")
+        try requireInstalledCustody(app, helper: executable, host: host)
+        let macOS = contents.appendingPathComponent("MacOS", isDirectory: true)
+        let _ = try requireRetainedEntry(contents.appendingPathComponent("Info.plist"), directory: false)
+        let _ = try requireRetainedEntry(macOS, directory: true)
+        guard let binary = Bundle(url: app)?.executableURL,
+              binary.deletingLastPathComponent().path == macOS.path
+        else { throw Hold("Installed outer Mac executable unavailable") }
+        let _ = try requireRetainedEntry(binary, directory: false)
+        let anchor = "anchor apple generic and certificate leaf[subject.OU] = \"\(settings.team)\""
+        let appRequirement = "\(anchor) and identifier \"dev.remotesessions.app\" and cdhash H\"\(expected.cdhash)\""
+        try validateCode(app, requirement: appRequirement,
+            flags: SecCSFlags(rawValue: UInt32(kSecCSStrictValidate | kSecCSCheckNestedCode)))
+        try expected.verifyExecutable(binary)
+        let requirement = "\(anchor) and identifier \"\(helperID)\""
+        let installed = try validateCode(executable, requirement: requirement,
+            flags: SecCSFlags(rawValue: UInt32(kSecCSStrictValidate)))
+        try validateRunningHelper(installed, requirement: requirement)
+        try validateCode(host,
+            requirement: "\(anchor) and identifier \"dev.remotesessions.w4-host-agent\"",
+            flags: SecCSFlags(rawValue: UInt32(kSecCSStrictValidate)))
+    }
+
+    func verify(executable: URL, installedApp: InstalledAppIdentity? = nil) throws -> Review {
         let source = settings.source
         for oid in [source.head, source.base, source.tree] {
             try require(matches(oid, #"\A[0-9a-f]{40}\z"#), "Invalid source object ID")
@@ -407,21 +462,8 @@ private final class Verifier {
         #if W4_PREFLIGHT
         try verifyTools(retained: false)
         #else
-        let contents = executable.deletingLastPathComponent().deletingLastPathComponent()
-        let app = contents.deletingLastPathComponent()
-        try require(app.path == "/Applications/Remote Sessions.app", "Use the installed Mac application")
-        let host = contents.appendingPathComponent("Resources/host-agent")
-        try requireInstalledCustody(app, helper: executable, host: host)
-        let anchor = "anchor apple generic and certificate leaf[subject.OU] = \"\(settings.team)\""
-        try validateCode(app, requirement: "\(anchor) and identifier \"dev.remotesessions.app\"",
-            flags: SecCSFlags(rawValue: UInt32(kSecCSStrictValidate | kSecCSCheckNestedCode)))
-        let requirement = "\(anchor) and identifier \"\(helperID)\""
-        let installed = try validateCode(executable, requirement: requirement,
-            flags: SecCSFlags(rawValue: UInt32(kSecCSStrictValidate)))
-        try validateRunningHelper(installed, requirement: requirement)
-        try validateCode(host,
-            requirement: "\(anchor) and identifier \"dev.remotesessions.w4-host-agent\"",
-            flags: SecCSFlags(rawValue: UInt32(kSecCSStrictValidate)))
+        guard let installedApp else { throw Hold("Missing staged Mac app identity") }
+        try verifyInstalledApp(executable: executable, expected: installedApp)
         try verifyTools(retained: true)
         #endif
         let path = "repos/\(repository)/pulls/\(source.pr)"
@@ -576,6 +618,8 @@ private struct Main {
             try FileHandle.standardOutput.write(contentsOf: result + Data([10]))
             #else
             guard let expected = settings.review else { throw Hold("Missing signed review identity") }
+            let installedApp = try InstalledAppIdentity(environment: ProcessInfo.processInfo.environment)
+            try verifier.verifyInstalledApp(executable: executable, expected: installedApp)
             let socket = try Socket(home: verifier.home)
             try socket.write(Data(#"{"w4_review":{"op":"guard"}}"#.utf8))
             var activated = false
@@ -583,11 +627,14 @@ private struct Main {
                 let challenge = try socket.read(Challenge.self)
                 try require(challenge.op == "challenge" && challenge.nonce.count == 32
                     && challenge.review == expected, "Host challenge does not name this signed candidate")
-                let review = try verifier.verify(executable: executable)
+                let review = try verifier.verify(executable: executable, installedApp: installedApp)
                 try require(review == expected, "Live review does not name this signed candidate")
                 try socket.write(JSONEncoder().encode(Verified(nonce: challenge.nonce, review: review)))
                 let status = try socket.read(Status.self)
                 try require(status.op == "active", "Installed host denied review authorization")
+                if !activated {
+                    print("W4 staged Mac app arm64 CDHash \(installedApp.cdhash), executable SHA-256 \(installedApp.executableSHA256)")
+                }
                 print(activated ? "W4 review guard refreshed" : "W4 review guard activated")
                 fflush(stdout)
                 activated = true
@@ -626,6 +673,16 @@ private func testCustody() throws {
     try expectHold { _ = try requireRetainedEntry(helper, directory: false) }
     try replacement.write(to: helper, options: .atomic)
     try expectHold { _ = try requireRetainedEntry(helper, directory: false) }
+
+    let outerApp = root.appendingPathComponent("signed-app-executable")
+    try original.write(to: outerApp)
+    let environment = ["RS_W4_OUTER_APP_CDHASH": String(repeating: "a", count: 40),
+        "RS_W4_OUTER_APP_EXECUTABLE_SHA256": hex(SHA256.hash(data: original))]
+    try expectHold { _ = try InstalledAppIdentity(environment: [:]) }
+    let expectedApp = try InstalledAppIdentity(environment: environment)
+    try expectedApp.verifyExecutable(outerApp)
+    try replacement.write(to: outerApp)
+    try expectHold { try expectedApp.verifyExecutable(outerApp) }
 
     let tools = root.appendingPathComponent("W4Verifier")
     var digests: [String: String] = [:]

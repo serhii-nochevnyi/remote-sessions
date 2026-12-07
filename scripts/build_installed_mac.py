@@ -335,7 +335,8 @@ def build(record_path=None, w1_debug_app=None, *, reviewed=None) -> Path:
                     "--sign", reviewed["signing_identity"]]
             subprocess.run([*sign, "--identifier", "dev.remotesessions.w4-host-agent", agent], check=True)
             subprocess.run([*sign, app], check=True)
-            for binary in (app, agent, helper):
+            subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app], check=True)
+            for binary in (agent, helper):
                 subprocess.run(["/usr/bin/codesign", "--verify", "--strict", binary], check=True)
             subprocess.run(["/usr/bin/codesign", "--verify", "--strict",
                             f"-R={reviewed['requirement']}", helper], check=True)
