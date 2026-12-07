@@ -118,17 +118,33 @@ pub(crate) struct WriterAdmission<'a> {
     pub submission: MutexGuard<'a, ()>,
     pub observer: Option<WifiWriterAttachment<'a>>,
     pub revalidate_attachment: Box<dyn FnOnce() -> Result<()> + Send + 'a>,
-    pub probe_submission: Box<dyn FnOnce() -> Result<bool> + Send + 'a>,
+    pub probe_submission: Box<dyn FnOnce() -> Result<WriterSubmissionProbe> + Send + 'a>,
+}
+
+pub(crate) enum WriterSubmissionProbe {
+    Ready,
+    FenceRead,
 }
 
 impl<'a> WriterAdmission<'a> {
     fn into_submission_guard(self) -> Result<Option<MutexGuard<'a, ()>>> {
-        (self.revalidate_attachment)()?;
+        let Self {
+            submission,
+            observer,
+            revalidate_attachment,
+            probe_submission,
+        } = self;
         // @contract: EOF during revalidation requires a second read fence before submission.
-        if !(self.probe_submission)()? {
-            return Ok(None);
+        match revalidate_attachment().and_then(|()| probe_submission()) {
+            Ok(WriterSubmissionProbe::Ready) => Ok(Some(submission)),
+            Ok(WriterSubmissionProbe::FenceRead) => Ok(None),
+            Err(error) => {
+                if let Some(observer) = observer {
+                    observer.retire();
+                }
+                Err(error)
+            }
         }
-        Ok(Some(self.submission))
     }
 }
 
@@ -8560,7 +8576,7 @@ mod tests {
                             listener.listening.load(Ordering::Acquire),
                             "listener retired"
                         );
-                        Ok(true)
+                        Ok(WriterSubmissionProbe::Ready)
                     }),
                 })
             })

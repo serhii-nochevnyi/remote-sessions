@@ -1,7 +1,10 @@
 use super::{Connection, ObserverAuthority, ReadFence, ReadState, View};
 use crate::{
     catalog::{CatalogLane, ServerGeneration},
-    engine::{Engine, InputOutcome, WifiWriterAttachment, WriterAdmission, WriterCheckFuture},
+    engine::{
+        Engine, InputOutcome, WifiWriterAttachment, WriterAdmission, WriterCheckFuture,
+        WriterSubmissionProbe,
+    },
     model::{CommittedGeometry, Response, TerminalTarget},
     wifi_listener::ListenerControl,
 };
@@ -85,15 +88,15 @@ impl PeerAdmission<'_> {
         self.check()
     }
 
-    fn probe_submission(&self, control: &ControlAuthority<'_>) -> Result<bool> {
+    fn probe_submission(&self, control: &ControlAuthority<'_>) -> Result<WriterSubmissionProbe> {
         ensure!(control.runtime_admitted(), "Wi-Fi listener is unavailable");
-        let state = self.read_fence.map(|fence| (fence.probe)());
-        ensure!(
-            !matches!(state, Some(ReadState::Closed)),
-            "Wi-Fi peer closed"
-        );
+        let probe = match self.read_fence.map(|fence| (fence.probe)()) {
+            Some(ReadState::Closed) => anyhow::bail!("Wi-Fi peer closed"),
+            Some(ReadState::Data) => WriterSubmissionProbe::FenceRead,
+            Some(ReadState::Idle) | None => WriterSubmissionProbe::Ready,
+        };
         self.check()?;
-        Ok(!matches!(state, Some(ReadState::Data)))
+        Ok(probe)
     }
 }
 
@@ -259,10 +262,9 @@ impl View {
                 && server == self.proof.server
                 && committed == self.proof.committed;
             Box::pin(async move {
-                let retire = move |_: &anyhow::Error| {
+                admission.fence_read().await.inspect_err(|_| {
                     self.attachment_lost.store(true, Ordering::Release);
-                };
-                admission.fence_read().await.inspect_err(retire)?;
+                })?;
                 let verified = tokio::select! {
                     biased;
                     _ = admission.ended() => {
@@ -294,15 +296,11 @@ impl View {
                         lost: &self.attachment_lost,
                     }),
                     revalidate_attachment: Box::new(move || {
-                        self.require_attachment(
-                            authority
-                                .revalidate_writer_binding(&self.client, &self.proof)
-                                .is_ok(),
-                        )
+                        authority.revalidate_writer_binding(&self.client, &self.proof)?;
+                        ensure!(self.attachment_live(), "Wi-Fi writer attachment changed");
+                        Ok(())
                     }),
-                    probe_submission: Box::new(move || {
-                        admission.probe_submission(control).inspect_err(retire)
-                    }),
+                    probe_submission: Box::new(move || admission.probe_submission(control)),
                 })
             })
         }
@@ -726,6 +724,10 @@ mod tests {
                 WriterAction::Input(Some("rs-input-rejected")),
                 InputDisposition::Rejected,
             ),
+            (
+                WriterAction::Input(Some("rs-observer-changed")),
+                InputDisposition::Rejected,
+            ),
             (WriterAction::Input(Some("")), InputDisposition::Unknown),
         ] {
             let engine_reply = match action {
@@ -734,6 +736,8 @@ mod tests {
                 _ => None,
             };
             let close_during_revalidation = engine_reply.is_none();
+            let retires_view =
+                close_during_revalidation || engine_reply == Some("rs-observer-changed");
             let buffered_close = matches!(action, WriterAction::InputWithBufferedClose);
             let transport_change = match action {
                 WriterAction::InputWithBufferedClose => TransportChange::BufferAndClose,
@@ -910,10 +914,7 @@ mod tests {
             assert!(matches!(inspect_transport(), ReadState::Closed));
             assert!(connection.retired.has_changed().is_ok());
             let view = connection.view.as_ref().unwrap();
-            assert_eq!(
-                view.attachment_lost.load(Ordering::Acquire),
-                close_during_revalidation
-            );
+            assert_eq!(view.attachment_lost.load(Ordering::Acquire), retires_view);
             assert_eq!(
                 view.grant.as_ref().map(|grant| grant.next_sequence),
                 (disposition == InputDisposition::Accepted).then_some(1)
@@ -931,7 +932,7 @@ mod tests {
                     disposition != InputDisposition::Accepted
                 );
             }
-            if close_during_revalidation {
+            if retires_view {
                 assert_eq!(
                     connection.retire_view().unwrap(),
                     ObserverMessage::Status {
