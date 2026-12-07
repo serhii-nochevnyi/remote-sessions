@@ -16,6 +16,10 @@ import { localClient, runtimeTitle, TerminalDelivery, validSessionTitle, workspa
 import type { CreateStatus, DesktopSessionHistoryRow, Inventory, LocalCreate, ProviderReadiness, RuntimeInfo, SessionHistoryRow, StopIdentity } from "./local-client";
 import { historyStopPresentation, localDiagnostics, matchesStopHistory, recoveryActions } from "./local-product.ts";
 import type { LocalServiceStatus, StopClaim } from "./local-product.ts";
+import { WifiOwner } from "./WifiOwner";
+import { WifiPhone } from "./WifiPhone";
+import { wifiPhoneClient } from "./wifi-client.ts";
+import type { WifiPhoneStatus } from "./wifi-client.ts";
 import "./App.css";
 
 const serviceIssues = {
@@ -37,104 +41,6 @@ const serviceCommands = {
   repair: "local_repair_agent",
 } as const;
 type ServiceAction = keyof typeof serviceCommands;
-
-type WifiAddress = { readonly interface: string; readonly index: number; readonly address: string };
-type WifiOwnerRequest = { readonly op: "status" | "disable" }
-  | { readonly op: "enable"; readonly selection: WifiAddress };
-type WifiOwnerReply = {
-  readonly candidates: readonly WifiAddress[];
-  readonly endpoint: string | null;
-  readonly issue: keyof typeof wifiIssues | null;
-};
-
-const wifiIssues = {
-  address_unavailable: "Вибрана адреса Wi-Fi більше не доступна.",
-  already_enabled: "Спочатку вимкніть поточний порт Wi-Fi.",
-  bind_failed: "Не вдалося відкрити порт на вибраній адресі.",
-  interface_lost: "Підключення Wi-Fi або його адреса змінилися. Порт закрито.",
-  listener_failed: "Порт Wi-Fi закрито через помилку з’єднання.",
-} as const;
-
-function wifiAddressKey(address: WifiAddress): string {
-  return `${address.interface}/${address.index}/${address.address}`;
-}
-
-function WifiListenerControls() {
-  const [status, setStatus] = useState<WifiOwnerReply | null>(null);
-  const [selection, setSelection] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [unavailable, setUnavailable] = useState(false);
-  const mutation = useRef(false);
-  const revision = useRef(0);
-
-  const exchange = useCallback(async (request: WifiOwnerRequest) => {
-    if (mutation.current) return;
-    const changing = request.op !== "status";
-    if (changing) {
-      mutation.current = true;
-      setBusy(true);
-    }
-    const current = ++revision.current;
-    try {
-      const reply = await invoke<WifiOwnerReply>("wifi_owner_listener", { request });
-      if (current !== revision.current) return;
-      setStatus(reply);
-      setUnavailable(false);
-      setSelection(previous => reply.candidates.some(address => wifiAddressKey(address) === previous) ? previous : "");
-    } catch {
-      if (current === revision.current) setUnavailable(true);
-    } finally {
-      if (changing && current === revision.current) {
-        mutation.current = false;
-        setBusy(false);
-      }
-    }
-  }, []);
-
-  useEffect(() => {
-    let active = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const refresh = async () => {
-      await exchange({ op: "status" });
-      if (active) timer = setTimeout(() => void refresh(), 2_000);
-    };
-    void refresh();
-    return () => {
-      active = false;
-      revision.current += 1;
-      clearTimeout(timer);
-    };
-  }, [exchange]);
-
-  const selected = status?.candidates.find(address => wifiAddressKey(address) === selection);
-  const endpoint = status?.endpoint;
-  const message = unavailable ? "Не вдалося перевірити стан порту Wi-Fi."
-    : endpoint ? `Порт Wi-Fi відкрито · ${endpoint}`
-    : status?.issue ? wifiIssues[status.issue]
-    : status?.candidates.length === 0 ? "Немає доступних приватних адрес Wi-Fi."
-    : status ? "Порт Wi-Fi закрито." : "Перевіряємо адреси Wi-Fi…";
-  return <section aria-label="Приватний Wi-Fi" style={{ marginTop: 12 }}>
-    {status && status.candidates.length > 0 && <>
-      <label htmlFor="wifi-owner-address">Приватна адреса Wi-Fi</label>
-      <select id="wifi-owner-address" value={selection} style={{ display: "block", width: "100%" }}
-        disabled={busy || unavailable || !!endpoint}
-        onChange={event => setSelection(event.currentTarget.value)}>
-        <option value="">Виберіть адресу</option>
-        {status.candidates.map(address => {
-          const key = wifiAddressKey(address);
-          return <option key={key} value={key}>{address.address} · {address.interface}</option>;
-        })}
-      </select>
-    </>}
-    <small role="status">{message}</small>
-    <div className="terminal-controls">
-      <button type="button" disabled={busy || unavailable || !!endpoint || !selected}
-        onClick={() => selected && void exchange({ op: "enable", selection: selected })}>Увімкнути</button>
-      <button type="button" disabled={busy || (!endpoint && !unavailable)}
-        onClick={() => void exchange({ op: "disable" })}>Вимкнути</button>
-    </div>
-  </section>;
-}
 
 function serviceReady(status: LocalServiceStatus | null): boolean {
   return status?.setup === "lab" || (status?.setup === "complete" && status.agent_ready &&
@@ -334,6 +240,29 @@ function PanelTerminal(props: Omit<ComponentProps<typeof TerminalView>, "deliver
 }
 
 export default function App() {
+  return isTauri() && navigator.userAgent.includes("iPhone") ? <PhoneProduct /> : <LocalApp />;
+}
+
+function PhoneProduct() {
+  const [status, setStatus] = useState<WifiPhoneStatus | null | undefined>(undefined);
+
+  useEffect(() => {
+    let active = true;
+    void wifiPhoneClient.probe().then(result => {
+      if (active) setStatus(result);
+    });
+    return () => { active = false; };
+  }, []);
+
+  if (status) return <WifiPhone initialStatus={status} />;
+  return <main className="app">
+    <header className="titlebar"><strong>Remote Sessions</strong></header>
+    <p role="status" className="notice">{status === undefined ? "Перевіряємо підключення Wi-Fi…"
+      : "Пряме підключення Wi-Fi недоступне в цьому застосунку."}</p>
+  </main>;
+}
+
+function LocalApp() {
   const [createOpen, setCreateOpen] = useState(false);
   const createButton = useRef<HTMLButtonElement>(null);
   const sidebar = useRef<HTMLElement>(null);
@@ -1622,7 +1551,7 @@ export default function App() {
             <small>Claude Code · {diagnostics.providers.claude_code}</small>
             <small>Codex · {diagnostics.providers.codex}</small>
             {services?.agent_ready && <small>Сховище сесій · {services.catalog_ready ? "Готове" : "Недоступне"}</small>}
-            {services && <WifiListenerControls />}
+            {services && <WifiOwner />}
             {!showServicePanel && <>
               {serviceMessage && <small role="status">{serviceMessage}</small>}
               {serviceControls(false)}
