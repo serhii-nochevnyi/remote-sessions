@@ -1244,6 +1244,40 @@ pub(crate) fn canonical_tmux_id(value: &str, prefix: char) -> bool {
     })
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn verify_wifi_client_sample(
+    sample: &str,
+    client: &crate::wifi_observer::ObserverClient,
+    target: &TerminalTarget,
+    server: ServerGeneration,
+) -> Result<bool> {
+    let pid = client.pid.to_string();
+    let mut matched = false;
+    for line in sample.lines() {
+        let mut fields = line.splitn(7, '|');
+        let observed_pid = fields.next().unwrap_or_default();
+        let observed_tty = fields.next().unwrap_or_default();
+        if observed_pid != pid && Path::new(observed_tty) != client.tty {
+            continue;
+        }
+        ensure!(
+            !matched
+                && observed_pid == pid
+                && Path::new(observed_tty) == client.tty
+                && fields.next() == Some(target.session.as_str())
+                && fields.next() == Some(target.window.as_str())
+                && fields.next() == Some(target.pane.as_str())
+                && fields
+                    .next()
+                    .is_some_and(|flags| flags.split(',').any(|flag| flag == "ignore-size"))
+                && fields.next().and_then(generation) == Some(server),
+            "Observer tmux client attachment changed"
+        );
+        matched = true;
+    }
+    Ok(matched)
+}
+
 fn pane_identity(fields: &[&str]) -> Option<PaneIdentity> {
     let [session, window, pane, pid] = fields else {
         return None;
@@ -1630,6 +1664,13 @@ fn process_start(pid: u32) -> Result<u64> {
         .nth(19)
         .context("Missing process start")?
         .parse()?)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn wifi_client_start(pid: u32) -> Result<u64> {
+    let start = process_start(pid)?;
+    ensure!(start > 0, "Observer client process identity unavailable");
+    Ok(start)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -3435,7 +3476,78 @@ impl Engine {
             .launched_identity()
             .context("Managed launch unresolved")?;
         let observed = self.observe_history_attempt(operation, &attempt).await?;
-        self.prove_history_live(operation, &observed.runtime).await
+        let read = self
+            .prove_history_live(operation, &observed.runtime)
+            .await?;
+        ensure!(
+            record
+                .stop
+                .as_ref()
+                .and_then(|stop| stop.witness.as_ref())
+                .is_none_or(|witness| {
+                    witness.terminal == read.target && witness.generation == read.server
+                }),
+            "Managed observer disagrees with the Stop witness"
+        );
+        Ok(read)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    async fn reconcile_wifi_history(
+        catalog: &CatalogLane,
+        records: &mut [HistoryRecord],
+    ) -> Result<()> {
+        let (indices, cursors): (Vec<_>, Vec<_>) = records
+            .iter()
+            .enumerate()
+            .filter_map(|(index, record)| {
+                let row = &record.row;
+                let identity = (index, row.session_id, row.runtime_id?);
+                Some((identity, record.stop_cursor()?))
+            })
+            .unzip();
+        let current = catalog
+            .run(move |db, _| {
+                // @invariant: Recheck the journal and exact managed identity in the
+                // same catalog lane job, after the asynchronous tmux probes.
+                let journal = db.history_stop_snapshot(&cursors)?;
+                indices
+                    .into_iter()
+                    .zip(journal)
+                    .map(
+                        |((index, session, runtime), (snapshot, intervening_stop))| {
+                            let exact = db.managed_history_exact(session, runtime)?;
+                            let current = exact.filter(|exact| {
+                                snapshot.as_ref().is_some_and(|snapshot| {
+                                    snapshot.same_runtime_proof(exact)
+                                        && snapshot.row.observation == exact.row.observation
+                                        && snapshot.stop == exact.stop
+                                })
+                            });
+                            Ok((index, current, intervening_stop))
+                        },
+                    )
+                    .collect::<std::result::Result<Vec<_>, _>>()
+            })
+            .await
+            .map_err(|issue| anyhow::anyhow!("Managed catalog reconciliation failed: {issue:?}"))?;
+
+        for (index, current, intervening_stop) in current {
+            let record = &mut records[index];
+            record.row.observation = match current {
+                Some(current) if record.same_runtime_proof(&current) => {
+                    if current.row.observation == HistoryObservation::ConfirmedExited {
+                        HistoryObservation::ConfirmedExited
+                    } else if !intervening_stop && record.stop == current.stop {
+                        record.row.observation
+                    } else {
+                        HistoryObservation::Unavailable
+                    }
+                }
+                _ => HistoryObservation::Unavailable,
+            };
+        }
+        Ok(())
     }
 
     #[cfg(any(target_os = "macos", test))]
@@ -3465,29 +3577,43 @@ impl Engine {
             })
             .await
             .map_err(|issue| anyhow::anyhow!("Managed inventory unavailable: {issue:?}"))?;
-        let mut rows = Vec::new();
         let deadline = AsyncInstant::now() + HISTORY_PAGE_BUDGET;
-        for record in page.rows {
-            if record.row.origin != HistoryOrigin::Managed {
-                continue;
+        let probe_deadline = deadline - HISTORY_STOP_PUBLICATION_BUDGET;
+        let mut records = page
+            .rows
+            .into_iter()
+            .filter(|record| record.row.origin == HistoryOrigin::Managed)
+            .collect::<Vec<_>>();
+        for record in &mut records {
+            if record.row.observation != HistoryObservation::ConfirmedExited
+                && AsyncInstant::now() < probe_deadline
+                && matches!(
+                    timeout_at(probe_deadline, self.wifi_history_geometry(record)).await,
+                    Ok(Ok(_))
+                )
+            {
+                record.row.observation = HistoryObservation::Running;
             }
-            let provider = match record.row.provider {
+        }
+        timeout_at(
+            deadline,
+            Self::reconcile_wifi_history(catalog, &mut records),
+        )
+        .await??;
+        let mut rows = Vec::new();
+        for HistoryRecord { row, .. } in records {
+            let provider = match row.provider {
                 Some(ProviderProfile::ClaudeCode) => ManagedProvider::ClaudeCode,
                 Some(ProviderProfile::Codex) => ManagedProvider::Codex,
                 None => continue,
             };
-            let (runtime, state) = if record.row.observation == HistoryObservation::ConfirmedExited
-            {
-                (record.row.runtime_id, ManagedState::Exited)
-            } else if let Ok(Ok(live)) =
-                timeout_at(deadline, self.wifi_history_geometry(&record)).await
-            {
-                (Some(live.target.runtime_id), ManagedState::Running)
-            } else {
-                (None, ManagedState::Unavailable)
+            let (runtime, state) = match row.observation {
+                HistoryObservation::ConfirmedExited => (row.runtime_id, ManagedState::Exited),
+                HistoryObservation::Running => (row.runtime_id, ManagedState::Running),
+                HistoryObservation::Unavailable => (None, ManagedState::Unavailable),
             };
             rows.push(ManagedSession {
-                session_id: *record.row.session_id.as_bytes(),
+                session_id: *row.session_id.as_bytes(),
                 runtime_id: runtime.map(|id| *id.as_bytes()),
                 provider,
                 state,
@@ -3504,22 +3630,34 @@ impl Engine {
     }
 
     #[cfg(any(target_os = "macos", test))]
-    pub(crate) async fn wifi_observer_target(
-        &self,
+    async fn wifi_observer_record(
         catalog: &CatalogLane,
         target: remote_sessions_protocol::wifi_wire::ManagedTarget,
-    ) -> Result<crate::wifi_observer::ProvenObserver> {
+    ) -> Result<HistoryRecord> {
         let session = Uuid::from_bytes(target.session_id);
         let runtime = Uuid::from_bytes(target.runtime_id);
-        let record = catalog
+        catalog
             .run(move |db, _| db.managed_history_exact(session, runtime))
             .await
             .map_err(|issue| anyhow::anyhow!("Managed observer unavailable: {issue:?}"))?
             .filter(|record| {
                 record.row.session_id == session && record.row.runtime_id == Some(runtime)
             })
-            .context("Exact managed Runtime is unavailable")?;
-        let read = self.wifi_history_geometry(&record).await?;
+            .context("Exact managed Runtime is unavailable")
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    async fn finish_wifi_observer(
+        catalog: &CatalogLane,
+        mut record: HistoryRecord,
+        read: GeometryReadback,
+    ) -> Result<crate::wifi_observer::ProvenObserver> {
+        record.row.observation = HistoryObservation::Running;
+        Self::reconcile_wifi_history(catalog, std::slice::from_mut(&mut record)).await?;
+        ensure!(
+            record.row.observation == HistoryObservation::Running,
+            "Observer Runtime proof changed"
+        );
         Ok(crate::wifi_observer::ProvenObserver {
             terminal: read.target,
             server: read.server,
@@ -3528,16 +3666,87 @@ impl Engine {
     }
 
     #[cfg(any(target_os = "macos", test))]
-    pub(crate) fn wifi_observer_attachment(
+    pub(super) async fn wifi_observer_target(
         &self,
-        target: &crate::wifi_observer::ProvenObserver,
-    ) -> Result<crate::terminal_attachment::AttachmentSpec> {
-        crate::terminal_attachment::AttachmentSpec::new(
+        catalog: &CatalogLane,
+        target: remote_sessions_protocol::wifi_wire::ManagedTarget,
+        client: Option<&crate::wifi_observer::ObserverClient>,
+    ) -> Result<crate::wifi_observer::ProvenObserver> {
+        let deadline = AsyncInstant::now() + HISTORY_PAGE_BUDGET;
+        timeout_at(deadline, async {
+            let record = Self::wifi_observer_record(catalog, target).await?;
+            let read = self.wifi_history_geometry(&record).await?;
+            if let Some(client) = client {
+                ensure!(
+                    self.sample_wifi_client(client, &read.target, read.server)
+                        .await?,
+                    "Observer client is no longer attached"
+                );
+            }
+            let proof = Self::finish_wifi_observer(catalog, record, read).await?;
+            if let Some(client) = client {
+                client.verify_process()?;
+            }
+            Ok(proof)
+        })
+        .await?
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) async fn wifi_open_observer(
+        &self,
+        catalog: &CatalogLane,
+        target: remote_sessions_protocol::wifi_wire::ManagedTarget,
+    ) -> Result<crate::wifi_observer::OpenObserver> {
+        let record = Self::wifi_observer_record(catalog, target).await?;
+        let initial = self.wifi_history_geometry(&record).await?;
+        let spec = crate::terminal_attachment::AttachmentSpec::new(
             &self.tmux,
             &self.socket,
-            &target.terminal.session,
-            target.size,
-        )
+            &initial.target.session,
+            initial.committed.size,
+        )?;
+        let (client, pty) = crate::wifi_observer::ObserverPty::launch(spec)?;
+        let checked = self.wifi_history_geometry(&record).await?;
+        ensure!(
+            initial.target == checked.target
+                && initial.server == checked.server
+                && initial.committed.size == checked.committed.size,
+            "Observer Runtime or committed grid changed during attach"
+        );
+        let deadline = AsyncInstant::now() + Duration::from_millis(500);
+        timeout_at(deadline, async {
+            while !self
+                .sample_wifi_client(&client, &checked.target, checked.server)
+                .await?
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("Observer client attach timed out")??;
+        let proof = Self::finish_wifi_observer(catalog, record, checked).await?;
+        client.verify_process()?;
+        Ok(crate::wifi_observer::OpenObserver {
+            proof,
+            reader: Box::new(pty),
+            client,
+        })
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    async fn sample_wifi_client(
+        &self,
+        client: &crate::wifi_observer::ObserverClient,
+        target: &TerminalTarget,
+        server: ServerGeneration,
+    ) -> Result<bool> {
+        const CLIENT_FORMAT: &str = "#{client_pid}|#{client_tty}|#{session_id}|#{window_id}|#{pane_id}|#{client_flags}|#{pid}|#{start_time}|#{@rs_create_generation}";
+        client.verify_process()?;
+        let output = self.command(&["list-clients", "-F", CLIENT_FORMAT]).await?;
+        client.verify_process()?;
+        verify_wifi_client_sample(&output, client, target, server)
     }
 
     async fn retain_managed_history_exit(
@@ -8089,6 +8298,181 @@ fn validate_launch(cwd: &Path, argv: &[String]) -> Result<()> {
 mod tests {
     use super::w1_resize_tests::Fixture;
     use super::*;
+
+    #[tokio::test]
+    async fn w4_inventory_withholds_liveness_after_settled_stop_or_catalog_collision() {
+        use crate::{
+            model::{ProductRequest, ProductResponse},
+            product_launch::{PreparedLaunch, ServiceProfiles, resolve_workspace},
+        };
+
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let state = root.join("state");
+        crate::catalog::provision(&state).unwrap();
+        let catalog =
+            CatalogLane::start_fixture(move || Ok(state), ServiceProfiles::new(None), None)
+                .await
+                .unwrap();
+        let locator = root.to_str().unwrap().to_owned();
+        let ProductResponse::WorkspaceRegistered { workspace } = catalog
+            .call(ProductRequest::RegisterWorkspace {
+                locator: locator.clone(),
+            })
+            .await
+        else {
+            panic!("workspace fixture must register");
+        };
+        let session = Uuid::new_v4();
+        let runtime = Uuid::new_v4();
+        let server = ServerGeneration {
+            pid: 19,
+            start: 20,
+            token: Uuid::new_v4(),
+        };
+        let terminal = TerminalTarget {
+            runtime_id: runtime,
+            generation: server.token,
+            session: "$1".into(),
+            window: "@2".into(),
+            pane: "%3".into(),
+            pid: 21,
+            process_start: 22,
+        };
+        let operation = Operation {
+            key: Uuid::new_v4(),
+            id: Uuid::new_v4(),
+            workspace_id: workspace.workspace_id,
+            profile: ProviderProfile::Codex,
+            session_id: session,
+            runtime_id: runtime,
+            target: tmux_name(session, runtime),
+            nonce: Uuid::new_v4(),
+            generation: server,
+            locator: locator.clone(),
+            policy: PreparedLaunch {
+                policy_version: 1,
+                workspace: resolve_workspace(&root).unwrap(),
+                executable: root.join("codex"),
+                path: locator,
+                executable_identity: (7, 11),
+            },
+            stage: OperationStage::Reserved,
+        };
+        let launched = StoredOutcome::Launched {
+            identity: PaneIdentity {
+                session: terminal.session.clone(),
+                window: terminal.window.clone(),
+                pane: terminal.pane.clone(),
+                pid: terminal.pid,
+            },
+            outcome: Box::new(LaunchOutcome {
+                runtime: Runtime {
+                    session_id: session,
+                    runtime_id: runtime,
+                    tmux_name: operation.target.clone(),
+                    pane_id: terminal.pane.clone(),
+                    command: "codex".into(),
+                    pane_pid: Some(terminal.pid),
+                    exited: false,
+                    width: 100,
+                    height: 30,
+                    origin: RuntimeOrigin::Managed,
+                    workspace_id: Some(operation.workspace_id),
+                    operation_id: Some(operation.id),
+                },
+                setup_issue: None,
+            }),
+        };
+        let target = remote_sessions_protocol::wifi_wire::ManagedTarget {
+            session_id: session.into_bytes(),
+            runtime_id: runtime.into_bytes(),
+        };
+        catalog
+            .run(move |db, _| {
+                assert!(db.reserve(&operation)?);
+                assert!(db.mark(operation.key, runtime)?);
+                assert!(db.finalize(operation.key, runtime, &launched)?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let snapshot = || async {
+            let mut record = Engine::wifi_observer_record(&catalog, target)
+                .await
+                .unwrap();
+            record.row.observation = HistoryObservation::Running;
+            record
+        };
+        let mut stable = [snapshot().await];
+        Engine::reconcile_wifi_history(&catalog, &mut stable)
+            .await
+            .unwrap();
+        assert_eq!(stable[0].row.observation, HistoryObservation::Running);
+
+        let mut before_stop = [snapshot().await];
+        let witness = StopWitness {
+            agent_epoch: Uuid::new_v4(),
+            generation: server,
+            terminal,
+            attempt: before_stop[0]
+                .operation
+                .as_ref()
+                .and_then(Operation::launched_identity),
+        };
+        let stop = StopIdentity {
+            mutation_id: Uuid::new_v4(),
+            session_id: session,
+            runtime_id: runtime,
+        };
+        catalog
+            .run(move |db, _| {
+                use StopDisposition::{Armed, NotStopped, Settled};
+                assert!(db.record_stop(stop, Some(witness.clone()), Armed)?);
+                assert!(db.advance_stop(stop, &witness, Armed, Settled)?);
+                assert!(db.advance_stop(stop, &witness, Settled, NotStopped)?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(snapshot().await.stop.is_none());
+        Engine::reconcile_wifi_history(&catalog, &mut before_stop)
+            .await
+            .unwrap();
+        assert_eq!(
+            before_stop[0].row.observation,
+            HistoryObservation::Unavailable
+        );
+
+        let mut before_collision = [snapshot().await];
+        let conflicting_session = Uuid::new_v4();
+        catalog
+            .run(move |db, _| {
+                db.connection_for_test().execute(
+                "INSERT INTO diagnostic_creates (runtime_id, session_id, target, nonce, generation)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![runtime.to_string(), conflicting_session.to_string(),
+                    tmux_name(conflicting_session, runtime), Uuid::new_v4().to_string(),
+                    serde_json::to_string(&server).unwrap()],
+            ).unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        Engine::reconcile_wifi_history(&catalog, &mut before_collision)
+            .await
+            .unwrap();
+        assert_eq!(
+            before_collision[0].row.observation,
+            HistoryObservation::Unavailable
+        );
+        assert!(
+            Engine::wifi_observer_record(&catalog, target)
+                .await
+                .is_err()
+        );
+    }
 
     const DRAFT: &[u8] = "Україна\n日本語\t🙂".as_bytes();
     fn file(f: &Fixture, name: &str) -> Vec<u8> {

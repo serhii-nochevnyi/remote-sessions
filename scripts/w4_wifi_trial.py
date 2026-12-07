@@ -663,7 +663,6 @@ def validate_mac_samples(observations, mac, report):
     services = unique_records(field(observations, "services"), MAC_STAGES)
     pre, post = (validate_mac_identity(services[stage], mac) for stage in MAC_STAGES)
     require(pre[0] != post[0] and pre[1] < post[1], "Installed Mac agent restart was not observed")
-    exact(field(report, "keychain_denial"), "pid", pre[0])
     exact(report, "mac_service_restart", {"before_pid": pre[0], "before_start": pre[1],
                                          "after_pid": post[0], "after_start": post[1]})
     for stage in MAC_STAGES:
@@ -679,7 +678,28 @@ def validate_mac_samples(observations, mac, report):
         endpoints = field(report, "endpoints")
         require(isinstance(endpoints, dict) and set(endpoints) == ENABLED, "Incomplete owner bind record")
         exact(bind, "listeners", [endpoint(endpoints[stage])] if stage in ENABLED else [])
-    return bindings["claude_resumed"]
+    return bindings
+
+
+def validate_keychain_denial(denial, observation_path, bind):
+    exact(denial, "source", "installed_mac_native_host_static")
+    exact(denial, "native_error", "AccessDenied")
+    exact(denial, "before_trusted_approval", True)
+    exact(denial, "metadata_rows", 0)
+    exact(denial, "views", 0)
+    exact(denial, "grants", 0)
+    exact(denial, "listener_bound", False)
+    require(observation_path is not None, "Missing retained native Keychain observation")
+    observation = load_retained(observation_path, field(denial, "log_sha256"),
+                                "redacted native Keychain observation digest")
+    require(type(observation) is dict and set(observation) == {
+        "source", "native_error", "event_message", "pid", "process_start",
+    }, "Invalid redacted native Keychain observation")
+    exact(observation, "source", denial["source"])
+    exact(observation, "native_error", denial["native_error"])
+    exact(observation, "event_message", "Wi-Fi trial host-static native Keychain read: AccessDenied")
+    require(process_key(observation) == process_key(denial) == process_key(bind),
+            "Native Keychain observation belongs to a different installed process")
 
 
 def validate_phone_samples(observations, phone, report):
@@ -730,7 +750,7 @@ def validate_post_restart_attachment(attachment, claude, phone, bind):
     exact(attachment, "endpoint", bind["listeners"][0])
 
 
-def validate_evidence(report, manifest, device_observations, mac_observations):
+def validate_evidence(report, manifest, device_observations, mac_observations, keychain_observation):
     exact(report, "schema", 1)
     exact(report, "review", manifest["review"])
     exact(report, "w3", manifest["w3"])
@@ -751,15 +771,6 @@ def validate_evidence(report, manifest, device_observations, mac_observations):
     match_hash(helper["cdhash"], manifest["mac"]["review_helper"]["cdhash"], 20, "installed helper arm64 CDHash")
     passed(helper, "same_uid_non_helper_denied", "fresh_activation", "refreshed", "termination_retired_guard",
            "termination_closed_listener", "termination_preserved_mac_view")
-    keychain = field(report, "keychain_denial")
-    exact(keychain, "source", "installed_mac_native_host_static")
-    exact(keychain, "native_error", "AccessDenied")
-    exact(keychain, "before_trusted_approval", True)
-    exact(keychain, "metadata_rows", 0)
-    exact(keychain, "views", 0)
-    exact(keychain, "grants", 0)
-    exact(keychain, "listener_bound", False)
-    hexadecimal(field(keychain, "log_sha256"), 32, "redacted native Keychain observation")
     recovery = field(report, "keychain_recovery")
     passed(recovery, "mac_native_key_recovered", "phone_native_key_recovered", "native_host_pin_match",
            "no_new_pairing_prompt", "no_new_approval", "control_unclaimed")
@@ -789,8 +800,10 @@ def validate_evidence(report, manifest, device_observations, mac_observations):
         if provider == "codex":
             passed(journey, "explicit_phone_repair")
     phone = validate_phone_samples(device_observations, manifest["phone"], report)
-    bind = validate_mac_samples(mac_observations, manifest["mac"], report)
-    validate_post_restart_attachment(field(recovery, "post_restart_attachment"), journeys["claude"], phone, bind)
+    bindings = validate_mac_samples(mac_observations, manifest["mac"], report)
+    validate_keychain_denial(field(report, "keychain_denial"), keychain_observation, bindings["keychain_denied"])
+    validate_post_restart_attachment(field(recovery, "post_restart_attachment"), journeys["claude"], phone,
+                                     bindings["claude_resumed"])
 
 
 class ProcBSDInfo(ctypes.Structure):
@@ -1173,7 +1186,7 @@ def evidence_fixture(artifact):
              "termination_closed_listener", "termination_preserved_mac_view"), True)},
         "keychain_denial": {"source": "installed_mac_native_host_static", "native_error": "AccessDenied",
                             "before_trusted_approval": True, "metadata_rows": 0, "views": 0, "grants": 0,
-                            "listener_bound": False, "pid": 20, "log_sha256": "a" * 64},
+                            "listener_bound": False, "pid": 20, "process_start": 2000},
         "keychain_recovery": {"host_identity_before": "host", "host_identity_after": "host",
                               "phone_identity_before": "phone", "phone_identity_after": "phone",
                               "phone_host_pin_before": "pin", "phone_host_pin_after": "pin",
@@ -1201,7 +1214,36 @@ def self_test_evidence():
         path.write_text(json.dumps(manifest), encoding="utf-8")
         digest = sha256(path)
         retained = retained_manifest(path, digest, artifact)
-        validate_evidence(report, retained, devices, mac_samples)
+        observation_path = root / "keychain-denial.json"
+        native_denial = {
+            "source": "installed_mac_native_host_static", "native_error": "AccessDenied",
+            "event_message": "Wi-Fi trial host-static native Keychain read: AccessDenied",
+            "pid": 20, "process_start": 2000,
+        }
+        observation_path.write_text(json.dumps(native_denial), encoding="utf-8")
+        report["keychain_denial"]["log_sha256"] = sha256(observation_path)
+
+        def validate(owner_report, candidate, phone, mac, observation=observation_path):
+            validate_evidence(owner_report, candidate, phone, mac, observation)
+
+        validate(report, retained, devices, mac_samples)
+        for missing in (None, root / "absent-keychain.json"):
+            assert_holds(lambda: validate(report, retained, devices, mac_samples, missing))
+        bad_path = root / "mismatched-keychain.json"
+        bad_path.write_text(json.dumps(native_denial, indent=2), encoding="utf-8")
+        assert_holds(lambda: validate(report, retained, devices, mac_samples, bad_path))
+        for key, wrong in (("source", "generic_client_error"), ("native_error", "Unavailable"),
+                           ("event_message", "Generic connection error"), ("pid", 21), ("process_start", 2100)):
+            for bad_native in ({name: value for name, value in native_denial.items() if name != key},
+                               {**native_denial, key: wrong}):
+                bad_path.write_text(json.dumps(bad_native), encoding="utf-8")
+                changed_report = deepcopy(report)
+                changed_report["keychain_denial"]["log_sha256"] = sha256(bad_path)
+                assert_holds(lambda: validate(changed_report, retained, devices, mac_samples, bad_path))
+        bad_path.write_text(json.dumps({**native_denial, "process_start": 2100}), encoding="utf-8")
+        changed_report = deepcopy(report)
+        changed_report["keychain_denial"].update(process_start=2100, log_sha256=sha256(bad_path))
+        assert_holds(lambda: validate(changed_report, retained, devices, mac_samples, bad_path))
 
         alternate = root / "alternate.zip"
         alternate.write_bytes(b"another fixture signed Mac artifact")
@@ -1218,11 +1260,11 @@ def self_test_evidence():
             for key, wrong in mismatches.items():
                 changed = deepcopy(devices)
                 changed[stage].pop(key)
-                assert_holds(lambda: validate_evidence(report, manifest, changed, mac_samples))
+                assert_holds(lambda: validate(report, manifest, changed, mac_samples))
                 changed[stage][key] = wrong
-                assert_holds(lambda: validate_evidence(report, manifest, changed, mac_samples))
+                assert_holds(lambda: validate(report, manifest, changed, mac_samples))
                 changed[stage][key] = []
-                assert_holds(lambda: validate_evidence(report, manifest, changed, mac_samples))
+                assert_holds(lambda: validate(report, manifest, changed, mac_samples))
         for key in APP_FIELDS:
             changed = deepcopy(manifest)
             changed["phone"].pop(key)
@@ -1237,37 +1279,37 @@ def self_test_evidence():
             for key, wrong in mismatches.items():
                 changed = deepcopy(mac_samples)
                 changed["services"][stage].pop(key)
-                assert_holds(lambda: validate_evidence(report, manifest, devices, changed))
+                assert_holds(lambda: validate(report, manifest, devices, changed))
                 changed["services"][stage][key] = wrong
-                assert_holds(lambda: validate_evidence(report, manifest, devices, changed))
+                assert_holds(lambda: validate(report, manifest, devices, changed))
         for field_name in ("binds", "services"):
             changed = deepcopy(mac_samples)
             changed[field_name].pop()
-            assert_holds(lambda: validate_evidence(report, manifest, devices, changed))
+            assert_holds(lambda: validate(report, manifest, devices, changed))
             changed[field_name].append(changed[field_name][0])
-            assert_holds(lambda: validate_evidence(report, manifest, devices, changed))
+            assert_holds(lambda: validate(report, manifest, devices, changed))
         changed = deepcopy(mac_samples)
         for name in ("pid", "process_start", "recheck"):
             changed["binds"][0][name] = changed["services"][1][name]
-        assert_holds(lambda: validate_evidence(report, manifest, devices, changed))
+        assert_holds(lambda: validate(report, manifest, devices, changed))
         changed = deepcopy(mac_samples)
         changed["services"][0]["source"] = report["source_lifecycle"]["source"]
-        assert_holds(lambda: validate_evidence(report, manifest, devices, changed))
+        assert_holds(lambda: validate(report, manifest, devices, changed))
         changed = deepcopy(devices)
         changed[2]["device"] = "iphone-" + "2" * 24
-        assert_holds(lambda: validate_evidence(report, manifest, changed, mac_samples))
+        assert_holds(lambda: validate(report, manifest, changed, mac_samples))
         changed[2] = deepcopy(changed[0])
-        assert_holds(lambda: validate_evidence(report, manifest, changed, mac_samples))
-        assert_holds(lambda: validate_evidence(report, manifest, changed[:2], mac_samples))
+        assert_holds(lambda: validate(report, manifest, changed, mac_samples))
+        assert_holds(lambda: validate(report, manifest, changed[:2], mac_samples))
         for key in ("keychain_denial", "keychain_recovery", "iphone_app_restart", "mac_service_restart"):
             changed_report = deepcopy(report)
             changed_report.pop(key)
-            assert_holds(lambda: validate_evidence(changed_report, manifest, devices, mac_samples))
+            assert_holds(lambda: validate(changed_report, manifest, devices, mac_samples))
         changed_report = deepcopy(report)
         recovery = changed_report["keychain_recovery"]
         recovery.pop("post_restart_attachment")
         recovery["fresh_view"] = True
-        assert_holds(lambda: validate_evidence(changed_report, manifest, devices, mac_samples))
+        assert_holds(lambda: validate(changed_report, manifest, devices, mac_samples))
         wrong_restart = {"session_id": "9" * 32, "runtime_id": "9" * 32, "view_id": "0" * 32,
                          "attachment_epoch": "0" * 32, "mac_pid": 20, "mac_process_start": 2000,
                          "phone_launch_identity": devices[0]["launch_identity"], "endpoint": "10.0.0.1:49152"}
@@ -1275,25 +1317,25 @@ def self_test_evidence():
             changed_report = deepcopy(report)
             attachment = changed_report["keychain_recovery"]["post_restart_attachment"]
             attachment.pop(key)
-            assert_holds(lambda: validate_evidence(changed_report, manifest, devices, mac_samples))
+            assert_holds(lambda: validate(changed_report, manifest, devices, mac_samples))
             attachment[key] = wrong
-            assert_holds(lambda: validate_evidence(changed_report, manifest, devices, mac_samples))
+            assert_holds(lambda: validate(changed_report, manifest, devices, mac_samples))
         for stage in ("initial", "reconnected"):
             for key, suffix in (("view_id", "view"), ("attachment_epoch", "epoch")):
                 changed_report = deepcopy(report)
                 attachment = changed_report["keychain_recovery"]["post_restart_attachment"]
                 attachment[key] = report["providers"][0][f"{stage}_{suffix}"]
-                assert_holds(lambda: validate_evidence(changed_report, manifest, devices, mac_samples))
+                assert_holds(lambda: validate(changed_report, manifest, devices, mac_samples))
         changed_report = deepcopy(report)
         changed_report["providers"].pop()
-        assert_holds(lambda: validate_evidence(changed_report, manifest, devices, mac_samples))
+        assert_holds(lambda: validate(changed_report, manifest, devices, mac_samples))
         changed_report = deepcopy(report)
         changed_report["providers"][1]["runtime_id"] = changed_report["providers"][0]["runtime_id"]
         changed_report["providers"][1]["reconnected_runtime_id"] = changed_report["providers"][1]["runtime_id"]
-        assert_holds(lambda: validate_evidence(changed_report, manifest, devices, mac_samples))
+        assert_holds(lambda: validate(changed_report, manifest, devices, mac_samples))
         changed = deepcopy(mac_samples)
         next(bind for bind in changed["binds"] if bind["stage"] == "keychain_denied")["listeners"] = ["10.0.0.1:49152"]
-        assert_holds(lambda: validate_evidence(report, manifest, devices, changed))
+        assert_holds(lambda: validate(report, manifest, devices, changed))
     print("W4 Wi-Fi trial evidence self-test: PASS")
 
 
@@ -1320,6 +1362,7 @@ def main():
     parser.add_argument("--mac-candidate", type=Path)
     parser.add_argument("--mac-service-observations", type=Path)
     parser.add_argument("--device-observations", type=Path)
+    parser.add_argument("--keychain-denial-observation", type=Path, help="retained redacted native denial record")
     parser.add_argument("--installed-mac", type=Path)
     parser.add_argument("--observation-output", type=Path)
     parser.add_argument("--device-apps", type=Path)
@@ -1347,7 +1390,7 @@ def main():
                 require(args.device_observations and args.mac_service_observations,
                         "Missing independent device or Mac service observations")
                 validate_evidence(load(args.validate_evidence), manifest, load(args.device_observations),
-                                  load(args.mac_service_observations))
+                                  load(args.mac_service_observations), args.keychain_denial_observation)
                 print("W4 Wi-Fi trial evidence: PASS")
             elif args.capture_mac:
                 require(args.installed_mac and args.observation_output, "Missing installed Mac or capture path")

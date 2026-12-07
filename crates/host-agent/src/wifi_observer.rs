@@ -1,10 +1,11 @@
 use crate::{
     catalog::{CatalogLane, ServerGeneration},
-    engine::Engine,
+    engine::{Engine, wifi_client_start},
     model::{TerminalSize, TerminalTarget},
+    terminal_attachment::{AttachmentSpec, LaunchedAttachment, poll_child},
     wifi_listener::RuntimeAdmission,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use remote_sessions_protocol::wifi_wire::{
     Channel, InventoryCursor, MAX_INVENTORY_ROWS, MAX_OUTPUT_BYTES, MAX_VIEW_OUTPUT_CHUNKS,
     ManagedSession, ManagedTarget, ObserverEvent, ObserverMessage, ObserverScope, ObserverStatus,
@@ -13,6 +14,7 @@ use remote_sessions_protocol::wifi_wire::{
 use std::{
     future::pending,
     io::{ErrorKind, Read},
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -50,11 +52,95 @@ impl ProvenObserver {
     }
 }
 
+pub(super) struct ObserverClient {
+    pub pid: u32,
+    pub tty: PathBuf,
+    start: u64,
+}
+
+impl ObserverClient {
+    pub(super) fn verify_process(&self) -> Result<()> {
+        ensure!(
+            wifi_client_start(self.pid)? == self.start,
+            "Observer client process changed"
+        );
+        Ok(())
+    }
+}
+
+pub(super) struct OpenObserver {
+    pub proof: ProvenObserver,
+    pub reader: Box<dyn Read + Send>,
+    pub client: ObserverClient,
+}
+
+pub(super) struct ObserverPty {
+    reader: Box<dyn Read + Send>,
+    _master: Box<dyn portable_pty::MasterPty + Send>,
+    child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
+}
+
+// Keep the shared reader-only adapter compiled while the Wi-Fi path uses the
+// identity-bearing launch result from the same module.
+const _: () = {
+    let _ = AttachmentSpec::launch_observer;
+};
+
+impl ObserverPty {
+    pub(super) fn launch(spec: AttachmentSpec) -> Result<(ObserverClient, Self)> {
+        let LaunchedAttachment {
+            reader,
+            master,
+            child,
+            tty,
+        } = spec.launch()?;
+        let pid = child.process_id();
+        let pty = Self {
+            reader,
+            _master: master,
+            child: Some(child),
+        };
+        let pid = pid
+            .filter(|pid| *pid > 0)
+            .context("Observer client PID unavailable")?;
+        let client = ObserverClient {
+            pid,
+            tty,
+            start: wifi_client_start(pid)?,
+        };
+        Ok((client, pty))
+    }
+}
+
+impl Read for ObserverPty {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reader.read(buf)
+    }
+}
+
+impl Drop for ObserverPty {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            tokio::task::spawn_blocking(move || {
+                let mut signalled = false;
+                while !poll_child(child.as_mut(), &mut signalled) {
+                    std::thread::sleep(PTY_POLL);
+                }
+            });
+        }
+    }
+}
+
 pub(super) trait ObserverAuthority: Send + Sync + 'static {
     fn inventory(&self, after: Option<Uuid>) -> impl Future<Output = Result<InventoryPage>> + Send;
     fn resolve(&self, target: ManagedTarget)
     -> impl Future<Output = Result<ProvenObserver>> + Send;
-    fn open(&self, target: &ProvenObserver) -> Result<impl Read + Send + 'static>;
+    fn open(&self, target: ManagedTarget) -> impl Future<Output = Result<OpenObserver>> + Send;
+    fn resolve_output(
+        &self,
+        target: ManagedTarget,
+        client: &ObserverClient,
+    ) -> impl Future<Output = Result<ProvenObserver>> + Send;
 
     fn control(&self) -> Option<ControlAuthority<'_>> {
         None
@@ -102,15 +188,24 @@ impl ObserverAuthority for InstalledObserver {
     async fn resolve(&self, target: ManagedTarget) -> Result<ProvenObserver> {
         ensure!(self.listener_live(), "Reviewed Wi-Fi listener unavailable");
         self.engine
-            .wifi_observer_target(&self.catalog, target)
+            .wifi_observer_target(&self.catalog, target, None)
             .await
     }
 
-    fn open(&self, target: &ProvenObserver) -> Result<impl Read + Send + 'static> {
+    async fn open(&self, target: ManagedTarget) -> Result<OpenObserver> {
+        ensure!(self.listener_live(), "Reviewed Wi-Fi listener unavailable");
+        self.engine.wifi_open_observer(&self.catalog, target).await
+    }
+
+    async fn resolve_output(
+        &self,
+        target: ManagedTarget,
+        client: &ObserverClient,
+    ) -> Result<ProvenObserver> {
         ensure!(self.listener_live(), "Reviewed Wi-Fi listener unavailable");
         self.engine
-            .wifi_observer_attachment(target)?
-            .launch_observer()
+            .wifi_observer_target(&self.catalog, target, Some(client))
+            .await
     }
 
     fn control(&self) -> Option<ControlAuthority<'_>> {
@@ -128,6 +223,7 @@ impl ObserverAuthority for InstalledObserver {
 struct View {
     target: ManagedTarget,
     proof: ProvenObserver,
+    client: ObserverClient,
     scope: ObserverScope,
     sequence: u64,
     overflow: Arc<AtomicBool>,
@@ -139,8 +235,11 @@ struct View {
 impl View {
     fn start(
         target: ManagedTarget,
-        proof: ProvenObserver,
-        mut reader: impl Read + Send + 'static,
+        OpenObserver {
+            proof,
+            mut reader,
+            client,
+        }: OpenObserver,
     ) -> Self {
         let scope = ObserverScope {
             view_id: *Uuid::new_v4().as_bytes(),
@@ -176,6 +275,7 @@ impl View {
         Self {
             target,
             proof,
+            client,
             scope,
             sequence: 0,
             overflow,
@@ -300,7 +400,7 @@ impl Connection {
         if !view.overflow.load(Ordering::Acquire)
             && let Some(bytes) = bytes
             && authority
-                .resolve(view.target)
+                .resolve_output(view.target, &view.client)
                 .await
                 .is_ok_and(|fresh| view.proof.same_target(&fresh))
             && !view.overflow.load(Ordering::Acquire)
@@ -321,18 +421,13 @@ impl Connection {
 }
 
 async fn attach(authority: &impl ObserverAuthority, target: ManagedTarget) -> Result<View> {
-    let proof = authority.resolve(target).await?;
+    let open = authority.open(target).await?;
     ensure!(
-        proof.terminal.runtime_id.as_bytes() == &target.runtime_id && proof.size.supported(),
+        open.proof.terminal.runtime_id.as_bytes() == &target.runtime_id
+            && open.proof.size.supported(),
         "Observer Runtime or committed grid changed"
     );
-    let reader = authority.open(&proof)?;
-    let checked = authority.resolve(target).await?;
-    ensure!(
-        proof.same_target(&checked) && proof.size == checked.size,
-        "Observer target or committed grid changed during attach"
-    );
-    Ok(View::start(target, proof, reader))
+    Ok(View::start(target, open))
 }
 
 fn status(scope: Option<ObserverScope>, status: ObserverStatus) -> ObserverMessage {
@@ -504,6 +599,7 @@ mod tests {
         resolutions: AtomicUsize,
         control_calls: AtomicUsize,
         server_replaced: AtomicBool,
+        wrong_client_pty: AtomicBool,
         reads: Arc<AtomicUsize>,
         views: Mutex<FixtureViews>,
         writer: Option<Arc<Engine>>,
@@ -606,6 +702,7 @@ mod tests {
                 resolutions: AtomicUsize::new(0),
                 control_calls: AtomicUsize::new(0),
                 server_replaced: AtomicBool::new(false),
+                wrong_client_pty: AtomicBool::new(false),
                 reads: Arc::new(AtomicUsize::new(0)),
                 views: Mutex::default(),
                 writer: None,
@@ -643,6 +740,24 @@ mod tests {
         fn cleanups(&self) -> Vec<usize> {
             self.0.views.lock().unwrap().phone_cleanups.clone()
         }
+
+        fn verify_client(&self, client: &ObserverClient, proof: &ProvenObserver) -> Result<()> {
+            let reported_tty = if self.0.wrong_client_pty.load(Ordering::SeqCst) {
+                "/dev/ttys002"
+            } else {
+                "/dev/ttys001"
+            };
+            let server = proof.server;
+            let sample = format!(
+                "44|{reported_tty}|$3|@4|%5|ignore-size|{}|{}|{}",
+                server.pid, server.start, server.token
+            );
+            ensure!(
+                crate::engine::verify_wifi_client_sample(&sample, client, &proof.terminal, server)?,
+                "Fixture client unavailable"
+            );
+            Ok(())
+        }
     }
 
     impl ObserverAuthority for Fixture {
@@ -674,18 +789,41 @@ mod tests {
             Ok(proof)
         }
 
-        fn open(&self, proof: &ProvenObserver) -> Result<impl Read + Send + 'static> {
-            assert!(proof.same_target(&self.0.proof));
+        async fn open(&self, target: ManagedTarget) -> Result<OpenObserver> {
+            let proof = self.resolve(target).await?;
+            ensure!(proof.same_target(&self.0.proof), "Fixture target changed");
             let (send, receive) = fixture_channel::channel();
             let mut views = self.0.views.lock().unwrap();
             let id = views.next_phone;
             views.next_phone += 1;
             views.phone.insert(id, send);
-            Ok(FixtureReader {
+            drop(views);
+            let reader = FixtureReader {
                 output: receive,
                 reads: self.0.reads.clone(),
                 _attachment: PhoneAttachment(self.clone(), id),
+            };
+            let client = ObserverClient {
+                pid: 44,
+                tty: "/dev/ttys001".into(),
+                start: 5,
+            };
+            self.verify_client(&client, &proof)?;
+            Ok(OpenObserver {
+                proof,
+                reader: Box::new(reader),
+                client,
             })
+        }
+
+        async fn resolve_output(
+            &self,
+            target: ManagedTarget,
+            client: &ObserverClient,
+        ) -> Result<ProvenObserver> {
+            let proof = self.resolve(target).await?;
+            self.verify_client(client, &proof)?;
+            Ok(proof)
         }
 
         fn control(&self) -> Option<ControlAuthority<'_>> {
@@ -809,6 +947,56 @@ mod tests {
         while !test() {
             tokio::time::sleep(PTY_POLL).await;
         }
+    }
+
+    #[tokio::test]
+    async fn w4_observer_mismatched_client_pty_denies_view_and_output() {
+        let fixture = Fixture::new();
+        let target = fixture.0.target;
+        let mac = fixture.mac_view(target);
+        fixture.0.wrong_client_pty.store(true, Ordering::SeqCst);
+        let mut connection = Connection {
+            peer: ControlPeer {
+                key: [0; 32],
+                epoch: [0; 32],
+            },
+            continuation: None,
+            view: None,
+        };
+        let reply = connection
+            .dispatch(
+                &fixture,
+                ObserverMessage::AttachObserver { target },
+                tokio::time::Instant::now() + Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply, status(None, ObserverStatus::Unavailable));
+        assert!(connection.view.is_none());
+        assert_eq!(fixture.cleanups(), [0]);
+        assert_eq!(fixture.0.reads.load(Ordering::SeqCst), 0);
+
+        fixture.0.wrong_client_pty.store(false, Ordering::SeqCst);
+        let view = attach(&fixture, target).await.unwrap();
+        let scope = view.scope;
+        connection.view = Some(view);
+        fixture.0.wrong_client_pty.store(true, Ordering::SeqCst);
+        assert_eq!(
+            connection
+                .output(&fixture, Some(b"unverified redraw".to_vec()))
+                .await
+                .unwrap(),
+            status(Some(scope), ObserverStatus::Unavailable)
+        );
+        assert!(connection.view.is_none());
+        timeout(
+            Duration::from_secs(1),
+            wait_until(|| fixture.cleanups() == [0, 1]),
+        )
+        .await
+        .unwrap();
+        fixture.emit(target, b"Mac continues");
+        assert_eq!(mac.1.try_recv().unwrap(), b"Mac continues");
     }
 
     #[tokio::test]
