@@ -169,7 +169,7 @@ fn wifi_input_outcome(
 enum InputSubmission<'a> {
     Spawned(Box<tokio::process::Child>, Option<WifiWriterAttachment<'a>>),
     #[cfg(test)]
-    Settled(InputOutcome),
+    FixtureReply(Result<String>, Option<WifiWriterAttachment<'a>>),
 }
 
 pub(crate) type WriterCheckFuture<'a> =
@@ -190,18 +190,21 @@ async fn with_wifi_submission<'a, Prepared, Submitted>(
     };
     loop {
         let WriterAdmission {
-            submission: _submission,
+            submission,
             observer,
             revalidate_attachment,
             probe_peer,
         } = check(&read.target, read.server, read.committed).await?;
         let prepared = prepare(observer);
         revalidate_attachment()?;
-        // EOF can become readable during revalidation. Probe at submission
-        // and keep the guard until the synchronous mutation returns.
-        if probe_peer()? {
-            return submit(prepared);
+        // EOF can become readable during revalidation. A buffered byte needs
+        // another read fence before the action can be submitted.
+        if !probe_peer()? {
+            continue;
         }
+        let submitted = submit(prepared);
+        drop(submission);
+        return submitted;
     }
 }
 
@@ -1900,6 +1903,17 @@ impl Engine {
             sampled_at_us: 1,
         });
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wifi_writer_fixture_epoch(&self) -> Option<ResizeEpoch> {
+        self.wifi_writer_fixture
+            .as_ref()
+            .expect("Wi-Fi writer fixture")
+            .read
+            .lock()
+            .unwrap()
+            .epoch
     }
 
     #[cfg(any(target_os = "macos", test))]
@@ -6884,24 +6898,21 @@ impl Engine {
         let after = self.rotate_epoch_checked(&read, epoch, check).await?;
         self.sample_provider(&after).await?;
         let native = terminal.is_some();
-        with_wifi_submission(
+        let token = with_wifi_submission(
             check,
             &after,
             |_| self.owners(),
-            |mut owners| {
-                let token = owners.grant(runtime_id, terminal, Some(epoch), self.now())?;
-                drop(owners);
-                self.expire_writer(runtime_id, token, &lock);
-                lane.confirmed = Some((after.target.clone(), epoch));
-                lane.reconcile = false;
-                if native {
-                    Ok(Response::TerminalControl { token, epoch })
-                } else {
-                    Ok(Response::Control { token })
-                }
-            },
+            |mut owners| owners.grant(runtime_id, terminal, Some(epoch), self.now()),
         )
-        .await
+        .await?;
+        self.expire_writer(runtime_id, token, &lock);
+        lane.confirmed = Some((after.target, epoch));
+        lane.reconcile = false;
+        if native {
+            Ok(Response::TerminalControl { token, epoch })
+        } else {
+            Ok(Response::Control { token })
+        }
     }
 
     async fn commit_geometry(
@@ -7172,10 +7183,10 @@ impl Engine {
                             .skip(3) // -N -S <socket>
                             .map(|arg| arg.to_str().expect("UTF-8 input command argument"))
                             .collect();
-                        return Ok(InputSubmission::Settled(wifi_input_outcome(
+                        return Ok(InputSubmission::FixtureReply(
                             (fixture.send)(&args),
                             observer,
-                        )));
+                        ));
                     }
                     Ok(InputSubmission::Spawned(
                         Box::new(command.spawn()?),
@@ -7190,7 +7201,9 @@ impl Engine {
                     observer,
                 )),
                 #[cfg(test)]
-                InputSubmission::Settled(outcome) => Ok(outcome),
+                InputSubmission::FixtureReply(reply, observer) => {
+                    Ok(wifi_input_outcome(reply, observer))
+                }
             }
         }
         .await;

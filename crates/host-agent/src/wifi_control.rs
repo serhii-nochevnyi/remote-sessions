@@ -84,8 +84,8 @@ impl PeerAdmission<'_> {
         Ok(())
     }
 
-    fn ready_to_submit(&self, control: &ControlAuthority<'_>) -> Result<bool> {
-        ensure!(control.listening(), "Wi-Fi listener is disabled");
+    fn probe_submission(&self, control: &ControlAuthority<'_>) -> Result<bool> {
+        ensure!(control.runtime_admitted(), "Wi-Fi listener is unavailable");
         let state = self.read_fence.map(|fence| (fence.probe)());
         ensure!(
             !matches!(state, Some(ReadState::Closed)),
@@ -124,8 +124,12 @@ impl<'a> ControlAuthority<'a> {
         }
     }
 
-    fn listening(&self) -> bool {
-        self.listener.listening.load(Ordering::Acquire)
+    fn runtime_admitted(&self) -> bool {
+        #[cfg(test)]
+        if self.catalog.is_none() {
+            return self.listener.listening.load(Ordering::Acquire);
+        }
+        self.listener.runtime_live()
     }
 
     async fn permit(
@@ -145,7 +149,10 @@ impl<'a> ControlAuthority<'a> {
 
     async fn approved_peer(&self, peer: ControlPeer) -> Result<RwLockReadGuard<'_, ()>> {
         let permit = self.listener.revocation.read().await;
-        ensure!(self.listening(), "Wi-Fi listener is disabled");
+        ensure!(
+            self.listener.listening.load(Ordering::Acquire),
+            "Wi-Fi listener is disabled"
+        );
         #[cfg(target_os = "macos")]
         if let Some(catalog) = self.catalog {
             use crate::catalog::{WifiPeerStore, wifi_peers};
@@ -288,7 +295,7 @@ impl View {
                         )
                     }),
                     probe_peer: Box::new(move || {
-                        admission.ready_to_submit(control).inspect_err(|_| {
+                        admission.probe_submission(control).inspect_err(|_| {
                             self.attachment_lost.store(true, Ordering::Release);
                         })
                     }),
@@ -550,7 +557,7 @@ mod tests {
         future::poll_fn,
         io::{self, Read},
         pin::Pin,
-        sync::atomic::{AtomicBool, AtomicUsize},
+        sync::atomic::AtomicUsize,
         task::Poll,
         time::Duration,
     };
@@ -574,7 +581,7 @@ mod tests {
         engine: Arc<Engine>,
         listener: ListenerControl,
         peer: Arc<Mutex<Option<DuplexStream>>>,
-        close_on_revalidation: AtomicBool,
+        revalidations_until_close: AtomicUsize,
     }
 
     impl ObserverAuthority for WriterFixture {
@@ -628,9 +635,12 @@ mod tests {
         ) -> Result<()> {
             assert!(self.listener.submission.try_lock().is_err());
             client.verify_pty(proof.committed.size)?;
-            if self.close_on_revalidation.swap(false, Ordering::SeqCst) {
+            let remaining = self.revalidations_until_close.load(Ordering::SeqCst);
+            if remaining == 1 {
                 drop(self.peer.lock().unwrap().take().unwrap());
             }
+            self.revalidations_until_close
+                .store(remaining.saturating_sub(1), Ordering::SeqCst);
             assert_eq!(client.start, 5);
             Ok(())
         }
@@ -644,14 +654,33 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum WriterAction {
+        Acquire,
+        Renew,
+        Input(Option<&'static str>),
+    }
+
     #[tokio::test]
-    async fn w4_transport_close_during_revalidation_is_fenced_at_input_submission() {
-        for (engine_reply, disposition) in [
-            (None, InputDisposition::Rejected),
-            (Some("rs-input-accepted"), InputDisposition::Accepted),
-            (Some("rs-input-rejected"), InputDisposition::Rejected),
-            (Some(""), InputDisposition::Unknown),
+    async fn w4_transport_close_during_revalidation_is_fenced_at_writer_submission() {
+        for (action, disposition) in [
+            (WriterAction::Acquire, InputDisposition::Rejected),
+            (WriterAction::Renew, InputDisposition::Rejected),
+            (WriterAction::Input(None), InputDisposition::Rejected),
+            (
+                WriterAction::Input(Some("rs-input-accepted")),
+                InputDisposition::Accepted,
+            ),
+            (
+                WriterAction::Input(Some("rs-input-rejected")),
+                InputDisposition::Rejected,
+            ),
+            (WriterAction::Input(Some("")), InputDisposition::Unknown),
         ] {
+            let engine_reply = match action {
+                WriterAction::Input(reply) => reply,
+                _ => None,
+            };
             let close_during_revalidation = engine_reply.is_none();
             let (phone, host) = duplex(64);
             let mut host = PeerTransport::new(host);
@@ -720,7 +749,7 @@ mod tests {
                 engine: Arc::new(engine),
                 listener,
                 peer,
-                close_on_revalidation: AtomicBool::new(false),
+                revalidations_until_close: AtomicUsize::new(0),
             };
             let (_lifetime, retired) = PeerLifetime::new(Some(&fixture.listener.submission));
             let view = attach(&fixture, target, retired.clone()).await.unwrap();
@@ -739,33 +768,61 @@ mod tests {
                 view: Some(view),
             };
             let deadline = Instant::now() + Duration::from_secs(3);
-            let ObserverMessage::ControlGranted { grant } = connection
-                .request_control(&fixture, target, scope, deadline)
-                .await
-            else {
-                panic!("phone writer grant missing");
-            };
-            let token = connection
-                .view
-                .as_ref()
-                .unwrap()
-                .grant
-                .as_ref()
-                .unwrap()
-                .token;
-            fixture
-                .close_on_revalidation
-                .store(close_during_revalidation, Ordering::SeqCst);
-            assert_eq!(
-                connection
-                    .terminal_input(&fixture, grant, 0, TerminalAction::Scalar('x'), deadline)
-                    .await,
-                ObserverMessage::InputDisposition {
-                    grant,
-                    sequence: 0,
-                    disposition
+            let denied = ObserverMessage::ControlDenied { target, scope };
+            let token = if matches!(action, WriterAction::Acquire) {
+                // Let the preflight pass and close during the epoch submission proof.
+                fixture.revalidations_until_close.store(2, Ordering::SeqCst);
+                assert_eq!(
+                    connection
+                        .request_control(&fixture, target, scope, deadline)
+                        .await,
+                    denied
+                );
+                assert!(fixture.engine.wifi_writer_fixture_epoch().is_none());
+                None
+            } else {
+                let ObserverMessage::ControlGranted { grant } = connection
+                    .request_control(&fixture, target, scope, deadline)
+                    .await
+                else {
+                    panic!("phone writer grant missing");
+                };
+                let token = connection
+                    .view
+                    .as_ref()
+                    .unwrap()
+                    .grant
+                    .as_ref()
+                    .unwrap()
+                    .token;
+                fixture
+                    .revalidations_until_close
+                    .store(usize::from(close_during_revalidation), Ordering::SeqCst);
+                if matches!(action, WriterAction::Renew) {
+                    assert_eq!(
+                        connection.renew_control(&fixture, grant, deadline).await,
+                        denied
+                    );
+                } else {
+                    assert_eq!(
+                        connection
+                            .terminal_input(
+                                &fixture,
+                                grant,
+                                0,
+                                TerminalAction::Scalar('x'),
+                                deadline
+                            )
+                            .await,
+                        ObserverMessage::InputDisposition {
+                            grant,
+                            sequence: 0,
+                            disposition,
+                        }
+                    );
                 }
-            );
+                Some(token)
+            };
             assert!(matches!(
                 (connection.read_fence.as_ref().unwrap().probe)(),
                 ReadState::Closed
@@ -784,13 +841,15 @@ mod tests {
                 submissions.load(Ordering::SeqCst),
                 usize::from(!close_during_revalidation)
             );
-            assert_eq!(
-                fixture
-                    .engine
-                    .wifi_writer_deadline(runtime_id, token)
-                    .is_none(),
-                disposition != InputDisposition::Accepted
-            );
+            if let Some(token) = token {
+                assert_eq!(
+                    fixture
+                        .engine
+                        .wifi_writer_deadline(runtime_id, token)
+                        .is_none(),
+                    disposition != InputDisposition::Accepted
+                );
+            }
             if close_during_revalidation {
                 assert_eq!(
                     connection.retire_view().unwrap(),
@@ -802,6 +861,14 @@ mod tests {
                 assert!(connection.view.is_none());
             }
             drop(connection);
+            if let Some(token) = token {
+                assert!(
+                    fixture
+                        .engine
+                        .wifi_writer_deadline(runtime_id, token)
+                        .is_none()
+                );
+            }
             fence_reader.await.unwrap();
         }
     }
