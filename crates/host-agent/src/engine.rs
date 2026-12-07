@@ -187,8 +187,9 @@ async fn prepare_wifi_submission<'a, T>(
             ready_to_submit,
         } = check(&read.target, read.server, read.committed).await?;
         let prepared = prepare(observer);
-        // Callers keep the guard through the mutation. The mutation's result
-        // settles the action once it crosses this admission check.
+        // Finish command and lock preparation before taking the admission
+        // decision. Callers hold the guard through the Engine mutation and
+        // use its result even if the peer disconnects afterward.
         if ready_to_submit()? {
             return Ok((prepared, Some(submission)));
         }
@@ -7115,7 +7116,7 @@ impl Engine {
             branch.push_str(&pane_witness(pane, "rs-input-accepted"));
             let guard = format_all([self.paste_guard(&read), format_equal("pane_input_off", 0)]);
             let (child, observer) = {
-                let ((guard, rejection, observer, mut owners), _submission) =
+                let ((mut command, observer, mut owners), _submission) =
                     prepare_wifi_submission(check, &read, |observer| {
                         let (guard, rejection) = if let Some(observer) = observer {
                             let attachment = observer.tmux_guard(&read.name);
@@ -7129,25 +7130,30 @@ impl Engine {
                         } else {
                             (guard.clone(), None)
                         };
-                        (guard, rejection, observer, self.owners())
+                        let mut command =
+                            self.tmux_command(&["if-shell", "-F", "-t", pane, &guard, &branch]);
+                        command
+                            .args(rejection)
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped());
+                        (command, observer, self.owners())
                     })
                     .await?;
                 owners.input(runtime_id, token, sequence, self.now())?;
                 owners.discard_stage(runtime_id, token);
                 drop(owners);
-                let mut args = vec!["if-shell", "-F", "-t", pane, &guard, &branch];
-                if let Some(rejection) = &rejection {
-                    args.push(rejection);
-                }
                 #[cfg(test)]
                 if let Some(fixture) = &self.wifi_writer_fixture {
+                    // The fixture expects the tmux subcommand and its arguments.
+                    let args: Vec<_> = command
+                        .as_std()
+                        .get_args()
+                        .skip(3) // -N -S <socket>
+                        .map(|arg| arg.to_str().expect("UTF-8 input command argument"))
+                        .collect();
                     return Ok(wifi_input_outcome((fixture.send)(&args), observer));
                 }
-                let child = self
-                    .tmux_command(&args)
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()?;
+                let child = command.spawn()?;
                 (child, observer)
             };
             Ok(wifi_input_outcome(

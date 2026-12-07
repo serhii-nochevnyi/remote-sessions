@@ -83,6 +83,17 @@ impl PeerAdmission<'_> {
         }
         Ok(())
     }
+
+    fn ready_to_submit(&self, control: &ControlAuthority<'_>) -> Result<bool> {
+        ensure!(control.listening(), "Wi-Fi listener is disabled");
+        let state = self.read_fence.map(|fence| (fence.probe)());
+        ensure!(
+            !matches!(state, Some(ReadState::Closed)),
+            "Wi-Fi peer closed"
+        );
+        self.check()?;
+        Ok(!matches!(state, Some(ReadState::Data)))
+    }
 }
 
 pub(crate) struct ControlAuthority<'a> {
@@ -275,14 +286,9 @@ impl View {
                         lost: &self.attachment_lost,
                     }),
                     ready_to_submit: Box::new(move || {
-                        ensure!(control.listening(), "Wi-Fi listener is disabled");
-                        let state = admission.read_fence.map(|fence| (fence.probe)());
-                        if matches!(state, Some(ReadState::Closed)) {
+                        admission.ready_to_submit(control).inspect_err(|_| {
                             self.attachment_lost.store(true, Ordering::Release);
-                            anyhow::bail!("Wi-Fi peer closed");
-                        }
-                        admission.check()?;
-                        Ok(!matches!(state, Some(ReadState::Data)))
+                        })
                     }),
                 })
             })
@@ -618,10 +624,10 @@ mod tests {
             proof: &ProvenObserver,
         ) -> Result<()> {
             assert!(self.listener.submission.try_lock().is_err());
-            client.verify_pty(proof.committed.size)?;
             if self.close_on_revalidation.swap(false, Ordering::SeqCst) {
                 drop(self.peer.lock().unwrap().take().unwrap());
             }
+            client.verify_pty(proof.committed.size)?;
             assert_eq!(client.start, 5);
             Ok(())
         }
@@ -648,6 +654,7 @@ mod tests {
                 Poll::Ready(())
             })
             .await;
+            assert!(matches!(probe(), ReadState::Idle));
             let (requests, mut fences) = mpsc::channel::<oneshot::Sender<()>>(1);
             // Acknowledge read fences while leaving the transport to the final probe.
             let fence_reader = tokio::spawn(async move {
@@ -695,7 +702,7 @@ mod tests {
                         Err(std::sync::TryLockError::WouldBlock)
                     ));
                     sent.fetch_add(1, Ordering::SeqCst);
-                    drop(submitted_peer.lock().unwrap().take());
+                    drop(submitted_peer.lock().unwrap().take().unwrap());
                     Ok("rs-input-accepted".into())
                 });
             let fixture = WriterFixture {
@@ -762,6 +769,10 @@ mod tests {
             assert_eq!(
                 view.attachment_lost.load(Ordering::Acquire),
                 close_during_revalidation
+            );
+            assert_eq!(
+                view.grant.as_ref().map(|grant| grant.next_sequence),
+                (!close_during_revalidation).then_some(1)
             );
             assert_eq!(
                 submissions.load(Ordering::SeqCst),
