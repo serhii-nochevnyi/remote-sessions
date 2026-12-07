@@ -1,6 +1,6 @@
 # Installed private Wi-Fi trial
 
-Keep the trial on HOLD until current review, the staged signatures, and both installed devices are independently verified. Run it on a logged-in arm64 Mac with the installed services and one owner-controlled physical iPhone on the same private Wi-Fi. Opening and closing a phone View leaves the Mac Runtime in its existing tmux session.
+Keep the trial on HOLD until current review, the staged signatures, administrator custody of the Mac installation, and both installed devices are independently verified. Run it on a logged-in arm64 Mac with the installed services and one owner-controlled physical iPhone on the same private Wi-Fi. Opening and closing a phone View leaves the Mac Runtime in its existing tmux session.
 
 ## Release prerequisites
 
@@ -57,6 +57,14 @@ Use private directories outside the source checkout. Keep private tool output, t
 
 ~~~sh
 umask 077
+W4_EVIDENCE=$(mktemp -d "${TMPDIR%/}/w4-evidence.XXXXXXXX")
+/bin/ls -ldeOn / /usr /usr/local /usr/local/bin \
+  /usr/local/bin/node /usr/local/bin/gh > "$W4_EVIDENCE/staging-tool-custody.txt" 2>&1
+~~~
+
+Before staging, inspect the saved listing. Each directory and tool entry must have owner UID `0`, no group or other write bit, and no extended ACL. The path components must be real directories, and `node` and `gh` must be regular files with one hard link. A symlink or an unreadable entry is HOLD. The stager also verifies the native signatures and arm64 system-only library dependencies, and checks that Node is version 24.
+
+~~~sh
 W4_STAGE=$(mktemp -d "${TMPDIR%/}/w4-stage.XXXXXXXX")
 python3 scripts/w4_wifi_trial.py --stage \
   --staging-dir "$W4_STAGE" --team "$APPLE_TEAM" \
@@ -69,7 +77,6 @@ python3 scripts/w4_wifi_trial.py --stage \
 Set CANDIDATE and CANDIDATE_MANIFEST_SHA256 from the successful staging output. Independently retain the manifest digest together with the staged Mac artifact and private release record before installation. The stage builds the helper from the reviewed archive, verifies the live review, signs the helper, stamps the release host with its exact requirement, and builds and signs both candidates. The pinned Tauri iOS CLI generates the signed arm64 development IPA in the private source extraction. Staging rechecks the live review before publishing. Any ref movement, review change, expiry or missing evidence requires a fresh approved stage.
 
 ~~~sh
-W4_EVIDENCE=$(mktemp -d "${TMPDIR%/}/w4-evidence.XXXXXXXX")
 W4_SOURCE_CHECKOUT=$(mktemp -d "${TMPDIR%/}/w4-source.XXXXXXXX")
 shasum -a 256 "$CANDIDATE/source.tar" "$CANDIDATE/mac.zip" "$CANDIDATE/phone.ipa"
 ~~~
@@ -89,7 +96,32 @@ CARGO_TARGET_DIR="$W4_SOURCE_CHECKOUT/target" make -C "$W4_SOURCE_CHECKOUT" chec
 
 Keep the fresh source lifecycle report in the scratch tree or copy it to the private evidence directory. Record its digest and exit status under source_lifecycle as a disposable archive launchd/tmux check.
 
-Unpack the staged Mac ZIP and install its app in /Applications/Remote Sessions.app. Open it from Finder in the logged-in release account and complete normal service Setup with the staged bundle. Use a disposable account without a pre-existing service registration for a different build. The W3 PASS report comes from the earlier installed baseline run. Setup reuses an existing service registration, so replacing an app bundle alone leaves an older running agent in place. Sample and match the actual live agent before continuing. Unpack the IPA with ditto -x -k and select its sole signed Payload app. Set MAC_APP, PHONE_APP, and DEVICE to the installed Mac path, extracted phone app path and selected Xcode device identifier respectively.
+### Verify administrator custody before launch
+
+Have an administrator unpack the verified staged Mac ZIP with `ditto -x -k` in private administrator-controlled scratch and install the exact app at `/Applications/Remote Sessions.app`. Start with a clear destination so the copy cannot merge with an older bundle. Preserve the staged bytes and executable bits, set owner UID `0` throughout the installed copy, clear group and other write bits, and remove extended ACLs from the installed copy. A release-account-owned installation is HOLD, even if it is signed and the helper has mode `0555`.
+
+`/` and `/Applications` must be real, root-owned directories with no extended ACLs. `/` must also have no group or other write bit. If `/Applications` is group- or other-writable, the administrator must protect the installed bundle directory itself with `sudo /usr/bin/chflags schg '/Applications/Remote Sessions.app'`. Verify that the bundle listing shows the system immutable flag `schg`. A listing with only the user immutable flag `uchg` is HOLD in a writable `/Applications`.
+
+Save the custody listing from the release account before opening the app or starting the helper. Look for directory (`d`) and regular-file (`-`) types in the first column, numeric owner `0`, no group or other `w` except for the `/Applications` case above, and link count `1` for every regular file. Check both the `+` ACL marker and the ACL entries that `ls -e` prints below a path. Inspect those lines even when the mode ends in `@` for extended attributes. An ACL on a checked path, a symbolic link, an unexpected type, or a failed inspection is HOLD. Apply these checks to every directory and file in the retained `W4Verifier` tree, including `bin/node`, `bin/gh`, the scripts and their packaged dependencies.
+
+~~~sh
+MAC_APP='/Applications/Remote Sessions.app'
+(
+  /bin/ls -ldeOn / /Applications "$MAC_APP" "$MAC_APP/Contents" \
+    "$MAC_APP/Contents/Info.plist" "$MAC_APP/Contents/MacOS" \
+    "$MAC_APP/Contents/Helpers" "$MAC_APP/Contents/Helpers/w4-review-helper" \
+    "$MAC_APP/Contents/Resources" "$MAC_APP/Contents/Resources/host-agent" &&
+  MAC_EXECUTABLE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$MAC_APP/Contents/Info.plist") &&
+  /bin/ls -ldeOn "$MAC_APP/Contents/MacOS/$MAC_EXECUTABLE" &&
+  /usr/bin/find -P "$MAC_APP/Contents/Resources/W4Verifier" -exec /bin/ls -ldeOn {} +
+) > "$W4_EVIDENCE/installed-mac-custody.txt" 2>&1
+~~~
+
+Keep the listener disabled on HOLD. If custody fails during a guard refresh, disable the listener and stop phone input. The launcher checks installed custody before executing the signed helper. Before activating or refreshing the guard, the helper confirms installed custody, checks custody throughout the retained tool tree, and verifies its sealed digests. If an inspection fails or tooling reports HOLD, retain the exact diagnostic and exit status, the custody listings with the affected paths, the independently retained candidate manifest digest when available, and any failed Mac capture JSON in private evidence storage. Have the administrator correct the installation and repeat the checks before starting a fresh run.
+
+### Verify signatures and launch
+
+Unpack the IPA with `ditto -x -k` and select its sole signed Payload app. Set `PHONE_APP` to that path and `DEVICE` to the selected Xcode device identifier.
 
 ~~~sh
 codesign --verify --deep --strict "$MAC_APP"
@@ -99,13 +131,18 @@ codesign --verify --strict "$PHONE_APP"
 codesign --display --verbose=4 --arch arm64 "$MAC_APP/Contents/Helpers/w4-review-helper"
 codesign --display --verbose=4 --arch arm64 "$PHONE_APP"
 /usr/libexec/PlistBuddy -c 'Print :NSLocalNetworkUsageDescription' "$PHONE_APP/Info.plist"
-xcrun devicectl device install app --device "$DEVICE" "$PHONE_APP"
 ~~~
 
 Compare the helper identifier, team and arm64 CDHash to the manifest. Verify the following exact requirement with codesign --verify --strict and -R against the installed helper, substituting the team and hash. The phone purpose must read **Connect to your Mac over Wi-Fi to view and control your existing Remote Sessions.**
 
 ~~~text
 anchor apple generic and identifier "dev.remotesessions.w4-review-helper" and certificate leaf[subject.OU] = "<TEAM>" and cdhash H"<CDHash>"
+~~~
+
+After the Mac checks pass, open the app from Finder and complete normal service Setup in the logged-in release account. Use a disposable release account without a pre-existing service registration for a different build. Setup reuses an existing registration, so replacing the bundle alone can leave an older agent running. Sample and match the actual live agent before continuing. The W3 PASS report comes from the earlier installed baseline run.
+
+~~~sh
+xcrun devicectl device install app --device "$DEVICE" "$PHONE_APP"
 ~~~
 
 ## Observe the installed service and signed guard
@@ -152,7 +189,7 @@ with socket.socket(socket.AF_UNIX) as sock:
 PY
 ~~~
 
-Run the installed helper in a separate Terminal session and require both activation and refresh messages. On Mac explicitly select the private Wi-Fi address and enable the listener. Capture helper_enabled and confirm only the selected IPv4 address and displayed port are listening. End the helper with Ctrl-C and capture helper_terminated. Confirm the listener closed, guard access ceased, and the existing Mac View remained usable. Record the signed helper identity and these outcomes. Restart the helper immediately before each provider run and after the agent restart. Any review failure, channel loss or guard expiry closes admission and requires a fresh review check and explicit owner enable.
+Run the installed helper as the logged-in release account in a separate Terminal session and require both activation and refresh messages. On Mac explicitly select the private Wi-Fi address and enable the listener. Capture helper_enabled and confirm only the selected IPv4 address and displayed port are listening. End the helper with Ctrl-C and capture helper_terminated. Confirm the listener closed, guard access ceased, and the existing Mac View remained usable. Record the signed helper identity and these outcomes. Restart the helper immediately before each provider run and after the agent restart. Any review failure, channel loss or guard expiry closes admission and requires a fresh review check and explicit owner enable.
 
 ~~~sh
 w4 --start-installed --installed-mac "$MAC_APP"
@@ -299,4 +336,4 @@ python3 scripts/w4_wifi_trial.py --validate-evidence "$W4_EVIDENCE/report.json" 
   --expected-candidate-manifest-sha256 "$CANDIDATE_MANIFEST_SHA256"
 ~~~
 
-Record whether the validator returned PASS or HOLD in the usual evidence publication step. Signed physical acceptance requires the complete validated report.
+Record whether the validator returned PASS or HOLD in the usual evidence publication step. Retain the source lifecycle report, the installed Mac custody and service observations, and the signed physical iPhone observations as separate evidence. Passing source checks or the Mac custody preflight leaves physical acceptance on HOLD until the signed device run is complete and the full evidence validator returns PASS.
