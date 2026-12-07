@@ -11,13 +11,39 @@ use remote_sessions_protocol::wifi_wire::{
     OrdinaryKey, TerminalAction,
 };
 use std::sync::{Arc, MutexGuard, atomic::Ordering};
-use tokio::{sync::RwLockReadGuard, time::Instant};
+use tokio::{
+    sync::{RwLockReadGuard, watch},
+    time::{Instant, sleep_until},
+};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct ControlPeer {
     pub key: [u8; 32],
     pub epoch: [u8; 32],
+}
+
+struct PeerAdmission<'a> {
+    retired: &'a watch::Receiver<()>,
+    deadline: Instant,
+}
+
+impl PeerAdmission<'_> {
+    fn check(&self) -> Result<()> {
+        ensure!(
+            self.retired.has_changed().is_ok() && Instant::now() < self.deadline,
+            "Wi-Fi peer admission ended"
+        );
+        Ok(())
+    }
+
+    async fn ended(&self) {
+        let mut retired = self.retired.clone();
+        tokio::select! {
+            _ = retired.changed() => {}
+            _ = sleep_until(self.deadline) => {}
+        }
+    }
 }
 
 pub(crate) struct ControlAuthority<'a> {
@@ -52,7 +78,22 @@ impl<'a> ControlAuthority<'a> {
         self.listener.listening.load(Ordering::Acquire)
     }
 
-    async fn permit(&self, peer: ControlPeer) -> Result<RwLockReadGuard<'_, ()>> {
+    async fn permit(
+        &self,
+        peer: ControlPeer,
+        admission: &PeerAdmission<'_>,
+    ) -> Result<RwLockReadGuard<'_, ()>> {
+        tokio::select! {
+            biased;
+            _ = admission.ended() => anyhow::bail!("Wi-Fi peer admission ended"),
+            permit = self.approved_peer(peer) => {
+                admission.check()?;
+                permit
+            }
+        }
+    }
+
+    async fn approved_peer(&self, peer: ControlPeer) -> Result<RwLockReadGuard<'_, ()>> {
         let permit = self.listener.revocation.read().await;
         ensure!(self.listening(), "Wi-Fi listener is disabled");
         #[cfg(target_os = "macos")]
@@ -119,8 +160,18 @@ impl View {
         Ok(())
     }
 
-    async fn verify_writer_attachment(&self, authority: &impl ObserverAuthority) -> Result<()> {
-        self.require_attachment(self.reconcile_attachment(authority).await.is_some())
+    async fn verify_writer_attachment(
+        &self,
+        authority: &impl ObserverAuthority,
+        admission: &PeerAdmission<'_>,
+    ) -> Result<()> {
+        let verified = tokio::select! {
+            biased;
+            _ = admission.ended() => anyhow::bail!("Wi-Fi peer admission ended"),
+            fresh = self.reconcile_attachment(authority) => fresh.is_some(),
+        };
+        self.require_attachment(verified)?;
+        admission.check()
     }
 
     fn current_grant(&self, peer: ControlPeer, scope: ControlGrant) -> Option<&Grant> {
@@ -136,23 +187,31 @@ impl View {
         &self,
         control: &'a ControlAuthority<'_>,
         authority: &impl ObserverAuthority,
-        deadline: Instant,
+        admission: &PeerAdmission<'_>,
         terminal: &TerminalTarget,
         server: ServerGeneration,
         scope_matches: impl FnOnce() -> bool,
     ) -> Result<MutexGuard<'a, ()>> {
-        let submission = control.listener.submission.lock().unwrap();
-        // The tmux attachment was sampled under the peer permit. Check the
-        // same client process again at the engine's serialized admission point.
+        admission.check()?;
         self.require_attachment(
             terminal == &self.proof.terminal
                 && server == self.proof.server
-                && authority.verify_client_process(&self.client).is_ok(),
+                && authority
+                    .verify_writer_binding(
+                        self.target,
+                        &self.client,
+                        &self.proof,
+                        admission.deadline,
+                    )
+                    .is_ok(),
         )?;
+        let submission = control.listener.submission.lock().unwrap();
         ensure!(
-            control.listening() && Instant::now() < deadline && scope_matches(),
+            control.listening() && scope_matches(),
             "Wi-Fi writer scope changed"
         );
+        // This is the last check before the Engine consumes authority or sends.
+        admission.check()?;
         Ok(submission)
     }
 }
@@ -165,20 +224,26 @@ impl Connection {
         scope: ObserverScope,
         deadline: Instant,
     ) -> ObserverMessage {
+        let admission = PeerAdmission {
+            retired: &self.retired,
+            deadline,
+        };
         let result = async {
             let view = self
                 .view
                 .as_mut()
                 .filter(|view| view.matches(target, scope))?;
             let control = authority.control()?;
-            let _permit = control.permit(self.peer).await.ok()?;
-            view.verify_writer_attachment(authority).await.ok()?;
+            let _permit = control.permit(self.peer, &admission).await.ok()?;
+            view.verify_writer_attachment(authority, &admission)
+                .await
+                .ok()?;
             if view.grant.as_ref().and_then(Grant::deadline).is_some() {
                 return None;
             }
             view.grant = None;
             let check = |terminal: &TerminalTarget, server| {
-                view.check_writer(&control, authority, deadline, terminal, server, || true)
+                view.check_writer(&control, authority, &admission, terminal, server, || true)
             };
             let terminal = control
                 .engine
@@ -220,6 +285,10 @@ impl Connection {
         scope: ControlGrant,
         deadline: Instant,
     ) -> ObserverMessage {
+        let admission = PeerAdmission {
+            retired: &self.retired,
+            deadline,
+        };
         let denied = ObserverMessage::ControlDenied {
             target: scope.target,
             scope: scope.scope,
@@ -232,10 +301,12 @@ impl Connection {
         };
         let renewed = async {
             let control = authority.control()?;
-            let _permit = control.permit(self.peer).await.ok()?;
-            view.verify_writer_attachment(authority).await.ok()?;
+            let _permit = control.permit(self.peer, &admission).await.ok()?;
+            view.verify_writer_attachment(authority, &admission)
+                .await
+                .ok()?;
             let check = |terminal: &TerminalTarget, server| {
-                view.check_writer(&control, authority, deadline, terminal, server, || {
+                view.check_writer(&control, authority, &admission, terminal, server, || {
                     view.current_grant(self.peer, scope).is_some()
                 })
             };
@@ -295,6 +366,10 @@ impl Connection {
         action: TerminalAction,
         deadline: Instant,
     ) -> InputDisposition {
+        let admission = PeerAdmission {
+            retired: &self.retired,
+            deadline,
+        };
         let Some(view) = &mut self.view else {
             return InputDisposition::Rejected;
         };
@@ -313,10 +388,12 @@ impl Connection {
         };
         let outcome = async {
             let control = authority.control()?;
-            let _permit = control.permit(self.peer).await.ok()?;
-            view.verify_writer_attachment(authority).await.ok()?;
+            let _permit = control.permit(self.peer, &admission).await.ok()?;
+            view.verify_writer_attachment(authority, &admission)
+                .await
+                .ok()?;
             let check = |terminal: &TerminalTarget, server| {
-                view.check_writer(&control, authority, deadline, terminal, server, || {
+                view.check_writer(&control, authority, &admission, terminal, server, || {
                     view.current_grant(self.peer, scope)
                         .is_some_and(|grant| grant.next_sequence == sequence)
                 })
