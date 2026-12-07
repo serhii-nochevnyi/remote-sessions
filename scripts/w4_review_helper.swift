@@ -54,6 +54,7 @@ private struct Settings: Decodable {
     let graph: String
     let tools: [String: String]
     let expected_verifier_install_sha256: String
+    let mac_identity_key: String?
 }
 
 private struct Gate: Decodable {
@@ -232,18 +233,62 @@ private func requireInstalledCustody(_ app: URL, helper: URL, host: URL) throws 
     }
 }
 
-private func validateRunningHelper(_ installed: SecStaticCode, requirement: String) throws {
+private func codeDirectoryHash(_ code: SecStaticCode) throws -> Data {
     var information: CFDictionary?
-    guard SecCodeCopySigningInformation(installed, [], &information) == errSecSuccess,
+    guard SecCodeCopySigningInformation(code, [], &information) == errSecSuccess,
           let info = information as? [String: Any],
           let digest = info[kSecCodeInfoUnique as String] as? Data, digest.count == 20
-    else { throw Hold("Installed helper CDHash unavailable") }
-    let cdhash = digest.map { String(format: "%02x", $0) }.joined()
+    else { throw Hold("Installed CDHash unavailable") }
+    return digest
+}
+
+private func validateRunningHelper(_ installed: SecStaticCode, requirement: String) throws {
+    let cdhash = try codeDirectoryHash(installed).map { String(format: "%02x", $0) }.joined()
     let required = try codeRequirement("\(requirement) and cdhash H\"\(cdhash)\"")
     var running: SecCode?
     try require(SecCodeCopySelf([], &running) == errSecSuccess, "Running helper identity unavailable")
     guard let running, SecCodeCheckValidity(running, [], required) == errSecSuccess
     else { throw Hold("Running helper differs from the retained installed executable") }
+}
+
+private func hexData(_ value: String?, bytes: Int) throws -> Data {
+    guard let value, value.utf8.count == bytes * 2, matches(value, #"\A[0-9a-f]+\z"#)
+    else { throw Hold("Missing or invalid staged Mac app identity proof") }
+    var data = Data()
+    var start = value.startIndex
+    for _ in 0..<bytes {
+        let end = value.index(start, offsetBy: 2)
+        guard let byte = UInt8(value[start..<end], radix: 16) else { throw Hold("Invalid identity hex") }
+        data.append(byte)
+        start = end
+    }
+    return data
+}
+
+private let macIdentityDomain = Data("w4-mac-app-v1\0".utf8)
+
+private func verifyMacIdentityProof(cdhash: Data, executableHash: String, key: String?, proof: String?) throws {
+    let publicKey = try Curve25519.Signing.PublicKey(rawRepresentation: hexData(key, bytes: 32))
+    let signature = try hexData(proof, bytes: 64)
+    let message = try macIdentityDomain + cdhash + hexData(executableHash, bytes: 32)
+    try require(publicKey.isValidSignature(signature, for: message),
+        "Installed Mac app differs from the staged signed identity")
+}
+
+private func retainedAppExecutable(_ app: URL) throws -> URL {
+    let contents = app.appendingPathComponent("Contents", isDirectory: true)
+    let info = contents.appendingPathComponent("Info.plist")
+    let _ = try requireRetainedEntry(info, directory: false)
+    let data = try Data(contentsOf: info)
+    guard let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+          let name = plist["CFBundleExecutable"] as? String, !name.isEmpty, !name.contains("/"),
+          name != ".", name != ".."
+    else { throw Hold("Invalid installed Mac executable name") }
+    let directory = contents.appendingPathComponent("MacOS", isDirectory: true)
+    let _ = try requireRetainedEntry(directory, directory: true)
+    let binary = directory.appendingPathComponent(name)
+    let _ = try requireRetainedEntry(binary, directory: false)
+    return binary
 }
 
 private let requiredTools: Set<String> = [
@@ -413,8 +458,12 @@ private final class Verifier {
         let host = contents.appendingPathComponent("Resources/host-agent")
         try requireInstalledCustody(app, helper: executable, host: host)
         let anchor = "anchor apple generic and certificate leaf[subject.OU] = \"\(settings.team)\""
-        try validateCode(app, requirement: "\(anchor) and identifier \"dev.remotesessions.app\"",
+        let binary = try retainedAppExecutable(app)
+        let outer = try validateCode(app, requirement: "\(anchor) and identifier \"dev.remotesessions.app\"",
             flags: SecCSFlags(rawValue: UInt32(kSecCSStrictValidate | kSecCSCheckNestedCode)))
+        try verifyMacIdentityProof(cdhash: codeDirectoryHash(outer),
+            executableHash: hash(binary, max: 256 * 1024 * 1024), key: settings.mac_identity_key,
+            proof: ProcessInfo.processInfo.environment["W4_MAC_IDENTITY_PROOF"])
         let requirement = "\(anchor) and identifier \"\(helperID)\""
         let installed = try validateCode(executable, requirement: requirement,
             flags: SecCSFlags(rawValue: UInt32(kSecCSStrictValidate)))
@@ -563,6 +612,9 @@ private func executableURL() throws -> URL {
 private struct Main {
     static func main() {
         do {
+            #if W4_IDENTITY_SIGNER
+            try signMacIdentity()
+            #else
             try require(CommandLine.arguments.count == 1, "The release helper takes no arguments")
             #if W4_CUSTODY_TEST
             try testCustody()
@@ -596,6 +648,7 @@ private struct Main {
             }
             #endif
             #endif
+            #endif
         } catch {
             let reason = (error as? Hold)?.reason ?? "Required release or installed review data unavailable"
             FileHandle.standardError.write(Data("W4 review HOLD (\(reason))\n".utf8))
@@ -603,6 +656,31 @@ private struct Main {
         }
     }
 }
+
+#if W4_IDENTITY_SIGNER
+private func signMacIdentity() throws {
+    let arguments = CommandLine.arguments
+    try require(arguments.count == 2, "Expected a Mac identity signer operation")
+    let messageSize = macIdentityDomain.count + 20 + 32
+    let input = try FileHandle.standardInput.read(upToCount: 32 + messageSize + 1) ?? Data()
+    try require(input.count >= 32, "Mac identity signer seed unavailable")
+    let key = try Curve25519.Signing.PrivateKey(rawRepresentation: input.prefix(32))
+    let result: Data
+    switch arguments[1] {
+    case "public-key":
+        try require(input.count == 32, "Invalid Mac identity public key input")
+        result = key.publicKey.rawRepresentation
+    case "sign":
+        let message = input.dropFirst(32)
+        try require(message.count == messageSize && message.starts(with: macIdentityDomain),
+            "Invalid Mac identity message")
+        result = try key.signature(for: message)
+    default:
+        throw Hold("Invalid Mac identity signer operation")
+    }
+    try FileHandle.standardOutput.write(contentsOf: result)
+}
+#endif
 
 #if W4_CUSTODY_TEST
 private func expectHold(_ operation: () throws -> Void) throws {
@@ -646,6 +724,28 @@ private func testCustody() throws {
         try expectHold { try verifyToolTree(tools, digests: digests, retained: false) }
         try manager.removeItem(at: file)
         try original.write(to: file)
+    }
+
+    let environment = ProcessInfo.processInfo.environment
+    let key = environment["W4_TEST_MAC_IDENTITY_KEY"]
+    let proof = environment["W4_TEST_MAC_IDENTITY_PROOF"]
+    let cdhash = Data(repeating: 0x9b, count: 20)
+    let digest = hex(SHA256.hash(data: original))
+    try verifyMacIdentityProof(cdhash: cdhash, executableHash: digest, key: key, proof: proof)
+    try expectHold {
+        try verifyMacIdentityProof(cdhash: cdhash, executableHash: hex(SHA256.hash(data: replacement)),
+            key: key, proof: proof)
+    }
+    try expectHold {
+        try verifyMacIdentityProof(cdhash: Data(repeating: 0x9c, count: 20), executableHash: digest,
+            key: key, proof: proof)
+    }
+    try expectHold {
+        try verifyMacIdentityProof(cdhash: cdhash, executableHash: digest, key: key,
+            proof: environment["W4_TEST_WRONG_MAC_IDENTITY_PROOF"])
+    }
+    try expectHold {
+        try verifyMacIdentityProof(cdhash: cdhash, executableHash: digest, key: key, proof: nil)
     }
 }
 #endif
