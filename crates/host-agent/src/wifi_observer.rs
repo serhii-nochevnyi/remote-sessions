@@ -383,7 +383,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         }
         let authority = match admission() {
             RuntimeAdmission::ReviewHold => {
-    // @contract: A held peer has no View and can only receive this metadata-free response.
+                // @contract: A held peer has no View and can only receive this metadata-free response.
                 if !matches!(event, ObserverEvent::Message(_)) || connection.view.is_some() {
                     return Err(WireError::Closed);
                 }
@@ -1281,7 +1281,7 @@ mod tests {
                 let before = serde_json::to_value(phone.bridge_status()).unwrap();
                 assert!(before["connectionId"].is_string());
 
-    // @contract: This is the native operation invoked for the first automatic inventory load.
+                // @contract: This is the native operation invoked for the first automatic inventory load.
                 assert!(matches!(
                     phone.inventory(None).await,
                     Err(PhoneCommandError::PendingReview)

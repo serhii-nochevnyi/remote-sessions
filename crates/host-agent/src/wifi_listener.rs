@@ -362,7 +362,7 @@ impl ListenerAdmission {
         };
         let mut review = self.review.lock().unwrap();
         let current = gate.current(Instant::now());
-    // @invariant: A listener can adopt its first verified guard. Losing it requires a fresh owner enable.
+        // @invariant: A listener can adopt its first verified guard. Losing it requires a fresh owner enable.
         match (*review, current) {
             (None, None) => RuntimeAdmission::ReviewHold,
             (None, Some(id)) => {
@@ -1001,7 +1001,7 @@ pub(crate) mod tests {
         });
         gate.close(id);
         assert!(!control.runtime_live());
-    // @invariant: A fresh verified guard cannot revive this listener generation.
+        // @invariant: A fresh verified guard cannot revive this listener generation.
         activate(&gate, Uuid::from_u128(92), now);
         assert!(!control.runtime_live());
         supervisor.retire_review();
