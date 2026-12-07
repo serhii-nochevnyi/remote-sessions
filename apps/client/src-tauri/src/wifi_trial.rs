@@ -1,7 +1,7 @@
 use remote_sessions_core::wifi::{
     AttemptId, ConnectionState, PhoneAttachment, PhoneCommandError, PhoneConnectRequest,
-    PhoneConnection, PhoneInventory, PhoneOutput, PhoneReattachment, PhoneStatus, PhoneTarget,
-    PhoneViewScope,
+    PhoneConnection, PhoneInputReceipt, PhoneInventory, PhoneOutput, PhoneReattachment,
+    PhoneStatus, PhoneTarget, PhoneTypedAction, PhoneViewScope,
 };
 use tauri::{Builder, Runtime, State, async_runtime::Mutex};
 
@@ -104,6 +104,37 @@ async fn wifi_phone_detach(
 }
 
 #[tauri::command]
+async fn wifi_phone_request_control(
+    connection_id: AttemptId,
+    scope: PhoneViewScope,
+    owner: State<'_, PhoneOwner>,
+) -> Result<bool, PhoneCommandError> {
+    scoped(&owner, &connection_id, |phone| phone.request_control(scope)).await
+}
+
+#[tauri::command]
+async fn wifi_phone_release_control(
+    connection_id: AttemptId,
+    scope: PhoneViewScope,
+    owner: State<'_, PhoneOwner>,
+) -> Result<(), PhoneCommandError> {
+    scoped(&owner, &connection_id, |phone| phone.release_control(scope)).await
+}
+
+#[tauri::command]
+async fn wifi_phone_type(
+    connection_id: AttemptId,
+    scope: PhoneViewScope,
+    action: PhoneTypedAction,
+    owner: State<'_, PhoneOwner>,
+) -> Result<PhoneInputReceipt, PhoneCommandError> {
+    scoped(&owner, &connection_id, |phone| {
+        phone.type_action(scope, action)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn wifi_phone_reconnect(
     request: PhoneConnectRequest,
     target: PhoneTarget,
@@ -180,6 +211,9 @@ pub(super) fn register_ios_handler<R: Runtime>(builder: Builder<R>) -> Builder<R
             wifi_phone_attach,
             wifi_phone_read,
             wifi_phone_detach,
+            wifi_phone_request_control,
+            wifi_phone_release_control,
+            wifi_phone_type,
             wifi_phone_reconnect,
         ])
 }

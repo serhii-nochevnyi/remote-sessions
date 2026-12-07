@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { Terminal as XTerm } from "@xterm/xterm";
-import { createWifiPhoneFlow, wifiPhonePresentation } from "./wifi-client.ts";
-import type { WifiAttachment, WifiPhoneStatus, WifiPhoneView } from "./wifi-client.ts";
+import { createWifiPhoneFlow, wifiOrdinaryKeys, wifiPhonePresentation } from "./wifi-client.ts";
+import type { WifiAttachment, WifiControlView, WifiPhoneStatus, WifiPhoneView } from "./wifi-client.ts";
 
 const observerIssues = {
   inventory_unavailable: "Не вдалося завантажити сесії.",
@@ -9,6 +9,99 @@ const observerIssues = {
   pending_review: "Доступ до запущених процесів очікує на перевірку.",
 };
 const rowStates = { running: "Працює", exited: "Завершено", unavailable: "Недоступно" };
+const controlLabels = {
+  read_only: "Лише перегляд",
+  requesting: "Запитуємо керування…",
+  held: "Ви керуєте з iPhone",
+  sending: "Надсилаємо введення…",
+  releasing: "Відпускаємо керування…",
+};
+const inputNotices = {
+  denied: "Mac не надав керування.",
+  accepted: "Mac прийняв введення.",
+  rejected: "Mac відхилив введення. Візьміть керування знову.",
+  unknown: "Доставку введення не підтверджено. Щоб продовжити, знову візьміть керування.",
+  busy: "Mac ще обробляє попередній запит.",
+};
+const keyLabels = {
+  Backspace: "⌫", ArrowLeft: "←", ArrowRight: "→", ArrowUp: "↑", ArrowDown: "↓",
+  Tab: "Tab", Escape: "Esc", Enter: "Enter",
+};
+
+function PhoneControls({ attachment, control, flow }: {
+  readonly attachment: WifiAttachment;
+  readonly control: WifiControlView;
+  readonly flow: ReturnType<typeof createWifiPhoneFlow>;
+}) {
+  const field = useRef<HTMLTextAreaElement>(null);
+  const hasControl = control.phase === "held" || control.phase === "sending";
+
+  useEffect(() => {
+    const element = field.current;
+    if (!element || !hasControl) return;
+    let composing = false;
+    let compositionEnd: ReturnType<typeof setTimeout> | undefined;
+    const startComposition = (event: CompositionEvent) => {
+      if (!event.isTrusted) return;
+      clearTimeout(compositionEnd);
+      composing = true;
+    };
+    const endComposition = (event: CompositionEvent) => {
+      if (!event.isTrusted) return;
+      element.value = "";
+      clearTimeout(compositionEnd);
+      compositionEnd = setTimeout(() => { composing = false; }, 0);
+    };
+    const blockEdit = (event: Event) => event.preventDefault();
+    const beforeInput = (event: InputEvent) => {
+      event.preventDefault();
+      if (!composing && document.visibilityState === "visible") void flow.typeText(attachment, event);
+    };
+    const clearEdit = () => { element.value = ""; };
+    // Use the DOM event so inputType and isComposing come from WebKit.
+    element.addEventListener("beforeinput", beforeInput);
+    element.addEventListener("compositionstart", startComposition);
+    element.addEventListener("compositionend", endComposition);
+    element.addEventListener("paste", blockEdit);
+    element.addEventListener("drop", blockEdit);
+    element.addEventListener("input", clearEdit);
+    return () => {
+      clearTimeout(compositionEnd);
+      element.value = "";
+      element.removeEventListener("beforeinput", beforeInput);
+      element.removeEventListener("compositionstart", startComposition);
+      element.removeEventListener("compositionend", endComposition);
+      element.removeEventListener("paste", blockEdit);
+      element.removeEventListener("drop", blockEdit);
+      element.removeEventListener("input", clearEdit);
+    };
+  }, [attachment, flow, hasControl]);
+
+  return <section aria-label="Керування з iPhone">
+    <p role="status">{controlLabels[control.phase]}</p>
+    <div className="terminal-controls">
+      {hasControl
+        ? <button type="button" disabled={control.phase !== "held"} onClick={event => {
+          if (document.visibilityState === "visible") void flow.releaseControl(attachment, event.nativeEvent);
+        }}>Відпустити керування</button>
+        : <button type="button" disabled={control.phase !== "read_only"} onClick={event => {
+          if (document.visibilityState === "visible") void flow.requestControl(attachment, event.nativeEvent);
+        }}>Взяти керування</button>}
+    </div>
+    <div hidden={!hasControl}>
+      <label htmlFor="wifi-phone-input">Введення в термінал</label>
+      <textarea id="wifi-phone-input" ref={field} rows={1} readOnly={!hasControl}
+        autoCapitalize="none" autoCorrect="off" autoComplete="off" spellCheck={false}
+        style={{ display: "block", width: "100%", minHeight: 44, fontSize: 16, marginTop: 6 }} />
+      <div className="terminal-controls">
+        {wifiOrdinaryKeys.map(key =>
+          <button key={key} type="button" aria-label={key} disabled={control.phase !== "held"} onClick={event => {
+            if (document.visibilityState === "visible") void flow.typeKey(attachment, key, event.nativeEvent);
+          }}>{keyLabels[key]}</button>)}
+      </div>
+    </div>
+  </section>;
+}
 
 function PhoneTerminal({ attachment, flow }: {
   readonly attachment: WifiAttachment;
@@ -83,8 +176,8 @@ function PhoneTerminal({ attachment, flow }: {
     };
   }, [attachment, flow]);
 
-  return <section aria-label="Термінал у режимі перегляду">
-    <p role="status">Лише перегляд · Сітка {attachment.cols}×{attachment.rows}</p>
+  return <section aria-label="Вивід термінала">
+    <p>Сітка {attachment.cols}×{attachment.rows}</p>
     <div ref={container} className="live-terminal" style={{ maxHeight: "55dvh", background: "#111a21" }} />
   </section>;
 }
@@ -94,7 +187,7 @@ export function WifiPhone({ initialStatus }: { readonly initialStatus: WifiPhone
   const [snapshot, setView] = useState<WifiPhoneView | null>(null);
   const [flow] = useState(() => createWifiPhoneFlow(initialStatus, setView));
   const view = snapshot ?? flow.view;
-  const { status, action, observer, canReconnect } = view;
+  const { status, action, observer, control, canReconnect } = view;
   const presentation = wifiPhonePresentation(view);
   const connectionId = status.state === "connected" ? status.connectionId : null;
 
@@ -157,11 +250,13 @@ export function WifiPhone({ initialStatus }: { readonly initialStatus: WifiPhone
       </div>}
       {status.state === "awaiting_mac_approval" && <p>Відбиток <code>{status.fingerprint}</code></p>}
       {observer.issue && <p role="status">{observerIssues[observer.issue]}</p>}
+      {control.notice && <p role="status">{inputNotices[control.notice]}</p>}
       {presentation.runtimeAccess === "pending_review" && observer.issue !== "pending_review" &&
         <p className="input-note" style={{ paddingInline: 0 }}>{observerIssues.pending_review}</p>}
       {status.state === "connected" && (observer.attachment
         ? <>
           <PhoneTerminal attachment={observer.attachment} flow={flow} />
+          <PhoneControls key={observer.attachment.scope.epoch} attachment={observer.attachment} control={control} flow={flow} />
           <div className="terminal-controls">
             <button type="button" onClick={() => void flow.detach()}>Закрити перегляд</button>
           </div>
