@@ -1,7 +1,7 @@
 use crate::{
     catalog::{WifiPeerStore, wifi_peers},
     wifi_listener::{RuntimeAdmission, WifiListenerIssue},
-    wifi_observer::{self, ObserverAuthority},
+    wifi_observer::{self, ObserverAuthority, PeerStream},
 };
 use remote_sessions_protocol::{
     wifi_keystore::StaticIdentity,
@@ -9,7 +9,6 @@ use remote_sessions_protocol::{
 };
 use std::sync::{Arc, Mutex};
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
     sync::oneshot,
     time::{Instant, sleep_until},
 };
@@ -22,6 +21,7 @@ enum Stage {
     Confirmed,
     Approved,
     AwaitingPin,
+    CommittingPin,
     Authorized,
 }
 
@@ -126,11 +126,11 @@ impl Pairing {
                 let Some(key) = wifi_peers::revoke(&tx, id)? else {
                     return Ok(false);
                 };
-                let mut live = pairing.live.lock().unwrap();
                 if cancelled() {
                     return Ok(false);
                 }
                 wifi_peers::commit(tx)?;
+                let mut live = pairing.live.lock().unwrap();
                 if live.as_ref().is_some_and(|peer| peer.key == key) {
                     live.take();
                 }
@@ -147,22 +147,23 @@ impl Pairing {
         let pairing = Arc::clone(self);
         self.store
             .run(move |db, cancelled| {
-                let mut live = pairing.live.lock().unwrap();
-                let Some(peer) = current(&mut live, id, Stage::Checking).filter(|_| !cancelled())
+                let Some(key) = pairing
+                    .peer_key(id, Stage::Checking)
+                    .filter(|_| !cancelled())
                 else {
                     return Ok(None);
                 };
-                peer.stage = match wifi_peers::record(db, &peer.key)? {
+                let stage = match wifi_peers::record(db, &key)? {
                     Some(true) => return Ok(None),
                     Some(false) if pin == PinStatus::PinnedMatch => {
-                        if !wifi_peers::touch(db, &peer.key)? {
+                        if cancelled() || !wifi_peers::touch(db, &key)? {
                             return Ok(None);
                         }
                         Stage::Authorized
                     }
                     _ => Stage::Comparing,
                 };
-                Ok(Some(peer.stage))
+                Ok(pairing.advance(id, Stage::Checking, stage).then_some(stage))
             })
             .await
             .map_err(|_| WireError::Closed)?
@@ -174,22 +175,23 @@ impl Pairing {
         let saved = self
             .store
             .run(move |db, cancelled| {
-                let tx = wifi_peers::transaction(db)?;
-                let mut live = pairing.live.lock().unwrap();
-                let Some(peer) =
-                    current(&mut live, id, Stage::AwaitingPin).filter(|_| !cancelled())
+                let Some(key) = pairing
+                    .peer_key(id, Stage::AwaitingPin)
+                    .filter(|_| !cancelled())
                 else {
                     return Ok(false);
                 };
-                if !wifi_peers::approve(&tx, &peer.key)?
-                    || Instant::now() >= peer.expires
+                let tx = wifi_peers::transaction(db)?;
+                // Admit the durable operation while this handle is current.
+                // Closing the listener remains independent of the SQL commit.
+                if !wifi_peers::approve(&tx, &key)?
                     || cancelled()
+                    || !pairing.advance(id, Stage::AwaitingPin, Stage::CommittingPin)
                 {
                     return Ok(false);
                 }
                 wifi_peers::commit(tx)?;
-                peer.stage = Stage::Authorized;
-                Ok(true)
+                Ok(pairing.advance(id, Stage::CommittingPin, Stage::Authorized))
             })
             .await;
         if matches!(saved, Ok(true)) {
@@ -229,8 +231,17 @@ impl Pairing {
         }
     }
 
-    fn authorized(&self, id: Uuid) -> bool {
-        current(&mut self.live.lock().unwrap(), id, Stage::Authorized).is_some()
+    fn peer_key(&self, id: Uuid, stage: Stage) -> Option<[u8; 32]> {
+        current(&mut self.live.lock().unwrap(), id, stage).map(|peer| peer.key)
+    }
+
+    fn advance(&self, id: Uuid, from: Stage, to: Stage) -> bool {
+        let mut live = self.live.lock().unwrap();
+        let Some(peer) = current(&mut live, id, from) else {
+            return false;
+        };
+        peer.stage = to;
+        true
     }
 }
 
@@ -247,7 +258,7 @@ impl Drop for Retire {
     }
 }
 
-pub(super) async fn respond_observer<S: AsyncRead + AsyncWrite + Unpin>(
+pub(super) async fn respond_observer<S: PeerStream>(
     stream: S,
     identity: &StaticIdentity,
     pairing: Arc<Pairing>,
@@ -257,6 +268,8 @@ pub(super) async fn respond_observer<S: AsyncRead + AsyncWrite + Unpin>(
     if admission() == RuntimeAdmission::Closed {
         return Err(WireError::Closed);
     }
+    let stream = wifi_observer::PeerTransport::new(stream);
+    let probe = stream.admission_probe();
     let mut channel = Channel::handshake(stream, Role::Host, identity).await?;
     let Message::PhoneHello(pin) = channel.next_pairing_message().await? else {
         return Err(WireError::Message);
@@ -316,7 +329,9 @@ pub(super) async fn respond_observer<S: AsyncRead + AsyncWrite + Unpin>(
         biased;
         _ = retired => Err(WireError::Closed),
         _ = sleep_until(deadline) => Err(WireError::Timeout),
-        result = wifi_observer::serve(channel, authority, admission, || pairing.authorized(id)) => result,
+        result = wifi_observer::serve(channel, probe, authority, admission, || {
+            pairing.peer_key(id, Stage::Authorized).is_some()
+        }) => result,
     }
 }
 
@@ -345,7 +360,7 @@ mod tests {
             Err(oneshot::error::TryRecvError::Closed)
         );
         assert_eq!(pairing.paired_phone().await.unwrap(), None);
-        assert!(!pairing.authorized(id));
+        assert!(pairing.peer_key(id, Stage::Authorized).is_none());
     }
 
     #[tokio::test]
@@ -394,7 +409,7 @@ mod tests {
             retired.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
         );
-        assert!(!pairing.authorized(id));
+        assert!(pairing.peer_key(id, Stage::Authorized).is_none());
         assert_eq!(pairing.finish(id).await, Err(WireError::Closed));
         assert_eq!(pairing.paired_phone().await.unwrap(), approved);
         assert_eq!(

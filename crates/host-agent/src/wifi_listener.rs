@@ -1,6 +1,6 @@
 use crate::{
     w4_review_gate::Gate,
-    wifi_observer::{InstalledObserver, ObserverAuthority},
+    wifi_observer::{InstalledObserver, ObserverAuthority, PeerStream},
     wifi_pairing::{Pairing, respond_observer},
 };
 use remote_sessions_protocol::wifi_keystore::StaticIdentity;
@@ -16,7 +16,6 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
     sync::{mpsc, oneshot},
     task::JoinSet,
     time::{Instant, sleep_until},
@@ -108,7 +107,7 @@ impl InterfaceAddress {
 
 trait Platform {
     type Listener;
-    type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+    type Stream: PeerStream;
 
     fn interfaces(&mut self) -> Vec<InterfaceAddress>;
     fn bind(&mut self, interface: &InterfaceAddress) -> io::Result<(Self::Listener, SocketAddrV4)>;
@@ -141,6 +140,7 @@ struct OwnerCall {
 
 struct OwnerOutcome {
     issue: Option<WifiListenerIssue>,
+    revoke_issue: Option<WifiListenerIssue>,
     paired_phone: Result<Option<Uuid>, WifiListenerIssue>,
     had_listener: bool,
 }
@@ -247,6 +247,7 @@ impl<P: Platform> Supervisor<P> {
             .map(|active| active.connections.control.clone());
         let had_listener = was_active || control.is_some();
         async move {
+            let mut revoke_issue = None;
             let outcome = match request {
                 WifiOwnerRequest::Approve {
                     handle,
@@ -261,12 +262,14 @@ impl<P: Platform> Supervisor<P> {
                         Some(control) => Some(control.revocation.write().await),
                         None => None,
                     };
-                    pairing.revoke(device_id).await
+                    revoke_issue = pairing.revoke(device_id).await.err();
+                    Ok(())
                 }
                 _ => Ok(()),
             };
             OwnerOutcome {
                 issue: request_issue.or(outcome.err()),
+                revoke_issue,
                 paired_phone: pairing.paired_phone().await,
                 had_listener,
             }
@@ -289,17 +292,21 @@ impl<P: Platform> Supervisor<P> {
         candidates.dedup();
         let paired_phone = outcome.paired_phone;
         let pairing = self.pairing.status();
-        let issue = if outcome.had_listener && self.issue == Some(WifiListenerIssue::InterfaceLost)
-        {
-            self.issue
-        } else {
-            outcome.issue.or(self.issue)
-        };
+        let listener_issue =
+            if outcome.had_listener && self.issue == Some(WifiListenerIssue::InterfaceLost) {
+                self.issue
+            } else {
+                outcome.issue.or(self.issue)
+            };
+        let issue = outcome
+            .revoke_issue
+            .or(listener_issue)
+            .or_else(|| paired_phone.as_ref().err().copied());
         OwnerEnvelope {
             wifi_owner: WifiOwnerReply {
                 candidates,
                 endpoint: self.active.as_ref().map(|active| active.endpoint),
-                issue: issue.or_else(|| paired_phone.as_ref().err().copied()),
+                issue,
                 pairing_fingerprint: pairing.fingerprint,
                 pairing_handle: pairing.handle,
                 pairing_phone_confirmed: pairing.phone_confirmed,
@@ -512,10 +519,7 @@ impl<A: ObserverAuthority + Clone> Connections<A> {
         }
     }
 
-    pub(super) fn start<S>(&mut self, stream: S, identity: Arc<StaticIdentity>)
-    where
-        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    {
+    pub(super) fn start<S: PeerStream>(&mut self, stream: S, identity: Arc<StaticIdentity>) {
         while self.tasks.try_join_next().is_some() {}
         if self.tasks.len() >= 2 || !self.control.listening.load(Ordering::Acquire) {
             return;
@@ -1092,7 +1096,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .wifi_owner;
             assert_eq!(reply.endpoint, None);
-            assert_eq!(reply.issue, Some(WifiListenerIssue::InterfaceLost));
+            assert_eq!(reply.issue, Some(WifiListenerIssue::PhoneNotPaired));
             assert!(reply.candidates.is_empty());
             drop(requests);
         };
@@ -1100,6 +1104,101 @@ pub(crate) mod tests {
             supervise(supervisor, receiver, || async { None }),
             operation
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w4_listener_expiry_during_durable_revoke_commit() {
+        use crate::catalog::{WifiPeerStore, provision, wifi_peers};
+
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().canonicalize().unwrap().join("state");
+        provision(&state).unwrap();
+        let db_path = state.join("catalog.sqlite3");
+        let mut db = rusqlite::Connection::open(&db_path).unwrap();
+        let tx = wifi_peers::transaction(&mut db).unwrap();
+        assert!(wifi_peers::approve(&tx, &[2; 32]).unwrap());
+        wifi_peers::commit(tx).unwrap();
+        let device_id = wifi_peers::active(&db).unwrap().unwrap();
+
+        let (committing, commit_blocked) = oneshot::channel();
+        let (release_commit, release) = std::sync::mpsc::channel();
+        let mut committing = Some(committing);
+        db.busy_handler(Some(move |_| {
+            committing.take().is_some_and(|committing| {
+                committing.send(()).is_ok() && release.recv_timeout(Duration::from_secs(6)).is_ok()
+            })
+        }))
+        .unwrap();
+        let (mut supervisor, selection) = fixture();
+        supervisor.pairing = Arc::new(Pairing::new(WifiPeerStore::Memory(Mutex::new(db))));
+        let enabled = owner(
+            &mut supervisor,
+            WifiOwnerRequest::Enable { selection },
+            Instant::now(),
+        )
+        .await;
+        assert!(enabled.endpoint.is_some());
+        assert_eq!(enabled.paired_phone, Some(device_id));
+
+        // A shared SQLite read lock allows the revoke transaction to begin
+        // and write, but holds its commit until the interface has expired.
+        let mut reader = rusqlite::Connection::open(&db_path).unwrap();
+        let read = reader.transaction().unwrap();
+        assert_eq!(wifi_peers::active(&read).unwrap(), Some(device_id));
+        let connections = &mut supervisor.active.as_mut().unwrap().connections;
+        let control = connections.control.clone();
+        let (view, view_retired) = oneshot::channel::<()>();
+        connections.tasks.spawn(async move {
+            let _view = view;
+            pending::<()>().await;
+        });
+        let interface_lost = supervisor.platform.interface_lost.clone();
+        let (requests, receiver) = mpsc::channel(1);
+        let operation = async {
+            let (reply, mut result) = oneshot::channel();
+            requests
+                .send(OwnerCall {
+                    request: OwnerEnvelope {
+                        wifi_owner: WifiOwnerRequest::Revoke { device_id },
+                    },
+                    reply,
+                })
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), commit_blocked)
+                .await
+                .unwrap()
+                .unwrap();
+            interface_lost.set(true);
+            assert!(
+                tokio::time::timeout(REVALIDATE_INTERVAL + Duration::from_secs(1), view_retired)
+                    .await
+                    .expect("View retired while the commit was blocked")
+                    .is_err()
+            );
+            assert!(!control.listening.load(Ordering::Acquire));
+            assert!(matches!(
+                result.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            read.commit().unwrap();
+            release_commit.send(()).unwrap();
+
+            let reply = tokio::time::timeout(Duration::from_secs(1), result)
+                .await
+                .unwrap()
+                .unwrap()
+                .wifi_owner;
+            assert_eq!(reply.endpoint, None);
+            assert_eq!(reply.issue, Some(WifiListenerIssue::InterfaceLost));
+            assert_eq!(reply.paired_phone, None);
+            drop(requests);
+        };
+        tokio::join!(
+            supervise(supervisor, receiver, || async { None }),
+            operation
+        );
+        assert_eq!(wifi_peers::record(&reader, &[2; 32]).unwrap(), Some(true));
     }
 
     pub(crate) async fn review_loss_only_retires_trial() {

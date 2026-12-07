@@ -15,13 +15,15 @@ pub mod wifi {
     use serde::{Deserialize, Serialize};
     use std::{
         fmt::Write,
-        future,
-        sync::Arc,
+        future, io,
+        pin::Pin,
         sync::atomic::{AtomicU64, Ordering},
+        sync::{Arc, Mutex},
+        task::{Context, Poll},
         time::Duration,
     };
     use tokio::{
-        io::{AsyncRead, AsyncWrite},
+        io::{AsyncRead, AsyncWrite, ReadBuf},
         sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
         task::JoinHandle,
         time::{Instant, sleep, timeout_at},
@@ -294,11 +296,97 @@ pub mod wifi {
         }
     }
 
-    struct InFlightInput(Option<ControlReply<PhoneInputReceipt>>);
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum WriteProgress {
+        NotStarted,
+        Pending,
+        Written,
+    }
+
+    // The channel may refuse a message or time out before polling the stream.
+    // Track write progress separately from the channel's error classification.
+    struct PhoneTransport<S> {
+        stream: S,
+        writes: Arc<Mutex<WriteProgress>>,
+    }
+
+    impl<S> PhoneTransport<S> {
+        fn new(stream: S) -> Self {
+            Self {
+                stream,
+                writes: Arc::new(Mutex::new(WriteProgress::NotStarted)),
+            }
+        }
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for PhoneTransport<S> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.stream).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for PhoneTransport<S> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let result = Pin::new(&mut self.stream).poll_write(cx, bytes);
+            let mut progress = self.writes.lock().unwrap();
+            if *progress != WriteProgress::Written {
+                *progress = match result {
+                    Poll::Pending => WriteProgress::Pending,
+                    Poll::Ready(Ok(count)) if count > 0 => WriteProgress::Written,
+                    _ => WriteProgress::NotStarted,
+                };
+            }
+            result
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.stream).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.stream).poll_shutdown(cx)
+        }
+    }
+
+    enum InputSend {
+        NotStarted,
+        Sending(Arc<Mutex<WriteProgress>>),
+        Possible,
+    }
+
+    impl InputSend {
+        fn possible(&self) -> bool {
+            match self {
+                Self::NotStarted => false,
+                Self::Sending(writes) => *writes.lock().unwrap() != WriteProgress::NotStarted,
+                Self::Possible => true,
+            }
+        }
+    }
+
+    struct InFlightInput {
+        reply: Option<ControlReply<PhoneInputReceipt>>,
+        send: InputSend,
+    }
 
     impl InFlightInput {
+        fn new(reply: ControlReply<PhoneInputReceipt>) -> Self {
+            Self {
+                reply: Some(reply),
+                send: InputSend::NotStarted,
+            }
+        }
+
         fn resolve(mut self, receipt: PhoneInputReceipt) -> Result<(), WireError> {
-            self.0
+            self.reply
                 .take()
                 .expect("pending input reply")
                 .send(Ok(receipt))
@@ -307,8 +395,13 @@ pub mod wifi {
 
     impl Drop for InFlightInput {
         fn drop(&mut self) {
-            if let Some(reply) = self.0.take() {
-                let _ = reply.send(Ok(PhoneInputReceipt::Unknown));
+            if let Some(reply) = self.reply.take() {
+                let receipt = if self.send.possible() {
+                    PhoneInputReceipt::Unknown
+                } else {
+                    PhoneInputReceipt::Rejected
+                };
+                let _ = reply.send(Ok(receipt));
             }
         }
     }
@@ -782,7 +875,9 @@ pub mod wifi {
         F: Future<Output = Result<PinStatus, KeyStoreError>>,
         W: Future<Output = Result<(), KeyStoreError>>,
     {
-        let mut channel = match Channel::handshake(stream, Role::Phone, &identity).await {
+        let transport = PhoneTransport::new(stream);
+        let writes = Arc::clone(&transport.writes);
+        let mut channel = match Channel::handshake(transport, Role::Phone, &identity).await {
             Ok(channel) => channel,
             #[cfg(target_os = "ios")]
             Err(WireError::Io | WireError::Timeout) => return unreachable(),
@@ -826,7 +921,7 @@ pub mod wifi {
                 _ => return Err(WireError::Message),
             }
             updates.send_replace(ConnectionState::Connected);
-            run_observer(&mut channel, observer).await?;
+            run_observer(&mut channel, &writes, observer).await?;
             Ok(ConnectionState::Reconnect)
         };
         match pairing.await {
@@ -846,6 +941,7 @@ pub mod wifi {
 
     async fn run_observer<S: AsyncRead + AsyncWrite + Unpin>(
         channel: &mut Channel<S>,
+        writes: &Arc<Mutex<WriteProgress>>,
         mut requests: mpsc::Receiver<ObserverRequest>,
     ) -> Result<(), WireError> {
         let mut pending = None;
@@ -872,9 +968,9 @@ pub mod wifi {
                     }
                     let current = view.as_ref().ok_or(WireError::Message)?;
                     let grant = current.writer.as_ref().ok_or(WireError::Message)?.grant;
-                    let control = current.pending_control(ControlOperation::Renew(grant));
+                    let mut control = current.pending_control(ControlOperation::Renew(grant));
                     control
-                        .send(channel, ObserverMessage::RenewControl { grant })
+                        .send(channel, writes, ObserverMessage::RenewControl { grant })
                         .await?;
                     pending_control = Some(control);
                     continue;
@@ -952,8 +1048,8 @@ pub mod wifi {
                     } else if let Some(current) =
                         view.as_mut().filter(|current| current.scope == scope)
                     {
-                        if let Some((message, control)) = current.prepare_control(request)? {
-                            control.send(channel, message).await?;
+                        if let Some((message, mut control)) = current.prepare_control(request)? {
+                            control.send(channel, writes, message).await?;
                             pending_control = Some(control);
                         }
                     } else {
@@ -1024,7 +1120,7 @@ pub mod wifi {
                             sequence,
                             action,
                         },
-                        ControlOperation::Input(grant, sequence, InFlightInput(Some(reply))),
+                        ControlOperation::Input(grant, sequence, InFlightInput::new(reply)),
                     )
                 }
             };
@@ -1034,13 +1130,36 @@ pub mod wifi {
 
     impl PendingControl {
         async fn send<S: AsyncRead + AsyncWrite + Unpin>(
-            &self,
+            &mut self,
             channel: &mut Channel<S>,
+            writes: &Arc<Mutex<WriteProgress>>,
             message: ObserverMessage,
         ) -> Result<(), WireError> {
-            timeout_at(self.deadline, channel.send_observer(message))
-                .await
-                .map_err(|_| WireError::Timeout)?
+            let deadline = self.deadline;
+            let input = match &mut self.operation {
+                ControlOperation::Input(_, _, input) => {
+                    *writes.lock().unwrap() = WriteProgress::NotStarted;
+                    input.send = InputSend::Sending(Arc::clone(writes));
+                    Some(input)
+                }
+                _ => None,
+            };
+            let result = timeout_at(deadline, async {
+                if Instant::now() >= deadline {
+                    return Err(WireError::Timeout);
+                }
+                channel.send_observer(message).await
+            })
+            .await
+            .unwrap_or(Err(WireError::Timeout));
+            if let Some(input) = input {
+                input.send = if input.send.possible() {
+                    InputSend::Possible
+                } else {
+                    InputSend::NotStarted
+                };
+            }
+            result
         }
 
         fn receive(
@@ -1766,6 +1885,97 @@ pub mod wifi {
         }
 
         #[tokio::test(start_paused = true)]
+        async fn phone_input_send_settles_by_transport_progress() {
+            let phone_identity = load_or_create_identity(&FixtureKeys, Slot::PhoneStatic).unwrap();
+            let host_identity = load_or_create_identity(&FixtureKeys, Slot::HostStatic).unwrap();
+            let grant = ControlGrant {
+                target: ManagedTarget {
+                    session_id: [1; 16],
+                    runtime_id: [2; 16],
+                },
+                scope: ObserverScope {
+                    view_id: [3; 16],
+                    epoch: [4; 16],
+                },
+                id: [5; 16],
+            };
+            for (elapsed, refuse, error, progress, receipt) in [
+                (
+                    true,
+                    false,
+                    WireError::Timeout,
+                    WriteProgress::NotStarted,
+                    PhoneInputReceipt::Rejected,
+                ),
+                (
+                    false,
+                    true,
+                    WireError::Io,
+                    WriteProgress::NotStarted,
+                    PhoneInputReceipt::Rejected,
+                ),
+                (
+                    false,
+                    false,
+                    WireError::Timeout,
+                    WriteProgress::Written,
+                    PhoneInputReceipt::Unknown,
+                ),
+            ] {
+                // With a two-byte buffer the header can reach a live peer,
+                // while the rest of the frame waits for that peer to read.
+                let (phone_stream, host_stream) = duplex(2);
+                let transport = PhoneTransport::new(phone_stream);
+                let writes = Arc::clone(&transport.writes);
+                let (phone, host) = tokio::join!(
+                    Channel::handshake(transport, Role::Phone, &phone_identity),
+                    Channel::handshake(host_stream, Role::Host, &host_identity)
+                );
+                let mut phone = phone.unwrap();
+                let mut host = Some(host.unwrap());
+                if refuse {
+                    drop(host.take());
+                }
+                let (reply, response) = oneshot::channel();
+                let mut control = PendingControl {
+                    target: grant.target,
+                    scope: grant.scope,
+                    deadline: if elapsed {
+                        Instant::now()
+                    } else {
+                        Instant::now() + CONTROL_RENEW_INTERVAL
+                    },
+                    operation: ControlOperation::Input(
+                        grant,
+                        0,
+                        InFlightInput::new(ControlReply {
+                            reply,
+                            _slot: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+                        }),
+                    ),
+                };
+                assert_eq!(
+                    control
+                        .send(
+                            &mut phone,
+                            &writes,
+                            ObserverMessage::TerminalInput {
+                                grant,
+                                sequence: 0,
+                                action: TerminalAction::Scalar('x'),
+                            },
+                        )
+                        .await,
+                    Err(error)
+                );
+                assert!(*writes.lock().unwrap() == progress);
+                drop(host);
+                drop(control);
+                assert_eq!(response.await.unwrap(), Ok(receipt));
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
         async fn phone_input_decoded_receipt_wins_at_and_after_deadline() {
             let phone_identity = load_or_create_identity(&FixtureKeys, Slot::PhoneStatic).unwrap();
             let host_identity = load_or_create_identity(&FixtureKeys, Slot::HostStatic).unwrap();
@@ -1807,10 +2017,10 @@ pub mod wifi {
                     operation: ControlOperation::Input(
                         grant,
                         0,
-                        InFlightInput(Some(ControlReply {
+                        InFlightInput::new(ControlReply {
                             reply,
                             _slot: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
-                        })),
+                        }),
                     ),
                 };
                 host.send_observer(ObserverMessage::InputDisposition {
@@ -1914,11 +2124,15 @@ pub mod wifi {
                 }
             });
             let phone = PhoneConnection::start(move |task| async move {
-                let mut channel = Channel::handshake(phone_stream, Role::Phone, &phone_identity)
+                let transport = PhoneTransport::new(phone_stream);
+                let writes = Arc::clone(&transport.writes);
+                let mut channel = Channel::handshake(transport, Role::Phone, &phone_identity)
                     .await
                     .unwrap();
                 task.updates.send_replace(ConnectionState::Connected);
-                run_observer(&mut channel, task.observer).await.unwrap_err();
+                run_observer(&mut channel, &writes, task.observer)
+                    .await
+                    .unwrap_err();
                 ConnectionState::Reconnect
             });
             phone

@@ -13,16 +13,18 @@ use remote_sessions_protocol::wifi_wire::{
 };
 use std::{
     future::pending,
-    io::{ErrorKind, Read},
+    io::{self, ErrorKind, Read},
     path::PathBuf,
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    task::{Context as TaskContext, Poll, Waker},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
     time::{Instant, sleep_until, timeout_at},
@@ -232,7 +234,7 @@ impl ObserverAuthority for InstalledObserver {
     ) -> Result<()> {
         let fresh = timeout_at(deadline, self.resolve_attachment(target, client)).await??;
         ensure!(
-            proof.matches_attachment(&fresh),
+            proof.matches_attachment(&fresh) && proof.committed == fresh.committed,
             "Observer attachment changed"
         );
         Ok(())
@@ -274,7 +276,7 @@ struct View {
     grid_due: Instant,
     grid: GridStream,
     grant: Option<Grant>,
-    client_lost: AtomicBool,
+    attachment_lost: AtomicBool,
 }
 
 impl View {
@@ -301,7 +303,7 @@ impl View {
             grid_due: Instant::now() + GRID_POLL,
             grid,
             grant: None,
-            client_lost: AtomicBool::new(false),
+            attachment_lost: AtomicBool::new(false),
         }
     }
 
@@ -376,7 +378,7 @@ impl Drop for GridStream {
 struct Connection {
     peer: ControlPeer,
     retired: watch::Receiver<()>,
-    read_fence: Option<mpsc::Sender<oneshot::Sender<()>>>,
+    read_fence: Option<ReadFence>,
     continuation: Option<(InventoryCursor, Uuid)>,
     view: Option<View>,
 }
@@ -579,8 +581,163 @@ fn status(scope: Option<ObserverScope>, status: ObserverStatus) -> ObserverMessa
     ObserverMessage::Status { scope, status }
 }
 
+// The channel owns framing and encryption. An admission probe can look ahead
+// one byte, preserving that byte (or read failure) for the channel.
+pub(super) struct PeerTransport<S>(Arc<Mutex<TransportRead<S>>>);
+
+pub(super) trait PeerStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+    fn probe_read(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<Option<u8>>>;
+}
+
+#[cfg(target_os = "macos")]
+impl PeerStream for tokio::net::TcpStream {
+    fn probe_read(&mut self, _: &mut TaskContext<'_>) -> Poll<io::Result<Option<u8>>> {
+        let mut byte = [0];
+        // The socket is nonblocking. Ask the kernel directly so an EOF that
+        // has yet to reach Tokio's readiness cache still blocks admission.
+        match nix::unistd::read(&*self, &mut byte) {
+            Ok(count) => Poll::Ready(Ok((count != 0).then_some(byte[0]))),
+            Err(nix::errno::Errno::EAGAIN) => Poll::Pending,
+            Err(error) => Poll::Ready(Err(error.into())),
+        }
+    }
+}
+
+#[cfg(test)]
+impl PeerStream for tokio::io::DuplexStream {
+    fn probe_read(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<Option<u8>>> {
+        let mut byte = [0];
+        let mut buf = ReadBuf::new(&mut byte);
+        // A cooperative yield must never be mistaken for an idle stream.
+        let read = std::pin::pin!(tokio::task::coop::unconstrained(std::future::poll_fn(
+            |cx| Poll::Ready(Pin::new(&mut *self).poll_read(cx, &mut buf))
+        )));
+        match std::future::Future::poll(read, cx) {
+            Poll::Ready(result) => result.map_ok(|()| buf.filled().first().copied()),
+            Poll::Pending => unreachable!("single transport poll"),
+        }
+    }
+}
+
+struct TransportRead<S> {
+    stream: S,
+    reader: Option<Waker>,
+    peeked: Option<io::Result<Option<u8>>>,
+    closed: bool,
+}
+
+impl<S> PeerTransport<S> {
+    pub(super) fn new(stream: S) -> Self {
+        Self(Arc::new(Mutex::new(TransportRead {
+            stream,
+            reader: None,
+            peeked: None,
+            closed: false,
+        })))
+    }
+
+    pub(super) fn admission_probe(&self) -> impl Fn() -> ReadState + Send + Sync + 'static + use<S>
+    where
+        S: PeerStream,
+    {
+        let transport = Arc::downgrade(&self.0);
+        move || {
+            transport.upgrade().map_or(ReadState::Closed, |transport| {
+                transport.lock().unwrap().probe()
+            })
+        }
+    }
+}
+
+impl<S: PeerStream> TransportRead<S> {
+    fn probe(&mut self) -> ReadState {
+        if self.closed {
+            return ReadState::Closed;
+        }
+        if self.peeked.is_none() {
+            let Some(reader) = &self.reader else {
+                return ReadState::Closed;
+            };
+            let mut cx = TaskContext::from_waker(reader);
+            match self.stream.probe_read(&mut cx) {
+                Poll::Pending => return ReadState::Idle,
+                Poll::Ready(result) => {
+                    self.peeked = Some(result);
+                    reader.wake_by_ref();
+                }
+            }
+        }
+        match self.peeked.as_ref() {
+            Some(Ok(Some(_))) => ReadState::Data,
+            _ => {
+                self.closed = true;
+                ReadState::Closed
+            }
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PeerTransport<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let mut transport = self.0.lock().unwrap();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        transport.reader = Some(cx.waker().clone());
+        if let Some(peeked) = transport.peeked.take() {
+            return Poll::Ready(peeked.map(|byte| {
+                if let Some(byte) = byte {
+                    buf.put_slice(&[byte]);
+                }
+            }));
+        }
+        let filled = buf.filled().len();
+        let result = Pin::new(&mut transport.stream).poll_read(cx, buf);
+        transport.closed |= match result {
+            Poll::Ready(Ok(())) => buf.filled().len() == filled,
+            Poll::Ready(Err(_)) => true,
+            Poll::Pending => false,
+        };
+        result
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PeerTransport<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0.lock().unwrap().stream).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0.lock().unwrap().stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0.lock().unwrap().stream).poll_shutdown(cx)
+    }
+}
+
+struct ReadFence {
+    requests: mpsc::Sender<oneshot::Sender<()>>,
+    probe: Box<dyn Fn() -> ReadState + Send + Sync>,
+}
+
+pub(super) enum ReadState {
+    Idle,
+    Data,
+    Closed,
+}
+
 pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
-    mut channel: Channel<S>,
+    mut channel: Channel<PeerTransport<S>>,
+    probe: impl Fn() -> ReadState + Send + Sync + 'static,
     authority: Option<impl ObserverAuthority>,
     admission: impl Fn() -> RuntimeAdmission + Send,
     trusted: impl Fn() -> bool + Send,
@@ -591,14 +748,17 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             .as_deref()
             .and_then(ObserverAuthority::writer_submission),
     );
-    let (read_fence, mut fence_requests) = mpsc::channel(1);
+    let (requests, mut fence_requests) = mpsc::channel(1);
     let mut connection = Connection {
         peer: ControlPeer {
             key: *channel.peer_static(),
             epoch: channel.connection_epoch(),
         },
         retired,
-        read_fence: Some(read_fence),
+        read_fence: Some(ReadFence {
+            requests,
+            probe: Box::new(probe),
+        }),
         continuation: None,
         view: None,
     };
@@ -670,8 +830,9 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                             .await;
                         let retired = connection
                             .view
-                            .take_if(|view| view.client_lost.load(Ordering::Acquire))
-                            .map(|view| status(Some(view.scope), ObserverStatus::Unavailable));
+                            .as_ref()
+                            .is_some_and(|view| view.attachment_lost.load(Ordering::Acquire));
+                        let retired = retired.then(|| connection.retire_view()).transpose();
                         (connection, retired, reply)
                     });
                     let mut fence = None;
@@ -701,7 +862,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                                 let (current, retired, reply) =
                                     settled.map_err(|_| WireError::Closed)?;
                                 connection = current;
-                                break (retired, Some(reply?));
+                                break (retired?, Some(reply?));
                             }
                             // The phone may detach while its one control request is in flight.
                             ObserverEvent::Message(message) if queued.is_none() => {
@@ -1124,7 +1285,12 @@ mod tests {
                 before.await;
             }
             ensure!(target == self.0.target, "Fixture exact Runtime changed");
-            self.verify_client(client, proof)
+            let fresh = self.resolve_attachment(target, client).await?;
+            ensure!(
+                proof.same_target(&fresh) && proof.committed == fresh.committed,
+                "Fixture attachment changed"
+            );
+            Ok(())
         }
 
         fn control(&self) -> Option<ControlAuthority<'_>> {
@@ -1493,7 +1659,13 @@ mod tests {
         use crate::model::{Request, Response};
 
         timeout(Duration::from_secs(8), async {
-            for operation in ["request", "renew", "input"] {
+            for (operation, change) in [
+                ("request", "tty"),
+                ("renew", "process"),
+                ("input", "pane"),
+                ("renew", "revision"),
+                ("input", "overflow"),
+            ] {
                 let fixture = Fixture::new().with_writer(|_| panic!("stale client sent input"));
                 let target = fixture.0.target;
                 let mac = fixture.mac_view(target);
@@ -1538,19 +1710,33 @@ mod tests {
                         )
                     }
                 };
-                let state = fixture.0.clone();
+                let changed = fixture.clone();
                 *fixture.0.before_writer_binding.lock().unwrap() = Some(Box::pin(async move {
-                    match operation {
-                        "request" => state.wrong_client_pty.store(true, Ordering::SeqCst),
-                        "renew" => {
-                            state.client_start.fetch_add(1, Ordering::SeqCst);
+                    match change {
+                        "tty" => changed.0.wrong_client_pty.store(true, Ordering::SeqCst),
+                        "process" => {
+                            changed.0.client_start.fetch_add(1, Ordering::SeqCst);
                         }
-                        _ => state.wrong_client_pane.store(true, Ordering::SeqCst),
+                        "pane" => changed.0.wrong_client_pane.store(true, Ordering::SeqCst),
+                        "revision" => changed.commit_grid(GRID),
+                        "overflow" => {
+                            let output = changed.0.views.lock().unwrap().phone[&0].clone();
+                            for _ in 0..=MAX_VIEW_OUTPUT_CHUNKS {
+                                output.send(b"queued".to_vec()).unwrap();
+                            }
+                            wait_until(|| changed.cleanups() == [0]).await;
+                        }
+                        _ => unreachable!(),
                     }
                 }));
+                let reason = if change == "overflow" {
+                    ObserverStatus::Overflow
+                } else {
+                    ObserverStatus::Unavailable
+                };
                 assert_eq!(
                     exchange(&mut phone, message).await,
-                    status(Some(scope), ObserverStatus::Unavailable)
+                    status(Some(scope), reason)
                 );
                 assert_eq!(phone.next_observer_message().await, Ok(expected));
                 assert_eq!(exchange(&mut phone, request).await, denied);
@@ -1653,11 +1839,12 @@ mod tests {
             let (phone_stream, host_stream) = duplex(256);
             let authority = fixture.clone();
             let served = tokio::spawn(async move {
-                let channel = Channel::handshake(host_stream, Role::Host, &host)
-                    .await
-                    .unwrap();
+                let stream = PeerTransport::new(host_stream);
+                let probe = stream.admission_probe();
+                let channel = Channel::handshake(stream, Role::Host, &host).await.unwrap();
                 let serve = serve(
                     channel,
+                    probe,
                     Some(authority),
                     || RuntimeAdmission::Approved,
                     || true,
@@ -1706,15 +1893,15 @@ mod tests {
             at_binding.await.unwrap();
             pause_reader.send(()).unwrap();
             paused.await.unwrap();
-            // EOF is readable before the final binding probe returns. Run
-            // the writer first while the reader still sees an open peer.
+            // The fence has already cleared. Make EOF readable while the
+            // post-fence proof runs, with the channel reader still paused.
             drop(phone);
             resume_binding.send(()).unwrap();
             done.await.unwrap();
+            let _settled = fixture.0.listener.revocation.write().await;
             assert_eq!(effects.load(Ordering::SeqCst), 0);
             resume_reader.send(()).unwrap();
             assert_eq!(served.await.unwrap(), Err(WireError::Closed));
-            let _settled = fixture.0.listener.revocation.write().await;
             wait_until(|| fixture.cleanups() == [0]).await;
             assert_eq!(effects.load(Ordering::SeqCst), 0);
         })
