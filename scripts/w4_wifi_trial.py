@@ -16,6 +16,7 @@ import plistlib
 import pwd
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -23,6 +24,7 @@ import tarfile
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 import uuid
 
 if __package__:
@@ -691,20 +693,26 @@ BIND_STAGES = BEFORE_RESTART_BINDS + AFTER_RESTART_BINDS
 ENABLED = {"helper_enabled", "claude_enabled", "claude_resumed", "codex_enabled"}
 MAC_CAPTURE_ORDER = ("before_restart", *BEFORE_RESTART_BINDS, "after_restart", *AFTER_RESTART_BINDS)
 MAC_EVENTS = {
-    "before_restart": "initial_listener_off",
-    "helper_enabled": "helper_listener_enabled",
-    "helper_terminated": "helper_termination_listener_closed",
-    "keychain_denied": "native_keychain_denial_listener_off",
-    "claude_before": "before_claude_enable",
-    "claude_enabled": "claude_listener_enabled_before_restart",
-    "after_restart": "restarted_service_listener_off",
-    "claude_resumed": "claude_listener_enabled_after_restart",
-    "claude_disabled": "claude_listener_disabled",
-    "codex_before": "before_codex_enable",
-    "codex_enabled": "codex_listener_enabled",
-    "codex_disabled": "codex_listener_disabled",
+    "before_restart": "initial_off",
+    "helper_enabled": "enable",
+    "helper_terminated": "helper_termination",
+    "keychain_denied": "keychain_denial",
+    "claude_before": "listener_off",
+    "claude_enabled": "enable",
+    "after_restart": "restart",
+    "claude_resumed": "enable",
+    "claude_disabled": "disable",
+    "codex_before": "guard_replaced",
+    "codex_enabled": "enable",
+    "codex_disabled": "disable",
 }
 PRIVATE_IPV4 = re.compile(r"(?:10\.[0-9.]+|172\.(?:1[6-9]|2[0-9]|3[01])\.[0-9.]+|192\.168\.[0-9.]+)")
+SOCKET_ID = re.compile(r"0x[0-9a-fA-F]{1,16}")
+TCP_STATES = frozenset(("CLOSED", "LISTEN", "SYN_SENT", "SYN_RCVD", "ESTABLISHED", "CLOSE_WAIT",
+                        "FIN_WAIT_1", "CLOSING", "LAST_ACK", "FIN_WAIT_2", "TIME_WAIT"))
+OWNER_SOCKET_SUFFIX = f"/Library/Application Support/{BUNDLE}/run/agent.sock"
+MAC_SAMPLE_ORDER = ("owner_status", "guard_output", "tcp_output", "collector_output",
+                    "collector_recheck", "tcp_recheck", "guard_recheck", "owner_status_recheck")
 
 
 def endpoint(value):
@@ -735,14 +743,124 @@ def retained_mac_capture(directory, stage):
     return decode(data), hashlib.sha256(data).hexdigest()
 
 
-def mac_event_anchor(stage, previous_digest):
-    return {"event": MAC_EVENTS[stage], "previous_capture_sha256": previous_digest}
+def retained_mac_prefix(directory):
+    stages = tuple(stage for stage in MAC_CAPTURE_ORDER if os.path.lexists(mac_capture_path(directory, stage)))
+    require(stages == MAC_CAPTURE_ORDER[:len(stages)], "Retained Mac collector sequence has a gap")
+    return [retained_mac_capture(directory, stage) for stage in stages]
 
 
-def validate_mac_capture(record, stage, index, previous, previous_digest):
-    exact(record, "stage", stage)
+def mac_listener_state(record, mac):
+    pid, start = process_key(record)
+    listener_sample, listener_recheck = (field(record, key) for key in ("collector_output", "collector_recheck"))
+    sockets = listeners_from_capture(listener_sample, pid)
+    require(len(sockets) <= 1 and listeners_from_capture(listener_recheck, pid) == sockets,
+            "Installed listener generation changed during capture")
+    listener = sockets[0] if sockets else None
+    expected = ({listener["descriptor"]: (int(listener["generation"], 16), listener["endpoint"])}
+                if listener else {})
+    tcp_generations = set()
+    for key in ("tcp_output", "tcp_recheck"):
+        tcp = sockets_from_capture(field(record, key), (pid,), tcp_state=True).get(pid, {})
+        listening = {fd: (device, name) for fd, (device, name, state) in tcp.items() if state == "LISTEN"}
+        require(listening == expected, f"Installed TCP listening state does not match the filtered listener ({key})")
+        tcp_generations.update(f"{device:016x}" for device, _, _ in tcp.values())
+    exact(record, "listeners", [listener["endpoint"]] if listener else [])
+    before, after = (field(record, key) for key in ("owner_status", "owner_status_recheck"))
+    owner_socket = string(field(before, "socket_path"), "installed owner socket path")
+    require(Path(owner_socket).is_absolute() and owner_socket.endswith(OWNER_SOCKET_SUFFIX),
+            "Invalid installed owner socket path")
+    for status in (before, after):
+        exact(status, "peer_pid", pid)
+        exact(status, "socket_path", owner_socket)
+        exact(status, "endpoint", listener["endpoint"] if listener else None)
+        issue = field(status, "issue")
+        require(issue is None or type(issue) is str, "Invalid installed listener status")
+    exact(after, "issue", before["issue"])
+    helper = field(record, "helper_process")
+    exact(record, "helper_recheck", helper)
+    if helper is not None:
+        helper_pid, helper_start = process_key(helper)
+        require(helper_pid != pid and helper_start <= record["capture_end_unix_us"],
+                "Invalid installed review helper process")
+        match_hash(field(helper, "kernel_cdhash"), mac["review_helper"]["cdhash"], 20,
+                   "running review helper kernel CDHash")
+    guard_sample, guard_recheck = (field(record, key) for key in ("guard_output", "guard_recheck"))
+    times = [record["capture_begin_ns"], *(
+        positive(field(field(record, key), "observed_ns"), "Mac observation time") for key in MAC_SAMPLE_ORDER
+    ), record["capture_end_ns"]]
+    require(all(first < last for first, last in zip(times, times[1:])),
+            "Native observations are out of order or outside the collector interval")
+    guard, agent_sockets = review_channel_from_capture(guard_sample, pid, helper, owner_socket)
+    rechecked_guard, rechecked_sockets = review_channel_from_capture(guard_recheck, pid, helper, owner_socket)
+    require(guard == rechecked_guard, "Installed review guard channel changed during capture")
+    state = {"pid": pid, "process_start": start, "kernel_cdhash": record["kernel_cdhash"],
+             "capture_id": record["capture_id"], "listener": listener, "issue": after["issue"],
+             "helper": helper, "guard": guard, "owner_socket": owner_socket, "observed_ns": after["observed_ns"]}
+    return state, agent_sockets | rechecked_sockets, tcp_generations
+
+
+def observed_mac_event(before, after, helper_exit, agent_sockets):
+    listener, issue, guard = (after[key] for key in ("listener", "issue", "guard"))
+    if before is None:
+        if listener is None and issue is None and guard is None:
+            return "initial_off"
+    elif process_key(before) != process_key(after):
+        if before["listener"] and listener is None and issue is None and guard is None:
+            return "restart"
+    elif (before["listener"] is None and listener and issue is None and guard
+          and (before["guard"] is None or (before["guard"] == guard and before["helper"] == after["helper"]))):
+        return "enable"
+    elif before["listener"] and listener is None:
+        if (issue == "pairing_unavailable" and before["guard"] and after["helper"] is None
+                and before["guard"]["agent_socket"] not in agent_sockets
+                and helper_exit == before["helper"]):
+            return "helper_termination"
+        if issue is None and guard and guard == before["guard"] and after["helper"] == before["helper"]:
+            return "disable"
+    elif before["listener"] is None and listener is None and guard:
+        if issue == "key_store_unavailable" and before["issue"] != issue:
+            return "keychain_denial"
+        if (issue is None and before["issue"] is None and before["guard"] and before["guard"] != guard
+                and process_key(before["helper"]) != process_key(after["helper"])
+                and before["guard"]["agent_socket"] not in agent_sockets):
+            return "guard_replaced"
+        if (before["issue"] == "key_store_unavailable" and issue in (None, before["issue"])
+                and before["guard"] == guard and before["helper"] == after["helper"]):
+            return "listener_off"
+    raise Hold("Missing or inconsistent installed listener or review helper transition")
+
+
+def mac_event_anchor(record, previous, previous_digest, mac):
+    before, _, previous_tcp = mac_listener_state(previous, mac) if previous is not None else (None, None, set())
+    after, agent_sockets, tcp_generations = mac_listener_state(record, mac)
+    if before is not None:
+        exact(after, "owner_socket", before["owner_socket"])
+    exit_sample = field(record, "helper_exit")
+    exited_helper = None
+    if exit_sample is not None:
+        observed = positive(field(exit_sample, "observed_ns"), "helper exit observation time")
+        require(after["observed_ns"] < observed < record["capture_end_ns"],
+                "Helper exit observation is outside the collector interval")
+        exited_helper = field(exit_sample, "process")
+        require(before is not None and before["helper"] is not None and after["helper"] is None
+                and exited_helper == before["helper"], "Helper exit belongs to a different process")
+    event = observed_mac_event(before, after, exited_helper, agent_sockets)
+    if event == "enable":
+        require(after["listener"]["generation"] not in previous_tcp,
+                "Installed process already owned the enabled listener generation")
+    if event in ("disable", "helper_termination"):
+        require(before["listener"]["generation"] not in tcp_generations,
+                "Installed process still owns the preceding listener generation")
+    if before is not None and after["guard"] and after["guard"] != before["guard"]:
+        require(process_key(after["helper"])[1] >= previous["capture_end_unix_us"],
+                "Observed review guard helper predates the preceding capture")
+    return {"event": event, "capture_id": record["capture_id"], "previous_capture_sha256": previous_digest,
+            "boot_session": record["boot_session"], "before": before, "after": after}
+
+
+def validate_mac_capture(record, stage, index, previous, previous_digest, mac):
+    require("transition_error" not in record, "Mac collector retained a failed transition observation")
     exact(record, "collector_sequence", index + 1)
-    exact(record, "event_anchor", mac_event_anchor(stage, previous_digest))
     capture = observer_id(record, "capture_id")
     observer_id(record, "boot_session")
     begin = positive(field(record, "capture_begin_ns"), "collector monotonic start")
@@ -755,17 +873,44 @@ def validate_mac_capture(record, stage, index, previous, previous_digest):
         exact(record, "boot_session", previous["boot_session"])
         require(previous["capture_end_ns"] < begin and previous["capture_end_unix_us"] <= wall_begin,
                 "Collector observations overlap or are out of order")
-        if stage == "after_restart":
-            require(previous["capture_end_unix_us"] < process_key(record)[1],
-                    "Installed service started before the pre-restart bind was observed")
-    collector = field(record, "collector_output")
-    exact(record, "listeners", listeners_from_capture(collector, record["pid"]))
-    return capture
+    anchor = mac_event_anchor(record, previous, previous_digest, mac)
+    if anchor["event"] == "restart":
+        require(previous["pid"] != record["pid"] and previous["capture_end_unix_us"] < record["process_start"],
+                "Installed service restart did not follow the preceding bind")
+    require(json.dumps(field(record, "event_anchor"), sort_keys=True) == json.dumps(anchor, sort_keys=True),
+            "Retained Mac event anchor mismatch")
+    require(anchor["event"] == MAC_EVENTS[stage], f"Observed {anchor['event']} for {stage}")
+    require(field(record, "stage") == stage, f"Observed {anchor['event']} at {stage}, received a different stage")
+    return capture, anchor["after"]
+
+
+def validate_mac_capture_chain(captures, mac):
+    require(len(captures) <= len(MAC_CAPTURE_ORDER), "Too many retained Mac collector observations")
+    seen, generations, guard_channels = set(), set(), set()
+    previous, digest, previous_guard = None, None, None
+    for index, (record, retained_digest) in enumerate(captures):
+        stage = MAC_CAPTURE_ORDER[index]
+        capture, state = validate_mac_capture(record, stage, index, previous, digest, mac)
+        key = validate_mac_identity(record, mac)
+        require(capture not in seen, "Reused Mac collector capture identity")
+        seen.add(capture)
+        listener = state["listener"]
+        if listener:
+            generation = (*key, listener["generation"])
+            require(generation not in generations, "Reused installed listener generation")
+            generations.add(generation)
+        guard = state["guard"]
+        channel = (*key, guard["agent_socket"], guard["helper_socket"]) if guard else None
+        if channel and channel != previous_guard:
+            require(channel not in guard_channels, "Reused retired review guard channel")
+            guard_channels.add(channel)
+        previous_guard = channel
+        previous, digest = record, retained_digest
 
 
 def validate_mac_samples(observations, mac, report, capture_directory):
     services = unique_records(field(observations, "services"), MAC_STAGES)
-    pre, post = (validate_mac_identity(services[stage], mac) for stage in MAC_STAGES)
+    pre, post = (process_key(services[stage]) for stage in MAC_STAGES)
     require(pre[0] != post[0] and pre[1] < post[1], "Installed Mac agent restart was not observed")
     exact(report, "mac_service_restart", {"before_pid": pre[0], "before_start": pre[1],
                                          "after_pid": post[0], "after_start": post[1]})
@@ -780,22 +925,17 @@ def validate_mac_samples(observations, mac, report, capture_directory):
     endpoints = field(report, "endpoints")
     require(isinstance(endpoints, dict) and set(endpoints) == ENABLED, "Incomplete owner bind record")
     for stage, bind in bindings.items():
-        key = validate_mac_identity(bind, mac)
+        key = process_key(bind)
         require(key == (pre if stage in BEFORE_RESTART_BINDS else post),
                 "Bind sampled a different service process")
         exact(bind, "bind_method", "lsof installed PID TCP LISTEN")
         exact(bind, "listeners", [endpoint(endpoints[stage])] if stage in ENABLED else [])
     entries = {**services, **bindings}
-    seen = set()
-    previous, digest = None, None
-    for index, stage in enumerate(MAC_CAPTURE_ORDER):
-        record, retained_digest = retained_mac_capture(capture_directory, stage)
+    captures = [retained_mac_capture(capture_directory, stage) for stage in MAC_CAPTURE_ORDER]
+    for stage, (record, _) in zip(MAC_CAPTURE_ORDER, captures):
         require(json.dumps(record, sort_keys=True) == json.dumps(entries[stage], sort_keys=True),
                 "Assembled observation differs from the retained collector output")
-        capture = validate_mac_capture(record, stage, index, previous, digest)
-        require(capture not in seen, "Reused Mac collector capture identity")
-        seen.add(capture)
-        previous, digest = record, retained_digest
+    validate_mac_capture_chain(captures, mac)
     return bindings
 
 
@@ -957,31 +1097,114 @@ def process_identity(pid):
     return pid, info.start_sec * 1_000_000 + info.start_usec, Path(os.fsdecode(path.value)), cdhash.raw.hex()
 
 
-def collect_listeners(pid):
-    result = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), "-iTCP",
-                             "-sTCP:LISTEN", "-Fn"], text=True, capture_output=True, timeout=15)
-    require(not result.stderr, "Installed bind observation unavailable")
-    capture = {"exit": result.returncode, "stdout": result.stdout}
-    return listeners_from_capture(capture, pid), capture
+def collect_sockets(pids, *selection, tcp_state=False):
+    fields = ("-Ts", "-FpfdnT") if tcp_state else ("-Fpfdn",)
+    result = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-p", ",".join(map(str, pids)),
+                             *selection, *fields], text=True, capture_output=True, timeout=15)
+    return {"exit": result.returncode, "stdout": result.stdout, "stderr": result.stderr,
+            "observed_ns": time.monotonic_ns()}
 
 
-def listeners_from_capture(capture, pid):
+def sockets_from_capture(capture, pids, *, tcp_state=False):
+    exact(capture, "stderr", "")
     status = field(capture, "exit")
     stdout = field(capture, "stdout")
     require(type(status) is int and status in (0, 1)
             and type(stdout) is str and len(stdout) <= 64 * 1024, "Invalid retained lsof output")
     if status == 1:
-        require(not stdout, "Failed bind sample reported listeners")
-        return []
-    lines = stdout.splitlines()
-    require(lines and lines[0] == f"p{pid}" and len(lines) >= 3 and len(lines) % 2 == 1,
-            "Retained lsof output does not identify the installed process and listeners")
-    listeners = []
-    for descriptor, address in zip(lines[1::2], lines[2::2]):
-        require(re.fullmatch(r"f[0-9]+", descriptor) and address.startswith("n"),
-                "Invalid retained lsof listener record")
-        listeners.append(endpoint(address[1:]))
-    return sorted(listeners)
+        require(not stdout, "Failed lsof observation reported sockets")
+        return {}
+    sections = re.split(r"^p([1-9][0-9]{0,9})\n", stdout, flags=re.MULTILINE)
+    require(len(sections) > 1 and not sections[0], "Retained lsof output lacks process records")
+    sockets = {}
+    required_fields = {"d", "n", "T"} if tcp_state else {"d", "n"}
+    stride = len(required_fields) + 1
+    for pid_text, payload in zip(sections[1::2], sections[2::2]):
+        pid = int(pid_text)
+        require(pid in pids and pid not in sockets, "Unexpected or duplicate PID in retained lsof output")
+        lines = payload.splitlines()
+        require(lines and len(lines) % stride == 0, "Incomplete retained lsof socket record")
+        descriptors = {}
+        for offset in range(0, len(lines), stride):
+            descriptor, *values = lines[offset:offset + stride]
+            fields = {value[:1]: value[1:] for value in values}
+            require(re.fullmatch(r"f[0-9]{1,10}", descriptor) and fields.keys() == required_fields,
+                    "Invalid retained lsof socket fields")
+            device = fields["d"]
+            require(SOCKET_ID.fullmatch(device) and int(device, 16) != 0, "Invalid retained lsof socket identity")
+            state = fields.get("T")
+            if tcp_state:
+                require(state.startswith("ST=") and state[3:] in TCP_STATES,
+                        "Invalid retained lsof TCP state")
+                state = state[3:]
+            fd = int(descriptor[1:])
+            require(fd not in descriptors, "Duplicate descriptor in retained lsof output")
+            descriptors[fd] = (int(device, 16), fields["n"], state)
+        sockets[pid] = descriptors
+    return sockets
+
+
+def listeners_from_capture(capture, pid):
+    sockets = sockets_from_capture(capture, (pid,)).get(pid, {})
+    return [{"endpoint": endpoint(name), "generation": f"{device:016x}", "descriptor": fd}
+            for fd, (device, name, _) in sorted(sockets.items())]
+
+
+def review_channel_from_capture(capture, pid, helper, owner_socket):
+    pids = (pid, helper["pid"]) if helper is not None else (pid,)
+    sockets = sockets_from_capture(capture, pids)
+    agent_sockets = sockets.get(pid, {}).values()
+    agent = [device for device, name, _ in agent_sockets if name == owner_socket]
+    require(agent, "Installed agent Unix socket observation is missing")
+    channels = []
+    if helper is not None:
+        for device, name, _ in sockets.get(helper["pid"], {}).values():
+            if name.startswith("->") and SOCKET_ID.fullmatch(name[2:]):
+                peer = int(name[2:], 16)
+                if device != peer and agent.count(peer) == 2 and any(item != peer for item in agent):
+                    channels.append({"helper_socket": f"{device:016x}", "agent_socket": f"{peer:016x}"})
+    require(len(channels) <= 1, "Ambiguous installed review guard channel")
+    return channels[0] if channels else None, {f"{device:016x}" for device, _, _ in agent_sockets}
+
+
+def collect_owner_status(pid):
+    path = home_directory() / OWNER_SOCKET_SUFFIX.lstrip("/")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(4)
+        connection.connect(os.fspath(path))
+        peer = connection.getsockopt(0, 0x002)
+        require(peer == pid, "Wi-Fi owner status came from a different installed process")
+        connection.sendall(b'{"wifi_owner":{"op":"status"}}\n')
+        with connection.makefile("rb") as stream:
+            reply = stream.readline(64 * 1024)
+    require(reply.endswith(b"\n"), "Incomplete installed Wi-Fi owner status")
+    status = field(decode(reply), "wifi_owner")
+    return {"peer_pid": peer, "socket_path": os.fspath(path), "endpoint": field(status, "endpoint"),
+            "issue": field(status, "issue"), "observed_ns": time.monotonic_ns()}
+
+
+def collect_helper_process(app):
+    helper = app / "Contents/Helpers/w4-review-helper"
+    pattern = re.escape(os.fspath(helper)).replace(r"\ ", " ")
+    result = subprocess.run(["/usr/bin/pgrep", "-u", str(os.geteuid()), "-fx", pattern],
+                            text=True, capture_output=True, timeout=4)
+    if result.returncode == 1 and not result.stdout and not result.stderr:
+        return None
+    require(result.returncode == 0 and not result.stderr and re.fullmatch(r"[1-9][0-9]*\n", result.stdout),
+            "The installed review helper does not have an unambiguous live PID")
+    pid, start, path, kernel = process_identity(int(result.stdout))
+    require(path == helper, "Live review helper executable does not match the installed helper")
+    return {"pid": pid, "process_start": start, "kernel_cdhash": kernel}
+
+
+def collect_helper_exit(previous_helper, current_helper):
+    if previous_helper is not None and current_helper is None:
+        pid, _ = process_key(previous_helper)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return {"process": previous_helper, "observed_ns": time.monotonic_ns()}
+    return None
 
 
 def installed_app(path):
@@ -989,19 +1212,8 @@ def installed_app(path):
     return INSTALLED_APP
 
 
-def collect_mac(args, manifest):
-    mac = manifest["mac"]
-    stage = args.capture_mac
-    index = MAC_CAPTURE_ORDER.index(stage)
-    capture_path = private_path(args.observation_output)
-    require(capture_path == mac_capture_path(capture_path.parent, stage),
-            "Use mac-<stage>.json in one private directory for all Mac captures")
-    previous, digest = (retained_mac_capture(capture_path.parent, MAC_CAPTURE_ORDER[index - 1])
-                        if index else (None, None))
-    boot = uuid.UUID(output("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid").decode().strip()).hex
-    begin, wall_begin = time.monotonic_ns(), time.time_ns() // 1000
-    app = installed_app(args.installed_mac)
-    pid, start, live_path, kernel = process_identity(launchd_pid())
+def installed_mac_identity(app, mac, process, artifact):
+    pid, start, live_path, kernel = process
     host = mac["host_agent"]
     helpers = home_directory() / f"Library/Application Support/{BUNDLE}/helpers"
     require(live_path == helpers / f"host-agent-{host['executable_sha256']}"
@@ -1020,30 +1232,64 @@ def collect_mac(args, manifest):
     identity = bundle_identity(app)
     live_signature = sign_info(live_path)
     live_digest, bundled_digest = sha256(live_path), sha256(packaged)
-    listeners, collector = collect_listeners(pid)
-    require(process_identity(launchd_pid()) == (pid, start, live_path, kernel),
-            "Installed agent changed during identity or bind capture")
-    locator = "helpers/" + live_path.name
-    sample = {**identity, **live_signature, "stage": stage, "source": "installed_launchd",
-              "capture_id": uuid.uuid4().hex, "boot_session": boot, "collector_sequence": index + 1,
-              "event_anchor": mac_event_anchor(stage, digest), "collector_output": collector,
-              "capture_begin_ns": begin, "capture_end_ns": time.monotonic_ns(),
-              "capture_begin_unix_us": wall_begin, "capture_end_unix_us": time.time_ns() // 1000,
-              "service_label": SERVICE, "architecture": "arm64", "pid": pid, "process_start": start,
-              "kernel_cdhash": kernel, "executable_sha256": live_digest,
-              "packaged_executable_sha256": bundled_digest, "executable_locator": locator,
-              "mac_artifact_sha256": sha256(args.mac_candidate), "provenance": PROCESS_PROVENANCE,
-              "bundle_signature_verified": True, "agent_signature_verified": True,
-              "stable_process": True, "listeners": listeners, "bind_method": "lsof installed PID TCP LISTEN",
-              "recheck": {"pid": pid, "process_start": start, "kernel_cdhash": kernel,
-                          "executable_locator": locator}}
-    validate_mac_identity(sample, mac)
-    validate_mac_capture(sample, stage, index, previous, digest)
-    if stage in ENABLED:
-        require(len(listeners) == 1 and endpoint(listeners[0]) == listeners[0],
-                "Installed agent did not bind exactly one private Wi-Fi endpoint")
-    else:
-        require(not listeners, "Installed agent still has a TCP listener")
+    return {**identity, **live_signature, "service_label": SERVICE, "architecture": "arm64",
+            "pid": pid, "process_start": start, "kernel_cdhash": kernel, "executable_sha256": live_digest,
+            "packaged_executable_sha256": bundled_digest, "executable_locator": "helpers/" + live_path.name,
+            "mac_artifact_sha256": sha256(artifact), "provenance": PROCESS_PROVENANCE,
+            "bundle_signature_verified": True, "agent_signature_verified": True}
+
+
+def collect_mac(args, manifest):
+    mac = manifest["mac"]
+    stage = args.capture_mac
+    capture_path = private_path(args.observation_output)
+    require(capture_path == mac_capture_path(capture_path.parent, stage),
+            "Use mac-<stage>.json in one private directory for all Mac captures")
+    sample = {"stage": stage, "source": "installed_launchd", "capture_id": uuid.uuid4().hex,
+              "capture_begin_ns": time.monotonic_ns(),
+              "capture_begin_unix_us": time.time_ns() // 1000, "bind_method": "lsof installed PID TCP LISTEN"}
+    try:
+        captures = retained_mac_prefix(capture_path.parent)
+        previous, digest = captures[-1] if captures else (None, None)
+        sample["collector_sequence"] = len(captures) + 1
+        boot = output("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid").decode().strip()
+        sample["boot_session"] = uuid.UUID(boot).hex
+        app = installed_app(args.installed_mac)
+        process = process_identity(launchd_pid())
+        pid, start, _, kernel = process
+        sample.update(installed_mac_identity(app, mac, process, args.mac_candidate))
+        sample["helper_process"] = collect_helper_process(app)
+        guard_pids = (pid, sample["helper_process"]["pid"]) if sample["helper_process"] else (pid,)
+        sample["owner_status"] = collect_owner_status(pid)
+        sample["guard_output"] = collect_sockets(guard_pids, "-U")
+        sample["tcp_output"] = collect_sockets((pid,), "-iTCP", tcp_state=True)
+        sample["collector_output"] = collect_sockets((pid,), "-iTCP", "-sTCP:LISTEN")
+        sample["collector_recheck"] = collect_sockets((pid,), "-iTCP", "-sTCP:LISTEN")
+        sample["tcp_recheck"] = collect_sockets((pid,), "-iTCP", tcp_state=True)
+        sample["guard_recheck"] = collect_sockets(guard_pids, "-U")
+        sample["owner_status_recheck"] = collect_owner_status(pid)
+        sample["helper_recheck"] = collect_helper_process(app)
+        require(process_identity(launchd_pid()) == process,
+                "Installed agent changed during identity or bind capture")
+        sample["stable_process"] = True
+        sample["recheck"] = {"pid": pid, "process_start": start, "kernel_cdhash": kernel,
+                             "executable_locator": sample["executable_locator"]}
+        sample["listeners"] = [listener["endpoint"] for listener in
+                               listeners_from_capture(sample["collector_output"], pid)]
+        sample["helper_exit"] = collect_helper_exit(field(previous, "helper_process") if previous else None,
+                                                   sample["helper_process"])
+        sample["capture_end_ns"] = time.monotonic_ns()
+        sample["capture_end_unix_us"] = time.time_ns() // 1000
+        sample["event_anchor"] = mac_event_anchor(sample, previous, digest, mac)
+        validate_mac_capture_chain([*captures, (sample, None)], mac)
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        sample["transition_error"] = (str(error) if isinstance(error, Hold)
+                                      else "Installed transition collector unavailable or invalid")
+        if "capture_end_ns" not in sample:
+            sample["capture_end_ns"] = time.monotonic_ns()
+            sample["capture_end_unix_us"] = time.time_ns() // 1000
+        write_private(capture_path, sample)
+        raise
     write_private(capture_path, sample)
 
 
@@ -1296,8 +1542,33 @@ def evidence_fixture(artifact):
         locator = "helpers/host-agent-" + host["executable_sha256"]
         sequence = MAC_CAPTURE_ORDER.index(name) + 1
         begin = pid * 100 + sequence * 2
-        collector = ({"exit": 0, "stdout": f"p{pid}\nf11\nn{binds[name]}\n"} if name in ENABLED
-                     else {"exit": 1, "stdout": ""})
+        collector = {"stderr": "", "exit": 1, "stdout": ""}
+        if name in ENABLED:
+            collector.update(exit=0, stdout=f"p{pid}\nf11\nd0x{sequence:016x}\nn{binds[name]}\n")
+        tcp = collector.copy()
+        if tcp["stdout"]:
+            tcp["stdout"] += "TST=LISTEN\n"
+        if name == "claude_resumed":
+            tcp["stdout"] += f"f12\nd0x80\nn{binds[name]}->192.168.42.9:49153\nTST=ESTABLISHED\n"
+        issue = {"helper_terminated": "pairing_unavailable", "keychain_denied": "key_store_unavailable",
+                 "claude_before": "key_store_unavailable"}.get(name)
+        path = "/Users/fixture" + OWNER_SOCKET_SUFFIX
+        owner = {"peer_pid": pid, "socket_path": path, "endpoint": binds.get(name), "issue": issue,
+                 "observed_ns": begin * 1000 + 100}
+        terminating = {"pid": 30, "process_start": 2005, "kernel_cdhash": mac["review_helper"]["cdhash"]}
+        next_helper = {"pid": 31, "process_start": 2007, "kernel_cdhash": mac["review_helper"]["cdhash"]}
+        resumed = {"pid": 32, "process_start": 2115, "kernel_cdhash": mac["review_helper"]["cdhash"]}
+        codex = {"pid": 33, "process_start": 2119, "kernel_cdhash": mac["review_helper"]["cdhash"]}
+        helper = {"helper_enabled": terminating, "keychain_denied": next_helper, "claude_before": next_helper,
+                  "claude_enabled": next_helper, "claude_resumed": resumed, "claude_disabled": resumed,
+                  "codex_before": codex, "codex_enabled": codex, "codex_disabled": codex}.get(name)
+        guard_output = f"p{pid}\nf7\nd0x100\nn{path}\n"
+        if helper:
+            helper_pid = helper["pid"]
+            agent_socket = f"0x{helper_pid + 0x100:x}"
+            guard_output += (f"f8\nd{agent_socket}\nn{path}\nf9\nd{agent_socket}\nn{path}\n"
+                             f"p{helper_pid}\nf3\nd0x{helper_pid + 0x200:x}\nn->{agent_socket}\n")
+        guard = {"exit": 0, "stdout": guard_output, "stderr": ""}
         return {**host, "stage": name, "source": "installed_launchd", "service_label": SERVICE,
                 "bundle_id": BUNDLE, "bundle_version": mac["bundle_version"],
                 "architecture": "arm64", "pid": pid, "process_start": pid * 100,
@@ -1306,7 +1577,17 @@ def evidence_fixture(artifact):
                 "provenance": PROCESS_PROVENANCE.copy(), "bundle_signature_verified": True,
                 "agent_signature_verified": True, "stable_process": True,
                 "capture_id": f"{sequence:032x}", "boot_session": "b" * 32,
-                "collector_sequence": sequence, "collector_output": collector,
+                "collector_sequence": sequence,
+                "tcp_output": {**tcp, "observed_ns": begin * 1000 + 250},
+                "collector_output": {**collector, "observed_ns": begin * 1000 + 300},
+                "collector_recheck": {**collector, "observed_ns": begin * 1000 + 500},
+                "tcp_recheck": {**tcp, "observed_ns": begin * 1000 + 600},
+                "guard_output": {**guard, "observed_ns": begin * 1000 + 200},
+                "guard_recheck": {**guard, "observed_ns": begin * 1000 + 700},
+                "owner_status": owner, "owner_status_recheck": {**owner, "observed_ns": begin * 1000 + 900},
+                "helper_process": helper, "helper_recheck": deepcopy(helper),
+                "helper_exit": {"process": terminating, "observed_ns": begin * 1000 + 950}
+                if name == "helper_terminated" else None,
                 "capture_begin_ns": begin * 1000, "capture_end_ns": (begin + 1) * 1000,
                 "capture_begin_unix_us": begin, "capture_end_unix_us": begin + 1,
                 "bind_method": "lsof installed PID TCP LISTEN", "listeners": [binds[name]] if name in ENABLED else [],
@@ -1318,6 +1599,12 @@ def evidence_fixture(artifact):
         "binds": [mac_sample(name, 20 if name in BEFORE_RESTART_BINDS else 21)
                   for name in BIND_STAGES],
     }
+    samples = {record["stage"]: record for record in mac_observations["services"] + mac_observations["binds"]}
+    previous = None
+    for name in MAC_CAPTURE_ORDER:
+        record = samples[name]
+        record["event_anchor"] = mac_event_anchor(record, previous, None, mac)
+        previous = record
     journeys = [
         {"stage": name, "session_id": f"{i * 10 + 1:032x}", "runtime_id": f"{i * 10 + 2:032x}",
          "reconnected_session_id": f"{i * 10 + 1:032x}", "reconnected_runtime_id": f"{i * 10 + 2:032x}",
@@ -1364,14 +1651,14 @@ def evidence_fixture(artifact):
     return manifest, report, devices, mac_observations
 
 
-def retain_fixture_mac_captures(directory, observations):
+def retain_fixture_mac_captures(directory, observations, stages=MAC_CAPTURE_ORDER):
     directory.mkdir(mode=0o700)
     entries = {item["stage"]: item for item in observations["services"] + observations["binds"]}
     previous_digest = None
-    for stage in MAC_CAPTURE_ORDER:
+    for stage in stages:
         record = entries[stage]
-        record.setdefault("event_anchor", {"event": MAC_EVENTS[stage]})
-        record["event_anchor"]["previous_capture_sha256"] = previous_digest
+        if "event_anchor" in record:
+            record["event_anchor"]["previous_capture_sha256"] = previous_digest
         previous_digest = write_private(mac_capture_path(directory, stage), record)
 
 
@@ -1411,10 +1698,13 @@ def self_test_evidence():
         bad_cases = (
             ("keychain_denied", {"capture_id": mac_samples["binds"][1]["capture_id"]}),
             ("keychain_denied", {"collector_sequence": mac_samples["binds"][1]["collector_sequence"]}),
-            ("keychain_denied", {"event_anchor": {"event": MAC_EVENTS["helper_terminated"]}}),
+            ("keychain_denied", {"event_anchor": {**mac_samples["binds"][2]["event_anchor"],
+                                                  "event": MAC_EVENTS["helper_terminated"]}}),
             ("claude_before", {"capture_begin_ns": mac_samples["binds"][2]["capture_begin_ns"]}),
-            ("claude_enabled", {"collector_output": {"exit": 0, "stdout": "p21\nf11\nn192.168.42.8:49152\n"}}),
-            ("claude_enabled", {"collector_output": {"exit": 1, "stdout": ""}}),
+            ("claude_enabled", {"collector_output": {"stderr": "", "exit": 0,
+                                                    "stdout": "p21\nf11\nd0x4\nn192.168.42.8:49152\n"}}),
+            ("claude_enabled", {"collector_output": {"stderr": "", "exit": 1, "stdout": ""}}),
+            ("helper_terminated", {"transition_error": "fixture collector failure"}),
             ("claude_enabled", {"capture_end_unix_us": 2101}),
             ("after_restart", {"boot_session": "c" * 32}),
             ("after_restart", {"capture_begin_unix_us": 2099}),
@@ -1432,6 +1722,182 @@ def self_test_evidence():
         capture_file.write_bytes(original + b"\n")
         assert_holds(lambda: validate(report, retained, devices, mac_samples))
         capture_file.write_bytes(original)
+        for index, (stage, key) in enumerate((("helper_enabled", "event_anchor"),
+                                              ("helper_enabled", "guard_output"),
+                                              ("helper_terminated", "helper_exit"),
+                                              ("claude_disabled", "owner_status"),
+                                              ("codex_disabled", "tcp_output"))):
+            missing = deepcopy(mac_samples)
+            bind = next(item for item in missing["binds"] if item["stage"] == stage)
+            del bind[key]
+            directory = root / f"missing-transition-{index}"
+            retain_fixture_mac_captures(directory, missing)
+            assert_holds(lambda: validate(report, retained, devices, missing, directory=directory))
+
+        replay = deepcopy(mac_samples)
+        helper_enabled = next(item for item in replay["binds"] if item["stage"] == "helper_enabled")
+        claude_enabled = next(item for item in replay["binds"] if item["stage"] == "claude_enabled")
+        for key in MAC_SAMPLE_ORDER:
+            claude_enabled[key] = helper_enabled[key]
+        directory = root / "replayed-observation"
+        retain_fixture_mac_captures(directory, replay)
+        assert_holds(lambda: validate(report, retained, devices, replay, directory=directory))
+
+        guard_cases = (
+            ("helper_enabled", lambda sample: sample.replace("n->0x11e\n", "n->(none)\n")),
+            ("helper_enabled", lambda sample: sample.replace("/Users/fixture", "/Users/other")),
+            ("helper_enabled", lambda sample: sample.replace("d0x21e\nn->0x11e", "d0x11e\nn->0x11e")),
+            ("helper_enabled", lambda sample: re.sub(r"^f7\nd0x100\nn[^\n]+\n", "", sample, flags=re.MULTILINE)),
+            ("claude_disabled", lambda sample: sample.replace("0x120", "0x172").replace("0x220", "0x272")),
+            ("helper_terminated", lambda sample: sample + "f8\nd0x11e\nn->(none)\n"),
+        )
+        for index, (stage, change) in enumerate(guard_cases):
+            changed = deepcopy(mac_samples)
+            bind = next(item for item in changed["binds"] if item["stage"] == stage)
+            for key in ("guard_output", "guard_recheck"):
+                original = bind[key]["stdout"]
+                bind[key]["stdout"] = change(original)
+                require(bind[key]["stdout"] != original, "Guard fixture did not change the retained sample")
+            directory = root / f"wrong-guard-{index}"
+            retain_fixture_mac_captures(directory, changed)
+            with unittest.TestCase().assertRaisesRegex(Hold, "installed listener|Installed agent Unix socket"):
+                validate(report, retained, devices, changed, directory=directory)
+
+        unchanged_guard = deepcopy(mac_samples)
+        previous, current = unchanged_guard["binds"][6:8]
+        for key in ("helper_process", "helper_recheck"):
+            current[key] = previous[key]
+        for key in ("guard_output", "guard_recheck"):
+            current[key]["stdout"] = previous[key]["stdout"]
+        directory = root / "replayed-off-guard"
+        retain_fixture_mac_captures(directory, unchanged_guard)
+        with unittest.TestCase().assertRaisesRegex(Hold, "Missing or inconsistent installed listener"):
+            validate(report, retained, devices, unchanged_guard, directory=directory)
+
+        stale_helper = deepcopy(mac_samples)
+        previous, current = stale_helper["binds"][6:8]
+        for key in ("helper_process", "helper_recheck"):
+            current[key]["process_start"] = previous["capture_end_unix_us"] - 1
+        directory = root / "stale-guard-helper"
+        retain_fixture_mac_captures(directory, stale_helper)
+        with unittest.TestCase().assertRaisesRegex(Hold, "helper predates the preceding capture"):
+            validate(report, retained, devices, stale_helper, directory=directory)
+
+        relabeled_disable = deepcopy(mac_samples)
+        enabled, termination = relabeled_disable["binds"][:2]
+        for key in ("helper_process", "helper_recheck"):
+            termination[key] = enabled[key]
+        for key in ("guard_output", "guard_recheck"):
+            termination[key]["stdout"] = enabled[key]["stdout"]
+        for key in ("owner_status", "owner_status_recheck"):
+            termination[key]["issue"] = None
+        termination["helper_exit"] = None
+        termination["event_anchor"] = mac_event_anchor(termination, enabled, None, manifest["mac"])
+        directory = root / "disable-relabeled-as-helper-exit"
+        retain_fixture_mac_captures(directory, relabeled_disable)
+        with unittest.TestCase().assertRaisesRegex(Hold, "Observed disable for helper_terminated"):
+            validate(report, retained, devices, relabeled_disable, directory=directory)
+
+        replayed_guard = deepcopy(mac_samples)
+        enabled, terminated, denied = replayed_guard["binds"][:3]
+        for key in ("guard_output", "guard_recheck"):
+            denied[key]["stdout"] = enabled[key]["stdout"].replace("p30\n", "p31\n")
+        denied["event_anchor"] = mac_event_anchor(denied, terminated, None, manifest["mac"])
+        directory = root / "replayed-retired-guard"
+        retain_fixture_mac_captures(directory, replayed_guard)
+        with unittest.TestCase().assertRaisesRegex(Hold, "Reused retired review guard channel"):
+            validate(report, retained, devices, replayed_guard, directory=directory)
+
+        mixed = deepcopy(mac_samples)
+        resumed, codex_enabled = mixed["binds"][5], mixed["binds"][8]
+        codex_enabled["collector_recheck"]["stdout"] = resumed["collector_recheck"]["stdout"]
+        directory = root / "mixed-listener-generations"
+        retain_fixture_mac_captures(directory, mixed)
+        with unittest.TestCase().assertRaisesRegex(Hold, "Installed listener generation changed"):
+            validate(report, retained, devices, mixed, directory=directory)
+
+        mixed = deepcopy(mac_samples)
+        resumed, codex_enabled = mixed["binds"][5], mixed["binds"][8]
+        codex_enabled["tcp_recheck"]["stdout"] = resumed["tcp_recheck"]["stdout"]
+        directory = root / "mixed-tcp-generations"
+        retain_fixture_mac_captures(directory, mixed)
+        with unittest.TestCase().assertRaisesRegex(Hold, "TCP listening state does not match"):
+            validate(report, retained, devices, mixed, directory=directory)
+
+        for stage, probe, bad_tcp in (
+            ("helper_enabled", "tcp_output", "p20\nf11\nd0x2\nn192.168.42.8:49152\nTST=CLOSED\n"),
+            ("claude_disabled", "tcp_recheck", "p21\nf11\nd0xaa\nn192.168.42.8:49152\nTST=LISTEN\n"),
+            ("helper_terminated", "tcp_output", "p20\nf11\nd0xbb\nn192.168.42.8:49152\nTST=LISTEN\n"),
+        ):
+            changed = deepcopy(mac_samples)
+            bind = next(item for item in changed["binds"] if item["stage"] == stage)
+            bind[probe].update(exit=0, stdout=bad_tcp)
+            directory = root / f"contradictory-tcp-{stage}"
+            retain_fixture_mac_captures(directory, changed)
+            with unittest.TestCase().assertRaisesRegex(Hold, "TCP listening state does not match"):
+                validate(report, retained, devices, changed, directory=directory)
+
+        missing_state = deepcopy(mac_samples)
+        tcp = missing_state["binds"][0]["tcp_output"]
+        tcp["stdout"] = tcp["stdout"].removesuffix("TST=LISTEN\n")
+        directory = root / "missing-tcp-state"
+        retain_fixture_mac_captures(directory, missing_state)
+        with unittest.TestCase().assertRaisesRegex(Hold, "Incomplete retained lsof socket record"):
+            validate(report, retained, devices, missing_state, directory=directory)
+
+        changed = deepcopy(mac_samples)
+        before, enabled = changed["binds"][7:9]
+        existing_socket = enabled["tcp_recheck"]["stdout"].replace(
+            "49152\nTST=LISTEN\n", "49152->192.168.42.9:49153\nTST=ESTABLISHED\n")
+        before["tcp_recheck"].update(exit=0, stdout=existing_socket)
+        directory = root / "preexisting-listener-generation"
+        retain_fixture_mac_captures(directory, changed)
+        with unittest.TestCase().assertRaisesRegex(Hold, "already owned the enabled listener generation"):
+            validate(report, retained, devices, changed, directory=directory)
+
+        for before_index, after_index, probe in ((0, 1, "tcp_output"), (5, 6, "tcp_recheck")):
+            changed = deepcopy(mac_samples)
+            enabled, retired = changed["binds"][before_index], changed["binds"][after_index]
+            old_socket = enabled["collector_output"]["stdout"].replace("f11\n", "f12\n").replace(
+                "49152\n", "49152->192.168.42.9:49153\nTST=ESTABLISHED\n")
+            retired[probe].update(exit=0, stdout=old_socket)
+            directory = root / f"unretired-listener-{after_index}"
+            retain_fixture_mac_captures(directory, changed)
+            with unittest.TestCase().assertRaisesRegex(Hold, "still owns the preceding listener generation"):
+                validate(report, retained, devices, changed, directory=directory)
+
+        reused = deepcopy(mac_samples)
+        entries = {item["stage"]: item for item in reused["services"] + reused["binds"]}
+        for key in ("tcp_output", "collector_output", "collector_recheck", "tcp_recheck"):
+            entries["codex_enabled"][key]["stdout"] = entries["claude_resumed"][key]["stdout"]
+        previous = None
+        for stage in MAC_CAPTURE_ORDER:
+            entry = entries[stage]
+            entry["event_anchor"] = mac_event_anchor(entry, previous, None, manifest["mac"])
+            previous = entry
+        directory = root / "reused-generation"
+        retain_fixture_mac_captures(directory, reused)
+        with unittest.TestCase().assertRaisesRegex(Hold, "Reused installed listener generation"):
+            validate(report, retained, devices, reused, directory=directory)
+
+        for index, (stage, issue) in enumerate((("helper_terminated", None),
+                                                 ("claude_disabled", "interface_lost"),
+                                                 ("codex_enabled", "key_store_unavailable"))):
+            changed = deepcopy(mac_samples)
+            bind = next(item for item in changed["binds"] if item["stage"] == stage)
+            for key in ("owner_status", "owner_status_recheck"):
+                bind[key]["issue"] = issue
+            directory = root / f"wrong-native-transition-{index}"
+            retain_fixture_mac_captures(directory, changed)
+            assert_holds(lambda: validate(report, retained, devices, changed, directory=directory))
+
+        crossed = deepcopy(mac_samples)
+        disabled = next(item for item in crossed["binds"] if item["stage"] == "codex_disabled")
+        other = next(item for item in crossed["binds"] if item["stage"] == "claude_resumed")
+        disabled["event_anchor"]["before"]["listener"] = other["event_anchor"]["after"]["listener"]
+        directory = root / "crossed-generation"
+        retain_fixture_mac_captures(directory, crossed)
+        assert_holds(lambda: validate(report, retained, devices, crossed, directory=directory))
         for missing in (None, root / "absent-keychain.json"):
             assert_holds(lambda: validate(report, retained, devices, mac_samples, missing))
         bad_path = root / "mismatched-keychain.json"
@@ -1550,6 +2016,81 @@ class TrialTests(unittest.TestCase):
 
     def test_retained_evidence(self):
         self_test_evidence()
+
+    def test_collector_keeps_observed_transition_when_requested_stage_is_wrong(self):
+        self.check_retained_termination("claude_disabled")
+
+    def test_collector_keeps_contradictory_socket_observation(self):
+        unexpected_listener = "p20\nf11\nd0xbb\nn192.168.42.8:49152\nTST=LISTEN\n"
+        self.check_retained_termination("helper_terminated", unexpected_listener=unexpected_listener)
+
+    def check_retained_termination(self, stage, *, unexpected_listener=None):
+        with tempfile.TemporaryDirectory(prefix="w4-observed-transition-") as directory:
+            root = Path(directory).resolve()
+            artifact = root / "mac.zip"
+            artifact.write_bytes(b"fixture signed Mac artifact")
+            manifest, _, _, observations = evidence_fixture(artifact)
+            captures = root / "captures"
+            retain_fixture_mac_captures(captures, observations, MAC_CAPTURE_ORDER[:2])
+            _, previous_digest = retained_mac_capture(captures, "helper_enabled")
+            sample = observations["binds"][1]  # @invariant: native state after helper termination.
+            if unexpected_listener is not None:
+                sample["tcp_recheck"].update(exit=0, stdout=unexpected_listener)
+                expected_error = "TCP listening state does not match"
+            else:
+                expected_error = "Observed helper_termination at helper_terminated"
+            args = argparse.Namespace(capture_mac=stage, installed_mac=root / "fake.app", mac_candidate=artifact,
+                                      observation_output=mac_capture_path(captures, stage))
+            identity = {key: sample[key] for key in (*APP_FIELDS, "identifier", "pid", "process_start",
+                        "kernel_cdhash", "service_label", "architecture", "executable_locator", "provenance",
+                        "executable_sha256", "packaged_executable_sha256", "mac_artifact_sha256",
+                        "bundle_signature_verified", "agent_signature_verified")}
+            process = (sample["pid"], sample["process_start"], root / "agent", sample["kernel_cdhash"])
+            statuses = iter(sample[key] for key in ("owner_status", "owner_status_recheck"))
+            sockets = iter(sample[key] for key in MAC_SAMPLE_ORDER[1:-1])
+            ticks = (sample["capture_begin_ns"], sample["helper_exit"]["observed_ns"], sample["capture_end_ns"])
+            wall = (sample["capture_begin_unix_us"] * 1000, sample["capture_end_unix_us"] * 1000)
+            with (patch.multiple(
+                    sys.modules[__name__], output=lambda *_: str(uuid.UUID(sample["boot_session"])).encode(),
+                    installed_app=lambda path: path, launchd_pid=lambda: sample["pid"],
+                    process_identity=lambda _: process, installed_mac_identity=lambda *_: identity,
+                    collect_helper_process=lambda _: None, collect_owner_status=lambda _: next(statuses)),
+                  patch(f"{__name__}.collect_sockets", side_effect=sockets) as socket_probe,
+                  patch.object(os, "kill", side_effect=ProcessLookupError) as probe,
+                  patch.object(time, "monotonic_ns", side_effect=ticks),
+                  patch.object(time, "time_ns", side_effect=wall)):
+                with self.assertRaisesRegex(Hold, expected_error):
+                    collect_mac(args, manifest)
+            probe.assert_called_once_with(observations["binds"][0]["helper_process"]["pid"], 0)
+            self.assertEqual([call.args for call in socket_probe.call_args_list], [
+                ((sample["pid"],), *selection) for selection in (
+                    ("-U",), ("-iTCP",), ("-iTCP", "-sTCP:LISTEN"),
+                    ("-iTCP", "-sTCP:LISTEN"), ("-iTCP",), ("-U",))
+            ])
+            self.assertEqual([call.kwargs for call in socket_probe.call_args_list],
+                             [{}, {"tcp_state": True}, {}, {}, {"tcp_state": True}, {}])
+            retained, _ = retained_mac_capture(captures, stage)
+            self.assertEqual(retained["collector_sequence"], 3)
+            self.assertIn(expected_error, retained["transition_error"])
+            if unexpected_listener is not None:
+                self.assertEqual(retained["tcp_recheck"]["stdout"], unexpected_listener)
+                self.assertNotIn("event_anchor", retained)
+            else:
+                self.assertEqual(retained["event_anchor"]["event"], "helper_termination")
+                self.assertEqual(retained["event_anchor"]["previous_capture_sha256"], previous_digest)
+
+    def test_failed_mac_capture_is_retained(self):
+        with tempfile.TemporaryDirectory(prefix="w4-failed-capture-") as directory:
+            root = Path(directory).resolve()
+            args = argparse.Namespace(capture_mac="before_restart", installed_mac=root / "absent.app",
+                                      observation_output=mac_capture_path(root, "before_restart"))
+            with patch(f"{__name__}.output", return_value=b"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\n"):
+                with self.assertRaises(FileNotFoundError):
+                    collect_mac(args, {"mac": {}})
+            capture = retained_mac_capture(root, "before_restart")
+            self.assertEqual(capture[0]["transition_error"], "Installed transition collector unavailable or invalid")
+            with self.assertRaisesRegex(Hold, "retained a failed transition observation"):
+                validate_mac_capture_chain([capture], {})
 
     @unittest.skipUnless(sys.platform == "darwin" and os.geteuid() != 0,
                          "custody fixture requires an unprivileged Mac process")
