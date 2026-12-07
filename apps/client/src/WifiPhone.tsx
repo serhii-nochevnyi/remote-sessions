@@ -22,6 +22,8 @@ function PhoneTerminal({ attachment, flow }: {
     if (!element) return;
     let terminal: Terminal | undefined;
     let finishWrite: (() => void) | undefined;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const binding = flow.bindTerminal(attachment, {
       reset({ cols, rows }) {
         terminal = new Terminal({
@@ -46,6 +48,8 @@ function PhoneTerminal({ attachment, flow }: {
         });
       },
       dispose() {
+        disposed = true;
+        clearTimeout(timer);
         terminal?.dispose();
         terminal = undefined;
         finishWrite?.();
@@ -53,17 +57,12 @@ function PhoneTerminal({ attachment, flow }: {
       },
     });
     if (!binding) return;
-    let disposed = false;
-    let timer = setTimeout(pull, 0);
-    async function pull() {
-      await binding?.pull();
+    const pull = async () => {
+      await binding.pull();
       if (!disposed) timer = setTimeout(pull, 50);
-    }
-    return () => {
-      disposed = true;
-      clearTimeout(timer);
-      binding.dispose();
     };
+    timer = setTimeout(pull, 0);
+    return binding.dispose;
   }, [attachment, flow]);
 
   return <section aria-label="Термінал у режимі перегляду">

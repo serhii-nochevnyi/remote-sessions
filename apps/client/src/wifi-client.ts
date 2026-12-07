@@ -318,7 +318,17 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
   async function runtimeUnavailable(id: string, attachment: WifiAttachment) {
     retireTerminal();
     updateObserver({ attachment: null, busy: true, issue: "runtime_unavailable" });
-    await client.detach(id, attachment.scope).catch(() => undefined);
+    try {
+      await client.detach(id, attachment.scope);
+    } catch {
+      if (connection() !== id) return;
+      const status = await client.status().catch(() => ({ state: "status_unavailable" } as const));
+      if (connection() !== id) return;
+      if (status.state !== "connected" || status.connectionId !== id) {
+        update(status);
+        return;
+      }
+    }
     if (connection() === id) updateObserver({ busy: false });
   }
 

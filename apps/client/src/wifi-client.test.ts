@@ -215,7 +215,9 @@ test("W4 observer reset discards stale View output", async () => {
   const oldPull = deferred();
   const calls: { command: string; args: Record<string, unknown> | undefined }[] = [];
   let holdInventory = false;
+  let transportDropped = false;
   let reconnectAttachment = fresh;
+  let oldRead = 0;
   let freshRead = 0;
   const chunk = (scope: typeof oldScope, sequence: number, bytes: number[]) =>
     ({ scope, chunks: [{ sequence, bytes }] });
@@ -228,9 +230,16 @@ test("W4 observer reset discards stale View output", async () => {
         return args?.cursor === undefined ? { rows: firstPage, nextCursor } : nextPage.promise;
       case "wifi_phone_attach": return attached;
       case "wifi_phone_read":
-        if (args?.connectionId === firstId) return oldPull.promise;
-        return ++freshRead === 1 ? chunk(freshScope, 1, [27, 91, 72, 0xc3, 0xa9]) : chunk(oldScope, 2, [255]);
-      case "wifi_phone_detach": return null;
+        if (transportDropped) throw "unavailable";
+        if (args?.connectionId === firstId) {
+          return ++oldRead === 1 ? chunk(oldScope, 1, [27, 91]) : oldPull.promise;
+        }
+        return ++freshRead === 1 ? chunk(freshScope, 1, [27, 91, 72, 0xc3, 0xa9])
+          : chunk({ ...freshScope, epoch: oldScope.epoch }, 2, [255]);
+      case "wifi_phone_detach":
+        if (transportDropped) throw "unavailable";
+        return null;
+      case "wifi_phone_status": return { state: "reconnect" };
       case "wifi_phone_disconnect": return closed;
       case "wifi_phone_reconnect": return { connectionId: freshId, attachment: reconnectAttachment };
       default: throw new Error(command);
@@ -277,9 +286,11 @@ test("W4 observer reset discards stale View output", async () => {
   assert.deepEqual(firstAttachment, attached);
   const old = flow.bindTerminal(firstAttachment, terminal("old"));
   assert.ok(old);
+  await old.pull();
   const stale = old.pull();
   await old.pull();
   assert.deepEqual(calls.filter(({ command }) => command === "wifi_phone_read"), [
+    { command: "wifi_phone_read", args: { connectionId: firstId, scope: oldScope } },
     { command: "wifi_phone_read", args: { connectionId: firstId, scope: oldScope } },
   ]);
 
@@ -296,10 +307,11 @@ test("W4 observer reset discards stale View output", async () => {
   assert.ok(current);
   await current.pull();
   assert.deepEqual(lastCall(), { command: "wifi_phone_read", args: { connectionId: freshId, scope: freshScope } });
-  oldPull.resolve(chunk(oldScope, 1, [255]));
+  oldPull.resolve(chunk(oldScope, 2, [255]));
   await stale;
   assert.deepEqual(rendered, [
     ["old", "reset", attached],
+    ["old", "bytes", Uint8Array.of(27, 91)],
     ["old", "dispose"],
     ["fresh", "reset", fresh],
     ["fresh", "bytes", Uint8Array.of(27, 91, 72, 0xc3, 0xa9)],
@@ -310,7 +322,7 @@ test("W4 observer reset discards stale View output", async () => {
   assert.equal(view().observer.issue, "runtime_unavailable");
   assert.deepEqual(rendered[rendered.length - 1], ["fresh", "dispose"]);
   assert.deepEqual(lastCall(), { command: "wifi_phone_detach", args: { connectionId: freshId, scope: freshScope } });
-  assert.equal(rendered.filter(entry => Array.isArray(entry) && entry[1] === "bytes").length, 1);
+  assert.equal(rendered.filter(entry => Array.isArray(entry) && entry[1] === "bytes").length, 2);
 
   await flow.disconnect();
   reconnectAttachment = { ...fresh, target: { ...target, runtimeId: hexId(134) } };
@@ -328,6 +340,24 @@ test("W4 observer reset discards stale View output", async () => {
   assert.equal(view().observer.page, null);
   assert.equal(view().canReconnect, false);
   assert.equal(wifiPhonePresentation(view()).runtimeAccess, "pending_review");
+
+  holdInventory = false;
+  await flow.firstPage();
+  await flow.moreSessions();
+  const droppedRow = view().observer.page?.rows[0];
+  assert.ok(droppedRow);
+  await flow.select(droppedRow);
+  const droppedAttachment = view().observer.attachment;
+  assert.ok(droppedAttachment);
+  const dropped = flow.bindTerminal(droppedAttachment, terminal("dropped"));
+  assert.ok(dropped);
+  transportDropped = true;
+  await dropped.pull();
+  assert.deepEqual(view().status, { state: "reconnect" });
+  assert.equal(view().observer.page, null);
+  assert.equal(view().observer.attachment, null);
+  assert.equal(view().canReconnect, true);
+  assert.deepEqual(rendered[rendered.length - 1], ["dropped", "dispose"]);
 });
 
 test("W4 owner commands carry the live peer handle, fingerprint and paired device", async () => {
