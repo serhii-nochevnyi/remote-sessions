@@ -121,6 +121,7 @@ pub(crate) struct WriterAdmission<'a> {
     pub probe_submission: Box<dyn FnOnce() -> Result<WriterSubmissionProbe> + Send + 'a>,
 }
 
+#[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code))]
 pub(crate) enum WriterSubmissionProbe {
     Ready,
     FenceRead,
