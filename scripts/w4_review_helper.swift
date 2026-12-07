@@ -172,23 +172,129 @@ private func hex(_ digest: SHA256.Digest) -> String {
 }
 
 private func hash(_ url: URL, max: Int) throws -> String {
-    let attrs = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-    guard attrs.isRegularFile == true, attrs.isSymbolicLink == false, let size = attrs.fileSize,
-          size > 0, size <= max else { throw Hold("Invalid verifier input file") }
-    return hex(SHA256.hash(data: try Data(contentsOf: url, options: .mappedIfSafe)))
+    let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+    try require(fd >= 0, "Verifier input unavailable")
+    let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    defer { try? file.close() }
+    var info = stat()
+    try require(fstat(fd, &info) == 0 && info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG)
+        && info.st_size > 0 && info.st_size <= max, "Invalid verifier input file")
+    let data = try file.read(upToCount: max + 1) ?? Data()
+    try require(data.count == info.st_size, "Verifier input size changed")
+    return hex(SHA256.hash(data: data))
 }
 
-private func validateCode(_ url: URL, requirement: String, flags: UInt32) throws {
-    var code: SecStaticCode?
+private func codeRequirement(_ expression: String) throws -> SecRequirement {
     var required: SecRequirement?
+    guard SecRequirementCreateWithString(expression as CFString, [], &required) == errSecSuccess,
+          let required else { throw Hold("Invalid installed signing requirement") }
+    return required
+}
+
+@discardableResult
+private func validateCode(_ url: URL, requirement: String, flags: SecCSFlags) throws -> SecStaticCode {
+    let required = try codeRequirement(requirement)
+    var code: SecStaticCode?
     guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code,
-          SecRequirementCreateWithString(requirement as CFString, [], &required) == errSecSuccess,
-          let required,
-          SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: flags), required) == errSecSuccess
+          SecStaticCodeCheckValidity(code, flags, required) == errSecSuccess
     else { throw Hold("Installed signing verification failed") }
+    return code
+}
+
+private func requireRetainedEntry(_ url: URL, directory: Bool, allowsWritableParent: Bool = false) throws -> stat {
+    let path = url.path
+    var info = stat()
+    try require(lstat(path, &info) == 0 && info.st_uid == 0
+        && (info.st_mode & mode_t(S_IFMT)) == mode_t(directory ? S_IFDIR : S_IFREG)
+        && (allowsWritableParent || info.st_mode & 0o022 == 0)
+        && (directory || info.st_nlink == 1), "Verifier custody requires an administrator-owned installation: \(path)")
+    if let acl = acl_get_link_np(path, ACL_TYPE_EXTENDED) {
+        acl_free(UnsafeMutableRawPointer(acl))
+        throw Hold("Extended ACL prevents proving verifier custody: \(path)")
+    }
+    try require(errno == ENOENT, "Could not inspect verifier custody ACL: \(path)")
+    return info
+}
+
+private func requireInstalledCustody(_ app: URL, helper: URL, host: URL) throws {
+    let applications = app.deletingLastPathComponent()
+    let _ = try requireRetainedEntry(URL(fileURLWithPath: "/"), directory: true)
+    let parent = try requireRetainedEntry(applications, directory: true, allowsWritableParent: true)
+    let bundle = try requireRetainedEntry(app, directory: true)
+    // On Macs where /Applications is writable by admin members, pin this app's
+    // directory entry with the system immutable flag. The user flag is insufficient.
+    try require(parent.st_mode & 0o022 == 0 || bundle.st_flags & UInt32(SF_IMMUTABLE) != 0,
+        "An administrator must protect the staged app directory with chflags schg in writable /Applications")
+    let _ = try requireRetainedEntry(app.appendingPathComponent("Contents"), directory: true)
+    for executable in [helper, host] {
+        let _ = try requireRetainedEntry(executable.deletingLastPathComponent(), directory: true)
+        let _ = try requireRetainedEntry(executable, directory: false)
+    }
+}
+
+private func validateRunningHelper(_ installed: SecStaticCode, requirement: String) throws {
+    var information: CFDictionary?
+    guard SecCodeCopySigningInformation(installed, [], &information) == errSecSuccess,
+          let info = information as? [String: Any],
+          let digest = info[kSecCodeInfoUnique as String] as? Data, digest.count == 20
+    else { throw Hold("Installed helper CDHash unavailable") }
+    let cdhash = digest.map { String(format: "%02x", $0) }.joined()
+    let required = try codeRequirement("\(requirement) and cdhash H\"\(cdhash)\"")
+    var running: SecCode?
+    try require(SecCodeCopySelf([], &running) == errSecSuccess, "Running helper identity unavailable")
+    guard let running, SecCodeCheckValidity(running, [], required) == errSecSuccess
+    else { throw Hold("Running helper differs from the retained installed executable") }
+}
+
+private let requiredTools: Set<String> = [
+    "bin/node", "bin/gh", "scripts/gate-trailer.cjs", "scripts/phase-code-review.cjs",
+]
+
+// Node's fallback package lookup can otherwise leave the verifier tree even
+// with a fixed PATH. Include the same module boundary in child Node processes.
+private let nodeModuleBoundary = """
+import { registerHooks } from 'node:module';
+import { pathToFileURL } from 'node:url';
+const retained = pathToFileURL(process.env.W4_VERIFIER_ROOT + '/').href;
+registerHooks({
+    resolve(specifier, context, nextResolve) {
+        const result = nextResolve(specifier, context);
+        if (!result.url.startsWith('node:') && !result.url.startsWith(retained)) {
+            throw new Error('Module is outside verifier custody');
+        }
+        return result;
+    },
+});
+"""
+
+private func verifyToolTree(_ tools: URL, digests: [String: String], retained: Bool) throws {
+    try require(requiredTools.isSubset(of: digests.keys), "Packaged verifier is incomplete")
+    var actual = Set<String>()
+    func visit(_ directory: URL, prefix: String) throws {
+        if retained { let _ = try requireRetainedEntry(directory, directory: true) }
+        let entries = try FileManager.default.contentsOfDirectory(at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
+        for file in entries {
+            let item = try file.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
+            try require(item.isSymbolicLink == false, "Unexpected verifier symlink")
+            let name = prefix + file.lastPathComponent
+            if item.isDirectory == true {
+                try visit(file, prefix: name + "/")
+            } else {
+                if retained { let _ = try requireRetainedEntry(file, directory: false) }
+                guard let digest = digests[name], item.isRegularFile == true,
+                      try hash(file, max: 256 * 1024 * 1024) == digest
+                else { throw Hold("Packaged verifier identity changed: \(name)") }
+                actual.insert(name)
+            }
+        }
+    }
+    try visit(tools, prefix: "")
+    try require(actual == Set(digests.keys), "Packaged verifier is incomplete")
 }
 
 private final class Verifier {
+    private enum Tool { case gh, node, git }
     let settings: Settings
     let tools: URL
     let home: String
@@ -213,39 +319,29 @@ private final class Verifier {
 
     }
 
-    private func verifyTools() throws {
+    private func verifyTools(retained: Bool) throws {
         let installation = URL(fileURLWithPath: home)
             .appendingPathComponent(".codex/agents/.shipyard-manifest.json")
         let installerDigest = try hash(installation, max: 2 * 1024 * 1024)
         try require(installerDigest == settings.expected_verifier_install_sha256,
             "Verifier installation differs from the release-authorized digest")
-        let manager = FileManager.default
-        guard let entries = manager.enumerator(at: tools,
-              includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
-        else { throw Hold("Packaged verifier unavailable") }
-        var actual = Set<String>()
-        for case let file as URL in entries {
-            let item = try file.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
-            try require(item.isSymbolicLink == false, "Unexpected verifier symlink")
-            if item.isDirectory == true { continue }
-            let name = String(file.path.dropFirst(tools.path.count + 1))
-            guard let digest = settings.tools[name], item.isRegularFile == true,
-                  try hash(file, max: 256 * 1024 * 1024) == digest
-            else { throw Hold("Packaged verifier identity changed") }
-            actual.insert(name)
-        }
-        try require(actual == Set(settings.tools.keys)
-            && ["bin/node", "bin/gh", "scripts/gate-trailer.cjs", "scripts/phase-code-review.cjs"]
-                .allSatisfy(actual.contains), "Packaged verifier is incomplete")
+        try verifyToolTree(tools, digests: settings.tools, retained: retained)
     }
 
-    private func run(_ program: URL, _ args: [String], limit: Int = 2 * 1024 * 1024) throws -> Data {
+    private func run(_ tool: Tool, _ args: [String], limit: Int = 2 * 1024 * 1024) throws -> Data {
         let child = Process()
-        child.executableURL = program
+        switch tool {
+        case .gh: child.executableURL = tools.appendingPathComponent("bin/gh")
+        case .node: child.executableURL = tools.appendingPathComponent("bin/node")
+        case .git: child.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        }
         child.arguments = args
         child.currentDirectoryURL = URL(fileURLWithPath: settings.worktree, isDirectory: true)
+        let boundary = Data(nodeModuleBoundary.utf8).base64EncodedString()
         child.environment = [
             "PATH": tools.appendingPathComponent("bin").path + ":/usr/bin:/bin",
+            "NODE_OPTIONS": "--no-global-search-paths --no-addons --import=data:text/javascript;base64,\(boundary)",
+            "W4_VERIFIER_ROOT": tools.path,
             "HOME": home, "CODEX_HOME": home + "/.codex", "SHIPYARD_RUNTIME": "codex",
             "GH_HOST": "github.com", "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1",
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_NO_REPLACE_OBJECTS": "1",
@@ -280,12 +376,12 @@ private final class Verifier {
 
     private func api<T: Decodable>(_ resource: String, paginated: Bool = false) throws -> T {
         let flags = paginated ? ["--paginate", "--slurp"] : []
-        return try decoder.decode(T.self, from: run(tools.appendingPathComponent("bin/gh"),
+        return try decoder.decode(T.self, from: run(.gh,
             ["api", "--hostname", "github.com"] + flags + [resource]))
     }
 
     private func git(_ args: [String], limit: Int = 4096) throws -> Data {
-        try run(URL(fileURLWithPath: "/usr/bin/git"), ["-c", "core.attributesFile=/dev/null"] + args, limit: limit)
+        try run(.git, ["-c", "core.attributesFile=/dev/null"] + args, limit: limit)
     }
 
     private func validateLive(_ pull: Pull, repo: Repository) throws {
@@ -308,20 +404,26 @@ private final class Verifier {
             try require(matches(oid, #"\A[0-9a-f]{40}\z"#), "Invalid source object ID")
         }
         try require(matches(source.archive_sha256, #"\A[0-9a-f]{64}\z"#), "Invalid archive digest")
-        #if !W4_PREFLIGHT
+        #if W4_PREFLIGHT
+        try verifyTools(retained: false)
+        #else
         let contents = executable.deletingLastPathComponent().deletingLastPathComponent()
         let app = contents.deletingLastPathComponent()
         try require(app.path == "/Applications/Remote Sessions.app", "Use the installed Mac application")
+        let host = contents.appendingPathComponent("Resources/host-agent")
+        try requireInstalledCustody(app, helper: executable, host: host)
         let anchor = "anchor apple generic and certificate leaf[subject.OU] = \"\(settings.team)\""
         try validateCode(app, requirement: "\(anchor) and identifier \"dev.remotesessions.app\"",
-            flags: kSecCSStrictValidate | kSecCSCheckNestedCode)
-        try validateCode(executable, requirement: "\(anchor) and identifier \"\(helperID)\"",
-            flags: kSecCSStrictValidate)
-        try validateCode(contents.appendingPathComponent("Resources/host-agent"),
+            flags: SecCSFlags(rawValue: UInt32(kSecCSStrictValidate | kSecCSCheckNestedCode)))
+        let requirement = "\(anchor) and identifier \"\(helperID)\""
+        let installed = try validateCode(executable, requirement: requirement,
+            flags: SecCSFlags(rawValue: UInt32(kSecCSStrictValidate)))
+        try validateRunningHelper(installed, requirement: requirement)
+        try validateCode(host,
             requirement: "\(anchor) and identifier \"dev.remotesessions.w4-host-agent\"",
-            flags: kSecCSStrictValidate)
+            flags: SecCSFlags(rawValue: UInt32(kSecCSStrictValidate)))
+        try verifyTools(retained: true)
         #endif
-        try verifyTools()
         let path = "repos/\(repository)/pulls/\(source.pr)"
         let repo: Repository = try api("repos/\(repository)")
         let pull: Pull = try api(path)
@@ -342,7 +444,7 @@ private final class Verifier {
             "The reviewed epic checkout changed")
         let archive = try git(["archive", "--format=tar", source.head], limit: 128 * 1024 * 1024)
         try require(hex(SHA256.hash(data: archive)) == source.archive_sha256, "The reviewed archive changed")
-        let proof = try decoder.decode(Gate.self, from: run(tools.appendingPathComponent("bin/node"), [
+        let proof = try decoder.decode(Gate.self, from: run(.node, [
             tools.appendingPathComponent("scripts/gate-trailer.cjs").path,
             "verify", String(source.pr), "--worktree", settings.worktree, "--graph", settings.graph,
         ]))
@@ -454,7 +556,7 @@ private func executableURL() throws -> URL {
     var size: UInt32 = 4096
     var buffer = [CChar](repeating: 0, count: Int(size))
     try require(_NSGetExecutablePath(&buffer, &size) == 0, "Review helper executable path unavailable")
-    return URL(fileURLWithPath: String(cString: buffer)).resolvingSymlinksInPath()
+    return URL(fileURLWithPath: String(cString: buffer))
 }
 
 @main
@@ -462,11 +564,11 @@ private struct Main {
     static func main() {
         do {
             try require(CommandLine.arguments.count == 1, "The release helper takes no arguments")
+            #if W4_CUSTODY_TEST
+            try testCustody()
+            #else
             let executable = try executableURL()
-            guard let compiledSettings = Data(base64Encoded: reviewSettingsBase64) else {
-                throw Hold("Invalid signed release configuration")
-            }
-            let settings = try decoder.decode(Settings.self, from: compiledSettings)
+            let settings = try releaseSettings()
             let verifier = try Verifier(settings: settings, executable: executable)
             #if W4_PREFLIGHT
             let review = try verifier.verify(executable: executable)
@@ -493,10 +595,68 @@ private struct Main {
                 try socket.write(Data(#"{"op":"refresh"}"#.utf8))
             }
             #endif
+            #endif
         } catch {
             let reason = (error as? Hold)?.reason ?? "Required release or installed review data unavailable"
             FileHandle.standardError.write(Data("W4 review HOLD (\(reason))\n".utf8))
             exit(2)
         }
     }
+}
+
+#if W4_CUSTODY_TEST
+private func expectHold(_ operation: () throws -> Void) throws {
+    do { try operation() }
+    catch is Hold { return }
+    throw Hold("Invalid fixture unexpectedly passed")
+}
+
+private func testCustody() throws {
+    let manager = FileManager.default
+    let root = manager.temporaryDirectory.appendingPathComponent("w4-custody-\(UUID().uuidString)")
+    try manager.createDirectory(at: root, withIntermediateDirectories: false,
+        attributes: [.posixPermissions: 0o700])
+    defer { try? manager.removeItem(at: root) }
+    let helper = root.appendingPathComponent("w4-review-helper")
+    let original = Data("verified bytes".utf8)
+    let replacement = Data("replaced bytes".utf8)
+    try original.write(to: helper)
+    try manager.setAttributes([.posixPermissions: 0o555], ofItemAtPath: helper.path)
+    // Same-UID ownership can replace this executable even though its mode is 0555.
+    try expectHold { _ = try requireRetainedEntry(helper, directory: false) }
+    try replacement.write(to: helper, options: .atomic)
+    try expectHold { _ = try requireRetainedEntry(helper, directory: false) }
+
+    let tools = root.appendingPathComponent("W4Verifier")
+    var digests: [String: String] = [:]
+    for name in requiredTools {
+        let file = tools.appendingPathComponent(name)
+        try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try original.write(to: file)
+        digests[name] = try hash(file, max: 1024)
+    }
+    try verifyToolTree(tools, digests: digests, retained: false)
+    try expectHold { try verifyToolTree(tools, digests: digests, retained: true) }
+    for name in requiredTools {
+        let file = tools.appendingPathComponent(name)
+        try replacement.write(to: file, options: .atomic)
+        try expectHold { try verifyToolTree(tools, digests: digests, retained: false) }
+        try manager.removeItem(at: file)
+        try manager.createSymbolicLink(at: file, withDestinationURL: helper)
+        try expectHold { try verifyToolTree(tools, digests: digests, retained: false) }
+        try manager.removeItem(at: file)
+        try original.write(to: file)
+    }
+}
+#endif
+
+private func releaseSettings() throws -> Settings {
+    #if W4_RELEASE_SETTINGS
+    guard let data = Data(base64Encoded: reviewSettingsBase64) else {
+        throw Hold("Invalid signed release configuration")
+    }
+    return try decoder.decode(Settings.self, from: data)
+    #else
+    throw Hold("Missing signed release configuration")
+    #endif
 }
