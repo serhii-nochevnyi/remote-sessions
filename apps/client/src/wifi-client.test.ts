@@ -861,12 +861,65 @@ test("W4 input receipt survives detach and disconnect, and idle grant loss stays
   const fresh = currentAttachment();
   await flow.requestControl(fresh, trusted);
   inputResponse = "accepted";
-  await flow.typeKey(fresh, "ArrowRight", trusted);
+  assert.equal(await flow.typeKey(fresh, "ArrowRight", trusted), "accepted");
   lateReceipt.resolve("rejected");
-  await late;
+  assert.equal(await late, "rejected");
   assert.equal(view().inputReceipt, "accepted");
   assert.equal(view().control.phase, "held");
   assert.equal(sends.length, 8);
+});
+
+test("W4 reconnect settles two input attempts independently while the current receipt is pending", async () => {
+  const target = { sessionId: "1".repeat(32), runtimeId: "2".repeat(32) };
+  const attachment = (id: string) => ({
+    target, scope: { viewId: id.repeat(32), epoch: "5".repeat(32) }, cols: 80, rows: 24, readOnly: true,
+  });
+  const first = attachment("3");
+  const second = attachment("4");
+  const oldReceipt = deferred();
+  const currentReceipt = deferred();
+  const sends: (Record<string, unknown> | undefined)[] = [];
+  const client = createWifiPhoneClient(async (command, args) => {
+    switch (command) {
+      case "wifi_phone_inventory": return { rows: [{ ...target, provider: "codex", state: "running" }] };
+      case "wifi_phone_attach": return first;
+      case "wifi_phone_request_control": return true;
+      case "wifi_phone_disconnect": return closed;
+      case "wifi_phone_reconnect": return { connectionId: "2", attachment: second };
+      case "wifi_phone_type":
+        sends.push(args);
+        return args?.connectionId === "1" ? oldReceipt.promise : currentReceipt.promise;
+      default: throw new Error(command);
+    }
+  });
+  const trusted = { isTrusted: true };
+  const flow = createWifiPhoneFlow({ state: "connected", connectionId: "1" }, () => {}, client);
+  await flow.firstPage();
+  const row = flow.view.observer.page?.rows[0];
+  assert.ok(row);
+  await flow.select(row);
+  const oldView = flow.view.observer.attachment;
+  assert.ok(oldView);
+  await flow.requestControl(oldView, trusted);
+  const older = flow.typeKey(oldView, "ArrowLeft", trusted);
+  await flow.disconnect();
+  await flow.reconnect(addressA);
+  const currentView = flow.view.observer.attachment;
+  assert.ok(currentView);
+  await flow.requestControl(currentView, trusted);
+  const newer = flow.typeKey(currentView, "ArrowRight", trusted);
+  oldReceipt.resolve("rejected");
+  assert.equal(await older, "rejected");
+  assert.equal(flow.view.control.phase, "sending");
+  assert.equal(flow.view.inputReceipt, null);
+  currentReceipt.resolve("accepted");
+  assert.equal(await newer, "accepted");
+  assert.equal(flow.view.control.phase, "held");
+  assert.equal(flow.view.inputReceipt, "accepted");
+  assert.deepEqual(sends, [
+    { connectionId: "1", scope: first.scope, action: { kind: "key", value: "ArrowLeft" } },
+    { connectionId: "2", scope: second.scope, action: { kind: "key", value: "ArrowRight" } },
+  ]);
 });
 
 test("W4 observer grid is applied in order without replacing the View or invoking resize", async () => {
@@ -904,7 +957,7 @@ test("W4 observer grid is applied in order without replacing the View or invokin
     reset() { rendered.push("reset"); },
     resize(cols, rows) { rendered.push([cols, rows]); },
     async write(bytes) {
-      rendered.push(bytes[0]);
+      rendered.push(bytes.length === 1 ? bytes[0] : [...bytes]);
       if (bytes[0] === 65) {
         started.resolve(undefined);
         await finish.promise;
@@ -918,7 +971,7 @@ test("W4 observer grid is applied in order without replacing the View or invokin
   assert.deepEqual(rendered, ["reset", 65]);
   finish.resolve(undefined);
   await read;
-  assert.deepEqual(rendered, ["reset", 65, [90, 27], 66]);
+  assert.deepEqual(rendered, ["reset", 65, [0x18, 0x1b, 0x63], [90, 27], 66]);
   assert.equal(flow.view.observer.attachment, attachment);
   assert.deepEqual(attachment.scope, scope);
   assert.deepEqual(attachment.target, target);
@@ -936,7 +989,7 @@ test("W4 observer grid is applied in order without replacing the View or invokin
     chunks: [{ sequence: 4, geometry: { cols: 91, rows: 27 } }],
   };
   await terminal.pull();
-  assert.deepEqual(rendered, ["reset", 65, [90, 27], 66, "dispose"]);
+  assert.deepEqual(rendered, ["reset", 65, [0x18, 0x1b, 0x63], [90, 27], 66, "dispose"]);
   assert.equal(flow.view.observer.attachment, null);
   assert.deepEqual(calls, [
     "wifi_phone_inventory", "wifi_phone_attach", "wifi_phone_read", "wifi_phone_read", "wifi_phone_read",

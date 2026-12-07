@@ -10,7 +10,7 @@ use remote_sessions_protocol::wifi_wire::{
     ControlGrant, InputDisposition, MAX_INPUT_BYTES, ManagedTarget, ObserverMessage, ObserverScope,
     OrdinaryKey, TerminalAction,
 };
-use std::sync::{Arc, MutexGuard, atomic::Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, atomic::Ordering};
 use tokio::{
     sync::{RwLockReadGuard, watch},
     time::{Instant, sleep_until},
@@ -26,6 +26,32 @@ pub(super) struct ControlPeer {
 struct PeerAdmission<'a> {
     retired: &'a watch::Receiver<()>,
     deadline: Instant,
+}
+
+pub(super) struct PeerLifetime<'a> {
+    live: Option<watch::Sender<()>>,
+    submission: Option<&'a Mutex<()>>,
+}
+
+impl<'a> PeerLifetime<'a> {
+    pub(super) fn new(submission: Option<&'a Mutex<()>>) -> (Self, watch::Receiver<()>) {
+        let (live, retired) = watch::channel(());
+        (
+            Self {
+                live: Some(live),
+                submission,
+            },
+            retired,
+        )
+    }
+}
+
+impl Drop for PeerLifetime<'_> {
+    fn drop(&mut self) {
+        // Engine holds this same guard from the final peer check through submission.
+        let _submission = self.submission.map(|lock| lock.lock().unwrap());
+        drop(self.live.take());
+    }
 }
 
 impl PeerAdmission<'_> {
@@ -149,7 +175,7 @@ impl View {
     }
 
     fn attachment_live(&self) -> bool {
-        !self.overflow.load(Ordering::Acquire) && !self.output.is_closed()
+        !self.grid.overflow.load(Ordering::Acquire) && !self.grid.output.is_closed()
     }
 
     fn require_attachment(&self, verified: bool) -> Result<()> {
@@ -210,7 +236,7 @@ impl View {
             control.listening() && scope_matches(),
             "Wi-Fi writer scope changed"
         );
-        // This is the last check before the Engine consumes authority or sends.
+        // Peer retirement cannot overtake the Engine while it holds this guard.
         admission.check()?;
         Ok(submission)
     }

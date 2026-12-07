@@ -1048,15 +1048,42 @@ pub mod wifi {
             message: ObserverMessage,
             view: Option<&mut CurrentView>,
         ) -> Result<(), WireError> {
-            if Instant::now() >= self.deadline {
-                return Err(WireError::Timeout);
-            }
             let view = view.filter(|view| view.target == self.target && view.scope == self.scope);
             let denied = ObserverMessage::ControlDenied {
                 target: self.target,
                 scope: self.scope,
             };
             match (self.operation, message) {
+                // A decoded, matching input receipt settles before any local timeout.
+                (
+                    ControlOperation::Input(expected, sent, reply),
+                    ObserverMessage::InputDisposition {
+                        grant,
+                        sequence,
+                        disposition,
+                    },
+                ) if grant == expected && sequence == sent => {
+                    let receipt = match disposition {
+                        InputDisposition::Accepted => PhoneInputReceipt::Accepted,
+                        InputDisposition::Rejected => PhoneInputReceipt::Rejected,
+                        InputDisposition::Unknown => PhoneInputReceipt::Unknown,
+                    };
+                    reply.resolve(receipt)?;
+                    let view = view.filter(|view| {
+                        view.writer
+                            .as_ref()
+                            .is_some_and(|writer| writer.grant == grant)
+                    });
+                    if disposition == InputDisposition::Accepted {
+                        if let Some(writer) = view.and_then(|view| view.writer.as_mut()) {
+                            writer.next_sequence = sent.checked_add(1).ok_or(WireError::Message)?;
+                        }
+                    } else if let Some(view) = view {
+                        view.writer = None;
+                    }
+                    Ok(())
+                }
+                _ if Instant::now() >= self.deadline => Err(WireError::Timeout),
                 (ControlOperation::Acquire(reply), ObserverMessage::ControlGranted { grant })
                     if grant.target == self.target && grant.scope == self.scope =>
                 {
@@ -1089,33 +1116,6 @@ pub mod wifi {
                 }
                 (ControlOperation::Release(reply), message) if message == denied => {
                     reply.send(Ok(()))
-                }
-                (
-                    ControlOperation::Input(expected, sent, reply),
-                    ObserverMessage::InputDisposition {
-                        grant,
-                        sequence,
-                        disposition,
-                    },
-                ) if grant == expected && sequence == sent => {
-                    let view = view.filter(|view| {
-                        view.writer
-                            .as_ref()
-                            .is_some_and(|writer| writer.grant == grant)
-                    });
-                    if disposition == InputDisposition::Accepted {
-                        if let Some(writer) = view.and_then(|view| view.writer.as_mut()) {
-                            writer.next_sequence = sent.checked_add(1).ok_or(WireError::Message)?;
-                        }
-                    } else if let Some(view) = view {
-                        view.writer = None;
-                    }
-                    let receipt = match disposition {
-                        InputDisposition::Accepted => PhoneInputReceipt::Accepted,
-                        InputDisposition::Rejected => PhoneInputReceipt::Rejected,
-                        InputDisposition::Unknown => PhoneInputReceipt::Unknown,
-                    };
-                    reply.resolve(receipt)
                 }
                 _ => Err(WireError::Message),
             }
@@ -1763,6 +1763,69 @@ pub mod wifi {
             assert_eq!(type_scalar().await, Ok(PhoneInputReceipt::Rejected));
             phone.detach(scope.into()).await.unwrap();
             host.await.unwrap();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn phone_input_decoded_receipt_wins_at_and_after_deadline() {
+            let phone_identity = load_or_create_identity(&FixtureKeys, Slot::PhoneStatic).unwrap();
+            let host_identity = load_or_create_identity(&FixtureKeys, Slot::HostStatic).unwrap();
+            let (phone_stream, host_stream) = duplex(8192);
+            let (phone, host) = tokio::join!(
+                Channel::handshake(phone_stream, Role::Phone, &phone_identity),
+                Channel::handshake(host_stream, Role::Host, &host_identity)
+            );
+            let (mut phone, mut host) = (phone.unwrap(), host.unwrap());
+            let grant = ControlGrant {
+                target: ManagedTarget {
+                    session_id: [1; 16],
+                    runtime_id: [2; 16],
+                },
+                scope: ObserverScope {
+                    view_id: [3; 16],
+                    epoch: [4; 16],
+                },
+                id: [5; 16],
+            };
+            for (lag, disposition, expected) in [
+                (
+                    Duration::ZERO,
+                    InputDisposition::Accepted,
+                    PhoneInputReceipt::Accepted,
+                ),
+                (
+                    Duration::from_millis(1),
+                    InputDisposition::Rejected,
+                    PhoneInputReceipt::Rejected,
+                ),
+            ] {
+                let (reply, response) = oneshot::channel();
+                let deadline = Instant::now() + CONTROL_RENEW_INTERVAL;
+                let control = PendingControl {
+                    target: grant.target,
+                    scope: grant.scope,
+                    deadline,
+                    operation: ControlOperation::Input(
+                        grant,
+                        0,
+                        InFlightInput(Some(ControlReply {
+                            reply,
+                            _slot: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+                        })),
+                    ),
+                };
+                host.send_observer(ObserverMessage::InputDisposition {
+                    grant,
+                    sequence: 0,
+                    disposition,
+                })
+                .await
+                .unwrap();
+                tokio::time::advance(CONTROL_RENEW_INTERVAL + lag).await;
+                let decoded = phone.next_observer_message().await.unwrap();
+                assert_eq!(Instant::now(), deadline + lag);
+                control.receive(decoded, None).unwrap();
+                assert_eq!(response.await.unwrap(), Ok(expected));
+            }
         }
 
         #[tokio::test(start_paused = true)]
