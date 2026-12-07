@@ -214,6 +214,7 @@ pub mod wifi {
     }
 
     #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
     pub struct PhoneOutput {
         scope: PhoneViewScope,
         chunks: Vec<OutputChunk>,

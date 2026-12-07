@@ -237,6 +237,7 @@ test("W4 observer reset discards stale View output", async () => {
         if (args?.connectionId === bufferedId) {
           return {
             scope: bufferedScope,
+            controlGranted: false,
             chunks: [{ sequence: 1, bytes: [65] }, { sequence: 2, bytes: [66] }],
           };
         }
@@ -436,6 +437,7 @@ test("W4 deliberate input rejects stale or untrusted actions", async () => {
   let receipt = deferred();
   let controlGranted = false;
   let outputRead = false;
+  let pendingRead: ReturnType<typeof deferred> | undefined;
   const client = createWifiPhoneClient(async (command, args) => {
     calls.push({ command, args });
     switch (command) {
@@ -450,6 +452,7 @@ test("W4 deliberate input rejects stale or untrusted actions", async () => {
       case "wifi_phone_release_control":
       case "wifi_phone_detach": return undefined;
       case "wifi_phone_read": {
+        if (pendingRead) return pendingRead.promise;
         const chunks = outputRead ? [] : [{ sequence: 1, bytes: [27, 91, 54, 110] }];
         outputRead = true;
         return { scope: attached.scope, controlGranted, chunks };
@@ -565,10 +568,12 @@ test("W4 deliberate input rejects stale or untrusted actions", async () => {
   assert.equal(flow.view.control.phase, "held");
   assert.equal(sends().length, 4);
 
+  pendingRead = deferred();
+  const lossRead = terminal.pull();
   receipt = deferred();
   const lost = flow.typeText(first, text("e"));
-  controlGranted = false;
-  await terminal.pull();
+  pendingRead.resolve({ scope: first.scope, controlGranted: false, chunks: [] });
+  await lossRead;
   assert.deepEqual(flow.view.control, { phase: "read_only", notice: "unknown" });
   await flow.typeText(first, text("f"));
   receipt.resolve("accepted");
@@ -577,6 +582,14 @@ test("W4 deliberate input rejects stale or untrusted actions", async () => {
   assert.equal(sends().length, 5);
 
   await acquire(first);
+  pendingRead = deferred();
+  const staleRead = terminal.pull();
+  await flow.releaseControl(first, trusted);
+  await acquire(first);
+  pendingRead.resolve({ scope: first.scope, controlGranted: false, chunks: [] });
+  await staleRead;
+  assert.deepEqual(flow.view.control, { phase: "held", notice: null });
+
   receipt = deferred();
   const late = flow.typeText(first, text("g"));
   await flow.disconnect();

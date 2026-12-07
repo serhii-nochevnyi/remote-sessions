@@ -319,6 +319,7 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
   let remembered: WifiTarget | null = null;
   let starting: Promise<unknown> | null = null;
   let stream: { readonly terminal: WifiTerminal; sequence: number; reading: boolean } | null = null;
+  let controlAcquisition = 0;
 
   const connection = () => view.status.state === "connected" ? view.status.connectionId : null;
 
@@ -460,6 +461,7 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
     async requestControl(attachment: WifiAttachment, gesture: WifiTrustedGesture) {
       const id = controlConnection(attachment);
       if (!gesture.isTrusted || !id || view.control.phase !== "read_only") return;
+      controlAcquisition += 1;
       const requesting = updateControl({ phase: "requesting", notice: view.control.notice });
       try {
         const granted = await client.requestControl(id, attachment.scope);
@@ -625,7 +627,8 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
         async pull() {
           if (stream !== binding || binding.reading) return;
           binding.reading = true;
-          const observedControl = view.control;
+          const observedAcquisition = view.control.phase === "held" || view.control.phase === "sending"
+            ? controlAcquisition : null;
           try {
             const batch = await client.read(id, attachment.scope);
             if (stream !== binding) return;
@@ -634,8 +637,8 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
               await runtimeUnavailable(id, attachment);
               return;
             }
-            if (!batch.controlGranted && view.control === observedControl &&
-              (observedControl.phase === "held" || observedControl.phase === "sending")) {
+            if (!batch.controlGranted && observedAcquisition === controlAcquisition &&
+              (view.control.phase === "held" || view.control.phase === "sending")) {
               updateControl(unknownControl);
             }
             for (const { sequence, bytes } of batch.chunks) {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Terminal as XTerm } from "@xterm/xterm";
 import { createWifiPhoneFlow, wifiOrdinaryKeys, wifiPhonePresentation } from "./wifi-client.ts";
 import type { WifiAttachment, WifiControlView, WifiPhoneStatus, WifiPhoneView } from "./wifi-client.ts";
@@ -36,7 +36,7 @@ function PhoneControls({ attachment, control, flow }: {
   const field = useRef<HTMLTextAreaElement>(null);
   const hasControl = control.phase === "held" || control.phase === "sending";
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const element = field.current;
     if (!element || !hasControl) return;
     let composing = false;
@@ -87,9 +87,9 @@ function PhoneControls({ attachment, control, flow }: {
           if (document.visibilityState === "visible") void flow.requestControl(attachment, event.nativeEvent);
         }}>Взяти керування</button>}
     </div>
-    <div hidden={!hasControl}>
+    {hasControl && <div>
       <label htmlFor="wifi-phone-input">Введення в термінал</label>
-      <textarea id="wifi-phone-input" ref={field} rows={1} readOnly={!hasControl}
+      <textarea id="wifi-phone-input" ref={field} rows={1}
         autoCapitalize="none" autoCorrect="off" autoComplete="off" spellCheck={false}
         style={{ display: "block", width: "100%", minHeight: 44, fontSize: 16, marginTop: 6 }} />
       <div className="terminal-controls">
@@ -98,7 +98,7 @@ function PhoneControls({ attachment, control, flow }: {
             if (document.visibilityState === "visible") void flow.typeKey(attachment, key, event.nativeEvent);
           }}>{keyLabels[key]}</button>)}
       </div>
-    </div>
+    </div>}
   </section>;
 }
 
