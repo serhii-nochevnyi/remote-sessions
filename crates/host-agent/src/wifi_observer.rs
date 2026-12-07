@@ -201,8 +201,6 @@ impl Connection {
         message: ObserverMessage,
         deadline: tokio::time::Instant,
     ) -> Result<ObserverMessage, WireError> {
-        // Incoming frames can take precedence over the expiry timer. Retire the expired
-        // grant even when the phone keeps sending messages.
         if let Some(view) = &mut self.view
             && view
                 .grant
@@ -383,7 +381,6 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 continue;
             }
         };
-        // A failed acknowledgment write ends the connection and drops its exact grant.
         channel.send_observer(reply).await?;
     }
 }
@@ -983,7 +980,6 @@ mod tests {
             let host = Arc::new(
                 load_or_create_identity(&Identity(Slot::HostStatic, 1), Slot::HostStatic).unwrap(),
             );
-            // The encrypted disposition cannot fit in the pipe without a phone read.
             let (mut phone, disconnected) = connect_buffered(
                 &pairing,
                 &host,

@@ -6813,7 +6813,6 @@ impl Engine {
                     .transpose()?;
                 {
                     let mut owners = self.owners();
-                    // This is the shared sequence fence. Consume before the guarded effect.
                     owners.input(runtime_id, token, sequence, self.now())?;
                     owners.discard_stage(runtime_id, token);
                 }
