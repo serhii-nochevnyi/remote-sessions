@@ -119,8 +119,6 @@ mod w4_review_gate {
         review: Review,
     }
 
-    // The audit token includes the process incarnation. The verifier must also check
-    // the dynamic code on every call, even if the kernel's socket token is unchanged.
     type Guest = [u32; 8];
     type Verify = Arc<dyn Fn() -> Option<Guest> + Send + Sync>;
 
@@ -134,7 +132,7 @@ mod w4_review_gate {
         guest: Guest,
         verify: Verify,
         pending: Option<Pending>,
-        active: Option<(Instant, Instant)>, // expiry, latest start of the next refresh
+        active: Option<(Instant, Instant)>, // @contract: expiry, latest start of the next refresh
     }
 
     pub(super) struct Gate {
@@ -181,8 +179,6 @@ mod w4_review_gate {
             let mut slot = self.connection.lock().unwrap();
             let connection = slot.as_mut().filter(|connection| connection.id == id)?;
             let same_guest = (connection.verify)() == Some(connection.guest);
-            // Security.framework can block. Its result cannot admit traffic on
-            // a lease that expired while the kernel check was in flight.
             let now = (self.clock)(now, started);
             if same_guest
                 && connection.active.is_none_or(|(expiry, _)| now < expiry)
@@ -275,8 +271,6 @@ mod w4_review_gate {
             Arc::new(gate)
         }
 
-        // A refusing injected verifier represents the same result returned by
-        // Security.framework for a non-helper or any failed requirement clause.
         pub(crate) fn activate(gate: &Gate, id: Uuid, now: Instant) {
             gate.connect(id, Arc::new(|| Some([1; 8]))).unwrap();
             let challenge = gate.challenge(id, now, || [3; 32]).unwrap();
@@ -446,7 +440,7 @@ mod w4_review_gate {
 
         const STAMP: Option<&str> = option_env!("RS_W4_REVIEW_STAMP");
         const REQUIREMENT: Option<&str> = option_env!("RS_W4_HELPER_REQUIREMENT");
-        const LOCAL_PEERTOKEN: libc::c_int = 0x006; // Darwin sys/un.h
+        const LOCAL_PEERTOKEN: libc::c_int = 0x006; // @contract: Darwin sys/un.h LOCAL_PEERTOKEN
 
         type Cf = *const c_void;
 

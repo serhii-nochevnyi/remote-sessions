@@ -223,8 +223,6 @@ def stage_tools(directory):
     binaries = tools / "bin"
     binaries.mkdir(parents=True)
     for name in ("gh", "node"):
-        # Release machines install standalone binaries here. No shell, PATH or
-        # caller-selected verifier is part of the production review boundary.
         origin = Path("/usr/local/bin") / name
         require(origin.is_file(), f"Standalone release {name} is unavailable")
         target = binaries / name
@@ -330,7 +328,6 @@ def reserve_build_number(ledger):
         stream.write(f"{number}\n")
         stream.flush()
         os.fsync(stream.fileno())
-    # This pilot owns the 1000.* build namespace for this app.
     return f"{1000 + number // 10000}.{number // 100 % 100}.{number % 100}"
 
 
@@ -733,7 +730,6 @@ def validate_evidence(report, manifest, device_observations, mac_observations):
 
 
 class ProcBSDInfo(ctypes.Structure):
-    # Darwin SDK sys/proc_info.h, PROC_PIDTBSDINFO.
     _fields_ = [(name, ctypes.c_uint32) for name in (
         "flags", "status", "xstatus", "pid", "ppid", "uid", "gid", "ruid", "rgid", "svuid", "svgid", "rfu",
     )] + [("comm", ctypes.c_char * 16), ("name", ctypes.c_char * 32)] + [
@@ -761,7 +757,6 @@ def process_identity(pid):
     path = ctypes.create_string_buffer(4096)
     require(lib.proc_pidpath(pid, path, len(path)) > 0, "Live process executable unavailable")
     cdhash = ctypes.create_string_buffer(20)
-    # XNU bsd/sys/codesign.h, CS_OPS_CDHASH.
     require(lib.csops(pid, 5, cdhash, len(cdhash)) == 0, "Live kernel CDHash unavailable")
     return pid, info.start_sec * 1_000_000 + info.start_usec, Path(os.fsdecode(path.value)), cdhash.raw.hex()
 
@@ -826,8 +821,6 @@ def devicectl_result(path, kind):
 
 
 def collect_phone(args, manifest):
-    # The launch and inventory were collected from the selected physical device.
-    # Re-read its live process inventory here, after the optional debugger detached.
     from urllib.parse import unquote, urlsplit
 
     phone = manifest["phone"]
@@ -920,7 +913,6 @@ def start_installed(args, manifest):
     match_hash(sha256(host), mac["host_agent"]["executable_sha256"], 32, "installed packaged host agent")
     executable = app / "Contents/Helpers/w4-review-helper"
     verify_code(executable, requirement=apple_requirement(HELPER, helper["team"], helper["cdhash"]))
-    # The signed helper checks the live review again AFTER each host challenge.
     os.execve(executable, [str(executable)], {"PATH": "/usr/bin:/bin", "HOME": str(home_directory())})
 
 

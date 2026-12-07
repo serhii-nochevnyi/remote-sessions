@@ -3,8 +3,6 @@ import Darwin
 import Foundation
 import Security
 
-// The release builder compiles Settings.swift from the reviewed archive's inputs.
-// In the installed executable the configuration is part of the signed code.
 private struct Ref: Codable, Equatable {
     let repository: String
     let pr: Int

@@ -751,7 +751,6 @@ mod macos {
         fn read(&self, slot: Slot) -> Result<Option<KeyValue>, KeyStoreError> {
             let result = self.0.read(slot);
             if matches!(result, Err(KeyStoreError::AccessDenied)) {
-                // Redacted native read outcome for the installed acceptance observer.
                 unsafe {
                     libc::syslog(
                         libc::LOG_NOTICE,
