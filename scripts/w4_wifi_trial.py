@@ -271,13 +271,11 @@ def retained_helper(app):
             "An administrator must protect the staged app directory with chflags schg in writable /Applications")
     contents = app / "Contents"
     retained_entry(contents, directory=True)
-    retained_entry(contents / "Info.plist", directory=False)
-    binary, _ = bundle_executable(app)
-    executable = contents / "Helpers/w4-review-helper"
-    for path in (executable, contents / "Resources/host-agent", binary):
+    for relative in ("Helpers/w4-review-helper", "Resources/host-agent"):
+        path = contents / relative
         retained_entry(path.parent, directory=True)
         retained_entry(path, directory=False)
-    return executable
+    return contents / "Helpers/w4-review-helper"
 
 
 def stage_verifier_bundle(codex, tools, expected_digest):
@@ -429,20 +427,6 @@ def build_swift(source, scratch, name, settings, *, preflight=False):
     return compiled
 
 
-def build_identity_signer(source, scratch):
-    signer = scratch / "w4-identity-signer"
-    run("/usr/bin/xcrun", "swiftc", "-parse-as-library", "-O", "-D", "W4_IDENTITY_SIGNER",
-        "-module-cache-path", scratch / "swift-cache", source / "scripts/w4_review_helper.swift",
-        "-o", signer)
-    return signer
-
-
-def identity_signer(signer, operation, data, size):
-    result = subprocess.run([signer, operation], input=data, capture_output=True, check=True, timeout=30)
-    require(len(result.stdout) == size, "Invalid Mac identity signer result")
-    return result.stdout
-
-
 def bundle_identity(app, *, phone=False):
     if phone:
         with (app / "Info.plist").open("rb") as stream:
@@ -451,35 +435,6 @@ def bundle_identity(app, *, phone=False):
         _, info = bundle_executable(app)
     return {"bundle_id": string(info["CFBundleIdentifier"], "bundle ID"),
             "bundle_version": string(info["CFBundleVersion"], "build number", r"[0-9]+(?:\.[0-9]+){0,2}")}
-
-
-def signed_mac_bundle(app, team):
-    verify_code(app, deep=True, requirement=apple_requirement(BUNDLE, team))
-    signature = sign_info(app)
-    validated_signing(signature, BUNDLE)
-    exact(signature, "team", team)
-    binary, _ = bundle_executable(app)
-    signature.update(cdhash=signature["cdhash"].lower(), executable_sha256=sha256(binary))
-    identity = bundle_identity(app)
-    exact(identity, "bundle_id", BUNDLE)
-    return {**identity, "app_signature": signature}
-
-
-def identity_message(signature):
-    cdhash = hexadecimal(field(signature, "cdhash"), 20, "outer app arm64 CDHash")
-    executable = hexadecimal(field(signature, "executable_sha256"), 32, "signed Mac executable SHA-256")
-    return b"w4-mac-app-v1\x00" + cdhash + executable
-
-
-def staged_mac_bundle(archive, directory, built, team):
-    digest = sha256(archive)
-    directory.mkdir(mode=0o700)
-    run("/usr/bin/ditto", "-x", "-k", archive, directory)
-    require(list(directory.iterdir()) == [directory / APP], "Expected one app in the staged Mac ZIP")
-    observed = signed_mac_bundle(directory / APP, team)
-    match_mac_bundle(observed, built)
-    match_hash(sha256(archive), digest, 32, "staged Mac artifact after identity capture")
-    return {**observed, "artifact_sha256": digest}
 
 
 def build_phone(source, version, team):
@@ -566,11 +521,7 @@ def stage_release(args):
 
         def candidates(review):
             match_hash(sha256(archive_path), review["archive_sha256"], 32, "immutable build source")
-            signer = build_identity_signer(extracted, scratch)
-            seed = os.urandom(32)
-            public_key = identity_signer(signer, "public-key", seed, 32)
-            helper = build_swift(extracted, scratch, "w4-review-helper",
-                                 {**settings, "review": review, "mac_identity_key": public_key.hex()})
+            helper = build_swift(extracted, scratch, "w4-review-helper", {**settings, "review": review})
             run("/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp",
                 "--identifier", HELPER, "--sign", args.mac_signing_identity, helper)
             helper_signature = sign_info(helper)
@@ -588,21 +539,19 @@ def stage_release(args):
                                           "requirement": requirement,
                                           "signing_identity": args.mac_signing_identity})
             host = app / "Contents/Resources/host-agent"
-            built_app = signed_mac_bundle(app, team)
+            verify_code(app, deep=True, requirement=apple_requirement(BUNDLE, team))
             verify_code(host, requirement=apple_requirement(AGENT, team))
             host_identity = {**sign_info(host), "executable_sha256": sha256(host)}
             exact(host_identity, "team", team)
             exact(host_identity, "identifier", AGENT)
             mac_archive = scratch / "mac.zip"
             run("/usr/bin/ditto", "-c", "-k", "--keepParent", app, mac_archive)
-            mac = staged_mac_bundle(mac_archive, scratch / "staged-mac", built_app, team)
-            proof = identity_signer(signer, "sign", seed + identity_message(mac["app_signature"]), 64)
             build = reserve_build_number(ledger)
             ipa, phone_identity = build_phone(extracted, build, team)
             phone_archive = scratch / "phone.ipa"
             shutil.copyfile(ipa, phone_archive)
             return {"schema": 1, "review": review, "w3": {**w3, "integration_commit": w3_commit},
-                    "mac": {**mac, "app_identity_proof": proof.hex(),
+                    "mac": {**bundle_identity(app), "artifact_sha256": sha256(mac_archive),
                             "host_agent": host_identity, "review_helper": helper_signature},
                     "phone": {**phone_identity, "artifact_sha256": sha256(phone_archive)}}
 
@@ -614,12 +563,9 @@ def stage_release(args):
             for filename in ("mac.zip", "phone.ipa", "source.tar"):
                 (scratch / filename).rename(destination / filename)
                 (destination / filename).chmod(0o600)
-            match_hash(sha256(destination / "mac.zip"), manifest["mac"]["artifact_sha256"], 32,
-                       "published Mac artifact")
             digest = write_private(destination / "candidate.json", manifest)
             write_private(destination / "release-record.json", {
                 "candidate_manifest_sha256": digest, "mac_artifact_sha256": manifest["mac"]["artifact_sha256"],
-                "mac_app_signature": manifest["mac"]["app_signature"],
                 "verifier_install_sha256": verifier_install_sha256,
             })
         except Exception:
@@ -669,17 +615,6 @@ def validated_signing(signature, identifier):
     hexadecimal(field(signature, "cdhash"), 20, "arm64 CDHash")
 
 
-def match_mac_bundle(observed, staged):
-    for key in ("bundle_id", "bundle_version"):
-        exact(observed, key, staged[key])
-    signature, expected = field(observed, "app_signature"), field(staged, "app_signature")
-    for key in ("identifier", "team"):
-        exact(signature, key, expected[key])
-    match_hash(field(signature, "cdhash"), expected["cdhash"], 20, "outer app arm64 CDHash")
-    match_hash(field(signature, "executable_sha256"), expected["executable_sha256"], 32,
-               "signed Mac executable SHA-256")
-
-
 def validate_manifest(manifest):
     exact(manifest, "schema", 1)
     reviewed_tuple(field(manifest, "review"))
@@ -695,10 +630,6 @@ def validate_manifest(manifest):
         string(field(item, "bundle_version"), "bundle version", r"[0-9]+(?:\.[0-9]+){0,2}")
         hexadecimal(field(item, "artifact_sha256"), 32, "staged artifact SHA-256")
     validated_signing(phone, BUNDLE)
-    app_signature = field(mac, "app_signature")
-    validated_signing(app_signature, BUNDLE)
-    identity_message(app_signature)
-    hexadecimal(field(mac, "app_identity_proof"), 64, "Mac app identity proof")
     host = field(mac, "host_agent")
     validated_signing(host, AGENT)
     hexadecimal(field(host, "executable_sha256"), 32, "staged agent executable SHA-256")
@@ -706,7 +637,6 @@ def validate_manifest(manifest):
     validated_signing(helper, HELPER)
     exact(phone, "team", host["team"])
     exact(helper, "team", host["team"])
-    exact(app_signature, "team", host["team"])
 
 
 def retained_manifest(path, expected, mac_candidate):
@@ -723,8 +653,7 @@ PROCESS_PROVENANCE = {
     "executable_method": "proc_pidpath",
     "kernel_method": "csops CS_OPS_CDHASH",
     "signature_method": "codesign --verify --strict; codesign --display --verbose=4 --arch arm64",
-    "bundle_signature_method": "codesign --verify --deep --strict; codesign --display --verbose=4 --arch arm64; "
-                               "signed main executable SHA-256",
+    "bundle_signature_method": "codesign --verify --deep --strict",
 }
 
 
@@ -737,7 +666,8 @@ def validate_mac_identity(record, mac):
     host = mac["host_agent"]
     exact(record, "source", "installed_launchd")
     exact(record, "service_label", SERVICE)
-    match_mac_bundle(record, mac)
+    exact(record, "bundle_id", mac["bundle_id"])
+    exact(record, "bundle_version", mac["bundle_version"])
     exact(record, "identifier", host["identifier"])
     exact(record, "team", host["team"])
     exact(record, "architecture", "arm64")
@@ -1085,7 +1015,6 @@ def validate_evidence(report, manifest, device_observations, mac_observations, k
     exact(report, "w3", manifest["w3"])
     exact(report, "artifacts", {"mac": manifest["mac"]["artifact_sha256"],
                                "phone": manifest["phone"]["artifact_sha256"]})
-    exact(report, "mac_app_signature", manifest["mac"]["app_signature"])
     exact(report, "local_network_purpose", PURPOSE)
     passed(report, "foreground_privacy_permission", "listener_disabled_after_each_run",
            "trial_pairing_revoked", "mac_local_use_after_revoke")
@@ -1296,12 +1225,11 @@ def installed_mac_identity(app, mac, process, artifact):
         require(stream.read(4) == bytes.fromhex("cffaedfe")
                 and int.from_bytes(stream.read(4), "little") == 0x0100000C,
                 "The installed service is not a thin arm64 executable")
-    retained_helper(app)
-    identity = signed_mac_bundle(app, host["team"])
-    match_mac_bundle(identity, mac)
+    verify_code(app, deep=True, requirement=apple_requirement(BUNDLE, host["team"]))
     verify_code(live_path, requirement=apple_requirement(AGENT, host["team"]))
     packaged = app / "Contents/Resources/host-agent"
     verify_code(packaged, requirement=apple_requirement(AGENT, host["team"]))
+    identity = bundle_identity(app)
     live_signature = sign_info(live_path)
     live_digest, bundled_digest = sha256(live_path), sha256(packaged)
     return {**identity, **live_signature, "service_label": SERVICE, "architecture": "arm64",
@@ -1463,12 +1391,13 @@ def start_installed(args, manifest):
     helper = mac["review_helper"]
     app = installed_app(args.installed_mac)
     executable = retained_helper(app)
-    match_mac_bundle(signed_mac_bundle(app, helper["team"]), mac)
+    require(bundle_identity(app) == {key: mac[key] for key in ("bundle_id", "bundle_version")},
+            "Installed Mac app has a different bundle or build identity")
+    verify_code(app, deep=True, requirement=apple_requirement(BUNDLE, helper["team"]))
     host = app / "Contents/Resources/host-agent"
     match_hash(sha256(host), mac["host_agent"]["executable_sha256"], 32, "installed packaged host agent")
     verify_code(executable, requirement=apple_requirement(HELPER, helper["team"], helper["cdhash"]))
-    os.execve(executable, [str(executable)], {"PATH": "/usr/bin:/bin", "HOME": str(home_directory()),
-                                            "W4_MAC_IDENTITY_PROOF": mac["app_identity_proof"]})
+    os.execve(executable, [str(executable)], {"PATH": "/usr/bin:/bin", "HOME": str(home_directory())})
 
 
 def staging_fixture():
@@ -1589,9 +1518,6 @@ def evidence_fixture(artifact):
     w3 = {"revision": "1" * 40, "tree": "2" * 40, "integration_commit": "3" * 40,
           "producer_sha256": "4" * 64, "evidence_sha256": "5" * 64}
     mac = {"bundle_id": BUNDLE, "bundle_version": "0.1.0", "artifact_sha256": sha256(artifact),
-           "app_signature": {"team": team, "identifier": BUNDLE, "cdhash": "1a" * 20,
-                             "executable_sha256": "2" * 64},
-           "app_identity_proof": "4b" * 64,
            "host_agent": {"team": team, "identifier": AGENT, "cdhash": "6a" * 20,
                           "executable_sha256": "7" * 64},
            "review_helper": {"team": team, "identifier": HELPER, "cdhash": "8" * 40}}
@@ -1645,7 +1571,6 @@ def evidence_fixture(artifact):
         guard = {"exit": 0, "stdout": guard_output, "stderr": ""}
         return {**host, "stage": name, "source": "installed_launchd", "service_label": SERVICE,
                 "bundle_id": BUNDLE, "bundle_version": mac["bundle_version"],
-                "app_signature": mac["app_signature"].copy(),
                 "architecture": "arm64", "pid": pid, "process_start": pid * 100,
                 "kernel_cdhash": host["cdhash"], "packaged_executable_sha256": host["executable_sha256"],
                 "executable_locator": locator, "mac_artifact_sha256": mac["artifact_sha256"],
@@ -1696,7 +1621,6 @@ def evidence_fixture(artifact):
     report = {
         "schema": 1, "review": review.copy(), "w3": w3.copy(),
         "artifacts": {"mac": mac["artifact_sha256"], "phone": phone["artifact_sha256"]},
-        "mac_app_signature": mac["app_signature"].copy(),
         "local_network_purpose": PURPOSE, "foreground_privacy_permission": True, "endpoints": binds,
         "listener_disabled_after_each_run": True, "trial_pairing_revoked": True, "mac_local_use_after_revoke": True,
         "source_lifecycle": {"source": "disposable_archive_launchd_tmux", "command": "make check-runtime",
@@ -1748,7 +1672,6 @@ def self_test_evidence():
         path.write_text(json.dumps(manifest), encoding="utf-8")
         digest = sha256(path)
         retained = retained_manifest(path, digest, artifact)
-        assert retained["mac"]["app_signature"] == report["mac_app_signature"]
         observation_path = root / "keychain-denial.json"
         native_denial = {
             "source": "installed_mac_native_host_static", "native_error": "AccessDenied",
@@ -1764,24 +1687,6 @@ def self_test_evidence():
             validate_evidence(owner_report, candidate, phone, mac, observation, directory)
 
         validate(report, retained, devices, mac_samples)
-        for key, wrong in (("cdhash", "ba" * 20), ("executable_sha256", "d" * 64)):
-            changed_report = deepcopy(report)
-            changed_report["mac_app_signature"][key] = wrong
-            assert_holds(lambda: validate(changed_report, retained, devices, mac_samples))
-            for group in ("services", "binds"):
-                for index in range(len(mac_samples[group])):
-                    changed = deepcopy(mac_samples)
-                    changed[group][index]["app_signature"][key] = wrong
-                    # Preserve the retained collector linkage to test the identity check itself.
-                    wrong_captures = root / f"wrong-{key}-{group}-{index}"
-                    retain_fixture_mac_captures(wrong_captures, changed)
-                    assert_holds(lambda: validate(report, retained, devices, changed, directory=wrong_captures))
-            changed_manifest = deepcopy(retained)
-            changed_manifest["mac"]["app_signature"].pop(key)
-            assert_holds(lambda: validate_manifest(changed_manifest))
-        changed_manifest = deepcopy(retained)
-        changed_manifest["mac"].pop("app_identity_proof")
-        assert_holds(lambda: validate_manifest(changed_manifest))
         assert_holds(lambda: validate(report, retained, devices, mac_samples, directory=root))
         relabeled = deepcopy(mac_samples)
         relabeled["binds"][2] = {**relabeled["binds"][1], "stage": "keychain_denied"}
@@ -2112,71 +2017,6 @@ class TrialTests(unittest.TestCase):
     def test_retained_evidence(self):
         self_test_evidence()
 
-    def test_exact_mac_bundle_at_staging_startup_and_collection(self):
-        with tempfile.TemporaryDirectory(prefix="w4-outer-app-") as directory:
-            root = Path(directory).resolve()
-            app = root / APP
-            binary = app / "Contents/MacOS/client"
-            binary.parent.mkdir(parents=True)
-            (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
-                "CFBundleIdentifier": BUNDLE, "CFBundleVersion": "0.1.0", "CFBundleExecutable": binary.name,
-            }))
-            artifact = root / "mac.zip"
-            artifact.write_bytes(b"fixture zip")
-            manifest, _, _, _ = evidence_fixture(artifact)
-            mac = manifest["mac"]
-            host = mac["host_agent"]
-            packaged = app / "Contents/Resources/host-agent"
-            packaged.parent.mkdir()
-            packaged.write_bytes(bytes.fromhex("cffaedfe0c000001") + b"fixture signed host")
-            host["executable_sha256"] = sha256(packaged)
-            live = (root / f"Library/Application Support/{BUNDLE}/helpers"
-                    / f"host-agent-{host['executable_sha256']}")
-            live.parent.mkdir(parents=True)
-            shutil.copyfile(packaged, live)
-            live.chmod(0o500)
-            process = (20, 2000, live, host["cdhash"])
-            helper = app / "Contents/Helpers/w4-review-helper"
-            args = argparse.Namespace(installed_mac=app)
-            app_signature = {key: mac["app_signature"][key] for key in ("identifier", "team", "cdhash")}
-
-            def extract(*argv):
-                shutil.copytree(app, argv[-1] / APP)
-
-            with (patch(f"{__name__}.verify_code"), patch(f"{__name__}.run", side_effect=extract),
-                  patch(f"{__name__}.sign_info", side_effect=lambda path: dict(
-                      app_signature if path.name == APP else host)),
-                  patch(f"{__name__}.installed_app", return_value=app),
-                  patch(f"{__name__}.retained_helper", return_value=helper),
-                  patch(f"{__name__}.home_directory", return_value=root),
-                  patch.object(os, "execve") as execute):
-                binary.write_bytes(b"staged signed app")
-                built = signed_mac_bundle(app, host["team"])
-                staged = staged_mac_bundle(artifact, root / "staged", built, host["team"])
-                mac.update(staged)
-                self.assertEqual(staged["app_signature"]["executable_sha256"], sha256(binary))
-                start_installed(args, manifest)
-                execute.assert_called_once_with(helper, [str(helper)], {
-                    "PATH": "/usr/bin:/bin", "HOME": str(root), "W4_MAC_IDENTITY_PROOF": mac["app_identity_proof"],
-                })
-                self.assertEqual(installed_mac_identity(app, mac, process, artifact)["app_signature"],
-                                 staged["app_signature"])
-                execute.reset_mock()
-
-                # Matching metadata and CodeDirectory still require identical signed executable bytes.
-                binary.write_bytes(b"different signed app")
-                with self.assertRaisesRegex(Hold, "signed Mac executable SHA-256"):
-                    staged_mac_bundle(artifact, root / "wrong-staged", built, host["team"])
-                for observe in (lambda: start_installed(args, manifest),
-                                lambda: installed_mac_identity(app, mac, process, artifact)):
-                    with self.assertRaisesRegex(Hold, "signed Mac executable SHA-256"):
-                        observe()
-                binary.write_bytes(b"staged signed app")
-                app_signature["cdhash"] = "ee" * 20
-                with self.assertRaisesRegex(Hold, "outer app arm64 CDHash"):
-                    start_installed(args, manifest)
-                execute.assert_not_called()
-
     def test_collector_keeps_observed_transition_when_requested_stage_is_wrong(self):
         self.check_retained_termination("claude_disabled")
 
@@ -2204,7 +2044,7 @@ class TrialTests(unittest.TestCase):
             identity = {key: sample[key] for key in (*APP_FIELDS, "identifier", "pid", "process_start",
                         "kernel_cdhash", "service_label", "architecture", "executable_locator", "provenance",
                         "executable_sha256", "packaged_executable_sha256", "mac_artifact_sha256",
-                        "bundle_signature_verified", "agent_signature_verified", "app_signature")}
+                        "bundle_signature_verified", "agent_signature_verified")}
             process = (sample["pid"], sample["process_start"], root / "agent", sample["kernel_cdhash"])
             statuses = iter(sample[key] for key in ("owner_status", "owner_status_recheck"))
             sockets = iter(sample[key] for key in MAC_SAMPLE_ORDER[1:-1])
@@ -2257,19 +2097,10 @@ class TrialTests(unittest.TestCase):
     def test_verifier_custody(self):
         with tempfile.TemporaryDirectory(prefix="w4-custody-fixture-") as directory:
             root = Path(directory)
-            signer = build_identity_signer(ROOT, root)
-            seed = b"a" * 32
-            message = identity_message({"cdhash": "9b" * 20,
-                                        "executable_sha256": hashlib.sha256(b"verified bytes").hexdigest()})
-            env = {
-                "W4_TEST_MAC_IDENTITY_KEY": identity_signer(signer, "public-key", seed, 32).hex(),
-                "W4_TEST_MAC_IDENTITY_PROOF": identity_signer(signer, "sign", seed + message, 64).hex(),
-                "W4_TEST_WRONG_MAC_IDENTITY_PROOF": identity_signer(signer, "sign", b"b" * 32 + message, 64).hex(),
-            }
             executable = root / "custody-fixture"
             run("swiftc", "-parse-as-library", "-D", "W4_CUSTODY_TEST", "-module-cache-path", root / "module-cache",
                 ROOT / "scripts/w4_review_helper.swift", "-o", executable, timeout=300)
-            run(executable, env={**os.environ, **env}, timeout=30)
+            run(executable, timeout=30)
 
 
 def main():
