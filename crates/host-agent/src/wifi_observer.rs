@@ -205,7 +205,7 @@ impl Connection {
             && view
                 .grant
                 .as_ref()
-                .is_some_and(|grant| grant.deadline() <= tokio::time::Instant::now())
+                .is_some_and(|grant| grant.deadline().is_none())
         {
             view.grant = None;
         }
@@ -350,7 +350,11 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                             biased;
                             _ = async {
                                 match grant {
-                                    Some(grant) => tokio::time::sleep_until(grant.deadline()).await,
+                                    Some(grant) => {
+                                        if let Some(deadline) = grant.deadline() {
+                                            tokio::time::sleep_until(deadline).await;
+                                        }
+                                    }
                                     None => pending().await,
                                 }
                             } => ViewEvent::ControlExpired,
@@ -955,6 +959,86 @@ mod tests {
         })
         .await
         .expect("encrypted control fixture timed out");
+    }
+
+    #[tokio::test]
+    async fn w4_control_sequences_input_after_revocation_check() {
+        timeout(Duration::from_secs(8), async {
+            let effects = Arc::new(AtomicUsize::new(0));
+            let seen = effects.clone();
+            let fixture = Fixture::new().with_writer(move |args| {
+                let (hex, reply) = match seen.fetch_add(1, Ordering::SeqCst) {
+                    0 => ("61", "rs-input-accepted"),
+                    1 => ("62", "rs-input-rejected"),
+                    _ => panic!("stale input reached the sender"),
+                };
+                assert!(args[5].starts_with(&format!("send-keys -H -t %5 {hex} ; ")));
+                Ok(reply.into())
+            });
+            let pairing = Arc::new(Pairing::new(WifiPeerStore::memory()));
+            let host = Arc::new(
+                load_or_create_identity(&Identity(Slot::HostStatic, 1), Slot::HostStatic).unwrap(),
+            );
+            let (mut phone, disconnected) = connect(
+                &pairing,
+                &host,
+                Some(fixture.clone()),
+                PinStatus::NeedsHostPin,
+            )
+            .await;
+            approve_fixture_phone(&mut phone, &pairing).await;
+            let target = fixture.0.target;
+            let scope = attach_phone(&mut phone, target).await;
+            let ObserverMessage::ControlGranted { grant } = exchange(
+                &mut phone,
+                ObserverMessage::RequestControl { target, scope },
+            )
+            .await
+            else {
+                panic!("phone writer grant missing");
+            };
+            let input = |sequence, scalar| ObserverMessage::TerminalInput {
+                grant,
+                sequence,
+                action: TerminalAction::Scalar(scalar),
+            };
+            let disposition = |sequence, disposition| ObserverMessage::InputDisposition {
+                grant,
+                sequence,
+                disposition,
+            };
+
+            let revoke = fixture.0.listener.revocation.write().await;
+            let resolutions = fixture.0.resolutions.load(Ordering::SeqCst);
+            phone.send_observer(input(0, 'a')).await.unwrap();
+            wait_until(|| fixture.0.resolutions.load(Ordering::SeqCst) > resolutions).await;
+            assert_eq!(effects.load(Ordering::SeqCst), 0);
+            drop(revoke);
+            assert_eq!(
+                phone.next_observer_message().await.unwrap(),
+                disposition(0, InputDisposition::Accepted)
+            );
+            for sequence in [0, 2] {
+                assert_eq!(
+                    exchange(&mut phone, input(sequence, 'a')).await,
+                    disposition(sequence, InputDisposition::Rejected)
+                );
+            }
+            assert_eq!(effects.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                exchange(&mut phone, input(1, 'b')).await,
+                disposition(1, InputDisposition::Rejected)
+            );
+            assert_eq!(effects.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                exchange(&mut phone, input(1, 'b')).await,
+                disposition(1, InputDisposition::Rejected)
+            );
+            drop(phone);
+            assert_eq!(disconnected.await.unwrap(), Err(WireError::Closed));
+        })
+        .await
+        .expect("encrypted sequence fixture timed out");
     }
 
     #[tokio::test]

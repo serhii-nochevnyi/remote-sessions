@@ -53,8 +53,8 @@ impl<'a> ControlAuthority<'a> {
     }
 
     async fn permit(&self, peer: ControlPeer) -> Result<RwLockReadGuard<'_, ()>> {
+        let permit = self.listener.revocation.read().await;
         ensure!(self.listening(), "Wi-Fi listener is disabled");
-        let permit = self.listener.revocation.try_read()?;
         #[cfg(target_os = "macos")]
         if let Some(catalog) = self.catalog {
             use crate::catalog::{WifiPeerStore, wifi_peers};
@@ -89,11 +89,10 @@ impl Grant {
         Uuid::from_bytes(self.scope.target.runtime_id)
     }
 
-    pub(super) fn deadline(&self) -> Instant {
+    pub(super) fn deadline(&self) -> Option<Instant> {
         self.engine
             .wifi_writer_deadline(self.runtime(), self.token)
             .map(Instant::from_std)
-            .unwrap_or_else(Instant::now)
     }
 }
 
@@ -123,7 +122,7 @@ impl View {
             self.live(scope.target, scope.scope)
                 && grant.scope == scope
                 && grant.peer == peer
-                && Instant::now() < grant.deadline()
+                && grant.deadline().is_some()
         })
     }
 
@@ -158,11 +157,7 @@ impl Connection {
     ) -> ObserverMessage {
         let result = async {
             let view = self.view.as_mut().filter(|view| view.live(target, scope))?;
-            if view
-                .grant
-                .as_ref()
-                .is_some_and(|grant| Instant::now() < grant.deadline())
-            {
+            if view.grant.as_ref().and_then(Grant::deadline).is_some() {
                 return None;
             }
             view.grant = None;
