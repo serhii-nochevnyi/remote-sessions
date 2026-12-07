@@ -915,21 +915,24 @@ mod tests {
             time::{sleep, timeout},
         };
 
-        #[derive(Clone, Default)]
-        struct Keys(Arc<Mutex<Option<KeyValue>>>);
+        #[derive(Clone)]
+        struct Keys {
+            phone_static: [u8; 32],
+            host_pin: Arc<Mutex<Option<KeyValue>>>,
+        }
 
         impl KeyStore for Keys {
             fn read(&self, slot: Slot) -> Result<Option<KeyValue>, KeyStoreError> {
                 Ok(match slot {
                     Slot::HostStatic => Some(KeyValue::new([1; 32])),
-                    Slot::PhoneStatic => Some(KeyValue::new([2; 32])),
-                    Slot::PinnedHost => self.0.lock().unwrap().clone(),
+                    Slot::PhoneStatic => Some(KeyValue::new(self.phone_static)),
+                    Slot::PinnedHost => self.host_pin.lock().unwrap().clone(),
                 })
             }
 
             fn add(&self, slot: Slot, value: &KeyValue) -> Result<Add, KeyStoreError> {
                 assert!(slot == Slot::PinnedHost);
-                let mut pin = self.0.lock().unwrap();
+                let mut pin = self.host_pin.lock().unwrap();
                 if pin.is_some() {
                     return Ok(Add::Duplicate);
                 }
@@ -1069,7 +1072,10 @@ mod tests {
                 .is_some()
             );
 
-            let keys = Keys::default();
+            let keys = Keys {
+                phone_static: [2; 32],
+                host_pin: Arc::default(),
+            };
             let host = Arc::new(load_or_create_identity(&keys, Slot::HostStatic).unwrap());
 
             for premature in [INVENTORY_PROBE_REQUEST, Message::PinStored] {
@@ -1136,7 +1142,26 @@ mod tests {
             phone.disconnect().await;
             retired(&mut supervisor).await;
 
-            keys.0.lock().unwrap().take();
+            let identity = load_or_create_identity(&keys, Slot::PhoneStatic).unwrap();
+            let mut missing_pin_status =
+                Channel::handshake(start_phone(&mut supervisor, &host), Role::Phone, &identity)
+                    .await
+                    .unwrap();
+            missing_pin_status
+                .send(Message::PhoneConfirmed)
+                .await
+                .unwrap();
+            assert_eq!(
+                missing_pin_status.next_pairing_message().await,
+                Err(WireError::Closed)
+            );
+            retired(&mut supervisor).await;
+            let mac = status(&mut supervisor).await;
+            assert!(mac.pairing_handle.is_none());
+            assert_eq!(mac.paired_phone, Some(paired));
+            assert_eq!(inventory_calls.load(Ordering::SeqCst), 0);
+
+            keys.host_pin.lock().unwrap().take();
             let (mut unpinned, pin) = raw_channel(start_phone(&mut supervisor, &host), &keys).await;
             assert_eq!(pin, PinStatus::NeedsHostPin);
             expect(&mut unpinned, Message::HostHello).await;
@@ -1280,6 +1305,41 @@ mod tests {
             assert_eq!(revoked.next_pairing_message().await, Err(WireError::Closed));
             assert_eq!(inventory_calls.load(Ordering::SeqCst), 0);
             assert!(status(&mut supervisor).await.pairing_handle.is_none());
+            retired(&mut supervisor).await;
+
+            let replacement_keys = Keys {
+                phone_static: [3; 32],
+                host_pin: keys.host_pin.clone(),
+            };
+            let mut replacement = PhoneConnection::over_test_stream(
+                start_phone(&mut supervisor, &host),
+                replacement_keys,
+            );
+            let (fingerprint, attempt) = native_pending(&replacement).await;
+            let pending = status(&mut supervisor).await;
+            let handle = pending.pairing_handle.unwrap();
+            assert_eq!(pending.paired_phone, None);
+            assert_eq!(
+                pending.pairing_fingerprint.as_deref(),
+                Some(fingerprint.as_str())
+            );
+            assert_eq!(
+                approve(&mut supervisor, handle, fingerprint.clone())
+                    .await
+                    .issue,
+                Some(WifiListenerIssue::PhoneNotConfirmed)
+            );
+            replacement.confirm_fingerprint(attempt).await.unwrap();
+            wait_confirmed(&mut supervisor).await;
+            assert_eq!(
+                approve(&mut supervisor, handle, fingerprint).await.issue,
+                None
+            );
+            native_connected(&replacement).await;
+            assert_ne!(status(&mut supervisor).await.paired_phone.unwrap(), paired);
+            assert_eq!(inventory_calls.load(Ordering::SeqCst), 0);
+            replacement.disconnect().await;
+            retired(&mut supervisor).await;
         })
         .await
         .expect("pairing and revocation fixture timed out");
