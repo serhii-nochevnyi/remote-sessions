@@ -65,6 +65,8 @@ pub struct Engine {
     resize_fixture_target: Option<TerminalTarget>,
     #[cfg(test)]
     paste_test: PasteTest,
+    #[cfg(test)]
+    wifi_writer_fixture: Option<WifiWriterFixture>,
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) stop_after_arm: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     #[cfg(all(test, target_os = "macos"))]
@@ -80,6 +82,47 @@ pub struct Engine {
     pub(crate) history_live_source_fixture: Option<Arc<crate::w1_history::LiveSourceFixture>>,
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) history_before_publish: Mutex<Option<HistoryPublishPause>>,
+}
+
+pub(crate) enum InputOutcome {
+    Accepted,
+    Denied(anyhow::Error),
+    Recovering(PasteAdmission),
+    GuardRejected,
+    Unknown(anyhow::Error),
+}
+
+impl InputOutcome {
+    fn from_reply(reply: Result<String>) -> Self {
+        match reply {
+            Ok(reply) if reply.trim_end() == "rs-input-accepted" => Self::Accepted,
+            Ok(reply) if reply.trim_end() == "rs-input-rejected" => Self::GuardRejected,
+            Ok(_) => Self::Unknown(anyhow::anyhow!("Input target changed")),
+            Err(error) => Self::Unknown(error),
+        }
+    }
+
+    fn local_response(self) -> Result<Response> {
+        match self {
+            Self::Accepted => Ok(Response::Accepted {}),
+            Self::Denied(error) => Err(error),
+            Self::Recovering(hold) => Ok(control_recovering(hold)),
+            Self::GuardRejected => Err(anyhow::anyhow!("Input target changed")),
+            Self::Unknown(error) => Err(error),
+        }
+    }
+}
+
+pub(crate) type WriterCheck<'a> =
+    dyn Fn(&TerminalTarget, ServerGeneration) -> Result<std::sync::MutexGuard<'a, ()>> + Sync + 'a;
+
+#[cfg(test)]
+type FixtureInputEffect = dyn Fn(&[&str]) -> Result<String> + Send + Sync;
+
+#[cfg(test)]
+struct WifiWriterFixture {
+    read: Mutex<GeometryReadback>,
+    send: Box<FixtureInputEffect>,
 }
 
 pub(crate) const HISTORY_PAGE_BUDGET: Duration = Duration::from_millis(2400);
@@ -1478,13 +1521,16 @@ impl GeometryReadback {
     }
 
     fn writer_refusal(&self, error: anyhow::Error) -> Result<Response> {
-        if error.is::<UnprovenTerminalBirth>()
-            && self.birth_bound()
-            && let Some(hold) = self.paste_admission_hold()
-        {
-            return Ok(control_recovering(hold));
+        match self.writer_refusal_hold(&error) {
+            Some(hold) => Ok(control_recovering(hold)),
+            None => Err(error),
         }
-        Err(error)
+    }
+
+    fn writer_refusal_hold(&self, error: &anyhow::Error) -> Option<PasteAdmission> {
+        (error.is::<UnprovenTerminalBirth>() && self.birth_bound())
+            .then(|| self.paste_admission_hold())
+            .flatten()
     }
 
     fn guard(&self, predecessor: Option<ResizeEpoch>) -> String {
@@ -1672,6 +1718,8 @@ impl Engine {
             resize_fixture_target: None,
             #[cfg(test)]
             paste_test: PasteTest::default(),
+            #[cfg(test)]
+            wifi_writer_fixture: None,
             #[cfg(all(test, target_os = "macos"))]
             stop_after_arm: None,
             #[cfg(all(test, target_os = "macos"))]
@@ -1687,6 +1735,77 @@ impl Engine {
             #[cfg(all(test, target_os = "macos"))]
             history_before_publish: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_wifi_writer_fixture(
+        mut self,
+        proof: &crate::wifi_observer::ProvenObserver,
+        send: impl Fn(&[&str]) -> Result<String> + Send + Sync + 'static,
+    ) -> Self {
+        let mut read = GeometryReadback {
+            target: proof.terminal.clone(),
+            state: PaneState::Live,
+            server: proof.server,
+            name: "wifi-fixture".into(),
+            nonce: String::new(),
+            diagnostic: None,
+            tty: PathBuf::new(),
+            epoch: None,
+            committed: CommittedGeometry {
+                size: proof.size,
+                revision: 0,
+                intent: None,
+            },
+            paste_launch: Uuid::new_v4().to_string(),
+            paste_marker: String::new(),
+            sender_supported: true,
+            input_enabled: true,
+        };
+        read.paste_marker = read.ready_marker(None);
+        self.wifi_writer_fixture = Some(WifiWriterFixture {
+            read: Mutex::new(read),
+            send: Box::new(send),
+        });
+        self.paste_test.provider_sample = Some(ProviderSample {
+            size: proof.size,
+            sampled_at_us: 1,
+        });
+        self
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn wifi_terminal_view(
+        &self,
+        target: &TerminalTarget,
+        view_id: Uuid,
+    ) -> TerminalView {
+        TerminalView {
+            target: target.clone(),
+            agent_epoch: self.agent_epoch,
+            view_id,
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn wifi_writer_deadline(&self, runtime: Uuid, token: Uuid) -> Option<Instant> {
+        self.owners().deadline(runtime, token)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn release_wifi_writer(&self, runtime: Uuid, token: Uuid) {
+        let Some(lane) = self.existing_lane(runtime) else {
+            return;
+        };
+        if let Ok(_lane) = lane.try_lock() {
+            self.owners().release(runtime, token);
+            return;
+        }
+        let owners = self.ownership.clone();
+        tokio::spawn(async move {
+            let _lane = lane.lock().await;
+            owners.lock().unwrap().release(runtime, token);
+        });
     }
 
     #[cfg(debug_assertions)]
@@ -3833,6 +3952,12 @@ impl Engine {
     }
 
     async fn geometry(&self, runtime_id: Uuid, pane: &str) -> Result<GeometryReadback> {
+        #[cfg(test)]
+        if let Some(fixture) = &self.wifi_writer_fixture {
+            let read = fixture.read.lock().unwrap();
+            ensure!(read.target.runtime_id == runtime_id && read.target.pane == pane);
+            return Ok(read.clone());
+        }
         self.geometry_in_state(runtime_id, pane, false).await
     }
 
@@ -5228,6 +5353,11 @@ impl Engine {
     }
 
     async fn read_custody(&self, server: ServerGeneration) -> Result<CustodySnapshot> {
+        #[cfg(test)]
+        if let Some(fixture) = &self.wifi_writer_fixture {
+            ensure!(fixture.read.lock().unwrap().server == server);
+            return Ok(Box::new(std::array::from_fn(|_| None)));
+        }
         let options: [_; CUSTODY_SLOTS] = std::array::from_fn(|i| custody_option(server, i));
         let guard = format_all([
             generation_guard(server),
@@ -6267,6 +6397,14 @@ impl Engine {
     ) -> Result<GeometryReadback> {
         let conditional_absence = if from.epoch.is_none() { "-o " } else { "" };
         let ready = from.ready_marker(Some(successor));
+        #[cfg(test)]
+        if let Some(fixture) = &self.wifi_writer_fixture {
+            let mut read = fixture.read.lock().unwrap();
+            ensure!(*read == *from);
+            read.epoch = Some(successor);
+            read.paste_marker = ready;
+            return Ok(read.clone());
+        }
         let pane = &from.target.pane;
         let witness = pane_witness(pane, "rs-fenced");
         let branch = format!(
@@ -6301,11 +6439,12 @@ impl Engine {
         Ok(after)
     }
 
-    async fn acquire_terminal(
+    pub(crate) async fn acquire_terminal(
         &self,
         runtime_id: Uuid,
         terminal: Option<TerminalView>,
         catalog: Option<&CatalogLane>,
+        check: Option<&WriterCheck<'_>>,
     ) -> Result<Response> {
         let read_scope = async || match &terminal {
             Some(terminal) => self.scoped_geometry(terminal).await,
@@ -6332,6 +6471,9 @@ impl Engine {
             Err(_) if lane.has_paste_hold() => return Ok(control_hold()),
             Err(error) => return Err(error),
         };
+        if let Some(check) = check {
+            drop(check(&read.target, read.server)?);
+        }
         if let Err(error) = self.authorize_terminal_writer(&read, catalog).await {
             return read.writer_refusal(error);
         }
@@ -6408,9 +6550,15 @@ impl Engine {
             agent: self.agent_epoch,
             owner: Uuid::new_v4(),
         };
+        if let Some(check) = check {
+            drop(check(&read.target, read.server)?);
+        }
         let after = self.rotate_epoch(&read, epoch).await?;
         self.sample_provider(&after).await?;
         let native = terminal.is_some();
+        let _admission = check
+            .map(|check| check(&after.target, after.server))
+            .transpose()?;
         let token = self
             .owners()
             .grant(runtime_id, terminal, Some(epoch), self.now())?;
@@ -6569,6 +6717,118 @@ impl Engine {
             "Input target changed"
         );
         Ok(read)
+    }
+
+    pub(crate) async fn renew_writer(
+        &self,
+        runtime_id: Uuid,
+        token: Uuid,
+        catalog: Option<&CatalogLane>,
+        check: Option<&WriterCheck<'_>>,
+    ) -> Result<Response> {
+        let lock = self
+            .existing_lane(runtime_id)
+            .context("Керування втрачено")?;
+        let lane = lock.lock().await;
+        let checked = self.writer_geometry(&lane, runtime_id, token).await;
+        if let Err(error) = checked {
+            self.owners().release(runtime_id, token);
+            return Err(error);
+        }
+        let read = checked?;
+        if let Err(error) = self.authorize_terminal_writer(&read, catalog).await {
+            self.owners().release(runtime_id, token);
+            return read.writer_refusal(error);
+        }
+        if lane.holds_pane(&read) {
+            return Ok(control_hold());
+        }
+        if let Some(hold) = read.paste_admission_hold() {
+            self.owners().release(runtime_id, token);
+            return Ok(control_recovering(hold));
+        }
+        let _admission = check
+            .map(|check| check(&read.target, read.server))
+            .transpose()?;
+        let mut owners = self.owners();
+        if let Err(error) = owners.renew(runtime_id, token, self.now()) {
+            owners.release(runtime_id, token);
+            return Err(error);
+        }
+        Ok(Response::Accepted {})
+    }
+
+    pub(crate) async fn ordinary_input(
+        &self,
+        runtime_id: Uuid,
+        token: Uuid,
+        sequence: u64,
+        data: &[u8],
+        catalog: Option<&CatalogLane>,
+        check: Option<&WriterCheck<'_>>,
+    ) -> InputOutcome {
+        let result = async {
+            ensure!(
+                (1..=INPUT_CHUNK_LIMIT).contains(&data.len()),
+                "Input must contain 1..4096 bytes"
+            );
+            let lock = self
+                .existing_lane(runtime_id)
+                .context("Керування втрачено")?;
+            let lane = lock.lock().await;
+            let read = self.writer_geometry(&lane, runtime_id, token).await?;
+            if let Err(error) = self.authorize_terminal_writer(&read, catalog).await {
+                return match read.writer_refusal_hold(&error) {
+                    Some(hold) => Ok(InputOutcome::Recovering(hold)),
+                    None => Err(error),
+                };
+            }
+            if lane.holds_pane(&read) {
+                return Ok(InputOutcome::Recovering(PasteAdmission::PriorSendUnknown));
+            }
+            if let Some(hold) = read.paste_admission_hold() {
+                return Ok(InputOutcome::Recovering(hold));
+            }
+            ensure!(read.input_enabled, "Terminal input is disabled");
+            let guard = format_all([self.paste_guard(&read), format_equal("pane_input_off", 0)]);
+            let pane = &read.target.pane;
+            let mut branch = format!("send-keys -H -t {pane}");
+            for byte in data {
+                use std::fmt::Write;
+                write!(branch, " {byte:02x}").expect("write to string");
+            }
+            branch.push_str(" ; ");
+            branch.push_str(&pane_witness(pane, "rs-input-accepted"));
+            let mut args = vec!["if-shell", "-F", "-t", pane, &guard, &branch];
+            let rejection;
+            if check.is_some() {
+                rejection = rejection_witness(pane, "rs-input-rejected");
+                args.push(&rejection);
+            }
+            let child = {
+                let _admission = check
+                    .map(|check| check(&read.target, read.server))
+                    .transpose()?;
+                {
+                    let mut owners = self.owners();
+                    owners.input(runtime_id, token, sequence, self.now())?;
+                    owners.discard_stage(runtime_id, token);
+                }
+                #[cfg(test)]
+                if let Some(fixture) = &self.wifi_writer_fixture {
+                    return Ok(InputOutcome::from_reply((fixture.send)(&args)));
+                }
+                self.tmux_command(&args)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()?
+            };
+            Ok(InputOutcome::from_reply(
+                Self::collect_tmux_output(child.wait_with_output(), TMUX_COMMAND_TIMEOUT).await,
+            ))
+        }
+        .await;
+        result.unwrap_or_else(InputOutcome::Denied)
     }
 
     async fn prepare_paste_stop(
@@ -7640,7 +7900,7 @@ impl Engine {
                 })
             }
             Request::Acquire { runtime_id } => {
-                self.acquire_terminal(runtime_id, None, catalog).await
+                self.acquire_terminal(runtime_id, None, catalog, None).await
             }
             Request::OpenTerminal {
                 runtime_id,
@@ -7668,7 +7928,7 @@ impl Engine {
                 })
             }
             Request::AcquireTerminal { terminal } => {
-                self.acquire_terminal(terminal.target.runtime_id, Some(terminal), catalog)
+                self.acquire_terminal(terminal.target.runtime_id, Some(terminal), catalog, None)
                     .await
             }
             Request::TerminalStatus { terminal } => {
@@ -7737,33 +7997,7 @@ impl Engine {
                     .await
             }
             Request::Renew { runtime_id, token } => {
-                let lock = self
-                    .existing_lane(runtime_id)
-                    .context("Керування втрачено")?;
-                let lane = lock.lock().await;
-                let checked = self.writer_geometry(&lane, runtime_id, token).await;
-                if let Err(error) = checked {
-                    self.owners().release(runtime_id, token);
-                    return Err(error);
-                }
-                let read = checked?;
-                if let Err(error) = self.authorize_terminal_writer(&read, catalog).await {
-                    self.owners().release(runtime_id, token);
-                    return read.writer_refusal(error);
-                }
-                if lane.holds_pane(&read) {
-                    return Ok(control_hold());
-                }
-                if let Some(hold) = read.paste_admission_hold() {
-                    self.owners().release(runtime_id, token);
-                    return Ok(control_recovering(hold));
-                }
-                let mut owners = self.owners();
-                if let Err(error) = owners.renew(runtime_id, token, self.now()) {
-                    owners.release(runtime_id, token);
-                    return Err(error);
-                }
-                Ok(Response::Accepted {})
+                self.renew_writer(runtime_id, token, catalog, None).await
             }
             Request::Release { runtime_id, token } => {
                 let Some(lock) = self.existing_lane(runtime_id) else {
@@ -7804,48 +8038,9 @@ impl Engine {
                 if paste {
                     return Ok(Response::PasteUnavailable {});
                 }
-                ensure!(
-                    (1..=INPUT_CHUNK_LIMIT).contains(&data.len()),
-                    "Input must contain 1..4096 bytes"
-                );
-                let lock = self
-                    .existing_lane(runtime_id)
-                    .context("Керування втрачено")?;
-                let lane = lock.lock().await;
-                let read = self.writer_geometry(&lane, runtime_id, token).await?;
-                if let Err(error) = self.authorize_terminal_writer(&read, catalog).await {
-                    return read.writer_refusal(error);
-                }
-                if lane.holds_pane(&read) {
-                    return Ok(control_hold());
-                }
-                if let Some(hold) = read.paste_admission_hold() {
-                    return Ok(control_recovering(hold));
-                }
-                ensure!(read.input_enabled, "Terminal input is disabled");
-                let guard =
-                    format_all([self.paste_guard(&read), format_equal("pane_input_off", 0)]);
-                let pane = &read.target.pane;
-                let mut branch = format!("send-keys -H -t {pane}");
-                for byte in data {
-                    use std::fmt::Write;
-                    write!(branch, " {byte:02x}").expect("write to string");
-                }
-                branch.push_str(" ; ");
-                branch.push_str(&pane_witness(pane, "rs-input-accepted"));
-                {
-                    let mut owners = self.owners();
-                    owners.input(runtime_id, token, sequence, self.now())?;
-                    owners.discard_stage(runtime_id, token);
-                }
-                let reply = self
-                    .command(&["if-shell", "-F", "-t", pane, &guard, &branch])
-                    .await?;
-                ensure!(
-                    reply.trim_end() == "rs-input-accepted",
-                    "Input target changed"
-                );
-                Ok(Response::Accepted {})
+                self.ordinary_input(runtime_id, token, sequence, &data, catalog, None)
+                    .await
+                    .local_response()
             }
             Request::Stop {
                 runtime_id,

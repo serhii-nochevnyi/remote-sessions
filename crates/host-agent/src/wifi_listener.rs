@@ -8,7 +8,7 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -215,7 +215,13 @@ impl<P: Platform> Supervisor<P> {
                 handle,
                 fingerprint,
             } => self.pairing.decide(handle, &fingerprint, false),
-            WifiOwnerRequest::Revoke { device_id } => self.pairing.revoke(device_id).await,
+            WifiOwnerRequest::Revoke { device_id } => {
+                let _fence = match &self.active {
+                    Some(active) => Some(active.connections.control.revocation.write().await),
+                    None => None,
+                };
+                self.pairing.revoke(device_id).await
+            }
             _ => Ok(()),
         };
         self.owner_reply(&eligible, request_issue.or(outcome.err()))
@@ -287,11 +293,27 @@ fn selected_interface<'a>(
     matching.all(|entry| entry == first).then_some(first)
 }
 
+pub(super) struct ListenerControl {
+    pub listening: AtomicBool,
+    pub revocation: tokio::sync::RwLock<()>,
+    pub submission: Mutex<()>,
+}
+
+impl ListenerControl {
+    pub(super) fn new() -> Self {
+        Self {
+            listening: AtomicBool::new(true),
+            revocation: tokio::sync::RwLock::new(()),
+            submission: Mutex::new(()),
+        }
+    }
+}
+
 struct Connections {
     tasks: JoinSet<()>,
     pairing: Arc<Pairing>,
     observer: Option<InstalledObserver>,
-    listening: Arc<AtomicBool>,
+    control: Arc<ListenerControl>,
 }
 
 impl Connections {
@@ -300,7 +322,7 @@ impl Connections {
             tasks: JoinSet::new(),
             pairing,
             observer,
-            listening: Arc::new(AtomicBool::new(true)),
+            control: Arc::new(ListenerControl::new()),
         }
     }
 
@@ -314,12 +336,13 @@ impl Connections {
         }
         let pairing = self.pairing.clone();
         let observer = self.observer.clone();
-        let listening = self.listening.clone();
+        let control = self.control.clone();
         self.tasks.spawn(async move {
             let _ = if let Some(authority) = observer {
-                respond_observer(stream, &identity, pairing, &listening, authority).await
+                let authority = authority.with_listener_control(control.clone());
+                respond_observer(stream, &identity, pairing, &control.listening, authority).await
             } else {
-                respond(stream, &identity, pairing, &listening).await
+                respond(stream, &identity, pairing, &control.listening).await
             };
         });
     }
@@ -327,7 +350,10 @@ impl Connections {
 
 impl Drop for Connections {
     fn drop(&mut self) {
-        self.listening.store(false, Ordering::Release);
+        {
+            let _submission = self.control.submission.lock().unwrap();
+            self.control.listening.store(false, Ordering::Release);
+        }
         self.pairing.close();
         self.tasks.abort_all();
     }
