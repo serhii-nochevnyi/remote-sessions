@@ -117,7 +117,8 @@ impl InputOutcome {
 pub(crate) struct WriterAdmission<'a> {
     pub submission: MutexGuard<'a, ()>,
     pub observer: Option<WifiWriterAttachment<'a>>,
-    pub ready_to_submit: Box<dyn FnOnce() -> Result<bool> + Send + 'a>,
+    pub revalidate_attachment: Box<dyn FnOnce() -> Result<()> + Send + 'a>,
+    pub probe_submission: Box<dyn FnOnce() -> Result<bool> + Send + 'a>,
 }
 
 #[derive(Clone, Copy)]
@@ -190,11 +191,13 @@ async fn with_wifi_submission<'a, Prepared, Submitted>(
         let WriterAdmission {
             submission,
             observer,
-            ready_to_submit,
+            revalidate_attachment,
+            probe_submission,
         } = check(&read.target, read.server, read.committed).await?;
         let prepared = prepare(observer);
-        // Keep the final check adjacent to submission while the guard is held.
-        if !ready_to_submit()? {
+        revalidate_attachment()?;
+        // EOF can become readable during revalidation. Buffered data requires a new read fence.
+        if !probe_submission()? {
             continue;
         }
         let submitted = submit(prepared);
@@ -8547,7 +8550,8 @@ mod tests {
                 Ok(WriterAdmission {
                     submission: listener.submission.try_lock().unwrap(),
                     observer: None,
-                    ready_to_submit: Box::new(|| {
+                    revalidate_attachment: Box::new(|| Ok(())),
+                    probe_submission: Box::new(|| {
                         ensure!(
                             listener.listening.load(Ordering::Acquire),
                             "listener retired"

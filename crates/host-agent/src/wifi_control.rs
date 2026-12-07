@@ -293,12 +293,14 @@ impl View {
                         committed,
                         lost: &self.attachment_lost,
                     }),
-                    ready_to_submit: Box::new(move || {
+                    revalidate_attachment: Box::new(move || {
                         self.require_attachment(
                             authority
                                 .revalidate_writer_binding(&self.client, &self.proof)
                                 .is_ok(),
-                        )?;
+                        )
+                    }),
+                    probe_submission: Box::new(move || {
                         admission.probe_submission(control).inspect_err(retire)
                     }),
                 })
@@ -677,6 +679,10 @@ mod tests {
     async fn w4_transport_close_during_revalidation_is_fenced_at_writer_submission() {
         for (action, disposition) in [
             (
+                WriterAction::Acquire { close_on_check: 1 },
+                InputDisposition::Rejected,
+            ),
+            (
                 WriterAction::Acquire { close_on_check: 2 },
                 InputDisposition::Rejected,
             ),
@@ -719,6 +725,7 @@ mod tests {
             assert!(matches!(probe(), ReadState::Idle));
             let (requests, mut fences) = mpsc::channel::<oneshot::Sender<()>>(1);
             let read_probe = host.admission_probe();
+            let inspect_transport = host.admission_probe();
             let fence_reader = tokio::spawn(async move {
                 while let Some(fence) = fences.recv().await {
                     if buffered_close && matches!(read_probe(), ReadState::Data) {
@@ -764,6 +771,7 @@ mod tests {
             let sent = submissions.clone();
             let listener = ListenerControl::new(None);
             let submission = listener.submission.clone();
+            let probe_guard = submission.clone();
             let engine = Engine::new("unused-tmux".into(), "unused-socket".into())
                 .with_wifi_writer_fixture(&proof, move |_| {
                     let reply = engine_reply.expect("pre-admission EOF must prevent submission");
@@ -794,7 +802,13 @@ mod tests {
                 retired,
                 read_fence: Some(ReadFence {
                     requests,
-                    probe: Box::new(probe),
+                    probe: Box::new(move || {
+                        assert!(matches!(
+                            probe_guard.try_lock(),
+                            Err(std::sync::TryLockError::WouldBlock)
+                        ));
+                        probe()
+                    }),
                 }),
                 continuation: None,
                 view: Some(view),
@@ -859,10 +873,7 @@ mod tests {
                 }
                 Some(token)
             };
-            assert!(matches!(
-                (connection.read_fence.as_ref().unwrap().probe)(),
-                ReadState::Closed
-            ));
+            assert!(matches!(inspect_transport(), ReadState::Closed));
             assert!(connection.retired.has_changed().is_ok());
             let view = connection.view.as_ref().unwrap();
             assert_eq!(
