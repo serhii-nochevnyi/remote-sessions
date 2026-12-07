@@ -5,6 +5,7 @@ import argparse
 import base64
 from copy import deepcopy
 import ctypes
+import errno
 import fcntl
 import hashlib
 import importlib.util
@@ -20,8 +21,14 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
+import unittest
+import uuid
 
-from build_installed_mac import APP, bundle_executable, sha256, write_private
+if __package__:
+    from .build_installed_mac import APP, bundle_executable, private_path, sha256, write_private
+else:
+    from build_installed_mac import APP, bundle_executable, private_path, sha256, write_private
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -234,6 +241,41 @@ def api(tools, resource):
     return decode(output(tools / "bin/gh", "api", "--hostname", "github.com", resource, env=env_for(tools)))
 
 
+def retained_entry(path, *, directory, writable_parent=False):
+    """Check one component after proving custody of its parent."""
+    metadata = path.lstat()
+    kind = stat.S_ISDIR if directory else stat.S_ISREG
+    require(metadata.st_uid == 0 and kind(metadata.st_mode)
+            and (writable_parent or not metadata.st_mode & 0o022)
+            and (directory or metadata.st_nlink == 1),
+            f"Verifier custody requires an administrator-owned installation: {path}")
+    lib = ctypes.CDLL(None, use_errno=True)
+    lib.acl_get_link_np.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    lib.acl_get_link_np.restype = ctypes.c_void_p
+    lib.acl_free.argtypes = [ctypes.c_void_p]
+    acl = lib.acl_get_link_np(os.fsencode(path), 0x100)  # ACL_TYPE_EXTENDED
+    if acl:
+        lib.acl_free(acl)
+        raise Hold(f"Extended ACL prevents proving verifier custody: {path}")
+    require(ctypes.get_errno() == errno.ENOENT, f"Could not inspect verifier custody ACL: {path}")
+    return metadata
+
+
+def retained_helper(app):
+    retained_entry(Path("/"), directory=True)
+    parent = retained_entry(app.parent, directory=True, writable_parent=True)
+    bundle = retained_entry(app, directory=True)
+    require(not parent.st_mode & 0o022 or bundle.st_flags & stat.SF_IMMUTABLE,
+            "An administrator must protect the staged app directory with chflags schg in writable /Applications")
+    contents = app / "Contents"
+    retained_entry(contents, directory=True)
+    for relative in ("Helpers/w4-review-helper", "Resources/host-agent"):
+        path = contents / relative
+        retained_entry(path.parent, directory=True)
+        retained_entry(path, directory=False)
+    return contents / "Helpers/w4-review-helper"
+
+
 def stage_verifier_bundle(codex, tools, expected_digest):
     install = codex / "shipyard"
     install_record = codex / "agents/.shipyard-manifest.json"
@@ -245,6 +287,7 @@ def stage_verifier_bundle(codex, tools, expected_digest):
                32, "installed verifier capabilities")
     bundle_digests = field(manifest, "bundle_digests")
     require(isinstance(bundle_digests, dict), "Missing installed verifier bundle digests")
+    digests = {}
     for name in field(manifest, "bundle_files"):
         relative = Path(string(name, "installed verifier file"))
         require(not relative.is_absolute() and ".." not in relative.parts,
@@ -257,34 +300,37 @@ def stage_verifier_bundle(codex, tools, expected_digest):
                 "Invalid installed verifier bundle entry")
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(origin, target)
-        match_hash(sha256(target), field(bundle_digests, name), 32, "installed verifier file")
+        digest = hexadecimal(field(bundle_digests, name), 32, "installed verifier file").hex()
+        match_hash(sha256(target), digest, 32, "installed verifier file")
+        digests[name] = digest
     scripts = tools / "scripts"
     require(all((scripts / name).is_file()
                 for name in ("gate-trailer.cjs", "phase-code-review.cjs")), "Canonical review scripts unavailable")
+    return digests
 
 
 def stage_tools(directory, expected_digest):
     """Snapshot the authenticated verifier bundle and its fixed native entry points."""
     tools = directory / "W4Verifier"
-    stage_verifier_bundle(home_directory() / ".codex", tools, expected_digest)
+    digests = stage_verifier_bundle(home_directory() / ".codex", tools, expected_digest)
     binaries = tools / "bin"
     binaries.mkdir()
     for name in ("gh", "node"):
         origin = Path("/usr/local/bin") / name
-        require(origin.is_file() and origin.resolve(strict=True) == origin,
-                f"Standalone release {name} is unavailable")
-        for path in (origin, *origin.parents):
-            metadata = path.stat()
-            require(metadata.st_uid == 0 and not metadata.st_mode & 0o022,
-                    f"Standalone release {name} must be administrator-managed")
+        for path in reversed(origin.parents):
+            retained_entry(path, directory=True)
+        retained_entry(origin, directory=False)
         target = binaries / name
+        digests[f"bin/{name}"] = sha256(origin)
         shutil.copy2(origin, target)
-        linked = output("/usr/bin/otool", "-arch", "arm64", "-L", target).decode().splitlines()
+        match_hash(sha256(target), digests[f"bin/{name}"], 32, "staged native verifier tool")
+        linked = output("/usr/bin/otool", "-arch", "arm64", "-L", origin).decode().splitlines()
         require(len(linked) > 1 and all(line.strip().startswith(("/usr/lib/", "/System/Library/"))
                     for line in linked[1:]), "Release verifier executable has external library dependencies")
-        verify_code(target)
-    digests = {path.relative_to(tools).as_posix(): sha256(path)
-               for path in tools.rglob("*") if path.is_file()}
+        verify_code(origin)
+        if name == "node":
+            require(output(origin, "--version", env=env_for(tools)).startswith(b"v24."),
+                    "Use administrator-managed Node 24 for the review verifier")
     return tools, digests
 
 
@@ -370,8 +416,10 @@ def build_swift(source, scratch, name, settings, *, preflight=False):
     config = scratch / "Settings.swift"
     encoded = base64.b64encode(json.dumps(settings, sort_keys=True).encode()).decode("ascii")
     config.write_text(f'let reviewSettingsBase64 = "{encoded}"\n', encoding="utf-8")
-    flags = ["-D", "W4_PREFLIGHT"] if preflight else []
-    run("/usr/bin/xcrun", "swiftc", "-O", "-target", "arm64-apple-macos13.0",
+    flags = ["-D", "W4_RELEASE_SETTINGS"]
+    if preflight:
+        flags.extend(("-D", "W4_PREFLIGHT"))
+    run("/usr/bin/xcrun", "swiftc", "-parse-as-library", "-O", "-target", "arm64-apple-macos13.0",
         "-module-cache-path", scratch / "swift-cache", *flags,
         source / "scripts/w4_review_helper.swift", config, "-o", compiled)
     return compiled
@@ -637,10 +685,25 @@ def validate_mac_identity(record, mac):
     return key
 
 
-BIND_STAGES = ("helper_enabled", "helper_terminated", "keychain_denied", "claude_before", "claude_enabled",
-               "claude_resumed", "claude_disabled", "codex_before", "codex_enabled", "codex_disabled")
-BEFORE_RESTART_BINDS = {"helper_enabled", "helper_terminated", "keychain_denied", "claude_before", "claude_enabled"}
+BEFORE_RESTART_BINDS = ("helper_enabled", "helper_terminated", "keychain_denied", "claude_before", "claude_enabled")
+AFTER_RESTART_BINDS = ("claude_resumed", "claude_disabled", "codex_before", "codex_enabled", "codex_disabled")
+BIND_STAGES = BEFORE_RESTART_BINDS + AFTER_RESTART_BINDS
 ENABLED = {"helper_enabled", "claude_enabled", "claude_resumed", "codex_enabled"}
+MAC_CAPTURE_ORDER = ("before_restart", *BEFORE_RESTART_BINDS, "after_restart", *AFTER_RESTART_BINDS)
+MAC_EVENTS = {
+    "before_restart": "initial_listener_off",
+    "helper_enabled": "helper_listener_enabled",
+    "helper_terminated": "helper_termination_listener_closed",
+    "keychain_denied": "native_keychain_denial_listener_off",
+    "claude_before": "before_claude_enable",
+    "claude_enabled": "claude_listener_enabled_before_restart",
+    "after_restart": "restarted_service_listener_off",
+    "claude_resumed": "claude_listener_enabled_after_restart",
+    "claude_disabled": "claude_listener_disabled",
+    "codex_before": "before_codex_enable",
+    "codex_enabled": "codex_listener_enabled",
+    "codex_disabled": "codex_listener_disabled",
+}
 PRIVATE_IPV4 = re.compile(r"(?:10\.[0-9.]+|172\.(?:1[6-9]|2[0-9]|3[01])\.[0-9.]+|192\.168\.[0-9.]+)")
 
 
@@ -659,7 +722,48 @@ def observer_id(record, key):
     return identifier
 
 
-def validate_mac_samples(observations, mac, report):
+def mac_capture_path(directory, stage):
+    return directory / f"mac-{stage}.json"
+
+
+def retained_mac_capture(directory, stage):
+    try:
+        path = private_path(mac_capture_path(directory.resolve(strict=True), stage), existing=True)
+        data = read_evidence(path)
+    except (OSError, ValueError) as error:
+        raise Hold(f"Retained Mac collector output unavailable for {stage}") from error
+    return decode(data), hashlib.sha256(data).hexdigest()
+
+
+def mac_event_anchor(stage, previous_digest):
+    return {"event": MAC_EVENTS[stage], "previous_capture_sha256": previous_digest}
+
+
+def validate_mac_capture(record, stage, index, previous, previous_digest):
+    exact(record, "stage", stage)
+    exact(record, "collector_sequence", index + 1)
+    exact(record, "event_anchor", mac_event_anchor(stage, previous_digest))
+    capture = observer_id(record, "capture_id")
+    observer_id(record, "boot_session")
+    begin = positive(field(record, "capture_begin_ns"), "collector monotonic start")
+    end = positive(field(record, "capture_end_ns"), "collector monotonic finish")
+    wall_begin = positive(field(record, "capture_begin_unix_us"), "collector wall start")
+    wall_end = positive(field(record, "capture_end_unix_us"), "collector wall finish")
+    require(begin < end and process_key(record)[1] <= wall_begin <= wall_end,
+            "Collector capture interval does not cover the installed process")
+    if previous is not None:
+        exact(record, "boot_session", previous["boot_session"])
+        require(previous["capture_end_ns"] < begin and previous["capture_end_unix_us"] <= wall_begin,
+                "Collector observations overlap or are out of order")
+        if stage == "after_restart":
+            require(previous["capture_end_unix_us"] < process_key(record)[1],
+                    "Installed service started before the pre-restart bind was observed")
+    collector = field(record, "collector_output")
+    exact(record, "listeners", listeners_from_capture(collector, record["pid"]))
+    return capture
+
+
+def validate_mac_samples(observations, mac, report, capture_directory):
     services = unique_records(field(observations, "services"), MAC_STAGES)
     pre, post = (validate_mac_identity(services[stage], mac) for stage in MAC_STAGES)
     require(pre[0] != post[0] and pre[1] < post[1], "Installed Mac agent restart was not observed")
@@ -670,14 +774,28 @@ def validate_mac_samples(observations, mac, report):
         exact(services[stage], "bind_method", "lsof installed PID TCP LISTEN")
 
     bindings = unique_records(field(observations, "binds"), BIND_STAGES)
+    require([entry["stage"] for entry in observations["services"]] == list(MAC_STAGES)
+            and [entry["stage"] for entry in observations["binds"]] == list(BIND_STAGES),
+            "Mac observations are out of collector order")
+    endpoints = field(report, "endpoints")
+    require(isinstance(endpoints, dict) and set(endpoints) == ENABLED, "Incomplete owner bind record")
     for stage, bind in bindings.items():
         key = validate_mac_identity(bind, mac)
         require(key == (pre if stage in BEFORE_RESTART_BINDS else post),
                 "Bind sampled a different service process")
         exact(bind, "bind_method", "lsof installed PID TCP LISTEN")
-        endpoints = field(report, "endpoints")
-        require(isinstance(endpoints, dict) and set(endpoints) == ENABLED, "Incomplete owner bind record")
         exact(bind, "listeners", [endpoint(endpoints[stage])] if stage in ENABLED else [])
+    entries = {**services, **bindings}
+    seen = set()
+    previous, digest = None, None
+    for index, stage in enumerate(MAC_CAPTURE_ORDER):
+        record, retained_digest = retained_mac_capture(capture_directory, stage)
+        require(json.dumps(record, sort_keys=True) == json.dumps(entries[stage], sort_keys=True),
+                "Assembled observation differs from the retained collector output")
+        capture = validate_mac_capture(record, stage, index, previous, digest)
+        require(capture not in seen, "Reused Mac collector capture identity")
+        seen.add(capture)
+        previous, digest = record, retained_digest
     return bindings
 
 
@@ -750,7 +868,8 @@ def validate_post_restart_attachment(attachment, claude, phone, bind):
     exact(attachment, "endpoint", bind["listeners"][0])
 
 
-def validate_evidence(report, manifest, device_observations, mac_observations, keychain_observation):
+def validate_evidence(report, manifest, device_observations, mac_observations, keychain_observation,
+                      mac_capture_directory):
     exact(report, "schema", 1)
     exact(report, "review", manifest["review"])
     exact(report, "w3", manifest["w3"])
@@ -800,7 +919,7 @@ def validate_evidence(report, manifest, device_observations, mac_observations, k
         if provider == "codex":
             passed(journey, "explicit_phone_repair")
     phone = validate_phone_samples(device_observations, manifest["phone"], report)
-    bindings = validate_mac_samples(mac_observations, manifest["mac"], report)
+    bindings = validate_mac_samples(mac_observations, manifest["mac"], report, mac_capture_directory)
     validate_keychain_denial(field(report, "keychain_denial"), keychain_observation, bindings["keychain_denied"])
     validate_post_restart_attachment(field(recovery, "post_restart_attachment"), journeys["claude"], phone,
                                      bindings["claude_resumed"])
@@ -838,12 +957,31 @@ def process_identity(pid):
     return pid, info.start_sec * 1_000_000 + info.start_usec, Path(os.fsdecode(path.value)), cdhash.raw.hex()
 
 
-def listening_addresses(pid):
+def collect_listeners(pid):
     result = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), "-iTCP",
                              "-sTCP:LISTEN", "-Fn"], text=True, capture_output=True, timeout=15)
-    require(result.returncode in (0, 1) and not result.stderr
-            and (result.returncode == 0 or not result.stdout), "Installed bind observation unavailable")
-    return sorted(line[1:] for line in result.stdout.splitlines() if line.startswith("n"))
+    require(not result.stderr, "Installed bind observation unavailable")
+    capture = {"exit": result.returncode, "stdout": result.stdout}
+    return listeners_from_capture(capture, pid), capture
+
+
+def listeners_from_capture(capture, pid):
+    status = field(capture, "exit")
+    stdout = field(capture, "stdout")
+    require(type(status) is int and status in (0, 1)
+            and type(stdout) is str and len(stdout) <= 64 * 1024, "Invalid retained lsof output")
+    if status == 1:
+        require(not stdout, "Failed bind sample reported listeners")
+        return []
+    lines = stdout.splitlines()
+    require(lines and lines[0] == f"p{pid}" and len(lines) >= 3 and len(lines) % 2 == 1,
+            "Retained lsof output does not identify the installed process and listeners")
+    listeners = []
+    for descriptor, address in zip(lines[1::2], lines[2::2]):
+        require(re.fullmatch(r"f[0-9]+", descriptor) and address.startswith("n"),
+                "Invalid retained lsof listener record")
+        listeners.append(endpoint(address[1:]))
+    return sorted(listeners)
 
 
 def installed_app(path):
@@ -853,6 +991,15 @@ def installed_app(path):
 
 def collect_mac(args, manifest):
     mac = manifest["mac"]
+    stage = args.capture_mac
+    index = MAC_CAPTURE_ORDER.index(stage)
+    capture_path = private_path(args.observation_output)
+    require(capture_path == mac_capture_path(capture_path.parent, stage),
+            "Use mac-<stage>.json in one private directory for all Mac captures")
+    previous, digest = (retained_mac_capture(capture_path.parent, MAC_CAPTURE_ORDER[index - 1])
+                        if index else (None, None))
+    boot = uuid.UUID(output("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid").decode().strip()).hex
+    begin, wall_begin = time.monotonic_ns(), time.time_ns() // 1000
     app = installed_app(args.installed_mac)
     pid, start, live_path, kernel = process_identity(launchd_pid())
     host = mac["host_agent"]
@@ -873,11 +1020,15 @@ def collect_mac(args, manifest):
     identity = bundle_identity(app)
     live_signature = sign_info(live_path)
     live_digest, bundled_digest = sha256(live_path), sha256(packaged)
-    listeners = listening_addresses(pid)
+    listeners, collector = collect_listeners(pid)
     require(process_identity(launchd_pid()) == (pid, start, live_path, kernel),
             "Installed agent changed during identity or bind capture")
     locator = "helpers/" + live_path.name
-    sample = {**identity, **live_signature, "stage": args.capture_mac, "source": "installed_launchd",
+    sample = {**identity, **live_signature, "stage": stage, "source": "installed_launchd",
+              "capture_id": uuid.uuid4().hex, "boot_session": boot, "collector_sequence": index + 1,
+              "event_anchor": mac_event_anchor(stage, digest), "collector_output": collector,
+              "capture_begin_ns": begin, "capture_end_ns": time.monotonic_ns(),
+              "capture_begin_unix_us": wall_begin, "capture_end_unix_us": time.time_ns() // 1000,
               "service_label": SERVICE, "architecture": "arm64", "pid": pid, "process_start": start,
               "kernel_cdhash": kernel, "executable_sha256": live_digest,
               "packaged_executable_sha256": bundled_digest, "executable_locator": locator,
@@ -887,12 +1038,13 @@ def collect_mac(args, manifest):
               "recheck": {"pid": pid, "process_start": start, "kernel_cdhash": kernel,
                           "executable_locator": locator}}
     validate_mac_identity(sample, mac)
-    if args.capture_mac in ENABLED:
+    validate_mac_capture(sample, stage, index, previous, digest)
+    if stage in ENABLED:
         require(len(listeners) == 1 and endpoint(listeners[0]) == listeners[0],
                 "Installed agent did not bind exactly one private Wi-Fi endpoint")
     else:
         require(not listeners, "Installed agent still has a TCP listener")
-    write_private(args.observation_output, sample)
+    write_private(capture_path, sample)
 
 
 def devicectl_result(record, kind):
@@ -992,12 +1144,12 @@ def start_installed(args, manifest):
     mac = manifest["mac"]
     helper = mac["review_helper"]
     app = installed_app(args.installed_mac)
+    executable = retained_helper(app)
     require(bundle_identity(app) == {key: mac[key] for key in ("bundle_id", "bundle_version")},
             "Installed Mac app has a different bundle or build identity")
     verify_code(app, deep=True, requirement=apple_requirement(BUNDLE, helper["team"]))
     host = app / "Contents/Resources/host-agent"
     match_hash(sha256(host), mac["host_agent"]["executable_sha256"], 32, "installed packaged host agent")
-    executable = app / "Contents/Helpers/w4-review-helper"
     verify_code(executable, requirement=apple_requirement(HELPER, helper["team"], helper["cdhash"]))
     os.execve(executable, [str(executable)], {"PATH": "/usr/bin:/bin", "HOME": str(home_directory())})
 
@@ -1142,6 +1294,10 @@ def evidence_fixture(artifact):
     def mac_sample(name, pid):
         host = mac["host_agent"]
         locator = "helpers/host-agent-" + host["executable_sha256"]
+        sequence = MAC_CAPTURE_ORDER.index(name) + 1
+        begin = pid * 100 + sequence * 2
+        collector = ({"exit": 0, "stdout": f"p{pid}\nf11\nn{binds[name]}\n"} if name in ENABLED
+                     else {"exit": 1, "stdout": ""})
         return {**host, "stage": name, "source": "installed_launchd", "service_label": SERVICE,
                 "bundle_id": BUNDLE, "bundle_version": mac["bundle_version"],
                 "architecture": "arm64", "pid": pid, "process_start": pid * 100,
@@ -1149,6 +1305,10 @@ def evidence_fixture(artifact):
                 "executable_locator": locator, "mac_artifact_sha256": mac["artifact_sha256"],
                 "provenance": PROCESS_PROVENANCE.copy(), "bundle_signature_verified": True,
                 "agent_signature_verified": True, "stable_process": True,
+                "capture_id": f"{sequence:032x}", "boot_session": "b" * 32,
+                "collector_sequence": sequence, "collector_output": collector,
+                "capture_begin_ns": begin * 1000, "capture_end_ns": (begin + 1) * 1000,
+                "capture_begin_unix_us": begin, "capture_end_unix_us": begin + 1,
                 "bind_method": "lsof installed PID TCP LISTEN", "listeners": [binds[name]] if name in ENABLED else [],
                 "recheck": {"pid": pid, "process_start": pid * 100,
                             "kernel_cdhash": host["cdhash"], "executable_locator": locator}}
@@ -1204,6 +1364,17 @@ def evidence_fixture(artifact):
     return manifest, report, devices, mac_observations
 
 
+def retain_fixture_mac_captures(directory, observations):
+    directory.mkdir(mode=0o700)
+    entries = {item["stage"]: item for item in observations["services"] + observations["binds"]}
+    previous_digest = None
+    for stage in MAC_CAPTURE_ORDER:
+        record = entries[stage]
+        record.setdefault("event_anchor", {"event": MAC_EVENTS[stage]})
+        record["event_anchor"]["previous_capture_sha256"] = previous_digest
+        previous_digest = write_private(mac_capture_path(directory, stage), record)
+
+
 def self_test_evidence():
     with tempfile.TemporaryDirectory(prefix="w4-evidence-test-") as scratch:
         root = Path(scratch)
@@ -1222,11 +1393,45 @@ def self_test_evidence():
         }
         observation_path.write_text(json.dumps(native_denial), encoding="utf-8")
         report["keychain_denial"]["log_sha256"] = sha256(observation_path)
+        captures = root / "captures"
+        retain_fixture_mac_captures(captures, mac_samples)
 
-        def validate(owner_report, candidate, phone, mac, observation=observation_path):
-            validate_evidence(owner_report, candidate, phone, mac, observation)
+        def validate(owner_report, candidate, phone, mac, observation=observation_path, directory=captures):
+            validate_evidence(owner_report, candidate, phone, mac, observation, directory)
 
         validate(report, retained, devices, mac_samples)
+        assert_holds(lambda: validate(report, retained, devices, mac_samples, directory=root))
+        relabeled = deepcopy(mac_samples)
+        relabeled["binds"][2] = {**relabeled["binds"][1], "stage": "keychain_denied"}
+        assert_holds(lambda: validate(report, retained, devices, relabeled))
+        reversed_binds = {**mac_samples, "binds": list(reversed(mac_samples["binds"]))}
+        assert_holds(lambda: validate(report, retained, devices, reversed_binds))
+        # A malformed collector output still holds if the same bytes appear in
+        # the aggregate and the subsequent capture receipts use its new digest.
+        bad_cases = (
+            ("keychain_denied", {"capture_id": mac_samples["binds"][1]["capture_id"]}),
+            ("keychain_denied", {"collector_sequence": mac_samples["binds"][1]["collector_sequence"]}),
+            ("keychain_denied", {"event_anchor": {"event": MAC_EVENTS["helper_terminated"]}}),
+            ("claude_before", {"capture_begin_ns": mac_samples["binds"][2]["capture_begin_ns"]}),
+            ("claude_enabled", {"collector_output": {"exit": 0, "stdout": "p21\nf11\nn192.168.42.8:49152\n"}}),
+            ("claude_enabled", {"collector_output": {"exit": 1, "stdout": ""}}),
+            ("claude_enabled", {"capture_end_unix_us": 2101}),
+            ("after_restart", {"boot_session": "c" * 32}),
+            ("after_restart", {"capture_begin_unix_us": 2099}),
+        )
+        for index, (stage, update) in enumerate(bad_cases):
+            changed = deepcopy(mac_samples)
+            next(item for item in changed["services"] + changed["binds"] if item["stage"] == stage).update(update)
+            directory = root / f"bad-capture-{index}"
+            retain_fixture_mac_captures(directory, changed)
+            assert_holds(lambda: validate(report, retained, devices, changed, directory=directory))
+        # Identical parsed content with changed retained bytes breaks the
+        # following capture's predecessor anchor.
+        capture_file = mac_capture_path(captures, "claude_before")
+        original = capture_file.read_bytes()
+        capture_file.write_bytes(original + b"\n")
+        assert_holds(lambda: validate(report, retained, devices, mac_samples))
+        capture_file.write_bytes(original)
         for missing in (None, root / "absent-keychain.json"):
             assert_holds(lambda: validate(report, retained, devices, mac_samples, missing))
         bad_path = root / "mismatched-keychain.json"
@@ -1339,6 +1544,24 @@ def self_test_evidence():
     print("W4 Wi-Fi trial evidence self-test: PASS")
 
 
+class TrialTests(unittest.TestCase):
+    def test_release_staging(self):
+        self_test()
+
+    def test_retained_evidence(self):
+        self_test_evidence()
+
+    @unittest.skipUnless(sys.platform == "darwin" and os.geteuid() != 0,
+                         "custody fixture requires an unprivileged Mac process")
+    def test_verifier_custody(self):
+        with tempfile.TemporaryDirectory(prefix="w4-custody-fixture-") as directory:
+            root = Path(directory)
+            executable = root / "custody-fixture"
+            run("swiftc", "-parse-as-library", "-D", "W4_CUSTODY_TEST", "-module-cache-path", root / "module-cache",
+                ROOT / "scripts/w4_review_helper.swift", "-o", executable, timeout=300)
+            run(executable, timeout=30)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -1361,6 +1584,8 @@ def main():
     parser.add_argument("--expected-candidate-manifest-sha256")
     parser.add_argument("--mac-candidate", type=Path)
     parser.add_argument("--mac-service-observations", type=Path)
+    parser.add_argument("--mac-capture-dir", type=Path,
+                        help="private directory containing original mac-<stage>.json collector outputs")
     parser.add_argument("--device-observations", type=Path)
     parser.add_argument("--keychain-denial-observation", type=Path, help="retained redacted native denial record")
     parser.add_argument("--installed-mac", type=Path)
@@ -1390,7 +1615,8 @@ def main():
                 require(args.device_observations and args.mac_service_observations,
                         "Missing independent device or Mac service observations")
                 validate_evidence(load(args.validate_evidence), manifest, load(args.device_observations),
-                                  load(args.mac_service_observations), args.keychain_denial_observation)
+                                  load(args.mac_service_observations), args.keychain_denial_observation,
+                                  args.mac_capture_dir or args.mac_service_observations.parent)
                 print("W4 Wi-Fi trial evidence: PASS")
             elif args.capture_mac:
                 require(args.installed_mac and args.observation_output, "Missing installed Mac or capture path")
