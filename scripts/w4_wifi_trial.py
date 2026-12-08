@@ -33,10 +33,14 @@ import uuid
 if __package__:
     from .build_installed_mac import APP, bundle_executable, private_path, sha256, write_private
 else:
+    # Isolated Python omits the script directory. The release kit owns this sibling.
+    if sys.flags.isolated:
+        sys.path.append(str(Path(__file__).absolute().parent))
     from build_installed_mac import APP, bundle_executable, private_path, sha256, write_private
 
 
 ROOT = Path(__file__).resolve().parents[1]
+RELEASE_KIT = Path("/Library/RemoteSessionsW4ReleaseKit")
 REPO = "serhii-nochevnyi/remote-sessions"
 EPIC = "feat/direct-wi-fi-session-trial"
 W3_EPIC = "feat/reliable-local-mac-product-release-clean"
@@ -56,6 +60,9 @@ PHONE_EXECUTABLE_LIMIT = 128 * 1024 * 1024
 MAC_STAGES = ("before_restart", "after_restart")
 SOURCE_KEYS = ("repository", "pr", "base_ref", "base", "head_ref", "head", "tree", "archive_sha256")
 REVIEW_KEYS = (*SOURCE_KEYS, "artifact_ref", "artifact_sha256")
+RELEASE_AUTHORIZATION_SCHEMA = "remote-sessions.w4-release-authorization.v1"
+RELEASE_AUTHORIZATION_KEYS = {"schema", "review", "reviewer_id", "approval_id", "approval_body_sha256", "expires_at"}
+HOST_GUARD_LIFETIME = 30
 CANDIDATE_BINDING_FILE = "candidate-binding.json"
 CANDIDATE_BINDING_SCHEMA = "remote-sessions.w4-candidate-binding.v1"
 CANDIDATE_PAYLOAD_LIMIT = 16 * 1024
@@ -158,18 +165,47 @@ def reviewed_tuple(review):
     hexadecimal(review["artifact_sha256"], 32, "sealed review digest")
 
 
-def reviewed_stage(snapshot, review_effect, stage_effect):
-    """Preflight and validate again before publishing any result."""
+def reviewed_stage(snapshot, authorize, prepare_preflight, stage_effect, reviewer_id):
+    """Authenticate outside the candidate before preflight, signing or publication."""
     source = snapshot()
-    review = review_effect(source, None)
-    reviewed_tuple(review)
-    require(source == {key: review[key] for key in SOURCE_KEYS}, "Helper approved different source")
-    require(snapshot() == source, "Source or live PR changed before staging")
-    result = stage_effect(review)
-    require(snapshot() == source and review_effect(source, review) == review,
-            "Source or live review changed during staging")
-    require(snapshot() == source, "Source or live PR changed after staging")
-    return result
+
+    def authenticate():
+        authorization = authorize(source)
+        require(isinstance(authorization, dict) and authorization.keys() == RELEASE_AUTHORIZATION_KEYS,
+                "Missing external live review authorization")
+        exact(authorization, "schema", RELEASE_AUTHORIZATION_SCHEMA)
+        exact(authorization, "reviewer_id", reviewer_id)
+        positive(authorization["approval_id"], "current independent approval ID")
+        hexadecimal(authorization["approval_body_sha256"], 32, "independent approval body digest")
+        review = authorization["review"]
+        reviewed_tuple(review)
+        require(source == {key: review[key] for key in SOURCE_KEYS}, "External verifier approved different source")
+        require(snapshot() == source, "Source or live PR changed during authentication")
+        require(positive(authorization["expires_at"], "independent approval expiry") > time.time() + HOST_GUARD_LIFETIME,
+                "External independent approval is stale")
+        return authorization
+
+    authorization = authenticate()
+
+    def recheck():
+        require(authenticate() == authorization, "External live review or independent approval changed")
+
+    review = authorization["review"]
+    preflight = prepare_preflight(review)
+
+    def check_preflight():
+        candidate_review = preflight()
+        reviewed_tuple(candidate_review)
+        require(candidate_review == review, "Candidate preflight disagrees with the authenticated review")
+
+    recheck()
+    check_preflight()
+    recheck()
+    result = stage_effect(review, recheck)
+    recheck()
+    check_preflight()
+    recheck()
+    return result, authorization
 
 
 def output(*argv, cwd=None, env=None, timeout=30):
@@ -584,8 +620,28 @@ def build_phone(source, version, team):
     return archives[0], identity
 
 
+def retained_release_authority():
+    script = RELEASE_KIT / "scripts/w4_wifi_trial.py"
+    require(Path(__file__).absolute() == script and sys.flags.isolated and sys.flags.no_site,
+            "Run release staging from the administrator's release kit with isolated Python (-I -S)")
+    authority = RELEASE_KIT / "w4-release-authority"
+    for path in reversed(script.parents):
+        retained_entry(path, directory=True)
+    for path in (script, script.with_name("build_installed_mac.py"), authority):
+        retained_entry(path, directory=False)
+    return authority
+
+
+def authorize_live_review(authority, settings, scratch, tools):
+    result = subprocess.run([authority], input=json.dumps(settings).encode(), cwd=scratch,
+                            env=env_for(tools), stdout=subprocess.PIPE, timeout=90)
+    require(result.returncode == 0, "External live review authority rejected staging")
+    return decode(result.stdout)
+
+
 def stage_release(args):
     require(sys.platform == "darwin" and os.uname().machine == "arm64", "Use the arm64 Mac release host")
+    authority = retained_release_authority()
     team = string(args.team, "release team", r"[A-Z0-9]{10}")
     verifier_install_sha256 = hexadecimal(args.expected_verifier_install_sha256, 32,
                                           "release-authorized verifier installation SHA-256").hex()
@@ -595,12 +651,9 @@ def stage_release(args):
     ledger.mkdir(mode=0o700, exist_ok=True)
     require(not ledger.is_symlink(), "Invalid release build number ledger path")
     ledger = private_directory(ledger)
-    worktree = ROOT.resolve()
-    run("/usr/bin/xcodebuild", "-version")
-    run("/usr/bin/xcrun", "--sdk", "iphoneos", "--show-sdk-path")
-    installed = output("rustup", "target", "list", "--installed", cwd=worktree).decode().splitlines()
-    require("aarch64-apple-ios" in installed, "Missing Apple iOS arm64 Rust target")
-    require(output("node", "--version").startswith(b"v24."), "Use Node 24 for the locked product build")
+    worktree = args.release_worktree.resolve(strict=True)
+    require(staging != worktree and worktree not in staging.parents,
+            "Use a private staging directory outside the candidate checkout")
 
     with tempfile.TemporaryDirectory(prefix="w4-release-", dir=staging) as temporary:
         scratch = Path(temporary)
@@ -613,34 +666,43 @@ def stage_release(args):
         git(worktree, env_for(tools), "merge-base", "--is-ancestor", w3["revision"], source["base"])
 
         archive_path = scratch / "source.tar"
-        archive_path.write_bytes(archive)
         extracted = scratch / "source"
-        extracted.mkdir()
-        with tarfile.open(archive_path) as tar:
-            tar.extractall(extracted, filter="data")
         settings = {"source": source, "review": None, "team": team, "reviewer_id": args.reviewer_id,
                     "worktree": str(worktree), "graph": str(graph), "tools": tool_digests,
                     "expected_verifier_install_sha256": verifier_install_sha256}
-        preflight = build_swift(extracted, scratch, "preflight", settings, mode="W4_PREFLIGHT")
-        signer = build_swift(extracted, scratch, "candidate-signer", mode="W4_BINDING_SIGNER")
 
         def snapshot():
             actual, actual_graph, _, actual_w3 = live_source(worktree, tools)
             require(actual_graph == graph and actual_w3 == w3_commit, "Canonical graph or landed service base changed")
             return actual
 
-        def helper_review(actual, expected):
-            require(actual == source, "The extracted reviewed archive became stale")
-            result = decode(output(preflight, cwd=scratch, env=env_for(tools), timeout=90))
-            require(expected is None or result == expected, "Sealed review changed")
-            return result
+        def authenticate(actual):
+            require(actual == source, "The reviewed archive became stale")
+            return authorize_live_review(authority, settings, scratch, tools)
 
-        def candidates(review):
+        def prepare_preflight(review):
+            archive_path.write_bytes(archive)
             match_hash(sha256(archive_path), review["archive_sha256"], 32, "immutable build source")
+            extracted.mkdir()
+            with tarfile.open(archive_path) as tar:
+                tar.extractall(extracted, filter="data")
+            preflight = build_swift(extracted, scratch, "preflight", {**settings, "review": review},
+                                    mode="W4_PREFLIGHT")
+            return lambda: decode(output(preflight, cwd=scratch, env=env_for(tools), timeout=90))
+
+        def candidates(review, recheck):
+            run("/usr/bin/xcodebuild", "-version")
+            run("/usr/bin/xcrun", "--sdk", "iphoneos", "--show-sdk-path")
+            installed = output("rustup", "target", "list", "--installed", cwd=extracted).decode().splitlines()
+            require("aarch64-apple-ios" in installed, "Missing Apple iOS arm64 Rust target")
+            require(output("node", "--version").startswith(b"v24."), "Use Node 24 for the locked product build")
+            signer = build_swift(extracted, scratch, "candidate-signer", mode="W4_BINDING_SIGNER")
+            recheck()
             with candidate_signer(signer) as (public_key, sign):
                 helper = build_swift(extracted, scratch, "w4-review-helper", {
                     **settings, "review": review, "candidate_binding_public_key": public_key,
                 })
+                recheck()
                 run("/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp",
                     "--identifier", HELPER, "--sign", args.mac_signing_identity, helper)
                 helper_signature = sign_info(helper)
@@ -650,6 +712,7 @@ def stage_release(args):
                 verify_code(helper, requirement=requirement)
 
                 run("npm", "ci", cwd=extracted)
+                recheck()
                 spec = importlib.util.spec_from_file_location("w4_archive_mac_builder",
                                                              extracted / "scripts/build_installed_mac.py")
                 builder = importlib.util.module_from_spec(spec)
@@ -665,8 +728,10 @@ def stage_release(args):
                 host_identity = {**sign_info(host), "executable_sha256": sha256(host)}
                 exact(host_identity, "team", team)
                 exact(host_identity, "identifier", AGENT)
+                recheck()
                 binding = sign(candidate_binding_payload(review, mac_identity))
             build = reserve_build_number(ledger)
+            recheck()
             ipa, phone_identity = build_phone(extracted, build, team)
             phone_archive = scratch / "phone.ipa"
             shutil.copyfile(ipa, phone_archive)
@@ -675,8 +740,10 @@ def stage_release(args):
                         "phone": {**phone_identity, "artifact_sha256": sha256(phone_archive)}}
             return manifest, binding
 
-        manifest, binding = reviewed_stage(snapshot, helper_review, candidates)
+        (manifest, binding), authorization = reviewed_stage(snapshot, authenticate, prepare_preflight, candidates,
+                                                           args.reviewer_id)
         validate_manifest(manifest)
+        match_hash(sha256(archive_path), authorization["review"]["archive_sha256"], 32, "retained build source")
         destination = staging / ("candidate-" + manifest["phone"]["bundle_version"])
         destination.mkdir(mode=0o700)
         try:
@@ -692,6 +759,7 @@ def stage_release(args):
                 "outer_app": mac["outer_app"],
                 "candidate_binding_sha256": mac["candidate_binding_sha256"],
                 "verifier_install_sha256": verifier_install_sha256,
+                "live_review_authorization": authorization,
             })
         except Exception:
             shutil.rmtree(destination)
@@ -1656,35 +1724,13 @@ def staging_fixture():
     return source, review
 
 
+def authorization_fixture(review, expiry):
+    return {"schema": RELEASE_AUTHORIZATION_SCHEMA, "review": review, "reviewer_id": 987,
+            "approval_id": 456, "approval_body_sha256": "f" * 64, "expires_at": expiry}
+
+
 def self_test():
     source, review = staging_fixture()
-    stages = []
-    calls = []
-
-    def good(actual, expected):
-        assert actual == source
-        calls.append(expected)
-        return review.copy()
-
-    def stage(passing):
-        stages.append(passing)
-        return "candidate"
-
-    assert reviewed_stage(source.copy, good, stage) == "candidate"
-    assert stages == [review] and calls == [None, review]
-    for wrong in ({}, {**review, "blocking_count": 1}, {**review, "archive_sha256": "0" * 64},
-                  {**review, "tree": "0" * 40}, {**review, "artifact_sha256": ""}):
-        assert_holds(lambda: reviewed_stage(source.copy, lambda _source, _previous: wrong, stage))
-    for key in ("base", "head", "head_ref", "base_ref", "archive_sha256"):
-        snapshots = iter([source, {**source, key: "changed"}])
-        assert_holds(lambda: reviewed_stage(lambda: next(snapshots), good, stage))
-    assert stages == [review], "Rejected inputs reached staging"
-    assert_holds(lambda: reviewed_stage(
-        source.copy, lambda _source, previous: review if previous is None
-        else {**review, "artifact_sha256": "f" * 64}, stage))
-    for key in ("base", "head"):
-        snapshots = iter([source, source, {**source, key: "0" * 40}])
-        assert_holds(lambda: reviewed_stage(lambda: next(snapshots), good, stage))
     landed = "1" * 40
     ancestry = {source["base"], source["head"]}
 
@@ -1697,13 +1743,16 @@ def self_test():
         require_landed_w3(landed, source["base"], source["head"], ancestry_git)
         return source.copy()
 
-    assert reviewed_stage(snapshot_with_ancestry, good, stage) == "candidate"
-    previous_stages = stages.copy()
+    def stage_with_ancestry():
+        authorization = authorization_fixture(review, int(time.time()) + 600)
+        return reviewed_stage(snapshot_with_ancestry, lambda _: authorization, lambda passing: lambda: passing,
+                              lambda _, _recheck: "candidate", authorization["reviewer_id"])
+
+    assert stage_with_ancestry()[0] == "candidate"
     for key in ("head", "base"):
         ancestry.remove(source[key])
-        assert_holds(lambda: reviewed_stage(snapshot_with_ancestry, good, stage))
+        assert_holds(stage_with_ancestry)
         ancestry.add(source[key])
-    assert stages == previous_stages, "A candidate missing landed W3 reached staging"
 
     with tempfile.TemporaryDirectory(prefix="w4-verifier-test-") as directory:
         root = Path(directory).resolve()
@@ -2348,6 +2397,103 @@ def self_test_evidence():
 
 
 class TrialTests(unittest.TestCase):
+    def test_authenticated_live_review_before_candidate(self):
+        source, review = staging_fixture()
+        now = 1_800_000_000
+        authorization = authorization_fixture(review, now + 600)
+        authority = RELEASE_KIT / "w4-release-authority"
+        scratch = Path("/private/release-scratch")
+        tools = scratch / "W4Verifier"
+
+        def attempt(*receipts, snapshots=(), candidate_review=review, status=0, hold=None, expected):
+            effects = []
+            live = iter(snapshots)
+            responses = iter(receipts)
+
+            def authority_process(argv, *, input, cwd, **_):
+                self.assertEqual(argv, [authority])
+                self.assertEqual(cwd, scratch)
+                self.assertEqual(decode(input), {"source": source})
+                effects.append("external")
+                return subprocess.CompletedProcess(argv, status, json.dumps(next(responses, authorization)).encode())
+
+            def prepare_preflight(expected_review):
+                self.assertEqual(expected_review, review)
+                effects.append("compile candidate preflight")
+
+                def preflight():
+                    effects.append("candidate preflight")
+                    return candidate_review
+
+                return preflight
+
+            def stage(passing, recheck):
+                self.assertEqual(passing, review)
+                effects.append("candidate build")
+                recheck()
+                effects.append("candidate signing")
+                return "candidate"
+
+            def release():
+                return reviewed_stage(
+                    lambda: next(live, source),
+                    lambda actual: authorize_live_review(authority, {"source": actual}, scratch, tools),
+                    prepare_preflight, stage, authorization["reviewer_id"],
+                )
+
+            with (patch(f"{__name__}.time.time", return_value=now),
+                  patch(f"{__name__}.subprocess.run", side_effect=authority_process)):
+                if hold:
+                    with self.assertRaisesRegex(Hold, hold):
+                        release()
+                else:
+                    self.assertEqual(release(), ("candidate", authorization))
+            self.assertEqual(effects, expected)
+
+        external = ["external"]
+        compiled = external + ["compile candidate preflight"]
+        preflight = compiled + external + ["candidate preflight"]
+        build = preflight + external + ["candidate build"]
+        attempt(expected=build + external + ["candidate signing", "external", "candidate preflight", "external"])
+        for field_name in ("base", "head"):
+            with self.subTest(moved_ref=field_name):
+                moved = {**source, field_name: "0" * 40}
+                attempt(snapshots=(source, moved), hold="live PR changed", expected=external)
+                attempt(snapshots=(source, source, moved), hold="live PR changed", expected=compiled + external)
+                attempt(snapshots=(source, source, source, source, moved), hold="live PR changed",
+                        expected=build + external)
+                attempt(snapshots=(source,) * 5 + (moved,), hold="live PR changed",
+                        expected=build + external + ["candidate signing", "external"])
+
+        for field_name, wrong in (("pr", 124), ("base_ref", "other"), ("base", "0" * 40),
+                                  ("head", "0" * 40), ("tree", "0" * 40), ("archive_sha256", "0" * 64)):
+            with self.subTest(mismatched=field_name):
+                attempt({**authorization, "review": {**review, field_name: wrong}},
+                        hold="different source", expected=external)
+
+        stale = {**authorization, "expires_at": now + HOST_GUARD_LIFETIME}
+        attempt(stale, hold="approval is stale", expected=external)
+        attempt(authorization, stale, hold="approval is stale", expected=compiled + external)
+        changed_review = {**review, "artifact_sha256": "0" * 64}
+        attempt(authorization, authorization, {**authorization, "review": changed_review},
+                hold="review or independent approval changed", expected=preflight + external)
+        attempt(authorization, authorization, {**authorization, "approval_id": 457},
+                hold="review or independent approval changed", expected=preflight + external)
+        attempt(authorization, authorization, {**authorization, "approval_body_sha256": "0" * 64},
+                hold="review or independent approval changed", expected=preflight + external)
+        attempt({**authorization, "reviewer_id": 999}, hold="reviewer_id mismatch", expected=external)
+        attempt({**authorization, "review": {**review, "artifact_sha256": ""}},
+                hold="Invalid sealed review digest", expected=external)
+        attempt(authorization, candidate_review=changed_review,
+                hold="Candidate preflight disagrees", expected=preflight)
+
+        # A self-verifier can return a perfect review, but it never runs without external authority.
+        for missing in (None, {}, review):
+            attempt(missing, hold="Missing external live review authorization", expected=external)
+        attempt(status=2, hold="External live review authority rejected staging", expected=external)
+        with self.assertRaisesRegex(Hold, "administrator's release kit"):
+            retained_release_authority()
+
     def test_release_staging(self):
         self_test()
 
@@ -3035,6 +3181,7 @@ def main():
     mode.add_argument("--capture-phone", choices=PHONE_STAGES)
     mode.add_argument("--start-installed", action="store_true")
     parser.add_argument("--staging-dir", type=Path)
+    parser.add_argument("--release-worktree", type=Path)
     parser.add_argument("--team")
     parser.add_argument("--reviewer-id", type=int)
     parser.add_argument("--mac-signing-identity")
@@ -3066,7 +3213,7 @@ def main():
         elif args.self_test_evidence:
             self_test_evidence()
         elif args.stage:
-            require(all((args.staging_dir, args.team, args.reviewer_id, args.mac_signing_identity,
+            require(all((args.staging_dir, args.release_worktree, args.team, args.reviewer_id, args.mac_signing_identity,
                          args.w3_evidence, args.w3_evidence_sha256, args.w3_build_record,
                          args.expected_verifier_install_sha256)),
                     "Incomplete release staging inputs")
