@@ -16,6 +16,8 @@ use remote_sessions_protocol::wifi_wire::{
     ManagedSession, ManagedTarget, ObserverEvent, ObserverMessage, ObserverScope, ObserverStatus,
     WireError,
 };
+#[cfg(target_os = "macos")]
+use std::{cell::Cell, net::SocketAddr, os::fd::AsRawFd};
 use std::{
     fs,
     future::pending,
@@ -209,6 +211,11 @@ pub(super) trait ObserverAuthority: Send + Sync + 'static {
     fn record_control_recovery(&self, _admission: PasteAdmission) {}
 
     fn writer_submission(&self) -> Option<&Arc<Mutex<()>>>;
+
+    #[cfg(target_os = "macos")]
+    fn attachment_listener_generation(&self) -> Option<Uuid> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -216,6 +223,8 @@ pub(super) struct InstalledObserver {
     engine: Arc<Engine>,
     catalog: CatalogLane,
     listener: Option<Arc<crate::wifi_listener::ListenerControl>>,
+    #[cfg(target_os = "macos")]
+    attachment_listener_generation: Uuid,
 }
 
 impl InstalledObserver {
@@ -225,6 +234,7 @@ impl InstalledObserver {
             engine,
             catalog,
             listener: None,
+            attachment_listener_generation: Uuid::nil(),
         }
     }
 
@@ -239,6 +249,10 @@ impl InstalledObserver {
         listener: Arc<crate::wifi_listener::ListenerControl>,
     ) -> Self {
         self.listener = Some(listener);
+        #[cfg(target_os = "macos")]
+        {
+            self.attachment_listener_generation = Uuid::new_v4();
+        }
         self
     }
 }
@@ -328,6 +342,69 @@ impl ObserverAuthority for InstalledObserver {
     fn writer_submission(&self) -> Option<&Arc<Mutex<()>>> {
         self.listener.as_ref().map(|listener| &listener.submission)
     }
+
+    #[cfg(target_os = "macos")]
+    fn attachment_listener_generation(&self) -> Option<Uuid> {
+        self.listener_live()
+            .then_some(self.attachment_listener_generation)
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+pub(super) struct AttachmentSocket {
+    descriptor: i32,
+    endpoint: SocketAddr,
+    peer_port: u16,
+}
+
+#[cfg(target_os = "macos")]
+tokio::task_local! {
+    // Sample the socket that actually publishes ViewAttached through the encrypted channel.
+    static ATTACHMENT_SOCKET: Cell<Option<AttachmentSocket>>;
+}
+
+#[cfg(target_os = "macos")]
+struct NativeAttachment(serde_json::Value);
+
+#[cfg(target_os = "macos")]
+impl NativeAttachment {
+    fn published(view: &View, connection: [u8; 32], listener: Uuid, socket: AttachmentSocket) -> Self {
+        // The channel epoch is the Noise transcript hash. Log no peer key or payload bytes.
+        let connection_id = format!(
+            "{}{}",
+            Uuid::from_slice(&connection[..16]).unwrap().simple(),
+            Uuid::from_slice(&connection[16..]).unwrap().simple(),
+        );
+        let attachment = Self(serde_json::json!({
+            "session_id": Uuid::from_bytes(view.target.session_id).simple().to_string(),
+            "runtime_id": Uuid::from_bytes(view.target.runtime_id).simple().to_string(),
+            "view_id": Uuid::from_bytes(view.scope.view_id).simple().to_string(),
+            "attachment_epoch": Uuid::from_bytes(view.scope.epoch).simple().to_string(),
+            "connection_id": connection_id,
+            "native_listener_generation": listener.simple().to_string(),
+            "endpoint": socket.endpoint.to_string(),
+            "socket_descriptor": socket.descriptor,
+            "peer_port": socket.peer_port,
+        }));
+        attachment.log("attached");
+        attachment
+    }
+
+    fn log(&self, event: &str) {
+        let message = std::ffi::CString::new(format!("Wi-Fi trial native View {event} {}", self.0))
+            .expect("native View evidence contains only fixed fields");
+        unsafe {
+            nix::libc::syslog(nix::libc::LOG_NOTICE, c"%s".as_ptr(), message.as_ptr());
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for NativeAttachment {
+    fn drop(&mut self) {
+        self.log("retired");
+    }
 }
 
 struct GridOutput {
@@ -354,6 +431,8 @@ struct View {
     grid: GridStream,
     grant: Option<Grant>,
     attachment_lost: AtomicBool,
+    #[cfg(target_os = "macos")]
+    _native_attachment: Option<NativeAttachment>,
 }
 
 impl View {
@@ -382,6 +461,8 @@ impl View {
             grid,
             grant: None,
             attachment_lost: AtomicBool::new(false),
+            #[cfg(target_os = "macos")]
+            _native_attachment: None,
         }
     }
 
@@ -740,6 +821,11 @@ pub(super) struct PeerTransport<S>(Arc<Mutex<TransportRead<S>>>);
 
 pub(super) trait PeerStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {
     fn probe_read(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<Option<u8>>>;
+
+    #[cfg(target_os = "macos")]
+    fn attachment_socket(&self) -> Option<AttachmentSocket> {
+        None
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -751,6 +837,14 @@ impl PeerStream for tokio::net::TcpStream {
             Err(nix::errno::Errno::EAGAIN) => Poll::Pending,
             Err(error) => Poll::Ready(Err(error.into())),
         }
+    }
+
+    fn attachment_socket(&self) -> Option<AttachmentSocket> {
+        Some(AttachmentSocket {
+            descriptor: self.as_raw_fd(),
+            endpoint: self.local_addr().ok()?,
+            peer_port: self.peer_addr().ok()?.port(),
+        })
     }
 }
 
@@ -856,13 +950,20 @@ impl<S: AsyncRead + Unpin> AsyncRead for PeerTransport<S> {
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for PeerTransport<S> {
+impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0.lock().unwrap().stream).poll_write(cx, bytes)
+        let mut transport = self.0.lock().unwrap();
+        #[cfg(target_os = "macos")]
+        let _ = ATTACHMENT_SOCKET.try_with(|sample| {
+            if sample.get().is_none() {
+                sample.set(transport.stream.attachment_socket());
+            }
+        });
+        Pin::new(&mut transport.stream).poll_write(cx, bytes)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
@@ -885,7 +986,7 @@ pub(super) enum ReadState {
     Closed,
 }
 
-pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+pub(super) async fn serve<S: PeerStream>(
     mut channel: Channel<PeerTransport<S>>,
     probe: impl Fn() -> ReadState + Send + Sync + 'static,
     authority: Option<impl ObserverAuthority>,
@@ -1037,6 +1138,27 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         for message in preceding.into_iter().chain(reply) {
             if !trusted() || admission() != RuntimeAdmission::Approved {
                 return Err(WireError::Closed);
+            }
+            #[cfg(target_os = "macos")]
+            if let ObserverMessage::ViewAttached { .. } = message
+                && let Some(listener) = authority.attachment_listener_generation()
+                && let Some(view) = &mut connection.view
+            {
+                let socket = ATTACHMENT_SOCKET
+                    .scope(Cell::new(None), async {
+                        channel.send_observer(message).await?;
+                        Ok::<_, WireError>(ATTACHMENT_SOCKET.with(Cell::get))
+                    })
+                    .await?;
+                if let Some(socket) = socket
+                    && trusted()
+                    && authority.attachment_listener_generation() == Some(listener)
+                {
+                    view._native_attachment = Some(NativeAttachment::published(
+                        view, connection.peer.epoch, listener, socket,
+                    ));
+                }
+                continue;
             }
             channel.send_observer(message).await?;
         }
@@ -2643,6 +2765,8 @@ pub(super) mod tests {
             engine: engine.clone(),
             catalog,
             listener: Some(state.listener.clone()),
+            #[cfg(target_os = "macos")]
+            attachment_listener_generation: Uuid::new_v4(),
         });
         state.writer = Some(engine.clone());
 
