@@ -1845,7 +1845,6 @@ def phone_tool_environment():
 
 def run_phone_command(path, suffix, device, bundle):
     arguments = phone_tool_arguments(suffix, device, bundle, path)
-    # Reserve the output before invoking the tool, including against a concurrent collector.
     os.close(os.open(private_path(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
     output("/usr/bin/xcrun", *arguments, env=phone_tool_environment())
     data = read_evidence(retained_phone_path(path))
@@ -3205,7 +3204,6 @@ class TrialTests(unittest.TestCase):
 
                 @contextmanager
                 def rewrap(observations, first):
-                    # Rewrite every downstream receipt with the updated predecessor digest.
                     with ExitStack() as stack:
                         digest = digests[PHONE_STAGES[first - 1]] if first else None
                         for changed in observations[first:]:
@@ -3240,7 +3238,6 @@ class TrialTests(unittest.TestCase):
                               self.assertRaisesRegex(Hold, "Independently retained codex iPhone collector receipt")):
                             validate(changed)
 
-                # Even a receipt authenticated by the fixture's external pin must fit its live stage.
                 for field_name, value, reason in (
                         ("mac_capture_sha256", macs["after_restart"][1], "mac_capture_sha256 mismatch"),
                         ("boot_session", "c" * 32, "boot_session mismatch"),
@@ -3269,8 +3266,6 @@ class TrialTests(unittest.TestCase):
                           rewrap(changed, 2) as digest, self.assertRaisesRegex(Hold, reason)):
                         validate(changed, digest)
 
-                # Identical exports are valid. Copying an earlier LLDB receipt and relabeling
-                # its stage and launch wrapper leaves its old collector capture identity.
                 lldb_receipt = phone_capture_path(directory, "codex", "lldb.json")
                 replay = load(phone_capture_path(directory, "after_relaunch", "lldb.json"))
                 replay.update(stage="codex", launch_sha256=devices[2]["launch_sha256"])
@@ -3281,7 +3276,6 @@ class TrialTests(unittest.TestCase):
                       self.assertRaisesRegex(Hold, "capture_id mismatch")):
                     validate(changed, digest)
 
-                # Require the live relaunch to return a new PID, even before writing its receipt.
                 stage = "after_relaunch"
                 _, next_mac_stage = PHONE_MAC_WINDOWS[stage]
                 with ExitStack() as stack:
