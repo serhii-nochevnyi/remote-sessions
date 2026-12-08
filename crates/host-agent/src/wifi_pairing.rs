@@ -1,7 +1,7 @@
 use crate::{
     catalog::{WifiPeerStore, wifi_peers},
     model::ProductIssue,
-    wifi_listener::{RuntimeAdmission, WifiListenerIssue},
+    wifi_listener::{ListenerControl, RuntimeAdmission, WifiListenerIssue},
     wifi_observer::{self, ObserverAuthority, PeerStream, ReadState},
 };
 use remote_sessions_protocol::{
@@ -23,6 +23,7 @@ enum Stage {
     Confirmed,
     Approved,
     AwaitingPin,
+    Activating,
     Authorized,
 }
 
@@ -34,6 +35,7 @@ enum Activation {
 
 struct LivePeer {
     id: Uuid,
+    generation: Arc<ListenerControl>,
     key: [u8; 32],
     fingerprint: String,
     expires: Instant,
@@ -56,7 +58,15 @@ pub(super) struct Pairing {
 }
 
 #[cfg(all(test, target_os = "macos"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ActivationPoint {
+    BeforeAdmission,
+    AfterAdmission,
+}
+
+#[cfg(all(test, target_os = "macos"))]
 struct ActivationPause {
+    point: ActivationPoint,
     entered: oneshot::Sender<()>,
     release: oneshot::Receiver<()>,
 }
@@ -71,13 +81,22 @@ impl Pairing {
         }
     }
 
-    pub(super) fn close(&self) {
-        self.live.lock().unwrap().take();
+    pub(super) fn close_generation(&self, generation: &Arc<ListenerControl>) {
+        let mut live = self.live.lock().unwrap();
+        if live
+            .as_ref()
+            .is_some_and(|peer| Arc::ptr_eq(&peer.generation, generation))
+        {
+            live.take();
+        }
     }
 
-    fn retire(&self, id: Uuid) {
+    fn retire(&self, id: Uuid, generation: &Arc<ListenerControl>) {
         let mut live = self.live.lock().unwrap();
-        if live.as_ref().is_some_and(|peer| peer.id == id) {
+        if live
+            .as_ref()
+            .is_some_and(|peer| peer.id == id && Arc::ptr_eq(&peer.generation, generation))
+        {
             live.take();
         }
     }
@@ -190,10 +209,11 @@ impl Pairing {
     async fn finish(
         self: &Arc<Self>,
         id: Uuid,
-        submission: Option<Arc<Mutex<()>>>,
+        generation: &Arc<ListenerControl>,
         probe: impl FnOnce() -> ReadState + Send + 'static,
     ) -> Result<Activation, WireError> {
         let pairing = Arc::clone(self);
+        let pending_generation = Arc::clone(generation);
         let saved = self
             .store
             .run(move |db, cancelled| {
@@ -212,41 +232,63 @@ impl Pairing {
                     return Ok(None);
                 }
                 #[cfg(all(test, target_os = "macos"))]
-                pairing.pause_activation();
-                // Listener retirement takes this fence before closing the live handle.
-                let _submission = submission.as_ref().map(|lock| lock.lock().unwrap());
-                let mut live = pairing.live.lock().unwrap();
-                let Some(peer) =
-                    current(&mut live, id, Stage::AwaitingPin).filter(|_| !cancelled())
-                else {
-                    return Ok(None);
-                };
-                match probe() {
-                    ReadState::Closed => return Ok(None),
-                    // A frame can precede EOF. Let the channel decode it before activation.
-                    ReadState::Data => return Ok(Some(Activation::ReadPending)),
-                    ReadState::Idle => {}
+                pairing.pause_activation(ActivationPoint::BeforeAdmission);
+                {
+                    let _submission = pending_generation.submission.lock().unwrap();
+                    let mut live = pairing.live.lock().unwrap();
+                    let Some(peer) = current(&mut live, id, Stage::AwaitingPin)
+                        .filter(|peer| Arc::ptr_eq(&peer.generation, &pending_generation))
+                    else {
+                        return Ok(None);
+                    };
+                    let read = probe();
+                    if pending_generation.admission() == RuntimeAdmission::Closed
+                        || cancelled()
+                        || Instant::now() >= peer.expires
+                    {
+                        return Ok(None);
+                    }
+                    match read {
+                        ReadState::Closed => return Ok(None),
+                        ReadState::Data => return Ok(Some(Activation::ReadPending)),
+                        ReadState::Idle => {}
+                    }
+                    peer.stage = Stage::Activating;
                 }
-                // The live handle owns activation from this check through commit.
-                // Before this point the writes are only an uncommitted proposal.
+                #[cfg(all(test, target_os = "macos"))]
+                pairing.pause_activation(ActivationPoint::AfterAdmission);
                 wifi_peers::commit(proposal)?;
-                peer.stage = Stage::Authorized;
                 Ok(Some(Activation::Applied))
             })
             .await;
-        if let Ok(Some(outcome)) = saved {
-            return Ok(outcome);
+        match saved {
+            Ok(Some(Activation::ReadPending)) => return Ok(Activation::ReadPending),
+            Ok(Some(Activation::Applied)) => {
+                let _submission = generation.submission.lock().unwrap();
+                let mut live = self.live.lock().unwrap();
+                if generation.admission() != RuntimeAdmission::Closed
+                    && let Some(peer) = current(&mut live, id, Stage::Activating)
+                        .filter(|peer| Arc::ptr_eq(&peer.generation, generation))
+                {
+                    peer.stage = Stage::Authorized;
+                    return Ok(Activation::Applied);
+                }
+            }
+            _ => {}
         }
-        // @invariant: A failed settlement invalidates this exact handle before the caller can continue.
-        self.retire(id);
+        self.retire(id, generation);
         Err(WireError::Closed)
     }
 
     #[cfg(all(test, target_os = "macos"))]
-    pub(super) fn block_activation_fixture(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    pub(super) fn block_activation_fixture(
+        &self,
+        point: ActivationPoint,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (entered, blocked) = oneshot::channel();
         let (release, wait) = oneshot::channel();
         *self.activation_pause.lock().unwrap() = Some(ActivationPause {
+            point,
             entered,
             release: wait,
         });
@@ -254,8 +296,15 @@ impl Pairing {
     }
 
     #[cfg(all(test, target_os = "macos"))]
-    fn pause_activation(&self) {
-        let pause = self.activation_pause.lock().unwrap().take();
+    fn pause_activation(&self, point: ActivationPoint) {
+        let pause = {
+            let mut slot = self.activation_pause.lock().unwrap();
+            if slot.as_ref().is_some_and(|pause| pause.point == point) {
+                slot.take()
+            } else {
+                None
+            }
+        };
         if let Some(pause) = pause {
             let _ = pause.entered.send(());
             let _ = pause.release.blocking_recv();
@@ -310,11 +359,11 @@ fn current(live: &mut Option<LivePeer>, id: Uuid, stage: Stage) -> Option<&mut L
         .filter(|peer| peer.id == id && peer.stage == stage && Instant::now() < peer.expires)
 }
 
-struct Retire(Arc<Pairing>, Uuid);
+struct Retire<'a>(&'a Pairing, Uuid, &'a Arc<ListenerControl>);
 
-impl Drop for Retire {
+impl Drop for Retire<'_> {
     fn drop(&mut self) {
-        self.0.retire(self.1);
+        self.0.retire(self.1, self.2);
     }
 }
 
@@ -322,10 +371,10 @@ pub(super) async fn respond_observer<S: PeerStream>(
     stream: S,
     identity: &StaticIdentity,
     pairing: Arc<Pairing>,
-    admission: impl Fn() -> RuntimeAdmission + Clone + Send + Sync + 'static,
+    generation: Arc<ListenerControl>,
     authority: Option<impl ObserverAuthority>,
 ) -> Result<(), WireError> {
-    if admission() == RuntimeAdmission::Closed {
+    if generation.admission() == RuntimeAdmission::Closed {
         return Err(WireError::Closed);
     }
     let stream = wifi_observer::PeerTransport::new(stream);
@@ -337,17 +386,15 @@ pub(super) async fn respond_observer<S: PeerStream>(
     let id = Uuid::new_v4();
     let key = *channel.peer_static();
     let expires = channel.approval_deadline();
-    let submission = authority
-        .as_ref()
-        .and_then(ObserverAuthority::writer_submission);
     let (cancel, mut retired) = oneshot::channel();
     {
         let mut live = pairing.live.lock().unwrap();
-        if admission() == RuntimeAdmission::Closed || live.is_some() {
+        if generation.admission() == RuntimeAdmission::Closed || live.is_some() {
             return Err(WireError::Closed);
         }
         *live = Some(LivePeer {
             id,
+            generation: generation.clone(),
             key,
             fingerprint: channel.fingerprint(),
             expires,
@@ -355,7 +402,7 @@ pub(super) async fn respond_observer<S: PeerStream>(
             _cancel_on_remove: cancel,
         });
     }
-    let _retire = Retire(Arc::clone(&pairing), id);
+    let _retire = Retire(&pairing, id, &generation);
     tokio::select! {
         biased;
         _ = &mut retired => return Err(WireError::Closed),
@@ -378,14 +425,8 @@ pub(super) async fn respond_observer<S: PeerStream>(
                     return Err(WireError::Message);
                 }
                 loop {
-                    let check_listener = admission.clone();
                     let check_transport = Arc::clone(&probe);
-                    let finish = pairing.finish(id, submission.cloned(), move || {
-                        if check_listener() == RuntimeAdmission::Closed {
-                            return ReadState::Closed;
-                        }
-                        check_transport()
-                    });
+                    let finish = pairing.finish(id, &generation, move || check_transport());
                     // The channel handles heartbeats between activation attempts.
                     match channel.next_observer_event(finish).await? {
                         ObserverEvent::Ready(saved) => {
@@ -397,7 +438,7 @@ pub(super) async fn respond_observer<S: PeerStream>(
                     }
                 }
             }
-            if admission() == RuntimeAdmission::Closed {
+            if generation.admission() == RuntimeAdmission::Closed {
                 return Err(WireError::Closed);
             }
             channel.send(Message::HostHello).await
@@ -409,6 +450,7 @@ pub(super) async fn respond_observer<S: PeerStream>(
         let peer = current(&mut live, id, Stage::Authorized).ok_or(WireError::Closed)?;
         peer.expires = deadline;
     }
+    let admission = || generation.admission();
     tokio::select! {
         biased;
         _ = retired => Err(WireError::Closed),
@@ -420,26 +462,100 @@ pub(super) async fn respond_observer<S: PeerStream>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::time::Duration;
+
+    fn pending_peer(
+        pairing: &Pairing,
+        generation: &Arc<ListenerControl>,
+        key: [u8; 32],
+        expires: Instant,
+    ) -> (Uuid, oneshot::Receiver<()>) {
+        let id = Uuid::new_v4();
+        let (cancel, retired) = oneshot::channel();
+        let mut live = pairing.live.lock().unwrap();
+        assert!(live.is_none());
+        *live = Some(LivePeer {
+            id,
+            generation: generation.clone(),
+            key,
+            fingerprint: "fixture fingerprint".into(),
+            expires,
+            stage: Stage::AwaitingPin,
+            _cancel_on_remove: cancel,
+        });
+        (id, retired)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) struct CatalogFixture {
+        pub(crate) db_path: std::path::PathBuf,
+        pub(crate) lane: crate::catalog::CatalogLane,
+        pub(crate) pairing: Arc<Pairing>,
+        pub(crate) previous: Uuid,
+        _directory: tempfile::TempDir,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl CatalogFixture {
+        const PREVIOUS_KEY: [u8; 32] = [3; 32];
+
+        pub(crate) async fn new() -> Self {
+            use crate::{
+                catalog::{CatalogLane, provision},
+                product_launch::ServiceProfiles,
+            };
+
+            let directory = tempfile::tempdir_in("/tmp").unwrap();
+            let state = directory.path().canonicalize().unwrap().join("state");
+            provision(&state).unwrap();
+            let db_path = state.join("catalog.sqlite3");
+            let lane =
+                CatalogLane::start_fixture(move || Ok(state), ServiceProfiles::new(None), None)
+                    .await
+                    .unwrap();
+            let store = WifiPeerStore::Installed(lane.clone());
+            let previous = store
+                .run(|db, _| {
+                    let tx = wifi_peers::transaction(db)?;
+                    assert!(wifi_peers::approve(&tx, &Self::PREVIOUS_KEY)?);
+                    wifi_peers::commit(tx)?;
+                    wifi_peers::active(db)
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            let pairing = Arc::new(Pairing::new(store));
+            Self {
+                db_path,
+                lane,
+                pairing,
+                previous,
+                _directory: directory,
+            }
+        }
+
+        pub(crate) fn assert_retirement_locks_free(&self, generation: &ListenerControl) {
+            assert!(
+                generation.submission.try_lock().is_ok(),
+                "submission fence held during commit"
+            );
+            assert!(
+                self.pairing.live.try_lock().is_ok(),
+                "live handle lock held during commit"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn expired_pin_acknowledgment_retires_handle_without_approval() {
         let pairing = Arc::new(Pairing::new(WifiPeerStore::memory()));
-        let id = Uuid::new_v4();
-        let (cancel, mut retired) = oneshot::channel();
-        *pairing.live.lock().unwrap() = Some(LivePeer {
-            id,
-            key: [2; 32],
-            fingerprint: "fixture fingerprint".into(),
-            expires: Instant::now(),
-            stage: Stage::AwaitingPin,
-            _cancel_on_remove: cancel,
-        });
+        let generation = Arc::new(ListenerControl::new(None));
+        let (id, mut retired) = pending_peer(&pairing, &generation, [2; 32], Instant::now());
 
         assert_eq!(
-            pairing.finish(id, None, || ReadState::Idle).await,
+            pairing.finish(id, &generation, || ReadState::Idle).await,
             Err(WireError::Closed)
         );
         assert_eq!(
@@ -478,26 +594,23 @@ mod tests {
         assert!(approved.is_some());
 
         let pairing = Arc::new(Pairing::new(store));
-        let (cancel, mut retired) = oneshot::channel();
-        let id = Uuid::new_v4();
+        let generation = Arc::new(ListenerControl::new(None));
         let key = [2; 32];
-        *pairing.live.lock().unwrap() = Some(LivePeer {
-            id,
+        let (id, mut retired) = pending_peer(
+            &pairing,
+            &generation,
             key,
-            fingerprint: "fixture fingerprint".into(),
-            expires: Instant::now() + Duration::from_secs(60),
-            stage: Stage::AwaitingPin,
-            _cancel_on_remove: cancel,
-        });
+            Instant::now() + Duration::from_secs(60),
+        );
 
         assert_eq!(
-            pairing.finish(id, None, || ReadState::Data).await,
+            pairing.finish(id, &generation, || ReadState::Data).await,
             Ok(Activation::ReadPending)
         );
         assert_eq!(pairing.status().handle, Some(id));
         assert_eq!(pairing.paired_phone().await.unwrap(), approved);
         assert_eq!(
-            pairing.finish(id, None, || ReadState::Idle).await,
+            pairing.finish(id, &generation, || ReadState::Idle).await,
             Err(WireError::Closed)
         );
         assert!(pairing.status().handle.is_none());
@@ -507,7 +620,7 @@ mod tests {
         );
         assert!(pairing.peer_key(id, Stage::Authorized).is_none());
         assert_eq!(
-            pairing.finish(id, None, || ReadState::Idle).await,
+            pairing.finish(id, &generation, || ReadState::Idle).await,
             Err(WireError::Closed)
         );
         assert_eq!(pairing.paired_phone().await.unwrap(), approved);
@@ -519,5 +632,210 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn w4_pairing_activation_retirement_order() {
+        use crate::{
+            w4_review_gate::tests::{activate, fixture_gate},
+            wifi_listener::Connections,
+            wifi_observer::InstalledObserver,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+        #[derive(Clone, Copy)]
+        enum BeforeAdmission {
+            StaleHandle,
+            RetiredGeneration,
+            ClosedPeer,
+            BufferedBeforeClose,
+            ReviewLostDuringProbe,
+        }
+
+        #[derive(Clone, Copy)]
+        enum AfterAdmission {
+            RetiredGeneration,
+            ReplacedPeer,
+            UnchangedPeer,
+        }
+
+        const NEW_KEY: [u8; 32] = [2; 32];
+        const SUCCESSOR_KEY: [u8; 32] = [4; 32];
+        let deadline = || Instant::now() + Duration::from_secs(60);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            for case in [
+                BeforeAdmission::StaleHandle,
+                BeforeAdmission::RetiredGeneration,
+                BeforeAdmission::ClosedPeer,
+                BeforeAdmission::BufferedBeforeClose,
+                BeforeAdmission::ReviewLostDuringProbe,
+            ] {
+                let fixture = CatalogFixture::new().await;
+                let pairing = &fixture.pairing;
+                let review = fixture_gate();
+                let review_id = Uuid::new_v4();
+                activate(&review, review_id, Instant::now());
+                let generation = Arc::new(ListenerControl::new(Some(review.clone())));
+                assert!(generation.runtime_live());
+                let (id, _) = pending_peer(pairing, &generation, NEW_KEY, deadline());
+                let (blocked, release) =
+                    pairing.block_activation_fixture(ActivationPoint::BeforeAdmission);
+                let (mut phone, socket) = duplex(16);
+                let mut transport = wifi_observer::PeerTransport::new(socket);
+                tokio::select! {
+                    biased;
+                    _ = transport.read_u8() => panic!("Fixture stream must start idle"),
+                    _ = std::future::ready(()) => {}
+                }
+                let probe = transport.admission_probe();
+                let settling = tokio::spawn({
+                    let pairing = pairing.clone();
+                    let generation = generation.clone();
+                    async move {
+                        pairing.finish(id, &generation, move || {
+                            let read = probe();
+                            if matches!(case, BeforeAdmission::ReviewLostDuringProbe) {
+                                assert!(matches!(read, ReadState::Idle));
+                                review.close(review_id);
+                            }
+                            read
+                        }).await
+                    }
+                });
+                blocked.await.unwrap();
+
+                match case {
+                    BeforeAdmission::StaleHandle => pairing.retire(id, &generation),
+                    BeforeAdmission::RetiredGeneration => {
+                        drop(Connections::<InstalledObserver>::new(
+                            pairing.clone(), generation.clone(), None,
+                        ));
+                    }
+                    BeforeAdmission::ClosedPeer => phone.shutdown().await.unwrap(),
+                    BeforeAdmission::BufferedBeforeClose => {
+                        phone.write_u8(17).await.unwrap();
+                        phone.shutdown().await.unwrap();
+                    }
+                    BeforeAdmission::ReviewLostDuringProbe => {}
+                }
+                release.send(()).unwrap();
+                let result = settling.await.unwrap();
+                if matches!(case, BeforeAdmission::BufferedBeforeClose) {
+                    assert_eq!(result, Ok(Activation::ReadPending));
+                    assert_eq!(pairing.peer_key(id, Stage::AwaitingPin), Some(NEW_KEY));
+                    assert_eq!(transport.read_u8().await.unwrap(), 17);
+                    assert_eq!(transport.read(&mut [0]).await.unwrap(), 0);
+                } else {
+                    assert_eq!(result, Err(WireError::Closed));
+                    assert!(pairing.status().handle.is_none());
+                }
+                assert!(pairing.peer_key(id, Stage::Authorized).is_none());
+                assert_eq!(pairing.paired_phone().await.unwrap(), Some(fixture.previous));
+                assert_eq!(
+                    pairing.store.run(|db, _| wifi_peers::record(db, &NEW_KEY)).await.unwrap(),
+                    None
+                );
+            }
+
+            for (case, fail_commit) in [
+                (AfterAdmission::RetiredGeneration, false),
+                (AfterAdmission::RetiredGeneration, true),
+                (AfterAdmission::ReplacedPeer, false),
+                (AfterAdmission::ReplacedPeer, true),
+                (AfterAdmission::UnchangedPeer, true),
+            ] {
+                let fixture = CatalogFixture::new().await;
+                let pairing = &fixture.pairing;
+                if fail_commit {
+                    pairing.store.run(|db, _| {
+                        db.execute_batch(
+                            "CREATE TEMP TABLE fixture_parent (id INTEGER PRIMARY KEY);
+                             CREATE TEMP TABLE fixture_child (
+                                 parent_id INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED
+                             );
+                             CREATE TEMP TRIGGER fixture_fail_wifi_commit AFTER INSERT ON main.wifi_peers BEGIN
+                                 INSERT INTO fixture_child VALUES (1);
+                             END;",
+                        ).unwrap();
+                        Ok(())
+                    }).await.unwrap();
+                }
+                let generation = Arc::new(ListenerControl::new(None));
+                let (id, mut retired) = pending_peer(pairing, &generation, NEW_KEY, deadline());
+                let (blocked, release) =
+                    pairing.block_activation_fixture(ActivationPoint::AfterAdmission);
+                let settling = tokio::spawn({
+                    let pairing = pairing.clone();
+                    let generation = generation.clone();
+                    async move { pairing.finish(id, &generation, || ReadState::Idle).await }
+                });
+                blocked.await.unwrap();
+                fixture.assert_retirement_locks_free(&generation);
+                assert_eq!(pairing.peer_key(id, Stage::Activating), Some(NEW_KEY));
+
+                let successor_generation = match case {
+                    AfterAdmission::RetiredGeneration => {
+                        drop(Connections::<InstalledObserver>::new(
+                            pairing.clone(),
+                            generation.clone(),
+                            None,
+                        ));
+                        Some(Arc::new(ListenerControl::new(None)))
+                    }
+                    AfterAdmission::ReplacedPeer => {
+                        pairing.retire(id, &generation);
+                        Some(generation.clone())
+                    }
+                    AfterAdmission::UnchangedPeer => None,
+                };
+                let successor = if let Some(successor_generation) = successor_generation {
+                    assert_eq!(retired.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+                    Some(pending_peer(
+                        pairing,
+                        &successor_generation,
+                        SUCCESSOR_KEY,
+                        deadline(),
+                    ))
+                } else {
+                    assert_eq!(retired.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+                    None
+                };
+
+                release.send(()).unwrap();
+                assert_eq!(settling.await.unwrap(), Err(WireError::Closed));
+                assert!(pairing.peer_key(id, Stage::Authorized).is_none());
+                if let Some((successor, mut successor_retired)) = successor {
+                    assert_eq!(
+                        pairing.peer_key(successor, Stage::AwaitingPin),
+                        Some(SUCCESSOR_KEY)
+                    );
+                    assert_eq!(
+                        successor_retired.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    );
+                } else {
+                    assert!(generation.admission() == RuntimeAdmission::ReviewHold);
+                    assert_eq!(retired.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+                    assert!(pairing.live.lock().unwrap().is_none());
+                }
+
+                let db = rusqlite::Connection::open_with_flags(
+                    &fixture.db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                ).unwrap();
+                let active = wifi_peers::active(&db).unwrap().unwrap();
+                assert_eq!(
+                    wifi_peers::record(&db, &CatalogFixture::PREVIOUS_KEY).unwrap(),
+                    Some(!fail_commit)
+                );
+                assert_eq!(
+                    wifi_peers::record(&db, &NEW_KEY).unwrap(),
+                    (!fail_commit).then_some(false)
+                );
+                assert_eq!(active == fixture.previous, fail_commit);
+            }
+        })
+        .await
+        .expect("pairing retirement ordering fixture timed out");
     }
 }

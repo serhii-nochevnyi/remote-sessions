@@ -1673,24 +1673,41 @@ pub(super) mod tests {
         pin: PinStatus,
         capacity: usize,
     ) -> (Channel<DuplexStream>, JoinHandle<Result<(), WireError>>) {
+        let gate = authority.as_ref().map(|_| {
+            let gate = fixture_gate();
+            activate(&gate, Uuid::new_v4(), Instant::now());
+            gate
+        });
+        let generation = Arc::new(ListenerControl::new(gate));
+        connect_in_generation(pairing, host_identity, authority, pin, capacity, generation).await
+    }
+
+    async fn connect_in_generation(
+        pairing: &Arc<Pairing>,
+        host_identity: &Arc<StaticIdentity>,
+        authority: Option<Fixture>,
+        pin: PinStatus,
+        capacity: usize,
+        generation: Arc<ListenerControl>,
+    ) -> (Channel<DuplexStream>, JoinHandle<Result<(), WireError>>) {
         let (phone_stream, host_stream) = duplex(capacity);
         let host_identity = host_identity.clone();
         let pairing = pairing.clone();
         let task = tokio::spawn(async move {
-            let admission = if authority.is_some() {
-                RuntimeAdmission::Approved
-            } else {
-                RuntimeAdmission::ReviewHold
-            };
-            respond_observer(
-                host_stream,
-                &host_identity,
-                pairing,
-                move || admission,
-                authority,
-            )
-            .await
+            respond_observer(host_stream, &host_identity, pairing, generation, authority).await
         });
+        (fixture_phone(phone_stream, pin).await, task)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn fixture_host_identity() -> Arc<StaticIdentity> {
+        Arc::new(load_or_create_identity(&Identity(Slot::HostStatic, 1), Slot::HostStatic).unwrap())
+    }
+
+    pub(crate) async fn fixture_phone(
+        phone_stream: DuplexStream,
+        pin: PinStatus,
+    ) -> Channel<DuplexStream> {
         let keys = Identity(Slot::PhoneStatic, 2);
         let phone_identity = load_or_create_identity(&keys, Slot::PhoneStatic).unwrap();
         let mut phone = Channel::handshake(phone_stream, Role::Phone, &phone_identity)
@@ -1698,7 +1715,7 @@ pub(super) mod tests {
             .unwrap();
         phone.send(Message::PhoneHello(pin)).await.unwrap();
         assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
-        (phone, task)
+        phone
     }
 
     async fn approve_fixture_phone(phone: &mut Channel<DuplexStream>, pairing: &Pairing) {
@@ -1707,7 +1724,7 @@ pub(super) mod tests {
         assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
     }
 
-    async fn prepare_fixture_pin(phone: &mut Channel<DuplexStream>, pairing: &Pairing) {
+    pub(crate) async fn prepare_fixture_pin(phone: &mut Channel<DuplexStream>, pairing: &Pairing) {
         assert_eq!(
             phone.next_pairing_message().await,
             Ok(Message::PairingPending)
@@ -1731,51 +1748,49 @@ pub(super) mod tests {
     #[tokio::test]
     async fn w4_pairing_retirement_before_activation_preserves_previous_approval() {
         use crate::{
-            catalog::{provision, wifi_peers},
-            product_launch::ServiceProfiles,
             wifi_listener::WifiListenerIssue,
+            wifi_pairing::{ActivationPoint, tests::CatalogFixture},
         };
 
         timeout(Duration::from_secs(8), async {
             for retire_listener in [false, true] {
-                let directory = tempfile::tempdir_in("/tmp").unwrap();
-                let state = directory.path().canonicalize().unwrap().join("state");
-                provision(&state).unwrap();
-                let lane =
-                    CatalogLane::start_fixture(move || Ok(state), ServiceProfiles::new(None), None)
-                        .await
-                        .unwrap();
-                let store = WifiPeerStore::Installed(lane);
-                let previous = store
-                    .run(|db, _| {
-                        let tx = wifi_peers::transaction(db)?;
-                        assert!(wifi_peers::approve(&tx, &[3; 32])?);
-                        wifi_peers::commit(tx)?;
-                        wifi_peers::active(db)
-                    })
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let pairing = Arc::new(Pairing::new(store));
-                let (blocked, release) = pairing.block_activation_fixture();
-                let host = Arc::new(
-                    load_or_create_identity(&Identity(Slot::HostStatic, 1), Slot::HostStatic)
-                        .unwrap(),
-                );
-                let (mut phone, served) =
-                    connect(&pairing, &host, None, PinStatus::NeedsHostPin).await;
-                prepare_fixture_pin(&mut phone, &pairing).await;
+                let fixture = CatalogFixture::new().await;
+                let pairing = &fixture.pairing;
+                let previous = fixture.previous;
+                let generation = Arc::new(ListenerControl::new(None));
+                let (blocked, release) =
+                    pairing.block_activation_fixture(ActivationPoint::BeforeAdmission);
+                let host = fixture_host_identity();
+                let (mut phone, served) = connect_in_generation(
+                    pairing,
+                    &host,
+                    None,
+                    PinStatus::NeedsHostPin,
+                    256,
+                    generation.clone(),
+                )
+                .await;
+                prepare_fixture_pin(&mut phone, pairing).await;
                 let handle = pairing.status().handle.unwrap();
                 let fingerprint = phone.fingerprint();
                 phone.send(Message::PinStored).await.unwrap();
                 blocked.await.unwrap();
 
                 if retire_listener {
-                    pairing.close();
+                    drop(Connections::<InstalledObserver>::new(
+                        pairing.clone(),
+                        generation.clone(),
+                        None,
+                    ));
+                    assert_eq!(phone.next_pairing_message().await, Err(WireError::Closed));
                 } else {
                     drop(phone);
                 }
                 assert_eq!(served.await.unwrap(), Err(WireError::Closed));
+                assert_eq!(
+                    generation.admission() == RuntimeAdmission::Closed,
+                    retire_listener
+                );
                 assert!(pairing.status().handle.is_none());
                 assert!(matches!(
                     pairing.decide(handle, &fingerprint, true),
@@ -1785,8 +1800,8 @@ pub(super) mod tests {
                 assert_eq!(pairing.paired_phone().await.unwrap(), Some(previous));
 
                 let (mut fresh, served) =
-                    connect(&pairing, &host, None, PinStatus::NeedsHostPin).await;
-                approve_fixture_phone(&mut fresh, &pairing).await;
+                    connect(pairing, &host, None, PinStatus::NeedsHostPin).await;
+                approve_fixture_phone(&mut fresh, pairing).await;
                 let saved = pairing.paired_phone().await.unwrap().unwrap();
                 assert_ne!(saved, previous);
                 drop(fresh);
@@ -1798,7 +1813,7 @@ pub(super) mod tests {
                     Err(WifiListenerIssue::PairingNotPending)
                 ));
                 let (mut pinned, served) =
-                    connect(&pairing, &host, None, PinStatus::PinnedMatch).await;
+                    connect(pairing, &host, None, PinStatus::PinnedMatch).await;
                 assert_eq!(pinned.next_pairing_message().await, Ok(Message::HostHello));
                 assert!(pairing.status().handle.is_none());
                 drop(pinned);
