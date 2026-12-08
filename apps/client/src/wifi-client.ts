@@ -10,7 +10,7 @@ export type WifiOwnerRequest = { readonly op: "status" | "disable" }
   | { readonly op: "enable"; readonly selection: WifiAddress }
   | { readonly op: "approve" | "deny"; readonly handle: string; readonly fingerprint: string }
   | { readonly op: "revoke"; readonly device_id: string };
-type WifiOwnerGeneration = { readonly instance: string; readonly revision: number };
+export type WifiOwnerGeneration = { readonly instance: string; readonly revision: number };
 
 const wifiOwnerIssues = [
   "address_unavailable", "already_enabled", "bind_failed", "interface_lost", "listener_failed",
@@ -90,8 +90,16 @@ function parseWifiOwnerStatus(value: unknown): WifiOwnerStatus {
 }
 
 export function createWifiOwnerClient(call: WifiInvoke = invokeNative) {
-  return async (request: WifiOwnerRequest, ownerGeneration?: WifiOwnerGeneration): Promise<WifiOwnerStatus> =>
-    parseWifiOwnerStatus(await call("wifi_owner_listener", ownerGeneration ? { request, ownerGeneration } : { request }));
+  return async (request: WifiOwnerRequest, ownerGeneration?: WifiOwnerGeneration): Promise<WifiOwnerStatus> => {
+    const args = ownerGeneration ? { request, ownerGeneration } : { request };
+    const reply = parseWifiOwnerStatus(await call("wifi_owner_listener", args));
+    const generation = reply.generation;
+    if (request.op === "enable" && ownerGeneration && (!generation ||
+      generation.instance !== ownerGeneration.instance || generation.revision !== ownerGeneration.revision)) {
+      throw new Error("Wi-Fi owner action was interrupted");
+    }
+    return reply;
+  };
 }
 
 export const wifiOwnerClient = createWifiOwnerClient();

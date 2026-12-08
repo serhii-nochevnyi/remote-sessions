@@ -1049,10 +1049,11 @@ mod macos {
         ) -> Result<Vec<u8>> {
             if matches!(request.wifi_owner, WifiOwnerRequest::Enable { .. }) {
                 anyhow::ensure!(
-                    request.owner_generation == Some(WifiOwnerGeneration {
-                        instance: self.instance,
-                        revision,
-                    }),
+                    revision == self.revision()
+                        && request.owner_generation == Some(WifiOwnerGeneration {
+                            instance: self.instance,
+                            revision,
+                        }),
                     "Wi-Fi owner action was interrupted"
                 );
             }
@@ -1690,33 +1691,43 @@ pub(crate) mod tests {
                 wifi_owner: enable(),
                 owner_generation: Some(before.owner_generation),
             };
-            let delayed = crate::exchange::<_, Response>(&directory, &delayed_request);
-            let endpoint = Some(SocketAddrV4::new(selection.address, PORT));
-            let opened = wifi_owner_request(&directory, enable(), Some(before.owner_generation))
-                .await
-                .unwrap();
-            assert_eq!(opened.endpoint, endpoint);
+            let mut enable_frame = serde_json::to_vec(&delayed_request).unwrap();
+            enable_frame.push(b'\n');
+            let (release_delayed, wait_delayed) = oneshot::channel();
+            let delayed_directory = directory.clone();
+            let delayed = tokio::spawn(async move {
+                wait_delayed.await.unwrap();
+                crate::exchange::<_, Response>(&delayed_directory, &delayed_request).await
+            });
 
             let mut late_reply = connect_agent(&directory).await.unwrap();
-            late_reply
-                .write_all(b"{\"wifi_owner\":{\"op\":\"status\"}}\n")
-                .await
-                .unwrap();
+            late_reply.write_all(&enable_frame).await.unwrap();
             late_reply.readable().await.unwrap();
+            assert_eq!(observations.borrow().binds.len(), 1);
             let disabled = wifi_owner_request(&directory, WifiOwnerRequest::Disable {}, None)
                 .await
                 .unwrap();
             assert_eq!(disabled.endpoint, None);
             assert_eq!(disabled.issue, None);
-            assert_ne!(disabled.owner_generation, before.owner_generation);
+            assert_eq!(
+                disabled.owner_generation.instance,
+                before.owner_generation.instance
+            );
+            assert_eq!(
+                disabled.owner_generation.revision,
+                before.owner_generation.revision + 1
+            );
             assert_eq!(observations.borrow().closes, ["listener"]);
+            release_delayed.send(()).unwrap();
 
             let old = read_frame(&mut late_reply, RESPONSE_LIMIT).await.unwrap();
             let old: OwnerEnvelope<WifiOwnerReply> = serde_json::from_slice(&old).unwrap();
+            let endpoint = Some(SocketAddrV4::new(selection.address, PORT));
             assert_eq!(old.wifi_owner.endpoint, endpoint);
+            assert_eq!(old.wifi_owner.issue, None);
             assert_eq!(old.wifi_owner.owner_generation, before.owner_generation);
             assert!(matches!(
-                delayed.await.unwrap(),
+                delayed.await.unwrap().unwrap(),
                 Response::Error { message } if message == "Wi-Fi owner action was interrupted"
             ));
             let closed = wifi_owner_request(&directory, WifiOwnerRequest::Status {}, None)
