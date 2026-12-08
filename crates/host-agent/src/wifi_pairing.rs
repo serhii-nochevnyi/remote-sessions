@@ -388,7 +388,7 @@ impl Pairing {
 }
 
 fn approved_phone_id(db: &Connection, key: &[u8; 32]) -> Option<Uuid> {
-    // Diagnostics are evidence for the trial grader. Admission uses the catalog decisions above.
+    // @security: Record the approved identity for trial evidence without changing admission.
     let id: String = db
         .query_row(
             "SELECT device_id FROM wifi_peers WHERE public_key = ?1 AND revoked = 0",

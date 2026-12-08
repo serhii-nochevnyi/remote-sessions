@@ -1048,8 +1048,8 @@ pub mod wifi {
                 fn syslog(priority: c_int, format: *const c_char, ...);
             }
 
-            // Hash only the authenticated public static key. A pinned_match comes from
-            // the Keychain comparison in drive, before any approval or pin write.
+            // @security: Hash the authenticated public identity. The pin status comes from
+            // the Keychain comparison before pairing can write a pin.
             let mut digest = [0; 32];
             unsafe { CC_SHA256(host.as_ptr(), host.len() as u32, digest.as_mut_ptr()) };
             let pin_status = match pin {
