@@ -5333,11 +5333,21 @@ impl Engine {
         Ok(sample)
     }
 
-    async fn sample_provider(&self, before: &GeometryReadback) -> Result<ProviderSample> {
-        let (sample, device) = self.measure_provider(before)?;
-        let after = self
+    async fn sample_provider(
+        &self,
+        before: &GeometryReadback,
+    ) -> (Option<GeometryReadback>, Result<ProviderSample>) {
+        let (sample, device) = match self.measure_provider(before) {
+            Ok(measurement) => measurement,
+            Err(error) => return (None, Err(error)),
+        };
+        let after = match self
             .geometry(before.target.runtime_id, &before.target.pane)
-            .await?;
+            .await
+        {
+            Ok(after) => after,
+            Err(error) => return (None, Err(error)),
+        };
         #[cfg(test)]
         let after = match self
             .wifi_writer_fixture
@@ -5350,7 +5360,8 @@ impl Engine {
             },
             None => after,
         };
-        Self::verify_provider_sample(before, &after, sample, device)
+        let sample = Self::verify_provider_sample(before, &after, sample, device);
+        (Some(after), sample)
     }
 
     async fn observe_terminal_scope(
@@ -7030,11 +7041,11 @@ impl Engine {
             owner: Uuid::new_v4(),
         };
         let after = self.rotate_epoch_checked(&read, epoch, check).await?;
-        let provider = self.sample_provider(&after).await;
+        let (provider_read, provider) = self.sample_provider(&after).await;
         let native = terminal.is_some();
         let token = with_wifi_submission(
             check,
-            &after,
+            provider_read.as_ref().unwrap_or(&after),
             WriterCheckKind::PublishLease,
             |_| self.owners(),
             |mut owners| {
@@ -8437,10 +8448,10 @@ impl Engine {
                     agent_epoch: self.agent_epoch,
                     view_id,
                 };
-                let sample = self.sample_provider(&read).await.ok();
+                let (_, sample) = self.sample_provider(&read).await;
                 self.remember_historical_view(&terminal, proof.as_ref());
                 Ok(Response::TerminalOpened {
-                    status: read.status(terminal, sample),
+                    status: read.status(terminal, sample.ok()),
                 })
             }
             Request::AcquireTerminal { terminal } => {
