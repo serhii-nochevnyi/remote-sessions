@@ -66,7 +66,7 @@ mod w4_review_gate {
         review: Option<Review>,
         connection: Mutex<Option<Connection>>,
         retired: Notify,
-        clock: fn(Instant, Instant) -> Instant,
+        clock: fn(Instant) -> Instant,
     }
 
     impl Gate {
@@ -75,7 +75,7 @@ mod w4_review_gate {
                 review,
                 connection: Mutex::new(None),
                 retired: Notify::new(),
-                clock: |sample, started| sample + started.elapsed(),
+                clock: |_| Instant::now(),
             }
         }
 
@@ -98,15 +98,17 @@ mod w4_review_gate {
 
         fn update<T>(
             &self,
-            id: Uuid,
-            now: Instant,
+            expected_id: Option<Uuid>,
+            sample: Instant,
             operation: impl FnOnce(&mut Connection, Instant) -> Option<T>,
         ) -> Option<T> {
-            let started = Instant::now();
             let mut slot = self.connection.lock().unwrap();
-            let connection = slot.as_mut().filter(|connection| connection.id == id)?;
+            let connection = slot
+                .as_mut()
+                .filter(|connection| expected_id.is_none_or(|id| connection.id == id))?;
             let same_guest = (connection.verify)() == Some(connection.guest);
-            let now = (self.clock)(now, started);
+            // @invariant: Sample after locking and guest verification so both delays count toward expiry.
+            let now = (self.clock)(sample);
             if same_guest
                 && connection.active.is_none_or(|(expiry, _)| now < expiry)
                 && let Some(result) = operation(connection, now)
@@ -124,7 +126,7 @@ mod w4_review_gate {
             now: Instant,
             random: impl FnOnce() -> [u8; 32],
         ) -> Option<Challenge> {
-            self.update(id, now, |connection, now| {
+            self.update(Some(id), now, |connection, now| {
                 if connection.pending.is_some()
                     || connection.active.is_some_and(|(_, latest)| now >= latest)
                 {
@@ -143,7 +145,7 @@ mod w4_review_gate {
         }
 
         fn admit(&self, id: Uuid, now: Instant, response: Challenge) -> Option<()> {
-            self.update(id, now, |connection, now| {
+            self.update(Some(id), now, |connection, now| {
                 let pending = connection.pending.take()?;
                 if now >= pending.deadline || response != pending.challenge {
                     return None;
@@ -158,9 +160,10 @@ mod w4_review_gate {
         }
 
         pub(super) fn current(&self, now: Instant) -> Option<Uuid> {
-            let id = self.connection.lock().unwrap().as_ref()?.id;
-            self.update(id, now, |connection, _| Some(connection.active.map(|_| id)))
-                .flatten()
+            self.update(None, now, |connection, _| {
+                Some(connection.active.map(|_| connection.id))
+            })
+            .flatten()
         }
 
         #[cfg(target_os = "macos")]
@@ -182,8 +185,8 @@ mod w4_review_gate {
         use super::*;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        pub(crate) fn fixture_gate() -> Arc<Gate> {
-            let mut gate = Gate::new(Some(Review {
+        fn fixture_review() -> Review {
+            Review {
                 repository: "owner/repository".into(),
                 pr: 13,
                 base_ref: "main".into(),
@@ -194,8 +197,12 @@ mod w4_review_gate {
                 archive_sha256: "archive".into(),
                 artifact_ref: "sealed".into(),
                 artifact_sha256: "artifact digest".into(),
-            }));
-            gate.clock = |sample, _| sample;
+            }
+        }
+
+        pub(crate) fn fixture_gate() -> Arc<Gate> {
+            let mut gate = Gate::new(Some(fixture_review()));
+            gate.clock = |sample| sample;
             Arc::new(gate)
         }
 
@@ -203,6 +210,113 @@ mod w4_review_gate {
             gate.connect(id, Arc::new(|| Some([1; 8]))).unwrap();
             let challenge = gate.challenge(id, now, || [3; 32]).unwrap();
             gate.admit(id, now, challenge).unwrap();
+        }
+
+        #[tokio::test]
+        async fn w4_review_guard_expiry_at_admission() {
+            use crate::wifi_listener::ListenerControl;
+            #[cfg(target_os = "macos")]
+            use crate::{
+                engine::Engine,
+                wifi_observer::{InstalledObserver, ObserverAuthority},
+                wifi_pairing::tests::CatalogFixture,
+            };
+            use std::{sync::mpsc, thread};
+
+            let ordinary = ListenerControl::new(Some(Arc::new(Gate::new(None))));
+            assert!(!ordinary.runtime_live());
+
+            #[cfg(target_os = "macos")]
+            let catalog = CatalogFixture::new().await;
+            let gate = Arc::new(Gate::new(Some(fixture_review())));
+            let id = Uuid::from_u128(1);
+            activate(&gate, id, Instant::now());
+            let listener = Arc::new(ListenerControl::new(Some(gate.clone())));
+            assert!(listener.runtime_live());
+
+            #[cfg(target_os = "macos")]
+            let authority = InstalledObserver::for_listener(
+                Arc::new(Engine::new("unused-tmux".into(), "unused-socket".into())),
+                catalog.lane.clone(),
+            )
+            .with_listener_control(listener.clone());
+            #[cfg(target_os = "macos")]
+            {
+                authority
+                    .inventory(None)
+                    .await
+                    .expect("active reviewed guard denied Runtime inventory");
+                assert!(authority.control().is_some());
+            }
+
+            thread::scope(|scope| {
+                let mut slot = gate.connection.lock().unwrap();
+                let (started, waiting) = mpsc::channel();
+                let lookup_gate = gate.as_ref();
+                let lookup = scope.spawn(move || {
+                    let requested_at = Instant::now();
+                    assert!(lookup_gate.connection.try_lock().is_err());
+                    started.send(requested_at).unwrap();
+                    lookup_gate.current(requested_at)
+                });
+                let requested_at = waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+                let deadline = requested_at + Duration::from_millis(100);
+                slot.as_mut().unwrap().active.as_mut().unwrap().0 = deadline;
+                while Instant::now() < deadline {
+                    thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                }
+                drop(slot);
+                assert_eq!(lookup.join().unwrap(), None, "expired guard admitted");
+            });
+
+            assert!(gate.connection.lock().unwrap().is_none());
+            assert!(!listener.listening.load(Ordering::Acquire));
+            #[cfg(target_os = "macos")]
+            {
+                let error = authority
+                    .inventory(None)
+                    .await
+                    .err()
+                    .expect("expired guard returned Runtime metadata");
+                assert_eq!(error.to_string(), "Reviewed Wi-Fi listener unavailable");
+                assert!(authority.control().is_none());
+            }
+
+            let replacement = Uuid::from_u128(2);
+            activate(&gate, replacement, Instant::now());
+            assert_eq!(gate.current(Instant::now()), Some(replacement));
+            assert!(!listener.runtime_live());
+            assert!(!listener.listening.load(Ordering::Acquire));
+        }
+
+        #[test]
+        fn w4_review_guard_expiry_at_admission_after_guest_verification() {
+            use std::{sync::OnceLock, thread};
+
+            let gate = Gate::new(Some(fixture_review()));
+            let id = Uuid::from_u128(1);
+            let expiry = Arc::new(OnceLock::<Instant>::new());
+            let verify: Verify = {
+                let expiry = expiry.clone();
+                Arc::new(move || {
+                    if let Some(deadline) = expiry.get() {
+                        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                    }
+                    Some([1; 8])
+                })
+            };
+            gate.connect(id, verify).unwrap();
+            let now = Instant::now();
+            let challenge = gate.challenge(id, now, || [3; 32]).unwrap();
+            assert_eq!(gate.admit(id, now, challenge), Some(()));
+
+            let requested_at = Instant::now();
+            let deadline = requested_at + Duration::from_millis(100);
+            gate.connection.lock().unwrap().as_mut().unwrap().active = Some((deadline, deadline));
+            expiry.set(deadline).unwrap();
+
+            assert_eq!(gate.current(requested_at), None, "expired guard admitted");
+            assert!(gate.connection.lock().unwrap().is_none());
         }
 
         #[tokio::test]
