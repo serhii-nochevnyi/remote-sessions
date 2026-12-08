@@ -1267,14 +1267,17 @@ pub(crate) mod tests {
             time::timeout,
         };
 
-        struct LoopbackPlatform(FakePlatform);
+        struct LoopbackPlatform {
+            interface: FakePlatform,
+            bound_endpoint: Rc<Cell<Option<SocketAddrV4>>>,
+        }
 
         impl Platform for LoopbackPlatform {
             type Listener = TcpListener;
             type Stream = TcpStream;
 
             fn interfaces(&mut self) -> Vec<InterfaceAddress> {
-                self.0.interfaces()
+                self.interface.interfaces()
             }
 
             fn bind(
@@ -1284,9 +1287,12 @@ pub(crate) mod tests {
                 let socket = TcpSocket::new_v4()?;
                 socket.bind((Ipv4Addr::LOCALHOST, 0).into())?;
                 let listener = socket.listen(8)?;
-                let endpoint =
-                    SocketAddrV4::new(interface.selection.address, listener.local_addr()?.port());
-                self.0
+                let SocketAddr::V4(loopback) = listener.local_addr()? else {
+                    return Err(io::Error::other("expected an IPv4 listener"));
+                };
+                self.bound_endpoint.set(Some(loopback));
+                let endpoint = SocketAddrV4::new(interface.selection.address, loopback.port());
+                self.interface
                     .observations
                     .borrow_mut()
                     .binds
@@ -1303,8 +1309,12 @@ pub(crate) mod tests {
             let catalog = CatalogFixture::new().await;
             let (fixture, selection) = fixture();
             let observations = fixture.platform.observations.clone();
-            let supervisor =
-                Supervisor::new(LoopbackPlatform(fixture.platform), catalog.pairing.clone());
+            let bound_endpoint = Rc::new(Cell::new(None));
+            let platform = LoopbackPlatform {
+                interface: fixture.platform,
+                bound_endpoint: bound_endpoint.clone(),
+            };
+            let supervisor = Supervisor::new(platform, catalog.pairing.clone());
             let (requests, receiver) = owner_channel(1, None);
             let host = fixture_host_identity();
             let exercise = async {
@@ -1322,14 +1332,23 @@ pub(crate) mod tests {
                 let enable = || WifiOwnerRequest::Enable {
                     selection: selection.clone(),
                 };
+                let closed = request(WifiOwnerRequest::Status {}).await;
+                assert_eq!(closed.endpoint, None);
+                assert_eq!(closed.issue, None);
+                assert_eq!(closed.paired_phone, None);
+                assert!(bound_endpoint.get().is_none());
+
                 let enabled = request(enable()).await;
+                let loopback = bound_endpoint.get().expect("fixture bound a real socket");
                 let endpoint = enabled
                     .endpoint
                     .expect("Enable reported the bound endpoint");
-                assert_eq!(*endpoint.ip(), selection.address);
+                assert_eq!(
+                    endpoint,
+                    SocketAddrV4::new(selection.address, loopback.port())
+                );
                 assert_eq!(enabled.issue, None);
                 assert_eq!(enabled.paired_phone, None);
-                let loopback = SocketAddrV4::new(Ipv4Addr::LOCALHOST, endpoint.port());
                 drop(TcpStream::connect(loopback).await.unwrap());
 
                 let mut revoke = requests
