@@ -254,7 +254,6 @@ mod w4_review_gate {
                     lookup_gate.current(requested_at)
                 });
                 let requested_at = waiting.recv_timeout(Duration::from_secs(5)).unwrap();
-                // Shorten the fixture's active lifetime while holding the decision lock.
                 let deadline = requested_at + Duration::from_millis(100);
                 slot.as_mut().unwrap().active.as_mut().unwrap().0 = deadline;
                 while Instant::now() < deadline {
