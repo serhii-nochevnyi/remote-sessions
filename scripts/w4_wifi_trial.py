@@ -2552,7 +2552,6 @@ class TrialTests(unittest.TestCase):
         with self.assertRaisesRegex(Hold, "administrator's release kit"):
             retained_release_authority()
 
-        # A long iOS init must not leave the signing build relying on an earlier review.
         with tempfile.TemporaryDirectory(prefix="w4-phone-signing-") as temporary:
             source_dir = Path(temporary)
             ios = source_dir / "apps/client/src-tauri"
