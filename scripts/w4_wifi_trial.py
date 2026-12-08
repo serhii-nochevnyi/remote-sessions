@@ -31,13 +31,13 @@ import uuid
 
 if __package__:
     from .build_installed_mac import (APP, bundle_executable, package_reviewed_assets, private_path,
-                                      sha256, stage, validate_bundle, write_private)
+                                      reviewed_entries, sha256, stage, validate_bundle, write_private)
 else:
 # @contract: isolated Python omits the script directory; the release kit owns this sibling.
     if sys.flags.isolated:
         sys.path.append(str(Path(__file__).absolute().parent))
     from build_installed_mac import (APP, bundle_executable, package_reviewed_assets, private_path,
-                                     sha256, stage, validate_bundle, write_private)
+                                     reviewed_entries, sha256, stage, validate_bundle, write_private)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -290,7 +290,8 @@ def git(worktree, env, *args, **kwargs):
 
 
 def api(tools, resource):
-    return decode(output(tools / "bin/gh", "api", "--hostname", "github.com", resource, env=env_for(tools)))
+    return decode(output(tools / "bin/gh", "api", "--hostname", "github.com", resource,
+                         cwd=tools, env=env_for(tools)))
 
 
 def retained_entry(path, *, directory, writable_parent=False):
@@ -331,7 +332,7 @@ def retained_helper(app):
     return contents / "Helpers/w4-review-helper"
 
 
-def stage_verifier_bundle(codex, tools, expected_digest):
+def verifier_bundle_digests(codex, expected_digest):
     install = codex / "shipyard"
     install_record = codex / "agents/.shipyard-manifest.json"
     manifest = load_retained(install_record, expected_digest, "release-authorized verifier installation")
@@ -345,48 +346,53 @@ def stage_verifier_bundle(codex, tools, expected_digest):
     digests = {}
     for name in field(manifest, "bundle_files"):
         relative = Path(string(name, "installed verifier file"))
-        require(not relative.is_absolute() and ".." not in relative.parts,
+        require(relative.parts and not relative.is_absolute() and ".." not in relative.parts,
                 "Invalid installed verifier file")
         if relative.parts[0] not in ("scripts", "references"):
             continue
+        require(name == relative.as_posix() and name not in digests, "Invalid installed verifier bundle entry")
+        digests[name] = hexadecimal(field(bundle_digests, name), 32, "installed verifier file").hex()
+    require({"scripts/gate-trailer.cjs", "scripts/phase-code-review.cjs"} <= digests.keys(),
+            "Canonical review scripts unavailable")
+    return digests
+
+
+def stage_verifier_bundle(codex, tools, expected_digest):
+    install = codex / "shipyard"
+    digests = verifier_bundle_digests(codex, expected_digest)
+    for relative, digest in digests.items():
         origin = install / relative
         target = tools / relative
         require(origin.is_file() and origin.resolve(strict=True) == origin and not target.exists(),
                 "Invalid installed verifier bundle entry")
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(origin, target)
-        digest = hexadecimal(field(bundle_digests, name), 32, "installed verifier file").hex()
         match_hash(sha256(target), digest, 32, "installed verifier file")
-        digests[name] = digest
-    scripts = tools / "scripts"
-    require(all((scripts / name).is_file()
-                for name in ("gate-trailer.cjs", "phase-code-review.cjs")), "Canonical review scripts unavailable")
     return digests
 
 
-def stage_tools(directory, expected_digest):
-    """Snapshot the authenticated verifier bundle and its fixed native entry points."""
-    tools = directory / "W4Verifier"
-    digests = stage_verifier_bundle(home_directory() / ".codex", tools, expected_digest)
-    binaries = tools / "bin"
-    binaries.mkdir()
-    for name in ("gh", "node"):
-        origin = Path("/usr/local/bin") / name
-        for path in reversed(origin.parents):
-            retained_entry(path, directory=True)
-        retained_entry(origin, directory=False)
-        target = binaries / name
-        digests[f"bin/{name}"] = sha256(origin)
-        shutil.copy2(origin, target)
-        match_hash(sha256(target), digests[f"bin/{name}"], 32, "staged native verifier tool")
-        linked = output("/usr/bin/otool", "-arch", "arm64", "-L", origin).decode().splitlines()
+def retained_release_tools(tools, expected_digest):
+    digests = verifier_bundle_digests(home_directory() / ".codex", expected_digest)
+    binaries = ("bin/gh", "bin/node")
+    files = set()
+    for path, mode in reviewed_entries(tools):
+        directory = path == tools or stat.S_ISDIR(mode)
+        retained_entry(path, directory=directory)
+        if not directory:
+            files.add(path.relative_to(tools).as_posix())
+    require(files == digests.keys() | set(binaries), "Administrator's verifier tool tree differs from the release kit")
+    for name, digest in digests.items():
+        match_hash(sha256(tools / name), digest, 32, "retained verifier file")
+    for name in binaries:
+        binary = tools / name
+        linked = output("/usr/bin/otool", "-arch", "arm64", "-L", binary).decode().splitlines()
         require(len(linked) > 1 and all(line.strip().startswith(("/usr/lib/", "/System/Library/"))
                     for line in linked[1:]), "Release verifier executable has external library dependencies")
-        verify_code(origin)
-        if name == "node":
-            require(output(origin, "--version", env=env_for(tools)).startswith(b"v24."),
-                    "Use administrator-managed Node 24 for the review verifier")
-    return tools, digests
+        verify_code(binary)
+        digests[name] = sha256(binary)
+    require(output(tools / "bin/node", "--version", env=env_for(tools)).startswith(b"v24."),
+            "Use administrator-managed Node 24 for the review verifier")
+    return digests
 
 
 def require_landed_w3(landed, base, head, git_effect):
@@ -590,7 +596,7 @@ def archive_mac_app(app, archive, team):
     return staged, {**archived_identity, "artifact_sha256": digest}
 
 
-def build_mac(source, review, helper, tools, requirement):
+def build_mac(source, review, helper, tools, requirement, recheck):
     target = source / "target"
     env = {**os.environ, "CARGO_TARGET_DIR": str(target)}
     for key in ("RS_W4_REVIEW_STAMP", "RS_W4_HELPER_REQUIREMENT", "APPLE_SIGNING_IDENTITY",
@@ -603,6 +609,7 @@ def build_mac(source, review, helper, tools, requirement):
     agent = target / "aarch64-apple-darwin/release/host-agent"
     with tempfile.TemporaryDirectory(prefix="mac-build-", dir=source.parent) as directory:
         overlay = stage(Path(directory), agent, source / "config/tmux.conf")
+        recheck()
         run("npm", "run", "tauri", "--", "build", "--bundles", "app", "--config", str(overlay), "--", "--locked",
             cwd=source, env=env)
         app = target / "release/bundle/macos" / APP
@@ -663,9 +670,10 @@ def retained_release_authority():
     return authority
 
 
-def authorize_live_review(authority, settings, scratch, tools):
-    result = subprocess.run([authority], input=json.dumps(settings).encode(), cwd=scratch,
-                            env=env_for(tools), stdout=subprocess.PIPE, timeout=90)
+def authorize_live_review(authority, settings):
+    kit = authority.parent
+    result = subprocess.run([authority], input=json.dumps(settings).encode(), cwd=kit,
+                            env=env_for(kit / "W4Verifier"), stdout=subprocess.PIPE, timeout=90)
     require(result.returncode == 0, "External live review authority rejected staging")
     require(len(result.stdout) <= RELEASE_AUTHORIZATION_LIMIT, "External live review authorization exceeds its bound")
     try:
@@ -689,10 +697,11 @@ def stage_release(args):
     worktree = args.release_worktree.resolve(strict=True)
     require(staging != worktree and worktree not in staging.parents,
             "Use a private staging directory outside the candidate checkout")
+    tools = authority.parent / "W4Verifier"
+    tool_digests = retained_release_tools(tools, verifier_install_sha256)
 
     with tempfile.TemporaryDirectory(prefix="w4-release-", dir=staging) as temporary:
         scratch = Path(temporary)
-        tools, tool_digests = stage_tools(scratch, verifier_install_sha256)
         source, graph, archive, w3_commit = live_source(worktree, tools)
         w3 = validated_w3(args.w3_evidence, args.w3_evidence_sha256, args.w3_build_record)
         require(git(worktree, env_for(tools), "rev-parse", f"{w3['revision']}^{{tree}}").decode().strip()
@@ -713,7 +722,7 @@ def stage_release(args):
 
         def authenticate(actual):
             require(actual == source, "The reviewed archive became stale")
-            return authorize_live_review(authority, settings, scratch, tools)
+            return authorize_live_review(authority, settings)
 
         def prepare_preflight(review):
             archive_path.write_bytes(archive)
@@ -721,9 +730,11 @@ def stage_release(args):
             extracted.mkdir()
             with tarfile.open(archive_path) as tar:
                 tar.extractall(extracted, filter="data")
+            preflight_tools = scratch / "W4Verifier"
+            shutil.copytree(tools, preflight_tools)
             preflight = build_swift(extracted, scratch, "preflight", {**settings, "review": review},
                                     mode="W4_PREFLIGHT")
-            return lambda: decode(output(preflight, cwd=scratch, env=env_for(tools), timeout=90))
+            return lambda: decode(output(preflight, cwd=scratch, env=env_for(preflight_tools), timeout=90))
 
         def candidates(review, recheck):
             run("/usr/bin/xcodebuild", "-version")
@@ -731,6 +742,7 @@ def stage_release(args):
             installed = output("rustup", "target", "list", "--installed", cwd=extracted).decode().splitlines()
             require("aarch64-apple-ios" in installed, "Missing Apple iOS arm64 Rust target")
             require(output("node", "--version").startswith(b"v24."), "Use Node 24 for the locked product build")
+            recheck()
             signer = build_swift(extracted, scratch, "candidate-signer", mode="W4_BINDING_SIGNER")
             recheck()
             with candidate_signer(signer) as (public_key, sign):
@@ -744,9 +756,10 @@ def stage_release(args):
                 requirement = apple_requirement(HELPER, team, helper_signature["cdhash"])
                 verify_code(helper, requirement=requirement)
 
+                recheck()
                 run("npm", "ci", cwd=extracted)
                 recheck()
-                app = build_mac(extracted, review, helper, tools, requirement)
+                app = build_mac(extracted, review, helper, tools, requirement, recheck)
                 agent = app / "Contents/Resources/host-agent"
                 sign_mac_release(agent, args.mac_signing_identity, recheck, identifier=AGENT)
                 sign_mac_release(app, args.mac_signing_identity, recheck)
@@ -2435,7 +2448,7 @@ class TrialTests(unittest.TestCase):
         authorization = authorization_fixture(review, now + 600)
         authority = RELEASE_KIT / "w4-release-authority"
         scratch = Path("/private/release-scratch")
-        tools = scratch / "W4Verifier"
+        tools = RELEASE_KIT / "W4Verifier"
 
         def attempt(*receipts, snapshots=(), candidate_review=review, status=0, hold=None, expected):
             effects = []
@@ -2456,7 +2469,8 @@ class TrialTests(unittest.TestCase):
                         effects.append("sign app")
                     return subprocess.CompletedProcess(argv, 0)
                 self.assertEqual(argv, [authority])
-                self.assertEqual(kwargs["cwd"], scratch)
+                self.assertEqual(kwargs["cwd"], RELEASE_KIT)
+                self.assertEqual(kwargs["env"]["PATH"], f"{tools / 'bin'}:/usr/bin:/bin")
                 self.assertEqual(decode(kwargs["input"]), {"source": source})
                 effects.append("external")
                 receipt = next(responses, authorization)
@@ -2483,7 +2497,7 @@ class TrialTests(unittest.TestCase):
             def release():
                 candidate, receipt, recheck = reviewed_stage(
                     lambda: next(live, source),
-                    lambda actual: authorize_live_review(authority, {"source": actual}, scratch, tools),
+                    lambda actual: authorize_live_review(authority, {"source": actual}),
                     prepare_preflight, stage, authorization["reviewer_id"],
                 )
                 recheck()
@@ -2533,6 +2547,8 @@ class TrialTests(unittest.TestCase):
         changed_review = {**review, "artifact_sha256": "0" * 64}
         attempt(authorization, authorization, {**authorization, "review": changed_review},
                 hold="review or independent approval changed", expected=preflight + external)
+        attempt(authorization, authorization, {**authorization, "review": {**review, "artifact_ref": "/other.json"}},
+                hold="review or independent approval changed", expected=preflight + external)
         attempt(authorization, authorization, {**authorization, "approval_id": 457},
                 hold="review or independent approval changed", expected=preflight + external)
         attempt(authorization, authorization, {**authorization, "approval_body_sha256": "0" * 64},
@@ -2547,10 +2563,52 @@ class TrialTests(unittest.TestCase):
         for missing in (None, {}, review):
             attempt(missing, hold="Missing external live review authorization", expected=external)
         attempt(b"{", hold="Invalid external live review authorization", expected=external)
+        attempt(b'{"review": {}, "review": {}}', hold="Invalid external live review authorization", expected=external)
         attempt(b" " * (RELEASE_AUTHORIZATION_LIMIT + 1), hold="authorization exceeds its bound", expected=external)
         attempt(status=2, hold="External live review authority rejected staging", expected=external)
         with self.assertRaisesRegex(Hold, "administrator's release kit"):
             retained_release_authority()
+
+        with tempfile.TemporaryDirectory(prefix="w4-verifier-custody-") as temporary:
+            writable = Path(temporary) / "W4Verifier"
+            writable.mkdir()
+            writable.chmod(0o777)
+            with (patch(f"{__name__}.verifier_bundle_digests", return_value={}),
+                  patch(f"{__name__}.output") as invoke):
+                with self.assertRaisesRegex(Hold, "administrator-owned installation"):
+                    retained_release_tools(writable, "0" * 64)
+                invoke.assert_not_called()
+            script = "scripts/phase-code-review.cjs"
+            for name in (script, "bin/gh", "bin/node"):
+                path = writable / name
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(b"fixture verifier tool")
+            pin = {script: sha256(writable / script)}
+            tool_output = (b"fixture tool:\n\t/usr/lib/libSystem.B.dylib\n",) * 2 + (b"v24.0.0\n",)
+            with (patch(f"{__name__}.verifier_bundle_digests", side_effect=lambda *_: pin.copy()),
+                  patch(f"{__name__}.retained_entry"), patch(f"{__name__}.verify_code"),
+                  patch(f"{__name__}.output", side_effect=tool_output) as invoke):
+                self.assertEqual(retained_release_tools(writable, "0" * 64),
+                                 {name: sha256(writable / name) for name in (script, "bin/gh", "bin/node")})
+                invoke.reset_mock()
+                (writable / script).write_bytes(b"different verifier tool")
+                with self.assertRaisesRegex(Hold, "retained verifier file mismatch"):
+                    retained_release_tools(writable, "0" * 64)
+                invoke.assert_not_called()
+
+        with tempfile.TemporaryDirectory(prefix="w4-mac-signing-") as temporary:
+            source_dir = Path(temporary) / "source"
+            with (patch(f"{__name__}.run") as invoke,
+                  patch(f"{__name__}.stage", return_value=source_dir / "overlay.json")):
+                def expired_after_agent_build():
+                    invoke.assert_called_once()
+                    self.assertEqual(invoke.call_args.args[:2], ("cargo", "build"))
+                    raise Hold("External independent approval is stale")
+
+                with self.assertRaisesRegex(Hold, "approval is stale"):
+                    build_mac(source_dir, review, scratch / "helper", tools, "fixture requirement",
+                              expired_after_agent_build)
+                invoke.assert_called_once()
 
         with tempfile.TemporaryDirectory(prefix="w4-phone-signing-") as temporary:
             source_dir = Path(temporary)

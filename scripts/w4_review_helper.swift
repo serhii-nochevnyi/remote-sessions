@@ -419,17 +419,17 @@ private final class Verifier {
     let settings: Settings
     let tools: URL
     let home: String
-    private let installed: Bool
+    private let retainedTools: Bool
 
-    init(settings: Settings, executable: URL, installed: Bool, stagingTools: URL? = nil) throws {
+    init(settings: Settings, executable: URL, installed: Bool, authorityTools: URL? = nil) throws {
         self.settings = settings
-        self.installed = installed
+        self.retainedTools = installed || authorityTools != nil
         guard geteuid() != 0, let account = getpwuid(geteuid()), let dir = account.pointee.pw_dir
         else { throw Hold("A logged-in release account is required") }
         self.home = String(cString: dir)
         let parent = executable.deletingLastPathComponent()
         if !installed {
-            self.tools = stagingTools ?? parent.appendingPathComponent("W4Verifier", isDirectory: true)
+            self.tools = authorityTools ?? parent.appendingPathComponent("W4Verifier", isDirectory: true)
         } else {
             let contents = parent.deletingLastPathComponent()
             self.tools = contents.appendingPathComponent("Resources/W4Verifier", isDirectory: true)
@@ -452,13 +452,15 @@ private final class Verifier {
 
     private func run(_ tool: Tool, _ args: [String], limit: Int = 2 * 1024 * 1024) throws -> Data {
         let child = Process()
+        child.currentDirectoryURL = URL(fileURLWithPath: settings.worktree, isDirectory: true)
         switch tool {
-        case .gh: child.executableURL = tools.appendingPathComponent("bin/gh")
+        case .gh:
+            child.executableURL = tools.appendingPathComponent("bin/gh")
+            child.currentDirectoryURL = tools
         case .node: child.executableURL = tools.appendingPathComponent("bin/node")
         case .git: child.executableURL = URL(fileURLWithPath: "/usr/bin/git")
         }
         child.arguments = args
-        child.currentDirectoryURL = URL(fileURLWithPath: settings.worktree, isDirectory: true)
         let boundary = Data(nodeModuleBoundary.utf8).base64EncodedString()
         child.environment = [
             "PATH": tools.appendingPathComponent("bin").path + ":/usr/bin:/bin",
@@ -557,7 +559,7 @@ private final class Verifier {
             try require(matches(oid, #"\A[0-9a-f]{40}\z"#), "Invalid source object ID")
         }
         try require(matches(source.archive_sha256, #"\A[0-9a-f]{64}\z"#), "Invalid archive digest")
-        try verifyTools(retained: installed)
+        try verifyTools(retained: retainedTools)
         let path = "repos/\(repository)/pulls/\(source.pr)"
         let repo: Repository = try api("repos/\(repository)")
         let pull: Pull = try api(path)
@@ -619,12 +621,12 @@ private final class Verifier {
             && latestApproval.author_association == approval.author_association
             && latestApproval.submitted_at == approval.submitted_at,
             "Independent approval changed during verification")
-        let lastDigest = try hash(artifact, max: 16 * 1024 * 1024)
-        try require(lastDigest == sealed, "The sealed review changed during verification")
         let currentRepo: Repository = try api("repos/\(repository)")
         let latest: Pull = try api(path)
         try require(latest == pull, "The live PR changed during verification")
         try validateLive(latest, repo: currentRepo)
+        let lastDigest = try hash(artifact, max: 16 * 1024 * 1024)
+        try require(lastDigest == sealed, "The sealed review changed during verification")
         try require(approvalData.expires_at.timeIntervalSinceNow > hostGuardLifetime,
             "Independent approval cannot cover the host guard lifetime")
         return ReleaseAuthorization(review: reviewed, reviewer_id: approval.user.id, approval_id: approval.id,
@@ -717,9 +719,8 @@ private func authorizeRelease(executable: URL) throws {
     let settings = try decoder.decode(Settings.self, from: configuration)
     try require(settings.review == nil && settings.candidate_binding_public_key == nil,
         "External authorization must start from live source without a candidate review or signing key")
-    let tools = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
-        .appendingPathComponent("W4Verifier", isDirectory: true)
-    let verifier = try Verifier(settings: settings, executable: executable, installed: false, stagingTools: tools)
+    let tools = kit.appendingPathComponent("W4Verifier", isDirectory: true)
+    let verifier = try Verifier(settings: settings, executable: executable, installed: false, authorityTools: tools)
     let result = try JSONEncoder().encode(verifier.authenticate())
     try FileHandle.standardOutput.write(contentsOf: result + Data([10]))
 }

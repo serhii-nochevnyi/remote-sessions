@@ -6,7 +6,7 @@ Keep the trial on HOLD until current review, the staged signatures, administrato
 
 - Confirm the landed Phase 3 integration commit is an ancestor of both the live integration base and the exact Phase 4 candidate head. The Phase 3 baseline includes the original installed-service proof and installed acceptance tooling. Retain the actual passing W3 installed report, its independently retained digest, and the matching build record for the tested revision and tree. The tracked W3 report can be a HOLD record. Use the installed acceptance procedure to obtain the real PASS. [Phase 3 integration](https://github.com/serhii-nochevnyi/remote-sessions/pull/190) · [Service proof](https://github.com/serhii-nochevnyi/remote-sessions/pull/184) · [Acceptance tooling](https://github.com/serhii-nochevnyi/remote-sessions/pull/189) · [Installed Mac workflow](LOCAL-DESKTOP-WORKFLOW.md)
 - Use full Xcode, the iPhoneOS SDK, the Rust arm64 iOS target, an authorized Apple signing team, its Mac signing identity, and a development provisioning profile for the selected arm64 iPhone. Confirm the phone is paired to Xcode with Developer Mode and record its model and iOS version/build. Use the release Mac's device help to confirm each devicectl flag and result field. [Apple device tooling](https://developer.apple.com/documentation/xcode/interacting-with-devices-using-the-command-line)
-- Use the authorized release account with read access to authenticated Shipyard architecture and code review records. Its canonical installation lives under `~/.codex/shipyard`. Obtain `W4_VERIFIER_INSTALL_SHA256` from the release authority's independently retained record of the approved `~/.codex/agents/.shipyard-manifest.json` bytes for this installation. The local manifest and matching verifier files alone cannot establish provenance. Staging checks the retained digest before using the manifest's file digests, then seals the verified snapshot with the candidate. Use administrator-managed, signed standalone arm64-capable node and gh in `/usr/local/bin` with system library dependencies only. Authenticate gh to the canonical GitHub repository through its normal account configuration. The source build uses Node 24, the checked-in npm lock and the pinned Rust toolchain.
+- Use the authorized release account with read access to authenticated Shipyard architecture and code review records. Its canonical installation lives under `~/.codex/shipyard`. Obtain `W4_VERIFIER_INSTALL_SHA256` from the release authority's independently retained record of the approved `~/.codex/agents/.shipyard-manifest.json` bytes for this installation. The local manifest and matching verifier files alone cannot establish provenance. Provision the verifier from that pinned installation and retain it under administrator custody in the release kit. Use administrator-managed, signed standalone arm64-capable node and gh in `/usr/local/bin` with system library dependencies only. Authenticate gh to the canonical GitHub repository through its normal account configuration. The source build uses Node 24, the checked-in npm lock and the pinned Rust toolchain.
 - Use one release account and retain its private ~/Library/Application Support/Remote Sessions W4 Release/iphone-build-numbers ledger across candidates. The 1000.* build namespace is reserved for this bundle's trial. Each allocation consumes a build number, including when a later validation fails.
 - Review the locked `snow` 0.10.3 baseline and its transitive dependencies for the exact candidate. Advisory RUSTSEC-2026-0626 rules out the originally drafted 0.10.0 candidate.
 
@@ -53,9 +53,9 @@ The release authority designates the independent reviewer by GitHub numeric user
 
 ### Provision the release kit
 
-Have the release authority approve and supply a separate copy of the staging entry point, its Python dependency and the Swift verifier source for the administrator to install. Vouch for that copy independently of the PR being staged. Use a protected release checkout or separately retained, reviewed kit supplied by the release authority. Candidate checkout and archive paths are build inputs and cannot supply the staging entry point, its dependencies, the authority binary, or the expected verifier installation digest.
+Have the release authority approve and supply a separate copy of the staging entry point, its Python dependency and the Swift verifier source for the administrator to install. Vouch for that copy independently of the PR being staged. Use a protected release checkout or separately retained, reviewed kit supplied by the release authority. The release kit owns the staging entry point, authority binary and all tools that produce the authorization. The independently supplied verifier installation digest pins the scripts and references used by those tools.
 
-From the approved release kit source, compile and install the authority binary on the arm64 Mac. `W4_AUTHORIZED_KIT_SOURCE` names the approved source root. Install into a clean `/Library/RemoteSessionsW4ReleaseKit` with only the files shown below and clear any inherited extended ACLs from the kit. Use a release-authorized absolute Python 3.12 or later executable outside the candidate checkout.
+From the approved release kit source, compile and install the authority binary on the arm64 Mac. `W4_AUTHORIZED_KIT_SOURCE` names the approved source root. Set `W4_RELEASE_PYTHON` to the release-authorized absolute Python 3.12 or later executable outside the candidate checkout. Install into a clean `/Library/RemoteSessionsW4ReleaseKit` from private provisioning scratch. Run the Python snapshot step as the release account so it reads the intended verifier installation. Before copying the native binaries, inspect `/bin/ls -ldeOn / /usr /usr/local /usr/local/bin /usr/local/bin/node /usr/local/bin/gh` using the custody criteria below.
 
 ~~~sh
 W4_RELEASE_KIT=/Library/RemoteSessionsW4ReleaseKit
@@ -68,6 +68,25 @@ sudo /usr/bin/install -o root -g wheel -m 0555 "$W4_KIT_BUILD/w4-release-authori
 sudo /usr/bin/install -o root -g wheel -m 0444 \
   "$W4_AUTHORIZED_KIT_SOURCE/scripts/w4_wifi_trial.py" \
   "$W4_AUTHORIZED_KIT_SOURCE/scripts/build_installed_mac.py" "$W4_RELEASE_KIT/scripts/"
+
+"$W4_RELEASE_PYTHON" -I -S - "$W4_RELEASE_KIT" "$W4_KIT_BUILD" "$W4_VERIFIER_INSTALL_SHA256" <<'PY'
+from pathlib import Path
+import sys
+
+kit, scratch, pin = sys.argv[1:]
+sys.path.append(str(Path(kit) / "scripts"))
+from w4_wifi_trial import home_directory, stage_verifier_bundle
+
+stage_verifier_bundle(home_directory() / ".codex", Path(scratch) / "W4Verifier", pin)
+PY
+
+sudo /bin/cp -R "$W4_KIT_BUILD/W4Verifier" "$W4_RELEASE_KIT/W4Verifier"
+sudo /usr/sbin/chown -R root:wheel "$W4_RELEASE_KIT/W4Verifier"
+sudo /bin/chmod -R a+rX,go-w "$W4_RELEASE_KIT/W4Verifier"
+sudo /usr/bin/install -d -o root -g wheel -m 0755 "$W4_RELEASE_KIT/W4Verifier/bin"
+sudo /usr/bin/install -o root -g wheel -m 0555 \
+  /usr/local/bin/node /usr/local/bin/gh "$W4_RELEASE_KIT/W4Verifier/bin/"
+sudo /bin/chmod -RN "$W4_RELEASE_KIT"
 ~~~
 
 ## Stage and install
@@ -81,11 +100,12 @@ W4_EVIDENCE=$(mktemp -d "${TMPDIR%/}/w4-evidence.XXXXXXXX")
   "$W4_RELEASE_KIT/scripts/w4_wifi_trial.py" "$W4_RELEASE_KIT/scripts/build_installed_mac.py" \
   "$W4_RELEASE_KIT/w4-release-authority" /usr /usr/local /usr/local/bin \
   /usr/local/bin/node /usr/local/bin/gh > "$W4_EVIDENCE/staging-tool-custody.txt" 2>&1
+/bin/ls -lReOn "$W4_RELEASE_KIT/W4Verifier" >> "$W4_EVIDENCE/staging-tool-custody.txt" 2>&1
 ~~~
 
-Before launching the stager, inspect the saved listing. Each directory and tool entry must have owner UID `0`, no group or other write bit, and no extended ACL. The path components must be real directories. The scripts and executables must be regular files with one hard link. A symlink or an unreadable entry is HOLD. Keep the checkout and its Git metadata under the release account's control. The stager also verifies the signatures and arm64 system-only library dependencies of `node` and `gh`, and checks that Node is version 24.
+Before launching the stager, inspect the saved listing. Each directory and tool entry must have owner UID `0`, no group or other write bit, and no extended ACL. The path components must be real directories. The scripts and executables must be regular files with one hard link. A symlink or an unreadable entry is HOLD. Keep the checkout and its Git metadata under the release account's control. The stager checks the kit's verifier tree against the pinned file digests and verifies the signatures and arm64 system-only library dependencies of the installed `node` and `gh` copies. It checks that Node is version 24.
 
-Set `W4_RELEASE_WORKTREE` to the absolute path of the clean candidate checkout and `W4_RELEASE_PYTHON` to the approved interpreter. Use absolute paths for the retained W3 report and build record. Run the stager from outside the candidate checkout as the unprivileged release account.
+Set `W4_RELEASE_WORKTREE` to the absolute path of the clean candidate checkout. Use absolute paths for the retained W3 report and build record. Run the stager from outside the candidate checkout as the unprivileged release account.
 
 ~~~sh
 W4_STAGE=$(mktemp -d "${TMPDIR%/}/w4-stage.XXXXXXXX")
@@ -100,9 +120,9 @@ W4_STAGE=$(mktemp -d "${TMPDIR%/}/w4-stage.XXXXXXXX")
 )
 ~~~
 
-Before extracting the archive or compiling and running candidate preflight, the stager invokes the administrator-installed verifier. The verifier checks its own installation path and custody, then authenticates the live open PR, base and head refs and commits, tree, archive digest, sealed review path and digest, and exact independent GitHub approval. It passes the resulting authorization directly to the release stager. The candidate preflight must agree with the sealed review in that authorization.
+Before extracting the archive or compiling and running candidate preflight, the stager invokes the administrator-installed verifier. The verifier checks the custody and identity of its own installation and tool tree, then authenticates the live open PR, base and head refs and commits, tree, archive digest, sealed review path and digest, and exact independent GitHub approval. It passes the resulting authorization directly to the release stager over the subprocess output pipe. Candidate preflight gets a private copy of the verifier tools and must agree with the sealed review in the authorization. Every external recheck runs the tools in the administrator-owned kit.
 
-The release kit runs the Mac build and packaging steps using its own Python code. It rechecks the same live authorization immediately before signing the helper, agent and Mac app, and before starting the signing-capable iOS build. It checks again before publishing the completed candidate directory. A missing or malformed authorization, a moved ref, a changed review or approval, or an approval too close to expiry results in HOLD. Obtain current review and approval before attempting a new stage. The release account runs approved build steps with its own local access, so keep its checkout, tools, scratch space and signing setup under release custody throughout staging.
+The release kit runs the Mac build and packaging steps using its own Python code. It rechecks the same live authorization before Mac bundling, immediately before signing the helper, agent and Mac app, and before starting the signing-capable iOS build. It checks again before publishing the completed candidate directory. A missing or malformed authorization, a moved ref, a changed review or approval, or an approval too close to expiry results in HOLD. Obtain current review and approval before attempting a new stage. The release account runs approved build steps with its own local access, so keep its checkout, tools, scratch space and signing setup under release custody throughout staging.
 
 Set `CANDIDATE` and `CANDIDATE_MANIFEST_SHA256` from the successful staging output. Independently retain the manifest digest together with the staged Mac artifact and private `release-record.json` before installation. The release record includes `live_review_authorization` with the reviewed tuple, reviewer ID, approval ID, approval body SHA-256 and UTC expiry in Unix seconds. This record documents the successful exchange. Each stage obtains fresh authorization from the protected verifier. The signed Mac helper still checks installed identity and refreshes the live review during operation. The pinned Tauri iOS CLI generates the signed arm64 development IPA in the private source extraction.
 
