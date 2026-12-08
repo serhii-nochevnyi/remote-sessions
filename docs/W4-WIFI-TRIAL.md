@@ -206,7 +206,7 @@ xcrun devicectl device install app --device "$DEVICE" "$PHONE_APP"
 
 ## Observe the installed service and signed guard
 
-Use this shell function with the original retained manifest digest. Each capture writes a new record in private scratch.
+Use these shell functions with the original retained manifest digest. Each capture writes a fresh `mac-<stage>.json` in the same private evidence directory. Keep the listener off and the signed helper stopped for `before_restart`.
 
 ~~~sh
 w4() {
@@ -222,7 +222,24 @@ capture_mac() {
 capture_mac before_restart
 ~~~
 
-The collector resolves the actual launchd job and PID, reads the kernel's CS_OPS_CDHASH, samples process start with proc_pidinfo and resolves the executable with proc_pidpath. It verifies the installed bundle and the actual service executable against the staged arm64 identity, including both copies of the packaged agent bytes, then rechecks the PID, start, live CDHash and path after the bind sample. Repeat each sample against the new PID after restart. [XNU code-signing operations](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/codesign.h) · [Apple code signature hashes](https://developer.apple.com/documentation/technotes/tn3126-inside-code-signing-hashes)
+Collect the Mac stages in this order. The Guard column shows which guard must be active at each capture. Repeated guard names require the same helper process and guard channel.
+
+| Capture | Guard |
+| --- | --- |
+| `before_restart` | none |
+| `helper_enabled` | probe guard |
+| `helper_terminated` | none |
+| `keychain_denied` | Claude guard |
+| `claude_before` | Claude guard |
+| `claude_enabled` | Claude guard |
+| `after_restart` | none |
+| `claude_resumed` | resumed Claude guard |
+| `claude_disabled` | resumed Claude guard |
+| `codex_before` | Codex guard |
+| `codex_enabled` | Codex guard |
+| `codex_disabled` | Codex guard |
+
+The collector resolves the actual launchd job and PID, reads the kernel's CS_OPS_CDHASH, samples process start with proc_pidinfo and resolves the executable with proc_pidpath. It verifies the installed bundle and the actual service executable against the staged arm64 identity, including both copies of the packaged agent bytes, then rechecks the PID, start, live CDHash and path after the bind sample. Use the PID from `before_restart` as `AGENT_PID` for the diagnostic commands before the restart. [XNU code-signing operations](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/codesign.h) · [Apple code signature hashes](https://developer.apple.com/documentation/technotes/tn3126-inside-code-signing-hashes)
 
 ~~~sh
 launchctl print "gui/$(id -u)/dev.remotesessions.app.host-agent"
@@ -248,11 +265,15 @@ with socket.socket(socket.AF_UNIX) as sock:
 PY
 ~~~
 
-Run the installed helper as the logged-in release account in a separate Terminal session and require both activation and refresh messages. On Mac explicitly select the private Wi-Fi address and enable the listener. Capture helper_enabled and confirm only the selected IPv4 address and displayed port are listening. End the helper with Ctrl-C and capture helper_terminated. Confirm the listener closed, guard access ceased, and the existing Mac View remained usable. Record the signed helper identity and these outcomes. Restart the helper immediately before each provider run and after the agent restart. Any review failure, channel loss or guard expiry closes admission and requires a fresh review check and explicit owner enable.
+For each helper start, use the installed launcher below in a separate Terminal session as the logged-in release account without `sudo`. Define `w4` there with the same candidate, retained manifest digest and installed app path. Wait for both activation and refresh messages before continuing.
 
 ~~~sh
 w4 --start-installed --installed-mac "$MAC_APP"
 ~~~
+
+Start the probe helper with the listener off. On Mac explicitly select the private Wi-Fi address and enable the listener. Run `capture_mac helper_enabled` and confirm only the selected IPv4 address and displayed port are listening. With Wi-Fi still enabled, end the probe helper with Ctrl-C. Wait for the helper to exit and for the listener to close on its own, then run `capture_mac helper_terminated`. Confirm that guard access ceased and the existing Mac View remained usable. Record the signed helper identity and these outcomes.
+
+Start a new signed helper for the Keychain-denial check after capturing `helper_terminated`. Use the same installed launcher for that start at step 1 below. Any review failure, unexpected channel loss or guard expiry closes admission and requires a fresh review check and explicit owner enable.
 
 ## Independently observe the signed iPhone app
 
@@ -346,26 +367,46 @@ Keep the original `phone-<stage>.json` receipt and exact `phone-<stage>-apps.jso
 
 ## Perform both owner journeys
 
-After every listener enable, read the current IPv4 address and port in the Mac's **Private Wi-Fi** panel and enter that endpoint on the foreground iPhone. The port can change when enabling Wi-Fi again, including after the agent restarts. For an ordinary pinned connection, use **Connect**, or use **Reconnect to the same Runtime** when the current phone app launch remembers that target.
+After each successful provider listener enable, read the current IPv4 address and port in the Mac's **Private Wi-Fi** panel and enter that endpoint on the foreground iPhone. The port can change when enabling Wi-Fi again, including after the agent restarts. For an ordinary pinned connection, use **Connect**, or use **Reconnect to the same Runtime** when the current phone app launch remembers that target.
 
 For each phone View, open **View identifiers** (`Ідентифікатори перегляду`) below the terminal after observing its redraw. Record the live Session, Runtime, View and attachment epoch from that attachment. Record the Session and Runtime independently on Mac before the journey. Write IDs as 32 lowercase hexadecimal characters, omitting UUID hyphens where applicable. Keep the observations in private evidence storage.
 
-1. **Keychain denial before trust.** Start the signed helper with the listener disabled. For a cold load, lock the login Keychain before a fresh enable attempt, while the signed guard is active, and attempt to connect from the signed iPhone. Confirm the installed agent emitted “Wi-Fi trial host-static native Keychain read: AccessDenied”. Record the emitting PID and process start and run `capture_mac keychain_denied` while that same process is still installed and running. Verify zero Session/Runtime metadata, Views, grants and bound listeners. Retain the redacted observation as described below, then restore normal login Keychain access and use a fresh connection.
-2. **Claude Code.** Use a disposable Runtime already created on Mac. Record the original Session and Runtime identity. Capture the claude phone observation and claude_before Mac bind. Enable the selected private Wi-Fi address and capture claude_enabled. The foreground phone enters the displayed address. Record local-network permission, reachability and no inventory before approval. Compare both live fingerprints. Confirm on iPhone, then use Mac's exact pending connection approval. Open a read-only View of that existing Runtime and observe redraw. Deliberately acquire control. On an empty disposable line type one x without Enter and observe it once as delivery evidence.
-3. **Disconnect and reconnect.** Confirm the Mac View and managed tmux Runtime survive. Edit the unsent line locally without submitting. Reconnect from iPhone to the same Session and Runtime. Record the Session, Runtime, View and epoch from the new phone attachment. Verify a fresh View and epoch, redraw, no second Runtime, no replay, and control still unclaimed.
-4. **Restart and recover the same trust.** Keep both native Keychain states and the Mac's approved phone record intact. Record the original redacted approved phone identity and the persisted host pin match. Restart the installed agent with the command below. Capture `after_restart` before restarting the signed helper and enabling the listener. The new PID and start time must match the same staged agent and the existing tmux Runtime must survive. Fully terminate and relaunch the iPhone app and capture `after_relaunch` from that phone. Reactivate the helper, explicitly enable Wi-Fi, and enter the newly displayed endpoint on iPhone. Use **Connect** and open the existing Claude Code Runtime from the inventory. Verify the same Mac-approved phone identity and acceptance of the original persisted host pin with no new pairing prompt or approval. Record the redacted before/after identities and pin status. While the relaunched phone's View is open and control is unclaimed, record all four identifiers from **View identifiers** and capture `claude_resumed` on Mac. Link the attachment to that bind's PID, start time and endpoint and the `after_relaunch` launch identity. The Session and Runtime must match the original. The View and epoch must each differ from both earlier attachments. Disable Wi-Fi and capture `claude_disabled`.
-5. **Codex.** Use the second disposable Mac-created Runtime. Start a fresh signed-helper guard and capture `codex` on the same phone and `codex_before` on Mac. Enable Wi-Fi, capture `codex_enabled`, and enter the newly displayed endpoint on iPhone. If iPhone is still connected, deliberately disconnect it. With the phone disconnected, tap **Re-pair** (`Створити пару заново`) for the same Mac. This clears the iPhone's host pin and retains its own Keychain identity. Compare the new live fingerprint on both devices, confirm it on iPhone, and approve that exact pending connection on Mac. Verify that inventory remains closed until approval. Repeat the read-only, deliberate-control, non-submitting marker, disconnect and pinned reconnect observations. Disable Wi-Fi and capture `codex_disabled`. Revoke the trial pairing from Mac and confirm normal Mac-local use and both tmux Runtimes.
+1. **Keychain denial before trust.** With the listener off after `helper_terminated`, use the installed launcher once to start the Claude helper. With its guard active, lock the login Keychain before a fresh enable attempt to force a cold read. Confirm the enable fails. Attempt to connect from the signed iPhone and verify that it cannot connect or obtain Session/Runtime metadata, Views or grants. Confirm the installed agent emitted “Wi-Fi trial host-static native Keychain read: AccessDenied”.
 
-~~~sh
-/usr/bin/log show --last 5m --predicate "processIdentifier == $AGENT_PID AND eventMessage CONTAINS 'host-static native Keychain read: AccessDenied'"
-launchctl kickstart -k "gui/$(id -u)/dev.remotesessions.app.host-agent"
-~~~
+   ~~~sh
+   /usr/bin/log show --last 5m --predicate "processIdentifier == $AGENT_PID AND eventMessage CONTAINS 'host-static native Keychain read: AccessDenied'"
+   ~~~
+
+   Record the emitting PID and process start and run `capture_mac keychain_denied` while that same agent is still running. Verify that no listener is bound. Retain the redacted observation as described below, then restore normal login Keychain access while leaving the helper running. Keep that same helper and guard through `keychain_denied`, `claude_before`, and `claude_enabled`.
+
+2. **Claude Code.** Use a disposable Runtime already created on Mac. Record the original Session and Runtime identity. Capture the `claude` phone observation. With the listener still off after Keychain recovery, run `capture_mac claude_before`. Explicitly enable the selected private Wi-Fi address, run `capture_mac claude_enabled`, and make a fresh connection from the foreground iPhone to the displayed endpoint. Record local-network permission, reachability and no inventory before approval. Compare both live fingerprints. Confirm on iPhone, then use Mac's exact pending connection approval. Open a read-only View of that existing Runtime and observe redraw. Deliberately acquire control. On an empty disposable line type one x without Enter and observe it once as delivery evidence.
+3. **Disconnect and reconnect.** Confirm the Mac View and managed tmux Runtime survive. Edit the unsent line locally without submitting. Reconnect from iPhone to the same Session and Runtime. Record the Session, Runtime, View and epoch from the new phone attachment. Verify a fresh View and epoch, redraw, no second Runtime, no replay, and control still unclaimed.
+4. **Restart and recover the same trust.** Keep both native Keychain states and the Mac's approved phone record intact. Record the original redacted approved phone identity and the persisted host pin match. Keep the Claude listener enabled until the installed agent restarts. Leave the Claude helper running when you issue the restart.
+
+   ~~~sh
+   launchctl kickstart -k "gui/$(id -u)/dev.remotesessions.app.host-agent"
+   ~~~
+
+   After the agent restarts, wait for the old helper to exit. If it is still running, end it with Ctrl-C before the capture. Capture `after_restart` with the listener off and no active guard, then start the replacement Claude helper. Before using the installed launcher for that start, confirm the capture shows a new PID and process start for the same staged agent and verify that the existing tmux Runtime survived. Keep that replacement guard through `claude_resumed` and `claude_disabled`.
+
+   Fully terminate and relaunch the iPhone app and capture `after_relaunch` from that phone. Explicitly enable Wi-Fi and enter the newly displayed endpoint on iPhone. Use **Connect** and open the existing Claude Code Runtime from the inventory. Verify the same Mac-approved phone identity and acceptance of the original persisted host pin with no new pairing prompt or approval. Record the redacted before/after identities and pin status. While the relaunched phone's View is open and control is unclaimed, record all four identifiers from **View identifiers** and run `capture_mac claude_resumed`. Link the attachment to that bind's PID, start time and endpoint and the `after_relaunch` launch identity. The Session and Runtime must match the original. The View and epoch must each differ from both earlier attachments. Disable Wi-Fi and run `capture_mac claude_disabled` with the replacement helper still running.
+
+5. **Codex.** Use the second disposable Mac-created Runtime. After `claude_disabled`, stop the resumed Claude helper and start a distinct Codex helper and guard before `codex_before`. Wait for the stopped helper to exit, then use the installed launcher for the Codex helper. With the listener still off, run `capture_mac codex_before` and capture `codex` on the same phone. Keep the Codex guard through `codex_enabled` and `codex_disabled`.
+
+   Explicitly enable Wi-Fi, run `capture_mac codex_enabled`, and enter the newly displayed endpoint on iPhone. If iPhone is still connected, deliberately disconnect it. With the phone disconnected, tap **Re-pair** (`Створити пару заново`) for the same Mac. This clears the iPhone's host pin and retains its own Keychain identity. Compare the new live fingerprint on both devices, confirm it on iPhone, and approve that exact pending connection on Mac. Verify that inventory remains closed until approval. Repeat the read-only, deliberate-control, non-submitting marker, disconnect and pinned reconnect observations. Disable Wi-Fi and run `capture_mac codex_disabled` before ending the Codex helper. Revoke the trial pairing from Mac and confirm normal Mac-local use and both tmux Runtimes.
 
 Hold on a missing prerequisite, unsigned or changed artifact, stale review, unexpected address, permission failure, fingerprint mismatch, unclear Keychain denial or recovery, restart evidence mismatch, or uncertain input. Stop the listener and discontinue phone input while investigating.
 
 ## Assemble and grade the evidence
 
-Combine exactly `phone-claude.json`, `phone-after_relaunch.json`, and `phone-codex.json` into `device-observations.json` as one array. Keep all original per-stage files in place, including the collector receipts. The validator compares the assembled observations to those receipts, checks the retained raw bytes and file modification times, and derives the signed identity and live launch again. It checks the original `devicectl` output paths, requires each running-process sample to precede its stage's collector receipt, and requires the next stage's inventory to follow that receipt. It requires the `after_relaunch` launch identity and PID to differ from Claude's original launch. Assemble the Mac observations as an object with services containing the before_restart and after_restart captures, and binds containing keychain_denied and the helper_*, claude_* and codex_* captures. Preserve the collector's process recheck and provenance fields.
+Combine exactly `phone-claude.json`, `phone-after_relaunch.json`, and `phone-codex.json` into `device-observations.json` as one array. Keep all original per-stage files in place, including the collector receipts. The validator compares the assembled observations to those receipts, checks the retained raw bytes and file modification times, and derives the signed identity and live launch again. It checks the original `devicectl` output paths, requires each running-process sample to precede its stage's collector receipt, and requires the next stage's inventory to follow that receipt. It requires the `after_relaunch` launch identity and PID to differ from Claude's original launch.
+
+Keep the original `mac-<stage>.json` files in place in the same release-account-owned evidence directory with mode `0700`. Keep each file owned by that account with mode `0600` and preserve its original bytes. Use the **Capture / Guard** table from top to bottom to assemble `mac-service-observations.json` as an object with two arrays.
+
+- Put `before_restart` and `after_restart` in `services`, in that order.
+- Put every other row in `binds` in table order. The pre-restart entries are `helper_enabled`, `helper_terminated`, `keychain_denied`, `claude_before`, and `claude_enabled`. The post-restart entries are `claude_resumed`, `claude_disabled`, `codex_before`, `codex_enabled`, and `codex_disabled`.
+
+Copy each full collector record into its array, including its original process, guard, recheck and provenance fields and its event anchor. The collector samples and rechecks the guard within each capture, even when consecutive rows use the same guard. At `helper_terminated`, the collector observes the probe helper's exit and the retirement of its guard channel from `helper_enabled`. At `codex_before`, it observes the distinct Codex helper and guard channel and verifies in that same capture that the channel active at `claude_disabled` is gone. The listener stays off across that replacement. A failed or missing capture is HOLD. Retain any failed output privately and start a new trial in a fresh evidence directory.
 
 Save `keychain-denial.json` in the private evidence directory with exactly these five fields.
 
