@@ -9764,6 +9764,7 @@ pub(super) mod tests {
             let runtime = replacement.target.runtime_id;
             let observer = paste_control_observer(&engine, &replacement).await;
             let last_write = file(&f, "last-write");
+            let custody_writes = file(&f, "custody-writes");
             let (retire, mut phone) = observer.attach().await;
             let admitted = Arc::new(PasteBarrier::default());
             *engine.paste_test.phone_acquire_admitted.lock().unwrap() = Some(admitted.clone());
@@ -9778,13 +9779,23 @@ pub(super) mod tests {
             retire();
             admitted.proceed.notify_one();
             assert!(request.await.is_none());
+            assert_eq!(
+                observer.take_control_recovery(),
+                Some(PasteAdmission::PriorSendUnknown)
+            );
             assert_eq!(file(&f, "last-write"), last_write);
+            assert_eq!(file(&f, "custody-writes"), custody_writes);
             assert!(file(&f, "deletions").is_empty());
             assert!(engine.owners().unowned(runtime, engine.now()).is_ok());
 
             let (_live, mut phone) = observer.attach().await;
             assert!(phone.request_control().await.is_none());
+            assert_eq!(
+                observer.take_control_recovery(),
+                Some(PasteAdmission::PriorSendUnknown)
+            );
             assert_eq!(file(&f, "last-write"), last_write);
+            assert_eq!(file(&f, "custody-writes"), custody_writes);
             assert!(file(&f, "deletions").is_empty());
             assert_eq!(file(&f, &buffer), DRAFT);
             assert!(engine.owners().unowned(runtime, engine.now()).is_ok());
@@ -9818,9 +9829,15 @@ pub(super) mod tests {
         let observer = paste_control_observer(&f.engine, &replacement).await;
         let (retire, mut phone) = observer.attach().await;
         let last_write = file(&f, "last-write");
+        let custody_writes = file(&f, "custody-writes");
         assert!(phone.request_control().await.is_none());
         retire();
+        assert_eq!(
+            observer.take_control_recovery(),
+            Some(PasteAdmission::PriorSendUnknown)
+        );
         assert_eq!(file(&f, "last-write"), last_write);
+        assert_eq!(file(&f, "custody-writes"), custody_writes);
         assert!(file(&f, "deletions").is_empty());
 
         let runtime_id = replacement.target.runtime_id;

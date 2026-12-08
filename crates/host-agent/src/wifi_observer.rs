@@ -1,3 +1,5 @@
+#[cfg(test)]
+use crate::model::PasteAdmission;
 use crate::{
     catalog::{CatalogLane, ServerGeneration},
     engine::{
@@ -204,6 +206,9 @@ pub(super) trait ObserverAuthority: Send + Sync + 'static {
     fn control(&self) -> Option<ControlAuthority<'_>> {
         None
     }
+
+    #[cfg(test)]
+    fn record_control_recovery(&self, _admission: PasteAdmission) {}
 
     fn writer_submission(&self) -> Option<&Arc<Mutex<()>>>;
 }
@@ -1158,6 +1163,7 @@ pub(super) mod tests {
         inventory_calls: AtomicUsize,
         resolutions: AtomicUsize,
         control_calls: AtomicUsize,
+        control_recovery: Mutex<Option<PasteAdmission>>,
         server_replaced: AtomicBool,
         wrong_client_pty: AtomicBool,
         wrong_client_pane: AtomicBool,
@@ -1208,6 +1214,10 @@ pub(super) mod tests {
             state.proof = proof;
             state.writer = Some(engine);
             Self { fixture }
+        }
+
+        pub(crate) fn take_control_recovery(&self) -> Option<PasteAdmission> {
+            self.fixture.0.control_recovery.lock().unwrap().take()
         }
 
         pub(crate) async fn attach(&self) -> (impl FnOnce() + '_, PasteControlConnection<'_>) {
@@ -1357,6 +1367,7 @@ pub(super) mod tests {
                 inventory_calls: AtomicUsize::new(0),
                 resolutions: AtomicUsize::new(0),
                 control_calls: AtomicUsize::new(0),
+                control_recovery: Mutex::new(None),
                 server_replaced: AtomicBool::new(false),
                 wrong_client_pty: AtomicBool::new(false),
                 wrong_client_pane: AtomicBool::new(false),
@@ -1635,6 +1646,10 @@ pub(super) mod tests {
                 self.0.writer.as_ref()?,
                 &self.0.listener,
             ))
+        }
+
+        fn record_control_recovery(&self, admission: PasteAdmission) {
+            *self.0.control_recovery.lock().unwrap() = Some(admission);
         }
 
         fn writer_submission(&self) -> Option<&Arc<Mutex<()>>> {
