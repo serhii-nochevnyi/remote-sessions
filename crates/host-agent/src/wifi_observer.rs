@@ -269,6 +269,8 @@ impl ObserverAuthority for InstalledObserver {
         client: &ObserverClient,
         proof: &ProvenObserver,
     ) -> Result<()> {
+        // The catalog proof can predate a client move. Sample the live
+        // attachment and committed grid together for lease publication.
         ensure!(
             self.engine
                 .sample_wifi_client(client, &proof.terminal, proof.server, Some(proof.committed))
@@ -1988,11 +1990,30 @@ mod tests {
     #[derive(Clone, Copy)]
     enum PublicationDrift {
         None,
+        ClientPid,
+        ClientTty,
         Session,
         Window,
         Pane,
+        ServerBirth,
         ServerGeneration,
         Revision,
+        AfterReadFence,
+    }
+
+    impl PublicationDrift {
+        const CASES: [Self; 10] = [
+            Self::None,
+            Self::ClientPid,
+            Self::ClientTty,
+            Self::Session,
+            Self::Window,
+            Self::Pane,
+            Self::ServerBirth,
+            Self::ServerGeneration,
+            Self::Revision,
+            Self::AfterReadFence,
+        ];
     }
 
     async fn writer_current_attachment_case(renew: bool, drift: PublicationDrift) {
@@ -2053,15 +2074,21 @@ mod tests {
                             pause.await;
                         }
                         let drift = *current.lock().unwrap();
+                        let pid = pid + u32::from(matches!(drift, PublicationDrift::ClientPid));
+                        let tty = if matches!(drift, PublicationDrift::ClientTty) {
+                            std::path::Path::new("/fixture/wrong-pty")
+                        } else {
+                            tty.as_path()
+                        };
                         let (session, window, pane, generation) = match drift {
                             PublicationDrift::Session => ("$7", "@4", "%5", server.token),
                             PublicationDrift::Window => ("$3", "@7", "%5", server.token),
                             PublicationDrift::Pane => ("$3", "@4", "%6", server.token),
                             PublicationDrift::ServerGeneration => ("$3", "@4", "%5", Uuid::nil()),
-                            PublicationDrift::None | PublicationDrift::Revision => {
-                                ("$3", "@4", "%5", server.token)
-                            }
+                            _ => ("$3", "@4", "%5", server.token),
                         };
+                        let server_birth =
+                            server.start + u64::from(matches!(drift, PublicationDrift::ServerBirth));
                         let revision = committed.revision
                             + u64::from(matches!(drift, PublicationDrift::Revision));
                         let marker = committed.intent.map_or_else(String::new, |intent| {
@@ -2078,7 +2105,7 @@ mod tests {
                             "{pid}|{}|{session}|{window}|{pane}|ignore-size|{}|{}|{generation}|{marker}|{}|{}\n",
                             tty.display(),
                             server.pid,
-                            server.start,
+                            server_birth,
                             grid.cols,
                             grid.rows,
                         ))
@@ -2107,13 +2134,39 @@ mod tests {
         let (_lifetime, retired) = PeerLifetime::new(Some(&fixture.0.listener.submission));
         let view = attach(&fixture, target, retired.clone()).await.unwrap();
         let scope = view.scope;
+        let retry = matches!(drift, PublicationDrift::AfterReadFence);
+        let read_pending = Arc::new(AtomicBool::new(false));
+        let read_fence = retry.then(|| {
+            let (requests, mut fences) = mpsc::channel::<oneshot::Sender<()>>(1);
+            let pending = read_pending.clone();
+            let drift = sample_drift.clone();
+            tokio::spawn(async move {
+                while let Some(checked) = fences.recv().await {
+                    if pending.swap(false, Ordering::SeqCst) {
+                        *drift.lock().unwrap() = PublicationDrift::Pane;
+                    }
+                    let _ = checked.send(());
+                }
+            });
+            let pending = read_pending.clone();
+            ReadFence {
+                requests,
+                probe: Box::new(move || {
+                    if pending.load(Ordering::SeqCst) {
+                        ReadState::Data
+                    } else {
+                        ReadState::Idle
+                    }
+                }),
+            }
+        });
         let mut connection = Connection {
             peer: ControlPeer {
                 key: [0; 32],
                 epoch: [0; 32],
             },
             retired,
-            read_fence: None,
+            read_fence,
             continuation: None,
             view: Some(view),
         };
@@ -2184,8 +2237,14 @@ mod tests {
                     engine.wifi_writer_deadline(runtime_id, token),
                     Some(started + INPUT_LEASE_TTL),
                 );
+            } else {
+                assert!(engine.wifi_writer_fixture_unowned(runtime_id));
             }
-            {
+            if retry {
+                // The first sample still sees the original attachment. It
+                // must be sampled again after pending peer data is drained.
+                read_pending.store(true, Ordering::SeqCst);
+            } else {
                 let mut current = sample_drift.lock().unwrap();
                 if provider_revision_drift {
                     assert!(matches!(*current, PublicationDrift::Revision));
@@ -2195,7 +2254,10 @@ mod tests {
             resume.send(()).unwrap();
             dispatch.await
         };
-        assert_eq!(samples.load(Ordering::SeqCst), 1 + usize::from(renew));
+        assert_eq!(
+            samples.load(Ordering::SeqCst),
+            1 + usize::from(renew) + usize::from(retry),
+        );
 
         let mac_terminal = engine.wifi_terminal_view(&fixture.0.proof.terminal, Uuid::new_v4());
         let mac_acquire = Request::AcquireTerminal {
@@ -2240,6 +2302,7 @@ mod tests {
             if let Some(token) = token {
                 assert_eq!(engine.wifi_writer_deadline(runtime_id, token), None);
             }
+            assert!(engine.wifi_writer_fixture_unowned(runtime_id));
             assert_eq!(
                 connection.retire_lost_attachment().unwrap(),
                 Some(status(Some(scope), ObserverStatus::Unavailable)),
@@ -2278,14 +2341,7 @@ mod tests {
     #[tokio::test]
     async fn w4_writer_current_attachment_grant() {
         timeout(Duration::from_secs(8), async {
-            for drift in [
-                PublicationDrift::None,
-                PublicationDrift::Session,
-                PublicationDrift::Window,
-                PublicationDrift::Pane,
-                PublicationDrift::ServerGeneration,
-                PublicationDrift::Revision,
-            ] {
+            for drift in PublicationDrift::CASES {
                 writer_current_attachment_case(false, drift).await;
             }
         })
@@ -2296,14 +2352,7 @@ mod tests {
     #[tokio::test]
     async fn w4_writer_current_attachment_renew() {
         timeout(Duration::from_secs(8), async {
-            for drift in [
-                PublicationDrift::None,
-                PublicationDrift::Session,
-                PublicationDrift::Window,
-                PublicationDrift::Pane,
-                PublicationDrift::ServerGeneration,
-                PublicationDrift::Revision,
-            ] {
+            for drift in PublicationDrift::CASES {
                 writer_current_attachment_case(true, drift).await;
             }
         })

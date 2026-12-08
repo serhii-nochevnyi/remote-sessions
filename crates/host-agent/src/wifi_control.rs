@@ -1,11 +1,11 @@
 use super::{Connection, ObserverAuthority, ReadFence, ReadState, View};
 use crate::{
-    catalog::{CatalogLane, ServerGeneration},
+    catalog::CatalogLane,
     engine::{
         Engine, InputOutcome, WifiWriterAttachment, WriterAdmission, WriterCheckFuture,
         WriterCheckKind, WriterSubmissionProbe,
     },
-    model::{CommittedGeometry, Response, TerminalTarget},
+    model::Response,
     wifi_listener::ListenerControl,
 };
 use anyhow::{Result, ensure};
@@ -259,19 +259,9 @@ impl View {
         authority: &'a impl ObserverAuthority,
         admission: &'a PeerAdmission<'_>,
         scope_matches: impl FnOnce() -> bool + Copy + Send + Sync + 'a,
-    ) -> impl Fn(
-        &TerminalTarget,
-        ServerGeneration,
-        CommittedGeometry,
-        WriterCheckKind,
-    ) -> WriterCheckFuture<'a>
-    + Sync
-    + 'a {
+    ) -> impl Fn(WriterCheckKind) -> WriterCheckFuture<'a> + Sync + 'a {
         let queue_generation = self.grid.generation;
-        move |terminal, server, committed, kind| {
-            let exact = terminal == &self.proof.terminal
-                && server == self.proof.server
-                && committed == self.proof.committed;
+        move |kind| {
             Box::pin(async move {
                 admission.fence_read().await.inspect_err(|_| {
                     self.attachment_lost.store(true, Ordering::Release);
@@ -283,9 +273,6 @@ impl View {
                         anyhow::bail!("Wi-Fi peer admission ended");
                     }
                     verified = async {
-                        if !exact {
-                            return false;
-                        }
                         if authority
                             .verify_writer_binding(
                                 self.target, &self.client, &self.proof, admission.deadline,
@@ -314,7 +301,9 @@ impl View {
                     observer: Some(WifiWriterAttachment {
                         pid: self.client.pid,
                         tty: &self.client.tty,
-                        committed,
+                        target: &self.proof.terminal,
+                        server: self.proof.server,
+                        committed: self.proof.committed,
                         lost: &self.attachment_lost,
                     }),
                     revalidate_attachment: Box::new(move || {
@@ -570,7 +559,8 @@ fn terminal_bytes(action: TerminalAction, scalar: &mut [u8; 4]) -> Result<&[u8]>
 mod tests {
     use super::*;
     use crate::{
-        model::TerminalSize,
+        catalog::ServerGeneration,
+        model::{CommittedGeometry, TerminalSize, TerminalTarget},
         terminal_attachment::pty_size,
         wifi_observer::{
             InventoryPage, ObserverClient, OpenObserver, PeerTransport, ProvenObserver, attach,

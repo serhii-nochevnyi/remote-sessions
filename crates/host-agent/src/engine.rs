@@ -153,6 +153,8 @@ impl<'a> WriterAdmission<'a> {
 pub(crate) struct WifiWriterAttachment<'a> {
     pub pid: u32,
     pub tty: &'a Path,
+    pub target: &'a TerminalTarget,
+    pub server: ServerGeneration,
     pub committed: CommittedGeometry,
     pub lost: &'a AtomicBool,
 }
@@ -208,14 +210,7 @@ pub(crate) enum WriterCheckKind {
     PublishLease,
 }
 
-pub(crate) type WriterCheck<'a> = dyn Fn(
-        &TerminalTarget,
-        ServerGeneration,
-        CommittedGeometry,
-        WriterCheckKind,
-    ) -> WriterCheckFuture<'a>
-    + Sync
-    + 'a;
+pub(crate) type WriterCheck<'a> = dyn Fn(WriterCheckKind) -> WriterCheckFuture<'a> + Sync + 'a;
 
 async fn with_wifi_submission<'a, Prepared, Submitted>(
     check: Option<&WriterCheck<'a>>,
@@ -228,7 +223,17 @@ async fn with_wifi_submission<'a, Prepared, Submitted>(
         return submit(prepare(None));
     };
     loop {
-        let admission = check(&read.target, read.server, read.committed, kind).await?;
+        let admission = check(kind).await?;
+        // Compare the validated View with this lane's readback under the
+        // submission fence. A retry must obtain fresh attachment evidence.
+        if let Some(observer) = admission.observer
+            && (observer.target != &read.target
+                || observer.server != read.server
+                || observer.committed != read.committed)
+        {
+            observer.retire();
+            bail!("Wi-Fi writer attachment changed");
+        }
         let prepared = prepare(admission.observer);
         let Some(submission) = admission.into_submission_guard()? else {
             continue;
@@ -1997,6 +2002,11 @@ impl Engine {
             .lock()
             .unwrap()
             .epoch
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wifi_writer_fixture_unowned(&self, runtime_id: Uuid) -> bool {
+        self.owners().unowned(runtime_id, self.now()).is_ok()
     }
 
     #[cfg(any(target_os = "macos", test))]
@@ -8660,12 +8670,14 @@ mod tests {
         let terminal = engine.wifi_terminal_view(&proof.terminal, Uuid::new_v4());
         let checks = AtomicUsize::new(0);
         let retirement = Mutex::new(Some(retirement));
-        let admission = |target: &TerminalTarget, server, committed, _| -> WriterCheckFuture<'_> {
-            assert_eq!(target, &proof.terminal);
-            assert_eq!(server, proof.server);
-            assert_eq!(committed, proof.committed);
-            Box::pin(async {
-                if checks.fetch_add(1, Ordering::SeqCst) == 2 {
+        let admission = |kind| -> WriterCheckFuture<'_> {
+            let checks = &checks;
+            let retirement = &retirement;
+            let listener = &listener;
+            Box::pin(async move {
+                let publishing = checks.fetch_add(1, Ordering::SeqCst) == 2;
+                assert_eq!(matches!(kind, WriterCheckKind::PublishLease), publishing);
+                if publishing {
                     let retired = retirement.lock().unwrap().take().unwrap();
                     tokio::time::timeout(Duration::from_secs(1), retired).await??;
                 }
