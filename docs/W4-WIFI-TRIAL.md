@@ -256,24 +256,24 @@ w4 --start-installed --installed-mac "$MAC_APP"
 
 ## Independently observe the signed iPhone app
 
-Collect fresh inventory, launch and running-process JSON from the same iPhone before Claude Code, after the phone app restarts, and before Codex. Use `PHONE_STAGE=claude`, `PHONE_STAGE=after_relaunch`, and `PHONE_STAGE=codex` at the corresponding steps. Fully terminate the iPhone app before collecting the `after_relaunch` launch, then confirm the foreground app on the physical phone. Use the original private evidence directory for all three stages. Keep its absolute path and filenames through final validation because `devicectl` records the JSON output path in each capture.
+Collect fresh inventory, launch and running-process JSON from the same iPhone in `claude`, `after_relaunch`, and `codex` order. Set `PHONE_STAGE` at each corresponding step, and complete each stage's collector run before starting the next inventory. Fully terminate the iPhone app before collecting the `after_relaunch` launch, then confirm the foreground app on the physical phone. The Codex capture still needs fresh device commands when it uses the same running app as `after_relaunch`. Use the original private evidence directory for all three stages. Keep its absolute path, filenames, original bytes and file modification times through final validation.
 
 ~~~sh
 umask 077
 W4_EVIDENCE=$(cd "$W4_EVIDENCE" && pwd -P)
-xcrun devicectl device info apps --device "$DEVICE" \
-  --bundle-id dev.remotesessions.app --json-output "$W4_EVIDENCE/phone-$PHONE_STAGE-apps.json"
-xcrun devicectl device process launch --device "$DEVICE" \
-  --json-output "$W4_EVIDENCE/phone-$PHONE_STAGE-launch.json" dev.remotesessions.app
 capture_phone() {
   w4 --capture-phone "$PHONE_STAGE" \
     --device-apps "$W4_EVIDENCE/phone-$PHONE_STAGE-apps.json" \
     --device-launch "$W4_EVIDENCE/phone-$PHONE_STAGE-launch.json" \
     --observation-output "$W4_EVIDENCE/phone-$PHONE_STAGE.json" "$@"
 }
+xcrun devicectl device info apps --device "$DEVICE" \
+  --bundle-id dev.remotesessions.app --json-output "$W4_EVIDENCE/phone-$PHONE_STAGE-apps.json" &&
+  xcrun devicectl device process launch --device "$DEVICE" \
+    --json-output "$W4_EVIDENCE/phone-$PHONE_STAGE-launch.json" dev.remotesessions.app
 ~~~
 
-If the listing provides both `teamIdentifier` and `cdHash` for `architecture` set to `arm64`, run `capture_phone`. Otherwise attach Xcode's LLDB to that same launched process on the selected iPhone with the approved development provisioning before running the collector. Match the launch PID in the device JSON with LLDB's PID and confirm the executable is the installed bundle's executable. Read the file at NSBundle.mainBundle.executableURL through an NSData expression. Export only that buffer and detach before continuing. The collector reads the installed bundle ID and build and correlates the launch with a new sample of the running process from that device. [Apple code signature hashes](https://developer.apple.com/documentation/technotes/tn3126-inside-code-signing-hashes) · [LLDB process memory API](https://lldb.llvm.org/python_api/lldb.SBProcess.html)
+Require both device commands to succeed before running the collector. If the listing provides both `teamIdentifier` and `cdHash` for `architecture` set to `arm64`, run `capture_phone`. Otherwise attach Xcode's LLDB to that same launched process on the selected iPhone with the approved development provisioning before running the collector. Match the launch PID in the device JSON with LLDB's PID and confirm the executable is the installed bundle's executable. Read the file at NSBundle.mainBundle.executableURL through an NSData expression. Export only that buffer and detach before continuing. The collector reads the installed bundle ID and build and correlates the launch with a new sample of the running process from that device. [Apple code signature hashes](https://developer.apple.com/documentation/technotes/tn3126-inside-code-signing-hashes) · [LLDB process memory API](https://lldb.llvm.org/python_api/lldb.SBProcess.html)
 
 Save this collector as `w4_phone_export.py` in private scratch and load it with `command script import` in LLDB. Start Xcode or LLDB with a private file-creation mask, or set both export files to mode `0600` immediately after capture in the private directory. Set `PREFIX="$W4_EVIDENCE/phone-$PHONE_STAGE-lldb"` in the shell. Call `capture` from LLDB's Python interpreter with `lldb.debugger`, the stage value, the absolute path to `phone-<stage>-launch.json`, and the absolute value of `PREFIX`.
 
@@ -365,7 +365,7 @@ Hold on a missing prerequisite, unsigned or changed artifact, stale review, unex
 
 ## Assemble and grade the evidence
 
-Combine exactly `phone-claude.json`, `phone-after_relaunch.json`, and `phone-codex.json` into `device-observations.json` as one array. Keep all original per-stage files in place. The validator compares the assembled observations to the original collector receipts, checks the retained raw bytes and derives the signed identity and live launch again. It requires the `after_relaunch` launch identity and PID to differ from Claude's original launch. Assemble the Mac observations as an object with services containing the before_restart and after_restart captures, and binds containing keychain_denied and the helper_*, claude_* and codex_* captures. Preserve the collector's process recheck and provenance fields.
+Combine exactly `phone-claude.json`, `phone-after_relaunch.json`, and `phone-codex.json` into `device-observations.json` as one array. Keep all original per-stage files in place. The validator compares the assembled observations to the original collector receipts, checks the retained raw bytes and file modification times, and derives the signed identity and live launch again. It checks the original `devicectl` output paths and requires each stage's inventory to follow the previous stage's running-process sample. It requires the `after_relaunch` launch identity and PID to differ from Claude's original launch. Assemble the Mac observations as an object with services containing the before_restart and after_restart captures, and binds containing keychain_denied and the helper_*, claude_* and codex_* captures. Preserve the collector's process recheck and provenance fields.
 
 Save `keychain-denial.json` in the private evidence directory with exactly these five fields.
 

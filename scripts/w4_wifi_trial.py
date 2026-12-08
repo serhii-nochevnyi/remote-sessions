@@ -1099,6 +1099,7 @@ def validate_phone_samples(observations, phone, report, capture_directory, phone
     observations = unique_records(observations, PHONE_STAGES)
     directory = private_directory(capture_directory)
     validated = {}
+    previous_processes_time = 0
     for stage in PHONE_STAGES:
         retained = decode(read_evidence(retained_phone_path(directory / f"phone-{stage}.json")))
         require(json.dumps(retained, sort_keys=True) == json.dumps(observations[stage], sort_keys=True),
@@ -1108,6 +1109,10 @@ def validate_phone_samples(observations, phone, report, capture_directory, phone
         require(json.dumps(record, sort_keys=True) == json.dumps(retained, sort_keys=True),
                 "Original iPhone collector receipt differs from the retained raw observations")
         exact(record, "device", alias)
+        capture_times = record["capture_times_unix_us"]
+        require(previous_processes_time < capture_times["apps.json"],
+                f"iPhone observations for {stage} overlap or precede the previous stage")
+        previous_processes_time = capture_times["processes.json"]
         validated[stage] = record
     for _, key in PHONE_OBSERVATIONS.values():
         require(len({record[key] for record in validated.values()}) == len(PHONE_STAGES),
@@ -1456,7 +1461,7 @@ def read_phone_capture(directory, stage, suffix, retained):
     digest = hashlib.sha256(data).hexdigest()
     if retained is not None:
         match_hash(digest, field(retained, key), 32, f"{stage} {kind} SHA-256")
-    return devicectl_result(decode(data), path, kind), digest
+    return devicectl_result(decode(data), path, kind), digest, path.stat().st_mtime_ns // 1000
 
 
 def phone_file_url(value):
@@ -1539,8 +1544,8 @@ def phone_signing_evidence(directory, stage, app, phone, candidate, device, pid,
 
 
 def derive_phone_observation(directory, stage, phone, candidate, xcode, *, retained=None, capture_processes=None):
-    listing, inventory_digest = read_phone_capture(directory, stage, "apps.json", retained)
-    launch, launch_digest = read_phone_capture(directory, stage, "launch.json", retained)
+    listing, inventory_digest, inventory_time = read_phone_capture(directory, stage, "apps.json", retained)
+    launch, launch_digest, launch_time = read_phone_capture(directory, stage, "launch.json", retained)
     device = string(field(listing, "deviceIdentifier"), "Xcode physical device identifier",
                     r"[a-fA-F0-9-]{20,64}")
     exact(launch, "deviceIdentifier", device)
@@ -1561,7 +1566,7 @@ def derive_phone_observation(directory, stage, phone, candidate, xcode, *, retai
                                        launch_digest, retained)
     if capture_processes is not None:
         capture_processes(device)
-    live, processes_digest = read_phone_capture(directory, stage, "processes.json", retained)
+    live, processes_digest, processes_time = read_phone_capture(directory, stage, "processes.json", retained)
     exact(live, "deviceIdentifier", device)
     processes = field(live, "runningProcesses")
     require(type(processes) is list and all(isinstance(item, dict) for item in processes),
@@ -1570,6 +1575,8 @@ def derive_phone_observation(directory, stage, phone, candidate, xcode, *, retai
     require(len(running) == 1 and positive(field(running[0], "processIdentifier"), "running PID") == pid
             and phone_file_url(field(running[0], "executable")) == launch_path,
             "The installed app launch changed during observation")
+    require(0 < inventory_time <= launch_time <= processes_time,
+            f"iPhone captures for {stage} are out of observation order")
 
     record = {
         "stage": stage, "bundle_id": app["bundleIdentifier"], "bundle_version": app["bundleVersion"],
@@ -1577,6 +1584,8 @@ def derive_phone_observation(directory, stage, phone, candidate, xcode, *, retai
         "physical": True, "xcode": string(xcode, "Xcode version"),
         "launch_pid": pid, "launch_identity": launch_digest,
         "inventory_sha256": inventory_digest, "processes_sha256": processes_digest,
+        "capture_times_unix_us": {"apps.json": inventory_time, "launch.json": launch_time,
+                                  "processes.json": processes_time},
         "inventory_method": "devicectl device info apps",
         "launch_method": "devicectl device process launch + device info processes",
         **signature,
@@ -1889,13 +1898,18 @@ def retain_fixture_phone_captures(directory, manifest, report, *, lldb_stages=()
     phone = manifest["phone"]
     executable = "/private/var/containers/Bundle/Application/fixture/RemoteSessions.app/" + phone["executable"]
     records = []
+    capture_time_ns = 1_700_000_000_000_000_000
 
     def capture_file(path, kind, result):
-        return write_private(path, {"info": {"commandType": f"devicectl.device.{kind}", "outcome": "success",
-                                             "arguments": ["--device", device, "--json-output", str(path)]},
-                                    "result": {"deviceIdentifier": device, **result}})
+        nonlocal capture_time_ns
+        digest = write_private(path, {"info": {"commandType": f"devicectl.device.{kind}", "outcome": "success",
+                                               "arguments": ["--device", device, "--json-output", str(path)]},
+                                      "result": {"deviceIdentifier": device, **result}})
+        capture_time_ns += 1_000_000_000
+        os.utime(path, ns=(capture_time_ns, capture_time_ns))
+        return digest
 
-    for pid, stage in enumerate(PHONE_STAGES, 11):
+    for stage, pid in zip(PHONE_STAGES, (11, 12, 12)):
         apps_path = phone_capture_path(directory, stage, "apps.json")
         launch_path = phone_capture_path(directory, stage, "launch.json")
         normalized_path = directory / f"phone-{stage}.json"
@@ -1941,7 +1955,7 @@ def retain_fixture_phone_captures(directory, manifest, report, *, lldb_stages=()
 
 
 @contextmanager
-def replace_fixture_evidence(path, replacement):
+def replace_fixture_evidence(path, replacement, *, mtime_ns=None):
     original = path.with_name(path.name + ".original")
     path.rename(original)
     try:
@@ -1950,6 +1964,8 @@ def replace_fixture_evidence(path, replacement):
         elif replacement is not None:
             path.touch(mode=0o600)
             path.write_bytes(replacement)
+            timestamp = original.stat().st_mtime_ns if mtime_ns is None else mtime_ns
+            os.utime(path, ns=(timestamp, timestamp))
         yield
     finally:
         path.unlink(missing_ok=True)
@@ -2485,6 +2501,29 @@ class TrialTests(unittest.TestCase):
                           replace_fixture_evidence(target, reused),
                           replace_fixture_evidence(receipt, json.dumps(changed[index]).encode()),
                           self.assertRaisesRegex(Hold, "different iPhone stage or trial")):
+                        validate(observations=changed)
+
+            # Codex may observe the same live app as after_relaunch. Even with the
+            # same PID and path, its device commands must have run independently.
+            for suffix, (_, key) in PHONE_OBSERVATIONS.items():
+                previous = phone_capture_path(directory, "after_relaunch", suffix)
+                target = phone_capture_path(directory, "codex", suffix)
+                replay = load(previous)
+                arguments = replay["info"]["arguments"]
+                arguments[arguments.index("--json-output") + 1] = str(target)
+                replacement = json.dumps(replay).encode()
+                changed = deepcopy(devices)
+                changed[2][key] = hashlib.sha256(replacement).hexdigest()
+                with (self.subTest(stale_codex=suffix),
+                      replace_fixture_evidence(target, replacement, mtime_ns=previous.stat().st_mtime_ns),
+                      replace_fixture_evidence(directory / "phone-codex.json", json.dumps(changed[2]).encode()),
+                      self.assertRaises(Hold)):
+                    validate(observations=changed)
+                if suffix == "apps.json":
+                    changed[2]["capture_times_unix_us"][suffix] = previous.stat().st_mtime_ns // 1000
+                    with (replace_fixture_evidence(target, replacement, mtime_ns=previous.stat().st_mtime_ns),
+                          replace_fixture_evidence(directory / "phone-codex.json", json.dumps(changed[2]).encode()),
+                          self.assertRaisesRegex(Hold, "overlap or precede the previous stage")):
                         validate(observations=changed)
 
             stage = "after_relaunch"
