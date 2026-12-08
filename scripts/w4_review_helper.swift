@@ -321,9 +321,9 @@ private struct InstalledCandidate {
         let candidate = try decoder.decode(CandidatePayload.self, from: signed.payload)
         try require(candidate.review == expected && candidate.outer.identifier == outerAppID
             && candidate.outer.team == team, "Staged candidate differs from the signed review settings")
+        try require(try liveReview() == candidate.review, "Live review does not name this signed candidate")
         try require(try installedIdentity(candidate.outer) == candidate.outer,
             "Installed Mac app identity differs from the staged candidate")
-        try require(try liveReview() == candidate.review, "Live review does not name this signed candidate")
         let _ = try readRecord()
         return candidate.review
     }
@@ -507,12 +507,19 @@ private final class Verifier {
         }
     }
 
-    func installedIdentity(executable: URL, expected: OuterAppIdentity) throws -> OuterAppIdentity {
+    func installedCustody(executable: URL) throws -> URL {
         let contents = executable.deletingLastPathComponent().deletingLastPathComponent()
         let app = contents.deletingLastPathComponent()
         try require(app.path == "/Applications/Remote Sessions.app", "Use the installed Mac application")
         let host = contents.appendingPathComponent("Resources/host-agent")
         try requireInstalledCustody(app, helper: executable, host: host)
+        return app
+    }
+
+    func installedIdentity(executable: URL, expected: OuterAppIdentity) throws -> OuterAppIdentity {
+        let app = try installedCustody(executable: executable)
+        let contents = app.appendingPathComponent("Contents")
+        let host = contents.appendingPathComponent("Resources/host-agent")
         let anchor = "anchor apple generic and certificate leaf[subject.OU] = \"\(settings.team)\""
         let binaries = contents.appendingPathComponent("MacOS")
         let _ = try requireRetainedEntry(contents.appendingPathComponent("Info.plist"), directory: false)
@@ -699,14 +706,18 @@ private struct Main {
             let candidate = try InstalledCandidate(settings: settings, environment: ProcessInfo.processInfo.environment)
             let verifier = try Verifier(settings: settings, executable: executable, installed: true)
             let installedIdentity = { try verifier.installedIdentity(executable: executable, expected: $0) }
-            let _ = try candidate.verifyStartup(installedIdentity: installedIdentity, liveReview: verifier.verify)
+            let liveReview = {
+                let _ = try verifier.installedCustody(executable: executable)
+                return try verifier.verify()
+            }
+            let _ = try candidate.verifyStartup(installedIdentity: installedIdentity, liveReview: liveReview)
             let socket = try Socket(home: verifier.home)
             try socket.write(Data(#"{"w4_review":{"op":"guard"}}"#.utf8))
             var activated = false
             while true {
                 let challenge = try socket.read(Challenge.self)
                 let review = try candidate.verifyRefresh(challenge, installedIdentity: installedIdentity,
-                    liveReview: verifier.verify)
+                    liveReview: liveReview)
                 try socket.write(JSONEncoder().encode(Verified(nonce: challenge.nonce, review: review)))
                 let status = try socket.read(Status.self)
                 try require(status.op == "active", "Installed host denied review authorization")
@@ -746,6 +757,7 @@ private func signCandidate() throws {
 #if W4_BINDING_TEST
 private struct CandidateObservation: Decodable {
     let installed: OuterAppIdentity
+    let installed_after_review: OuterAppIdentity?
     let live: Review
     let challenge: Challenge?
 }
@@ -754,12 +766,17 @@ private func testCandidateBinding() throws {
     let candidate = try InstalledCandidate(settings: releaseSettings(), environment: ProcessInfo.processInfo.environment)
     while let line = readLine() {
         let observation = try decoder.decode(CandidateObservation.self, from: Data(line.utf8))
-        let installedIdentity: (OuterAppIdentity) throws -> OuterAppIdentity = { _ in observation.installed }
+        var installed = observation.installed
+        let installedIdentity: (OuterAppIdentity) throws -> OuterAppIdentity = { _ in installed }
+        let liveReview = {
+            installed = observation.installed_after_review ?? installed
+            return observation.live
+        }
         if let challenge = observation.challenge {
             let _ = try candidate.verifyRefresh(challenge, installedIdentity: installedIdentity,
-                liveReview: { observation.live })
+                liveReview: liveReview)
         } else {
-            let _ = try candidate.verifyStartup(installedIdentity: installedIdentity, liveReview: { observation.live })
+            let _ = try candidate.verifyStartup(installedIdentity: installedIdentity, liveReview: liveReview)
         }
         try FileHandle.standardOutput.write(contentsOf: Data("PASS\n".utf8))
     }

@@ -454,7 +454,6 @@ def validate_candidate_binding(record, payload):
 
 
 def load_candidate_binding(path, digest):
-    # Match the helper's bounded, no-follow read before handing it the sidecar path.
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as error:
@@ -2194,6 +2193,9 @@ class TrialTests(unittest.TestCase):
             probe = self.candidate_probe(root, manifest, key, "binding-probe")
             environment = retain(exact_binding)
             check(probe, environment, passes=True)
+            drifted_executable = {**observation["installed"], "executable_sha256": "0" * 64}
+            check(probe, environment, observed={**observation, "installed_after_review": drifted_executable},
+                  reason="Installed Mac app identity differs from the staged candidate")
             different_path = {**review, "artifact_ref": "/sealed/re\u0301view.json"}
             check(probe, environment, observed={**observation, "live": different_path},
                   reason="Live review does not name this signed candidate")
@@ -2353,6 +2355,8 @@ class TrialTests(unittest.TestCase):
                 ("altered", refresh, "Retained candidate binding digest changed"),
                 ("symlink", refresh, "Verifier input unavailable"),
                 ("identity drift", {**refresh, "installed": changed_identity},
+                 "Installed Mac app identity differs from the staged candidate"),
+                ("identity drift during review", {**refresh, "installed_after_review": changed_identity},
                  "Installed Mac app identity differs from the staged candidate"),
                 ("stale review", {**refresh, "live": stale_review}, "Live review does not name this signed candidate"),
                 ("wrong challenge", {**refresh, "challenge": {**challenge, "nonce": []}},
