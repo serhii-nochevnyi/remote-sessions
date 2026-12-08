@@ -1,7 +1,8 @@
 export type WifiInvoke = (command: string, args?: Record<string, unknown>) => Promise<unknown>;
 
+let tauriInvoke: WifiInvoke | undefined;
 const invokeNative: WifiInvoke = async (command, args) => {
-  const { invoke } = await import("@tauri-apps/api/core");
+  const invoke = tauriInvoke ??= (await import("@tauri-apps/api/core")).invoke;
   return invoke(command, args);
 };
 
@@ -405,7 +406,8 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
   let latestInput = 0;
 
   const connection = () => rendererActive && view.status.state === "connected" ? epoch : null;
-  const isCurrentAction = (started: WifiPhoneView) => view.status === started.status && view.action === started.action;
+  const isCurrentAction = (started: WifiPhoneView) =>
+    rendererActive && view.status === started.status && view.action === started.action;
 
   function update(status: PhoneViewStatus, action: PhoneAction = null, observer: Partial<ObserverView> = {}) {
     const next = status.state === "connected" ? status.connectionId : null;
@@ -510,15 +512,14 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
     const retiredRenderer = rendererEpoch;
     rendererEpoch = null;
     epoch = null;
+    const retirement = retiredRenderer === null ? undefined : client.disconnect(retiredRenderer).catch(() => {});
     update(status, null, observer);
-    if (retiredRenderer !== null) await client.disconnect(retiredRenderer).catch(() => {});
+    await retirement;
   }
 
   async function reserve(started: WifiPhoneView) {
     const currentRenderer = await client.beginRenderer();
     if (!isCurrentAction(started)) return;
-    // Keep the epoch before admission so renderer loss can retire it while
-    // the Reserve command or its reply is still in flight.
     rendererEpoch = currentRenderer;
     const id = await client.reserve(currentRenderer);
     if (!isCurrentAction(started)) return;
@@ -762,8 +763,6 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
             for (const { sequence, bytes, geometry } of batch.chunks) {
               if (stream !== binding) return;
               if (geometry) {
-                // CAN ends any partial escape from the retired grid. RIS
-                // resets the existing terminal before the fresh PTY redraw.
                 await terminal.write(Uint8Array.of(0x18, 0x1b, 0x63));
                 if (stream !== binding) return;
                 terminal.resize(geometry.cols, geometry.rows);

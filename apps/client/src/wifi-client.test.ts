@@ -24,7 +24,6 @@ function deferred() {
 }
 
 function fixturePhoneClient(call: WifiInvoke) {
-  // Epoch 1 is reserved for fixtures that start with an existing connection.
   let rendererEpoch = 1;
   return createWifiPhoneClient(async (command, args) =>
     command === "wifi_phone_begin_renderer" ? ++rendererEpoch : call(command, args));
@@ -1271,15 +1270,22 @@ test("W4 renderer loss retires only its connection and preserves its input recei
       if (loss === "hidden") oldStatus.resolve({ state: "connected", connectionId: "2" });
       retirement.resolve(undefined);
       await Promise.all([hiding, polling]);
+      if (loss === "hidden") {
+        freshReceipt.resolve("rejected");
+        assert.equal(await freshInput, "rejected");
+        assert.equal(old.view.inputReceipt, null);
+      }
       oldReceipt.resolve("accepted");
       assert.equal(await input, "accepted");
       assert.equal(old.view.inputReceipt, "accepted");
       assert.equal(old.view.control.phase, "read_only");
       assert.equal(old.view.status.state, loss === "hidden" ? "disconnected" : "status_unavailable");
-      assert.equal(successorView().inputReceipt, null);
-      assert.equal(successorView().control.phase, "sending");
-      freshReceipt.resolve("rejected");
-      assert.equal(await freshInput, "rejected");
+      if (loss !== "hidden") {
+        assert.equal(successorView().inputReceipt, null);
+        assert.equal(successorView().control.phase, "sending");
+        freshReceipt.resolve("rejected");
+        assert.equal(await freshInput, "rejected");
+      }
       await successor.refresh();
       assert.equal(nativeId, "2");
       assert.equal(successorView().observer.attachment, fresh);
@@ -1296,15 +1302,16 @@ test("W4 renderer loss retires only its connection and preserves its input recei
   }
 });
 
-test("W4 renderer loss fences a delayed reservation before successor Start", async t => {
-  for (const delayed of ["admission", "reply"] as const) {
+test("W4 renderer loss fences delayed Reserve and Start before successor Start", async t => {
+  for (const delayed of ["Reserve admission", "Reserve reply", "Start admission"] as const) {
     await t.test(delayed, async () => {
-      const oldReserve = deferred();
+      const oldCommand = deferred();
       const resumeOld = deferred();
       const successorReserved = deferred();
       const successorReply = deferred();
       const retirement = deferred();
       const commands: [string, unknown][] = [];
+      const startedRenderers: number[] = [];
       let issued = 0;
       let latest = 0;
       let reserved = 0;
@@ -1316,40 +1323,50 @@ test("W4 renderer loss fences a delayed reservation before successor Start", asy
         assert.ok(typeof renderer === "number");
         switch (command) {
           case "wifi_phone_reserve":
-            if (renderer === 1 && delayed === "admission") {
-              oldReserve.resolve(undefined);
+            if (renderer === 1 && delayed === "Reserve admission") {
+              oldCommand.resolve(undefined);
               await resumeOld.promise;
             }
             if (renderer <= latest) throw "stale_attempt";
             latest = reserved = renderer;
             if (renderer === 1) {
               oldAdmitted = true;
-              oldReserve.resolve(undefined);
-              await resumeOld.promise;
+              if (delayed === "Reserve reply") {
+                oldCommand.resolve(undefined);
+                await resumeOld.promise;
+              }
             } else {
               successorReserved.resolve(undefined);
               await successorReply.promise;
             }
             return String(renderer);
           case "wifi_phone_connect":
-            assert.equal(renderer, reserved);
+            if (renderer === 1 && delayed === "Start admission") {
+              oldCommand.resolve(undefined);
+              await resumeOld.promise;
+            }
+            if (renderer !== reserved) throw "stale_attempt";
             assert.equal(args?.connectionId, String(reserved));
+            startedRenderers.push(renderer);
             reserved = 0;
             return { state: "connected", connectionId: args?.connectionId };
           case "wifi_phone_disconnect":
             await retirement.promise;
             latest = Math.max(latest, renderer);
-            if (reserved === renderer) reserved = 0;
+            if (reserved <= renderer) reserved = 0;
             return closed;
           default: assert.fail(command);
         }
       });
 
-      const old = createWifiPhoneFlow(closed, () => {}, client);
+      const old = createWifiPhoneFlow(closed, ({ status }) => {
+        if (status.state === "disconnected") {
+          assert.deepEqual(commands[commands.length - 1], ["wifi_phone_disconnect", { rendererEpoch: 1 }]);
+        }
+      }, client);
       const starting = old.connect(addressA, trustedSubmit, trustedConnectClick, "visible");
-      await oldReserve.promise;
+      await oldCommand.promise;
       const hiding = old.setRendererActive(false);
-      assert.deepEqual(commands[commands.length - 1], ["wifi_phone_disconnect", { rendererEpoch: 1 }]);
       assert.deepEqual(old.view.status, closed);
 
       const successor = createWifiPhoneFlow(closed, () => {}, client);
@@ -1357,9 +1374,10 @@ test("W4 renderer loss fences a delayed reservation before successor Start", asy
       await successorReserved.promise;
       resumeOld.resolve(undefined);
       await starting;
-      assert.equal(oldAdmitted, delayed === "reply");
+      assert.equal(oldAdmitted, delayed !== "Reserve admission");
       assert.deepEqual(old.view.status, closed);
       assert.equal(reserved, 2);
+      assert.deepEqual(startedRenderers, []);
       retirement.resolve(undefined);
       await hiding;
       assert.equal(reserved, 2);
@@ -1367,9 +1385,13 @@ test("W4 renderer loss fences a delayed reservation before successor Start", asy
       await next;
 
       assert.deepEqual(successor.view.status, { state: "connected", connectionId: "2" });
+      assert.deepEqual(startedRenderers, [2]);
       assert.deepEqual(commands, [
         ["wifi_phone_begin_renderer", undefined],
         ["wifi_phone_reserve", { rendererEpoch: 1 }],
+        ...(delayed === "Start admission" ? [
+          ["wifi_phone_connect", { connectionId: "1", rendererEpoch: 1, request: { endpoint: addressA } }],
+        ] : []),
         ["wifi_phone_disconnect", { rendererEpoch: 1 }],
         ["wifi_phone_begin_renderer", undefined],
         ["wifi_phone_reserve", { rendererEpoch: 2 }],

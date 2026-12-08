@@ -18,8 +18,6 @@ struct PhoneConnections {
 
 impl PhoneConnections {
     fn begin_renderer(&mut self) -> Result<u32, PhoneCommandError> {
-        // Issuing an epoch has no effect on the connection slot. A renderer
-        // that is lost before this reply can drop it without reserving.
         self.issued_epoch = self
             .issued_epoch
             .checked_add(1)
@@ -80,9 +78,8 @@ impl PhoneConnections {
         if renderer_epoch == 0 || renderer_epoch > self.issued_epoch {
             return;
         }
-        // Record retirement even when Reserve has yet to reach this mutex.
         self.admission_epoch = self.admission_epoch.max(renderer_epoch);
-        self.reserved.take_if(|(epoch, _)| *epoch == renderer_epoch);
+        self.reserved.take_if(|(epoch, _)| *epoch <= renderer_epoch);
         if self
             .active
             .as_ref()
@@ -265,8 +262,6 @@ async fn wifi_phone_type(
         };
         phone.type_action(scope, action)
     };
-    // The response belongs to the submitted action even if the owner now
-    // holds a different connection. Core returns Unknown for a possible send.
     match response.await {
         Err(PhoneCommandError::Unavailable | PhoneCommandError::InvalidInput) => {
             Ok(PhoneInputReceipt::Rejected)
@@ -381,6 +376,7 @@ mod tests {
     fn delayed_renderer_commands_leave_successor_reservation_in_place() {
         let mut connections = PhoneConnections::default();
         let retired = connections.begin_renderer().unwrap();
+        let retired_id = connections.reserve(retired).unwrap();
         let successor = connections.begin_renderer().unwrap();
         let id = connections.reserve(successor).unwrap();
 
@@ -389,7 +385,11 @@ mod tests {
             Err(PhoneCommandError::StaleAttempt)
         );
         assert_eq!(
-            connections.take_reservation(retired, &id),
+            connections.take_reservation(retired, &retired_id),
+            Err(PhoneCommandError::StaleAttempt)
+        );
+        assert_eq!(
+            connections.take_reservation(successor, &retired_id),
             Err(PhoneCommandError::StaleAttempt)
         );
         tauri::async_runtime::block_on(connections.retire(retired));
@@ -398,6 +398,30 @@ mod tests {
         assert_eq!(
             connections.reserve(successor),
             Err(PhoneCommandError::StaleAttempt)
+        );
+    }
+
+    #[test]
+    fn newer_renderer_retirement_fences_an_older_pending_start() {
+        let mut connections = PhoneConnections::default();
+        let earlier = connections.begin_renderer().unwrap();
+        let id = connections.reserve(earlier).unwrap();
+        let retired = connections.begin_renderer().unwrap();
+        tauri::async_runtime::block_on(connections.retire(retired));
+
+        assert_eq!(
+            connections.take_reservation(earlier, &id),
+            Err(PhoneCommandError::StaleAttempt)
+        );
+        assert_eq!(
+            connections.reserve(retired),
+            Err(PhoneCommandError::StaleAttempt)
+        );
+        let successor = connections.begin_renderer().unwrap();
+        let successor_id = connections.reserve(successor).unwrap();
+        assert_eq!(
+            connections.take_reservation(successor, &successor_id),
+            Ok(())
         );
     }
 }
