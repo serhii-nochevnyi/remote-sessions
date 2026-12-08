@@ -2427,7 +2427,10 @@ def collect_attachment(args, manifest):
     observe_attachment_phone(directory, phone_stage, phone)
     require(sample_attachment_tcp(pid, listener) == connection and process_identity(launchd_pid()) == process,
             "Live TCP connection or installed agent changed during attachment capture")
-    observation.update(observed_unix_us=time.time_ns() // 1000, native_trust=trust)
+    rechecked_at = time.time_ns() // 1000
+    require(rechecked_at >= observed and collect_native_attachment(bind, executable, lower, rechecked_at) == native,
+            "Live native View changed during trust collection")
+    observation.update(observed_unix_us=rechecked_at, native_trust=trust)
     validate_attachment_trust(observation, lower, earlier)
     write_private(path, observation)
 
@@ -2816,6 +2819,7 @@ def retain_fixture_attachment_trial(directory, manifest, report, mac_samples, *,
         inventory = {"result": "runtimes", "runtimes": [{**target, "command": "claude", "origin": "managed",
                                                         "exited": False, "operation_id": "1" * 32}]}
         observed = {"claude_initial": 2060, "claude_reconnected": 2070, "claude_resumed": 2274}[stage]
+        capture_times = (observed, observed, observed, observed + 2)
         connection = tuple(ATTACHMENT_STAGES).index(stage) + 1
         native = {key: ids[key] for key in ATTACHMENT_IDS}
         native.update(connection_id=f"{connection:064x}",
@@ -2886,9 +2890,9 @@ def retain_fixture_attachment_trial(directory, manifest, report, mac_samples, *,
               patch(f"{__name__}.owner_socket_request", return_value=inventory),
               patch(f"{__name__}.output", side_effect=capture_log),
               patch(f"{__name__}.run_phone_command", side_effect=capture_processes),
-              patch.object(time, "time_ns", return_value=observed * 1000)):
+              patch.object(time, "time_ns", side_effect=(tick * 1000 for tick in capture_times))):
             collect_attachment(args, manifest)
-        os.utime(observation, ns=((observed + 1) * 1000,) * 2)
+        os.utime(observation, ns=((observed + 3) * 1000,) * 2)
 
     retain_fixture_mac_captures(directory, mac_samples, before_seal=collect, before_capture=collect_mac_phone,
                                 after_capture=collect_phone_at)
@@ -3498,6 +3502,26 @@ class TrialTests(unittest.TestCase):
                     retain_fixture_attachment_trial(root / f"hold-{index}", manifest, deepcopy(report), mac_samples,
                                                     edit_trust_events=edit)
                 self.assertFalse(attachment_path(root / f"hold-{index}", stage).exists())
+
+            for replaced in (False, True):
+                def retire_resumed(stage, event, native):
+                    if stage != "claude_resumed":
+                        return [event]
+                    retired = {**event, "timestamp": "1970-01-01 00:00:00.002275+0000",
+                               "eventMessage": ATTACHMENT_EVENT_PREFIX + "retired " + json.dumps(native)}
+                    if not replaced:
+                        return [event, retired]
+                    replacement = {**native, "view_id": "f" * 32, "attachment_epoch": "e" * 32}
+                    attached = {**event, "timestamp": "1970-01-01 00:00:00.002276+0000",
+                                "eventMessage": ATTACHMENT_EVENT_PREFIX + "attached " + json.dumps(replacement)}
+                    return [event, retired, attached]
+
+                directory = root / f"retired-{replaced}"
+                message = "Live native View changed" if replaced else "Missing or conflicting live native View"
+                with self.subTest(replaced=replaced), self.assertRaisesRegex(Hold, message):
+                    retain_fixture_attachment_trial(directory, manifest, deepcopy(report), mac_samples,
+                                                    edit_native_events=retire_resumed)
+                self.assertFalse(attachment_path(directory, "claude_resumed").exists())
 
     def test_post_restart_attachment_observation(self):
         with tempfile.TemporaryDirectory(prefix="w4-attachments-") as scratch:
