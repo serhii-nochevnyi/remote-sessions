@@ -116,7 +116,7 @@ impl InputOutcome {
 
 pub(crate) struct WriterAdmission<'a> {
     pub submission: MutexGuard<'a, ()>,
-    pub observer: Option<WifiWriterAttachment<'a>>,
+    pub observer: WifiWriterAttachment<'a>,
     pub revalidate_attachment: Box<dyn FnOnce() -> Result<()> + Send + 'a>,
     pub probe_submission: Box<dyn FnOnce() -> Result<WriterSubmissionProbe> + Send + 'a>,
 }
@@ -140,9 +140,7 @@ impl<'a> WriterAdmission<'a> {
             Ok(WriterSubmissionProbe::Ready) => Ok(Some(submission)),
             Ok(WriterSubmissionProbe::FenceRead) => Ok(None),
             Err(error) => {
-                if let Some(observer) = observer {
-                    observer.retire();
-                }
+                observer.retire();
                 Err(error)
             }
         }
@@ -224,15 +222,15 @@ async fn with_wifi_submission<'a, Prepared, Submitted>(
     };
     loop {
         let admission = check(kind).await?;
-        if let Some(observer) = admission.observer
-            && (observer.target != &read.target
-                || observer.server != read.server
-                || observer.committed != read.committed)
+        let observer = admission.observer;
+        if observer.target != &read.target
+            || observer.server != read.server
+            || observer.committed != read.committed
         {
             observer.retire();
             bail!("Wi-Fi writer attachment changed");
         }
-        let prepared = prepare(admission.observer);
+        let prepared = prepare(Some(observer));
         let Some(submission) = admission.into_submission_guard()? else {
             continue;
         };
@@ -2000,6 +1998,18 @@ impl Engine {
             .lock()
             .unwrap()
             .epoch
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_wifi_writer_fixture_revision(&self) {
+        self.wifi_writer_fixture
+            .as_ref()
+            .expect("Wi-Fi writer fixture")
+            .read
+            .lock()
+            .unwrap()
+            .committed
+            .revision += 1;
     }
 
     #[cfg(test)]
@@ -8668,6 +8678,15 @@ mod tests {
         let terminal = engine.wifi_terminal_view(&proof.terminal, Uuid::new_v4());
         let checks = AtomicUsize::new(0);
         let retirement = Mutex::new(Some(retirement));
+        let attachment_lost = AtomicBool::new(false);
+        let observer = WifiWriterAttachment {
+            pid: 24,
+            tty: Path::new("/fixture/observer"),
+            target: &proof.terminal,
+            server: proof.server,
+            committed: proof.committed,
+            lost: &attachment_lost,
+        };
         let admission = |kind| -> WriterCheckFuture<'_> {
             let checks = &checks;
             let retirement = &retirement;
@@ -8681,7 +8700,7 @@ mod tests {
                 }
                 Ok(WriterAdmission {
                     submission: listener.submission.try_lock().unwrap(),
-                    observer: None,
+                    observer,
                     revalidate_attachment: Box::new(|| Ok(())),
                     probe_submission: Box::new(|| {
                         ensure!(
@@ -8699,6 +8718,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.to_string(), "listener retired");
         assert_eq!(checks.load(Ordering::SeqCst), 3);
+        assert!(attachment_lost.load(Ordering::Acquire));
         close.await.unwrap();
         let after = engine
             .geometry(runtime_id, &proof.terminal.pane)

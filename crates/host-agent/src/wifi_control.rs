@@ -298,14 +298,14 @@ impl View {
                 ensure!(scope_matches(), "Wi-Fi writer scope changed");
                 Ok(WriterAdmission {
                     submission,
-                    observer: Some(WifiWriterAttachment {
+                    observer: WifiWriterAttachment {
                         pid: self.client.pid,
                         tty: &self.client.tty,
                         target: &self.proof.terminal,
                         server: self.proof.server,
                         committed: self.proof.committed,
                         lost: &self.attachment_lost,
-                    }),
+                    },
                     revalidate_attachment: Box::new(move || {
                         authority.revalidate_writer_binding(&self.client, &self.proof)?;
                         ensure!(self.attachment_live(), "Wi-Fi writer attachment changed");

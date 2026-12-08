@@ -1996,6 +1996,7 @@ mod tests {
         ServerBirth,
         ServerGeneration,
         Revision,
+        ReadbackRevision,
         AfterReadFence,
     }
 
@@ -2206,6 +2207,11 @@ mod tests {
                     .unwrap(),
                 denied,
             );
+            if matches!(drift, PublicationDrift::ReadbackRevision) {
+                // Keep the installed client sample stable and exercise the Engine's
+                // comparison with its independent Runtime readback.
+                engine.advance_wifi_writer_fixture_revision();
+            }
             (
                 ObserverMessage::RenewControl { grant },
                 Some(grant),
@@ -2348,7 +2354,10 @@ mod tests {
     #[tokio::test]
     async fn w4_writer_current_attachment_renew() {
         timeout(Duration::from_secs(8), async {
-            for drift in PublicationDrift::CASES {
+            for drift in PublicationDrift::CASES
+                .into_iter()
+                .chain([PublicationDrift::ReadbackRevision])
+            {
                 writer_current_attachment_case(true, drift).await;
             }
         })
