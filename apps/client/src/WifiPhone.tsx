@@ -193,6 +193,7 @@ export function WifiPhone({ initialStatus }: { readonly initialStatus: WifiPhone
   const [endpoint, setEndpoint] = useState("");
   const [snapshot, setView] = useState<WifiPhoneView | null>(null);
   const [flow] = useState(() => createWifiPhoneFlow(initialStatus, setView));
+  const connectActivation = useRef<{ click: MouseEvent; button: HTMLButtonElement } | null>(null);
   const view = snapshot ?? flow.view;
   const { status, action, observer, control, canReconnect } = view;
   const presentation = wifiPhonePresentation(view);
@@ -228,7 +229,9 @@ export function WifiPhone({ initialStatus }: { readonly initialStatus: WifiPhone
       <h1 style={{ fontSize: "1.25rem" }}>Підключення до Mac через Wi-Fi</h1>
       <form onSubmit={event => {
         event.preventDefault();
-        if (document.visibilityState === "visible") void flow.connect(endpoint.trim());
+        const activation = connectActivation.current;
+        connectActivation.current = null;
+        void flow.connect(endpoint.trim(), event.nativeEvent, activation, document.visibilityState);
       }}>
         <label htmlFor="wifi-phone-address">Адреса й порт Mac</label>
         <input id="wifi-phone-address" type="text" value={endpoint}
@@ -238,13 +241,23 @@ export function WifiPhone({ initialStatus }: { readonly initialStatus: WifiPhone
           aria-describedby="wifi-phone-status" onChange={event => setEndpoint(event.currentTarget.value)} />
         <p id="wifi-phone-status" role="status">{presentation.message}</p>
         <div className="terminal-controls">
-          {presentation.canConnect && <button type="submit" disabled={!endpoint.trim()}>{presentation.connectLabel}</button>}
+          {presentation.canConnect && <button type="submit" disabled={!endpoint.trim()} onClick={event => {
+            event.preventDefault();
+            if (!event.nativeEvent.isTrusted || document.visibilityState !== "visible") return;
+            const button = event.currentTarget;
+            connectActivation.current = { click: event.nativeEvent, button };
+            try {
+              button.form?.requestSubmit(button);
+            } finally {
+              connectActivation.current = null;
+            }
+          }}>{presentation.connectLabel}</button>}
           {presentation.canRepair && <button type="button" disabled={!endpoint.trim()}
             aria-describedby="wifi-phone-repair-note" onClick={event => {
               if (document.visibilityState === "visible") void flow.repair(endpoint.trim(), event.nativeEvent);
             }}>Створити пару заново</button>}
-          {canReconnect && <button type="button" disabled={!endpoint.trim()} onClick={() => {
-            if (document.visibilityState === "visible") void flow.reconnect(endpoint.trim());
+          {canReconnect && <button type="button" disabled={!endpoint.trim()} onClick={event => {
+            void flow.reconnect(endpoint.trim(), event.nativeEvent, document.visibilityState);
           }}>Підключитися до того ж процесу</button>}
           {presentation.canDisconnect && <button type="button" onClick={() => void flow.disconnect()}>Від’єднатися</button>}
         </div>
@@ -256,7 +269,9 @@ export function WifiPhone({ initialStatus }: { readonly initialStatus: WifiPhone
         <p>Відбиток <code>{status.fingerprint}</code></p>
         <div className="terminal-controls">
           <button type="button" disabled={action === "confirm"}
-            onClick={flow.confirmationHandler(status.attempt_id, status.fingerprint)}>Підтвердити відбиток</button>
+            onClick={event => {
+              void flow.confirmationHandler(status.attempt_id, status.fingerprint)(event.nativeEvent, document.visibilityState);
+            }}>Підтвердити відбиток</button>
         </div>
       </div>}
       {status.state === "awaiting_mac_approval" && <p>Відбиток <code>{status.fingerprint}</code></p>}
