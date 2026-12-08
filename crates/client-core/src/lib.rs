@@ -296,15 +296,12 @@ pub mod wifi {
         }
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum WriteProgress {
         NotStarted,
-        Pending,
         Written,
     }
 
-    // The channel may refuse a message or time out before polling the stream.
-    // Track write progress separately from the channel's error classification.
     struct PhoneTransport<S> {
         stream: S,
         writes: Arc<Mutex<WriteProgress>>,
@@ -336,13 +333,8 @@ pub mod wifi {
             bytes: &[u8],
         ) -> Poll<io::Result<usize>> {
             let result = Pin::new(&mut self.stream).poll_write(cx, bytes);
-            let mut progress = self.writes.lock().unwrap();
-            if *progress != WriteProgress::Written {
-                *progress = match result {
-                    Poll::Pending => WriteProgress::Pending,
-                    Poll::Ready(Ok(count)) if count > 0 => WriteProgress::Written,
-                    _ => WriteProgress::NotStarted,
-                };
+            if matches!(result, Poll::Ready(Ok(count)) if count > 0) {
+                *self.writes.lock().unwrap() = WriteProgress::Written;
             }
             result
         }
@@ -366,7 +358,7 @@ pub mod wifi {
         fn possible(&self) -> bool {
             match self {
                 Self::NotStarted => false,
-                Self::Sending(writes) => *writes.lock().unwrap() != WriteProgress::NotStarted,
+                Self::Sending(writes) => *writes.lock().unwrap() == WriteProgress::Written,
                 Self::Possible => true,
             }
         }
@@ -1564,7 +1556,7 @@ pub mod wifi {
         };
         use std::{future::pending, time::Duration};
         use tokio::{
-            io::duplex,
+            io::{DuplexStream, duplex},
             time::{Instant, timeout},
         };
 
@@ -1884,8 +1876,86 @@ pub mod wifi {
             host.await.unwrap();
         }
 
+        #[derive(Debug, PartialEq, Eq)]
+        enum WriteGate {
+            Open,
+            ReturnZero,
+            AllowPrefix { fail_next: bool },
+            Blocked,
+            PolledPending,
+            Fail,
+        }
+
+        struct GatedWriter {
+            stream: DuplexStream,
+            gate: Arc<Mutex<WriteGate>>,
+        }
+
+        impl AsyncRead for GatedWriter {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.stream).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for GatedWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let writer = self.get_mut();
+                let mut gate = writer.gate.lock().unwrap();
+                match *gate {
+                    WriteGate::Open => Pin::new(&mut writer.stream).poll_write(cx, bytes),
+                    WriteGate::ReturnZero => Poll::Ready(Ok(0)),
+                    WriteGate::AllowPrefix { fail_next } => {
+                        let prefix = &bytes[..bytes.len().min(1)];
+                        let result = Pin::new(&mut writer.stream).poll_write(cx, prefix);
+                        if matches!(result, Poll::Ready(Ok(count)) if count > 0) {
+                            *gate = if fail_next {
+                                WriteGate::Fail
+                            } else {
+                                WriteGate::Blocked
+                            };
+                        }
+                        result
+                    }
+                    WriteGate::Blocked | WriteGate::PolledPending => {
+                        *gate = WriteGate::PolledPending;
+                        Poll::Pending
+                    }
+                    WriteGate::Fail => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+                }
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.stream).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.stream).poll_shutdown(cx)
+            }
+        }
+
         #[tokio::test(start_paused = true)]
         async fn phone_input_send_settles_by_transport_progress() {
+            #[derive(Debug, PartialEq, Eq)]
+            enum SendCase {
+                Expired,
+                Closed,
+                Zero,
+                Blocked,
+                Partial,
+                PartialThenError,
+            }
+
             let phone_identity = load_or_create_identity(&FixtureKeys, Slot::PhoneStatic).unwrap();
             let host_identity = load_or_create_identity(&FixtureKeys, Slot::HostStatic).unwrap();
             let grant = ControlGrant {
@@ -1899,33 +1969,50 @@ pub mod wifi {
                 },
                 id: [5; 16],
             };
-            for (elapsed, refuse, error, progress, receipt) in [
+            for (case, error, progress, receipt) in [
                 (
-                    true,
-                    false,
+                    SendCase::Expired,
                     WireError::Timeout,
                     WriteProgress::NotStarted,
                     PhoneInputReceipt::Rejected,
                 ),
                 (
-                    false,
-                    true,
+                    SendCase::Closed,
                     WireError::Io,
                     WriteProgress::NotStarted,
                     PhoneInputReceipt::Rejected,
                 ),
                 (
-                    false,
-                    false,
+                    SendCase::Zero,
+                    WireError::Io,
+                    WriteProgress::NotStarted,
+                    PhoneInputReceipt::Rejected,
+                ),
+                (
+                    SendCase::Blocked,
+                    WireError::Timeout,
+                    WriteProgress::NotStarted,
+                    PhoneInputReceipt::Rejected,
+                ),
+                (
+                    SendCase::Partial,
                     WireError::Timeout,
                     WriteProgress::Written,
                     PhoneInputReceipt::Unknown,
                 ),
+                (
+                    SendCase::PartialThenError,
+                    WireError::Io,
+                    WriteProgress::Written,
+                    PhoneInputReceipt::Unknown,
+                ),
             ] {
-                // With a two-byte buffer the header can reach a live peer,
-                // while the rest of the frame waits for that peer to read.
-                let (phone_stream, host_stream) = duplex(2);
-                let transport = PhoneTransport::new(phone_stream);
+                let (phone_stream, host_stream) = duplex(8192);
+                let gate = Arc::new(Mutex::new(WriteGate::Open));
+                let transport = PhoneTransport::new(GatedWriter {
+                    stream: phone_stream,
+                    gate: Arc::clone(&gate),
+                });
                 let writes = Arc::clone(&transport.writes);
                 let (phone, host) = tokio::join!(
                     Channel::handshake(transport, Role::Phone, &phone_identity),
@@ -1933,18 +2020,26 @@ pub mod wifi {
                 );
                 let mut phone = phone.unwrap();
                 let mut host = Some(host.unwrap());
-                if refuse {
+                if case == SendCase::Closed {
                     drop(host.take());
                 }
-                let (reply, response) = oneshot::channel();
+                *gate.lock().unwrap() = match case {
+                    SendCase::Expired | SendCase::Blocked => WriteGate::Blocked,
+                    SendCase::Closed => WriteGate::Open,
+                    SendCase::Zero => WriteGate::ReturnZero,
+                    SendCase::Partial => WriteGate::AllowPrefix { fail_next: false },
+                    SendCase::PartialThenError => WriteGate::AllowPrefix { fail_next: true },
+                };
+                let (reply, mut response) = oneshot::channel();
+                let send_window = if case == SendCase::Expired {
+                    Duration::ZERO
+                } else {
+                    CONTROL_RENEW_INTERVAL / 2
+                };
                 let mut control = PendingControl {
                     target: grant.target,
                     scope: grant.scope,
-                    deadline: if elapsed {
-                        Instant::now()
-                    } else {
-                        Instant::now() + CONTROL_RENEW_INTERVAL
-                    },
+                    deadline: Instant::now() + send_window,
                     operation: ControlOperation::Input(
                         grant,
                         0,
@@ -1966,12 +2061,25 @@ pub mod wifi {
                             },
                         )
                         .await,
-                    Err(error)
+                    Err(error),
+                    "{case:?}"
                 );
-                assert!(*writes.lock().unwrap() == progress);
+                let expected_gate = match case {
+                    SendCase::Expired => WriteGate::Blocked,
+                    SendCase::Closed => WriteGate::Open,
+                    SendCase::Zero => WriteGate::ReturnZero,
+                    SendCase::Blocked | SendCase::Partial => WriteGate::PolledPending,
+                    SendCase::PartialThenError => WriteGate::Fail,
+                };
+                assert_eq!(*gate.lock().unwrap(), expected_gate, "{case:?}");
+                assert_eq!(
+                    response.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                );
                 drop(host);
                 drop(control);
-                assert_eq!(response.await.unwrap(), Ok(receipt));
+                assert_eq!(response.await.unwrap(), Ok(receipt), "{case:?}");
+                assert_eq!(*writes.lock().unwrap(), progress, "{case:?}");
             }
         }
 
@@ -1979,12 +2087,6 @@ pub mod wifi {
         async fn phone_input_decoded_receipt_wins_at_and_after_deadline() {
             let phone_identity = load_or_create_identity(&FixtureKeys, Slot::PhoneStatic).unwrap();
             let host_identity = load_or_create_identity(&FixtureKeys, Slot::HostStatic).unwrap();
-            let (phone_stream, host_stream) = duplex(8192);
-            let (phone, host) = tokio::join!(
-                Channel::handshake(phone_stream, Role::Phone, &phone_identity),
-                Channel::handshake(host_stream, Role::Host, &host_identity)
-            );
-            let (mut phone, mut host) = (phone.unwrap(), host.unwrap());
             let grant = ControlGrant {
                 target: ManagedTarget {
                     session_id: [1; 16],
@@ -1996,36 +2098,66 @@ pub mod wifi {
                 },
                 id: [5; 16],
             };
-            for (lag, disposition, expected) in [
+            let sent_sequence = 0;
+            for (lag, sequence, disposition, result, expected) in [
                 (
                     Duration::ZERO,
+                    sent_sequence,
                     InputDisposition::Accepted,
+                    Ok(()),
                     PhoneInputReceipt::Accepted,
                 ),
                 (
                     Duration::from_millis(1),
+                    sent_sequence,
                     InputDisposition::Rejected,
+                    Ok(()),
                     PhoneInputReceipt::Rejected,
                 ),
+                (
+                    Duration::ZERO,
+                    sent_sequence + 1,
+                    InputDisposition::Accepted,
+                    Err(WireError::Timeout),
+                    PhoneInputReceipt::Unknown,
+                ),
             ] {
+                let (phone_stream, host_stream) = duplex(8192);
+                let transport = PhoneTransport::new(phone_stream);
+                let writes = Arc::clone(&transport.writes);
+                let (phone, host) = tokio::join!(
+                    Channel::handshake(transport, Role::Phone, &phone_identity),
+                    Channel::handshake(host_stream, Role::Host, &host_identity)
+                );
+                let (mut phone, mut host) = (phone.unwrap(), host.unwrap());
                 let (reply, response) = oneshot::channel();
                 let deadline = Instant::now() + CONTROL_RENEW_INTERVAL;
-                let control = PendingControl {
+                let mut control = PendingControl {
                     target: grant.target,
                     scope: grant.scope,
                     deadline,
                     operation: ControlOperation::Input(
                         grant,
-                        0,
+                        sent_sequence,
                         InFlightInput::new(ControlReply {
                             reply,
                             _slot: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
                         }),
                     ),
                 };
+                let input = ObserverMessage::TerminalInput {
+                    grant,
+                    sequence: sent_sequence,
+                    action: TerminalAction::Scalar('x'),
+                };
+                control
+                    .send(&mut phone, &writes, input.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(host.next_observer_message().await, Ok(input));
                 host.send_observer(ObserverMessage::InputDisposition {
                     grant,
-                    sequence: 0,
+                    sequence,
                     disposition,
                 })
                 .await
@@ -2033,7 +2165,7 @@ pub mod wifi {
                 tokio::time::advance(CONTROL_RENEW_INTERVAL + lag).await;
                 let decoded = phone.next_observer_message().await.unwrap();
                 assert_eq!(Instant::now(), deadline + lag);
-                control.receive(decoded, None).unwrap();
+                assert_eq!(control.receive(decoded, None), result);
                 assert_eq!(response.await.unwrap(), Ok(expected));
             }
         }
