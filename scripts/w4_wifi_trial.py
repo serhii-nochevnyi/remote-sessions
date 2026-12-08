@@ -9,7 +9,6 @@ import ctypes
 import errno
 import fcntl
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -31,12 +30,14 @@ from urllib.parse import unquote, urlsplit
 import uuid
 
 if __package__:
-    from .build_installed_mac import APP, bundle_executable, private_path, sha256, write_private
+    from .build_installed_mac import (APP, bundle_executable, package_reviewed_assets, private_path,
+                                      sha256, stage, validate_bundle, write_private)
 else:
 # @contract: isolated Python omits the script directory; the release kit owns this sibling.
     if sys.flags.isolated:
         sys.path.append(str(Path(__file__).absolute().parent))
-    from build_installed_mac import APP, bundle_executable, private_path, sha256, write_private
+    from build_installed_mac import (APP, bundle_executable, package_reviewed_assets, private_path,
+                                     sha256, stage, validate_bundle, write_private)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -62,6 +63,7 @@ SOURCE_KEYS = ("repository", "pr", "base_ref", "base", "head_ref", "head", "tree
 REVIEW_KEYS = (*SOURCE_KEYS, "artifact_ref", "artifact_sha256")
 RELEASE_AUTHORIZATION_SCHEMA = "remote-sessions.w4-release-authorization.v1"
 RELEASE_AUTHORIZATION_KEYS = {"schema", "review", "reviewer_id", "approval_id", "approval_body_sha256", "expires_at"}
+RELEASE_AUTHORIZATION_LIMIT = 16 * 1024
 HOST_GUARD_LIFETIME = 30
 CANDIDATE_BINDING_FILE = "candidate-binding.json"
 CANDIDATE_BINDING_SCHEMA = "remote-sessions.w4-candidate-binding.v1"
@@ -205,7 +207,7 @@ def reviewed_stage(snapshot, authorize, prepare_preflight, stage_effect, reviewe
     recheck()
     check_preflight()
     recheck()
-    return result, authorization
+    return result, authorization, recheck
 
 
 def output(*argv, cwd=None, env=None, timeout=30):
@@ -588,7 +590,35 @@ def archive_mac_app(app, archive, team):
     return staged, {**archived_identity, "artifact_sha256": digest}
 
 
-def build_phone(source, version, team):
+def build_mac(source, review, helper, tools, requirement):
+    target = source / "target"
+    env = {**os.environ, "CARGO_TARGET_DIR": str(target)}
+    for key in ("RS_W4_REVIEW_STAMP", "RS_W4_HELPER_REQUIREMENT", "APPLE_SIGNING_IDENTITY",
+                "APPLE_CERTIFICATE", "APPLE_CERTIFICATE_PASSWORD"):
+        env.pop(key, None)
+    host_env = {**env, "RS_W4_REVIEW_STAMP": json.dumps(review, separators=(",", ":"), sort_keys=True),
+                "RS_W4_HELPER_REQUIREMENT": requirement}
+    run("cargo", "build", "--locked", "--release", "-p", "remote-sessions-host", "--bin", "host-agent",
+        "--target", "aarch64-apple-darwin", cwd=source, env=host_env)
+    agent = target / "aarch64-apple-darwin/release/host-agent"
+    with tempfile.TemporaryDirectory(prefix="mac-build-", dir=source.parent) as directory:
+        overlay = stage(Path(directory), agent, source / "config/tmux.conf")
+        run("npm", "run", "tauri", "--", "build", "--bundles", "app", "--config", str(overlay), "--", "--locked",
+            cwd=source, env=env)
+        app = target / "release/bundle/macos" / APP
+        validate_bundle(app, overlay)
+    package_reviewed_assets(app, helper, tools)
+    return app
+
+
+def sign_mac_release(path, signing_identity, recheck, *, identifier=None):
+    flags = ["--identifier", identifier] if identifier is not None else []
+    recheck()
+    subprocess.run(["/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp",
+                    *flags, "--sign", signing_identity, path], check=True, umask=0o022, timeout=3600)
+
+
+def build_phone(source, version, team, recheck):
     ios = source / "apps/client/src-tauri"
     config_path = ios / "tauri.conf.json"
     config = load(config_path)
@@ -599,6 +629,7 @@ def build_phone(source, version, team):
         env.pop(key, None)
     cli = source / "node_modules/@tauri-apps/cli/tauri.js"
     run("node", cli, "ios", "init", "--skip-targets-install", "--ci", cwd=ios, env=env)
+    recheck()
     run("node", cli, "ios", "build", "--target", "aarch64", "--export-method", "debugging", "--ci",
         "--", "--locked", cwd=ios, env=env)
     archives = list((ios / "gen/apple").rglob("*.ipa"))
@@ -636,7 +667,11 @@ def authorize_live_review(authority, settings, scratch, tools):
     result = subprocess.run([authority], input=json.dumps(settings).encode(), cwd=scratch,
                             env=env_for(tools), stdout=subprocess.PIPE, timeout=90)
     require(result.returncode == 0, "External live review authority rejected staging")
-    return decode(result.stdout)
+    require(len(result.stdout) <= RELEASE_AUTHORIZATION_LIMIT, "External live review authorization exceeds its bound")
+    try:
+        return decode(result.stdout)
+    except ValueError as error:
+        raise Hold("Invalid external live review authorization") from error
 
 
 def stage_release(args):
@@ -702,9 +737,7 @@ def stage_release(args):
                 helper = build_swift(extracted, scratch, "w4-review-helper", {
                     **settings, "review": review, "candidate_binding_public_key": public_key,
                 })
-                recheck()
-                run("/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp",
-                    "--identifier", HELPER, "--sign", args.mac_signing_identity, helper)
+                sign_mac_release(helper, args.mac_signing_identity, recheck, identifier=HELPER)
                 helper_signature = sign_info(helper)
                 exact(helper_signature, "team", team)
                 exact(helper_signature, "identifier", HELPER)
@@ -713,13 +746,10 @@ def stage_release(args):
 
                 run("npm", "ci", cwd=extracted)
                 recheck()
-                spec = importlib.util.spec_from_file_location("w4_archive_mac_builder",
-                                                             extracted / "scripts/build_installed_mac.py")
-                builder = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(builder)
-                app = builder.build(reviewed={"review": review, "helper": helper, "verifier": tools,
-                                              "requirement": requirement,
-                                              "signing_identity": args.mac_signing_identity})
+                app = build_mac(extracted, review, helper, tools, requirement)
+                agent = app / "Contents/Resources/host-agent"
+                sign_mac_release(agent, args.mac_signing_identity, recheck, identifier=AGENT)
+                sign_mac_release(app, args.mac_signing_identity, recheck)
                 mac_archive = scratch / "mac.zip"
                 staged_app, mac_identity = archive_mac_app(app, mac_archive, team)
                 host = staged_app / "Contents/Resources/host-agent"
@@ -732,7 +762,7 @@ def stage_release(args):
                 binding = sign(candidate_binding_payload(review, mac_identity))
             build = reserve_build_number(ledger)
             recheck()
-            ipa, phone_identity = build_phone(extracted, build, team)
+            ipa, phone_identity = build_phone(extracted, build, team, recheck)
             phone_archive = scratch / "phone.ipa"
             shutil.copyfile(ipa, phone_archive)
             manifest = {"schema": 1, "review": review, "w3": {**w3, "integration_commit": w3_commit},
@@ -740,30 +770,32 @@ def stage_release(args):
                         "phone": {**phone_identity, "artifact_sha256": sha256(phone_archive)}}
             return manifest, binding
 
-        (manifest, binding), authorization = reviewed_stage(snapshot, authenticate, prepare_preflight, candidates,
-                                                           args.reviewer_id)
+        (manifest, binding), authorization, recheck = reviewed_stage(
+            snapshot, authenticate, prepare_preflight, candidates, args.reviewer_id)
         validate_manifest(manifest)
-        match_hash(sha256(archive_path), authorization["review"]["archive_sha256"], 32, "retained build source")
         destination = staging / ("candidate-" + manifest["phone"]["bundle_version"])
-        destination.mkdir(mode=0o700)
-        try:
-            for filename in ("mac.zip", "phone.ipa", "source.tar"):
-                (scratch / filename).rename(destination / filename)
-                (destination / filename).chmod(0o600)
-            mac = manifest["mac"]
-            match_hash(sha256(destination / "mac.zip"), mac["artifact_sha256"], 32, "staged Mac artifact")
-            mac["candidate_binding_sha256"] = write_private(destination / CANDIDATE_BINDING_FILE, binding)
-            digest = write_private(destination / "candidate.json", manifest)
-            write_private(destination / "release-record.json", {
-                "candidate_manifest_sha256": digest, "mac_artifact_sha256": mac["artifact_sha256"],
-                "outer_app": mac["outer_app"],
-                "candidate_binding_sha256": mac["candidate_binding_sha256"],
-                "verifier_install_sha256": verifier_install_sha256,
-                "live_review_authorization": authorization,
-            })
-        except Exception:
-            shutil.rmtree(destination)
-            raise
+        pending = scratch / "candidate"
+        pending.mkdir(mode=0o700)
+        for filename, expected in (("mac.zip", manifest["mac"]["artifact_sha256"]),
+                                   ("phone.ipa", manifest["phone"]["artifact_sha256"]),
+                                   ("source.tar", authorization["review"]["archive_sha256"])):
+            retained = pending / filename
+            (scratch / filename).rename(retained)
+            retained.chmod(0o600)
+            match_hash(sha256(retained), expected, 32, f"retained {filename}")
+        mac = manifest["mac"]
+        mac["candidate_binding_sha256"] = write_private(pending / CANDIDATE_BINDING_FILE, binding)
+        digest = write_private(pending / "candidate.json", manifest)
+        write_private(pending / "release-record.json", {
+            "candidate_manifest_sha256": digest, "mac_artifact_sha256": mac["artifact_sha256"],
+            "outer_app": mac["outer_app"],
+            "candidate_binding_sha256": mac["candidate_binding_sha256"],
+            "verifier_install_sha256": verifier_install_sha256,
+            "live_review_authorization": authorization,
+        })
+        require(not os.path.lexists(destination), "Candidate destination already exists")
+        recheck()
+        pending.rename(destination)
         print(f"W4_CANDIDATE={destination}")
         print(f"W4_CANDIDATE_MANIFEST_SHA256={digest}")
 
@@ -2409,13 +2441,27 @@ class TrialTests(unittest.TestCase):
             effects = []
             live = iter(snapshots)
             responses = iter(receipts)
+            app = scratch / APP
+            agent = app / "Contents/Resources/host-agent"
 
-            def authority_process(argv, *, input, cwd, **_):
+            def release_process(argv, **kwargs):
+                if argv[0] == "/usr/bin/codesign":
+                    self.assertTrue(kwargs["check"])
+                    self.assertEqual(argv[-3:-1], ["--sign", "fixture identity"])
+                    if argv[-1] == agent:
+                        self.assertEqual(argv[-5:-3], ["--identifier", AGENT])
+                        effects.append("sign agent")
+                    else:
+                        self.assertEqual(argv[-1], app)
+                        effects.append("sign app")
+                    return subprocess.CompletedProcess(argv, 0)
                 self.assertEqual(argv, [authority])
-                self.assertEqual(cwd, scratch)
-                self.assertEqual(decode(input), {"source": source})
+                self.assertEqual(kwargs["cwd"], scratch)
+                self.assertEqual(decode(kwargs["input"]), {"source": source})
                 effects.append("external")
-                return subprocess.CompletedProcess(argv, status, json.dumps(next(responses, authorization)).encode())
+                receipt = next(responses, authorization)
+                stdout = receipt if isinstance(receipt, bytes) else json.dumps(receipt).encode()
+                return subprocess.CompletedProcess(argv, status, stdout)
 
             def prepare_preflight(expected_review):
                 self.assertEqual(expected_review, review)
@@ -2430,19 +2476,22 @@ class TrialTests(unittest.TestCase):
             def stage(passing, recheck):
                 self.assertEqual(passing, review)
                 effects.append("candidate build")
-                recheck()
-                effects.append("candidate signing")
+                sign_mac_release(agent, "fixture identity", recheck, identifier=AGENT)
+                sign_mac_release(app, "fixture identity", recheck)
                 return "candidate"
 
             def release():
-                return reviewed_stage(
+                candidate, receipt, recheck = reviewed_stage(
                     lambda: next(live, source),
                     lambda actual: authorize_live_review(authority, {"source": actual}, scratch, tools),
                     prepare_preflight, stage, authorization["reviewer_id"],
                 )
+                recheck()
+                effects.append("publish")
+                return candidate, receipt
 
             with (patch(f"{__name__}.time.time", return_value=now),
-                  patch(f"{__name__}.subprocess.run", side_effect=authority_process)):
+                  patch(f"{__name__}.subprocess.run", side_effect=release_process)):
                 if hold:
                     with self.assertRaisesRegex(Hold, hold):
                         release()
@@ -2454,7 +2503,10 @@ class TrialTests(unittest.TestCase):
         compiled = external + ["compile candidate preflight"]
         preflight = compiled + external + ["candidate preflight"]
         build = preflight + external + ["candidate build"]
-        attempt(expected=build + external + ["candidate signing", "external", "candidate preflight", "external"])
+        agent_signed = build + external + ["sign agent"]
+        app_signed = agent_signed + external + ["sign app"]
+        staged = app_signed + external + ["candidate preflight"] + external
+        attempt(expected=staged + external + ["publish"])
         for field_name in ("base", "head"):
             with self.subTest(moved_ref=field_name):
                 moved = {**source, field_name: "0" * 40}
@@ -2463,7 +2515,9 @@ class TrialTests(unittest.TestCase):
                 attempt(snapshots=(source, source, source, source, moved), hold="live PR changed",
                         expected=build + external)
                 attempt(snapshots=(source,) * 5 + (moved,), hold="live PR changed",
-                        expected=build + external + ["candidate signing", "external"])
+                        expected=agent_signed + external)
+                attempt(snapshots=(source,) * 6 + (moved,), hold="live PR changed", expected=app_signed + external)
+                attempt(snapshots=(source,) * 8 + (moved,), hold="live PR changed", expected=staged + external)
 
         for field_name, wrong in (("pr", 124), ("base_ref", "other"), ("base", "0" * 40),
                                   ("head", "0" * 40), ("tree", "0" * 40), ("archive_sha256", "0" * 64)):
@@ -2474,6 +2528,8 @@ class TrialTests(unittest.TestCase):
         stale = {**authorization, "expires_at": now + HOST_GUARD_LIFETIME}
         attempt(stale, hold="approval is stale", expected=external)
         attempt(authorization, stale, hold="approval is stale", expected=compiled + external)
+        attempt(authorization, authorization, authorization, stale,
+                hold="approval is stale", expected=build + external)
         changed_review = {**review, "artifact_sha256": "0" * 64}
         attempt(authorization, authorization, {**authorization, "review": changed_review},
                 hold="review or independent approval changed", expected=preflight + external)
@@ -2490,9 +2546,27 @@ class TrialTests(unittest.TestCase):
 # @security: a self-verifier cannot substitute for external authority.
         for missing in (None, {}, review):
             attempt(missing, hold="Missing external live review authorization", expected=external)
+        attempt(b"{", hold="Invalid external live review authorization", expected=external)
+        attempt(b" " * (RELEASE_AUTHORIZATION_LIMIT + 1), hold="authorization exceeds its bound", expected=external)
         attempt(status=2, hold="External live review authority rejected staging", expected=external)
         with self.assertRaisesRegex(Hold, "administrator's release kit"):
             retained_release_authority()
+
+        # A long iOS init must not leave the signing build relying on an earlier review.
+        with tempfile.TemporaryDirectory(prefix="w4-phone-signing-") as temporary:
+            source_dir = Path(temporary)
+            ios = source_dir / "apps/client/src-tauri"
+            ios.mkdir(parents=True)
+            (ios / "tauri.conf.json").write_text('{"bundle": {}}', encoding="utf-8")
+            with patch(f"{__name__}.run") as invoke:
+                def expired_after_init():
+                    invoke.assert_called_once()
+                    self.assertEqual(invoke.call_args.args[2:4], ("ios", "init"))
+                    raise Hold("External independent approval is stale")
+
+                with self.assertRaisesRegex(Hold, "approval is stale"):
+                    build_phone(source_dir, "1000.0.1", "EXAMPLETEA", expired_after_init)
+                invoke.assert_called_once()
 
     def test_release_staging(self):
         self_test()

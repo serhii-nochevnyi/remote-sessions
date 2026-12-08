@@ -609,9 +609,6 @@ private final class Verifier {
             && approvalData.review == reviewed && approvalData.covers == deviceCoverage
             && submitted <= Date() && approvalData.expires_at > Date(),
             "Independent review is expired or does not bind this exact source and coverage")
-        let latest: Pull = try api(path)
-        try require(latest == pull, "The live PR changed during verification")
-        try validateLive(latest, repo: repo)
         let newest: [[PullReview]] = try api(path + "/reviews?per_page=100", paginated: true)
         guard let latestApproval = newest.flatMap({ $0 }).filter({
             $0.user.id == settings.reviewer_id && $0.state != "COMMENTED" && $0.state != "PENDING"
@@ -624,6 +621,10 @@ private final class Verifier {
             "Independent approval changed during verification")
         let lastDigest = try hash(artifact, max: 16 * 1024 * 1024)
         try require(lastDigest == sealed, "The sealed review changed during verification")
+        let currentRepo: Repository = try api("repos/\(repository)")
+        let latest: Pull = try api(path)
+        try require(latest == pull, "The live PR changed during verification")
+        try validateLive(latest, repo: currentRepo)
         try require(approvalData.expires_at.timeIntervalSinceNow > hostGuardLifetime,
             "Independent approval cannot cover the host guard lifetime")
         return ReleaseAuthorization(review: reviewed, reviewer_id: approval.user.id, approval_id: approval.id,
@@ -697,6 +698,15 @@ private func executableURL() throws -> URL {
 }
 
 private func authorizeRelease(executable: URL) throws {
+    let root = URL(fileURLWithPath: "/", isDirectory: true)
+    let library = root.appendingPathComponent("Library", isDirectory: true)
+    let kit = library.appendingPathComponent("RemoteSessionsW4ReleaseKit", isDirectory: true)
+    let authority = kit.appendingPathComponent("w4-release-authority")
+    try require(executable.path == authority.path, "Use the administrator's installed release authority")
+    for directory in [root, library, kit] {
+        let _ = try requireRetainedEntry(directory, directory: true)
+    }
+    let _ = try requireRetainedEntry(authority, directory: false)
     let inputLimit = 2 * 1024 * 1024
     var configuration = Data()
     while let chunk = try FileHandle.standardInput.read(upToCount: inputLimit + 1 - configuration.count),
@@ -705,6 +715,8 @@ private func authorizeRelease(executable: URL) throws {
         try require(configuration.count <= inputLimit, "Release authority settings exceed their bound")
     }
     let settings = try decoder.decode(Settings.self, from: configuration)
+    try require(settings.review == nil && settings.candidate_binding_public_key == nil,
+        "External authorization must start from live source without a candidate review or signing key")
     let tools = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
         .appendingPathComponent("W4Verifier", isDirectory: true)
     let verifier = try Verifier(settings: settings, executable: executable, installed: false, stagingTools: tools)
