@@ -1996,6 +1996,7 @@ mod tests {
         ServerBirth,
         ServerGeneration,
         Revision,
+        EpochReadbackRevision,
         ReadbackRevision,
         AfterReadFence,
     }
@@ -2032,13 +2033,12 @@ mod tests {
             wifi_client_start(std::process::id()).unwrap() as usize,
             Ordering::SeqCst,
         );
-        let provider_revision_drift = !renew && matches!(drift, PublicationDrift::ReadbackRevision);
-        if renew
-            || matches!(
-                drift,
-                PublicationDrift::Revision | PublicationDrift::ReadbackRevision
-            )
-        {
+        let grant_readback_drift = match (renew, drift) {
+            (false, PublicationDrift::EpochReadbackRevision) => Some(0),
+            (false, PublicationDrift::ReadbackRevision) => Some(1),
+            _ => None,
+        };
+        if renew || grant_readback_drift.is_some() || matches!(drift, PublicationDrift::Revision) {
             state.proof.committed.revision = 1;
             state.proof.committed.intent = Some(ResizeIntent {
                 epoch: ResizeEpoch {
@@ -2059,8 +2059,8 @@ mod tests {
         let current = sample_drift.clone();
         let samples = Arc::new(AtomicUsize::new(0));
         let sample_count = samples.clone();
-        let provider_reads = Arc::new(AtomicUsize::new(0));
-        let provider_samples = provider_reads.clone();
+        let grant_reads = Arc::new(AtomicUsize::new(0));
+        let grant_samples = grant_reads.clone();
         let engine = Arc::new(
             Engine::new("unused-tmux".into(), "unused-socket".into())
                 .with_wifi_writer_fixture(&state.proof, |_| panic!("unexpected input"))
@@ -2117,8 +2117,8 @@ mod tests {
                         ))
                     })
                 }))
-                .with_wifi_provider_geometry_sample(move |mut sampled| {
-                    if provider_revision_drift && provider_samples.fetch_add(1, Ordering::SeqCst) == 0 {
+                .with_wifi_grant_geometry_sample(move |mut sampled| {
+                    if Some(grant_samples.fetch_add(1, Ordering::SeqCst)) == grant_readback_drift {
                         sampled.revision += 1;
                     }
                     sampled
@@ -2247,8 +2247,8 @@ mod tests {
             }
             if retry {
                 read_pending.store(true, Ordering::SeqCst);
-            } else if provider_revision_drift {
-                assert_eq!(provider_reads.load(Ordering::SeqCst), 1);
+            } else if grant_readback_drift.is_some() {
+                assert_eq!(grant_reads.load(Ordering::SeqCst), 2);
             } else {
                 *sample_drift.lock().unwrap() = drift;
             }
@@ -2342,7 +2342,10 @@ mod tests {
     #[tokio::test]
     async fn w4_writer_current_attachment_grant() {
         timeout(Duration::from_secs(8), async {
-            for drift in PublicationDrift::CASES {
+            for drift in PublicationDrift::CASES
+                .into_iter()
+                .chain([PublicationDrift::EpochReadbackRevision])
+            {
                 writer_current_attachment_case(false, drift).await;
             }
         })

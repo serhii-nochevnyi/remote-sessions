@@ -158,6 +158,17 @@ pub(crate) struct WifiWriterAttachment<'a> {
 }
 
 impl WifiWriterAttachment<'_> {
+    fn require_readback(self, read: &GeometryReadback) -> Result<()> {
+        if self.target != &read.target
+            || self.server != read.server
+            || self.committed != read.committed
+        {
+            self.retire();
+            bail!("Wi-Fi writer attachment changed");
+        }
+        Ok(())
+    }
+
     fn tmux_guard(self, name: &str) -> String {
         // The pane guard proves this session has exactly one window and pane.
         // Inside L:, client_session refers to each client's actual session.
@@ -223,13 +234,7 @@ async fn with_wifi_submission<'a, Prepared, Submitted>(
     loop {
         let admission = check(kind).await?;
         let observer = admission.observer;
-        if observer.target != &read.target
-            || observer.server != read.server
-            || observer.committed != read.committed
-        {
-            observer.retire();
-            bail!("Wi-Fi writer attachment changed");
-        }
+        observer.require_readback(read)?;
         let prepared = prepare(Some(observer));
         let Some(submission) = admission.into_submission_guard()? else {
             continue;
@@ -244,7 +249,7 @@ async fn with_wifi_submission<'a, Prepared, Submitted>(
 type FixtureInputEffect = dyn Fn(&[&str]) -> Result<String> + Send + Sync;
 
 #[cfg(test)]
-type FixtureProviderGeometrySample = dyn Fn(CommittedGeometry) -> CommittedGeometry + Send + Sync;
+type FixtureGrantGeometrySample = dyn Fn(CommittedGeometry) -> CommittedGeometry + Send + Sync;
 
 #[cfg(test)]
 struct WifiWriterFixture {
@@ -252,7 +257,7 @@ struct WifiWriterFixture {
     send: Box<FixtureInputEffect>,
     before_epoch_submission: Option<Box<dyn Fn() + Send + Sync>>,
     client_sample: Option<Box<FixtureClientSample>>,
-    provider_geometry_sample: Option<Box<FixtureProviderGeometrySample>>,
+    grant_geometry_sample: Option<Box<FixtureGrantGeometrySample>>,
 }
 
 #[cfg(test)]
@@ -1959,7 +1964,7 @@ impl Engine {
             send: Box::new(send),
             before_epoch_submission: None,
             client_sample: None,
-            provider_geometry_sample: None,
+            grant_geometry_sample: None,
         });
         self.paste_test.provider_sample = Some(ProviderSample {
             size: proof.committed.size,
@@ -1978,15 +1983,27 @@ impl Engine {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_wifi_provider_geometry_sample(
+    pub(crate) fn with_wifi_grant_geometry_sample(
         mut self,
         sample: impl Fn(CommittedGeometry) -> CommittedGeometry + Send + Sync + 'static,
     ) -> Self {
         self.wifi_writer_fixture
             .as_mut()
             .expect("Wi-Fi writer fixture")
-            .provider_geometry_sample = Some(Box::new(sample));
+            .grant_geometry_sample = Some(Box::new(sample));
         self
+    }
+
+    #[cfg(test)]
+    fn sample_wifi_fixture_grant_geometry(&self, mut read: GeometryReadback) -> GeometryReadback {
+        if let Some(sample) = self
+            .wifi_writer_fixture
+            .as_ref()
+            .and_then(|fixture| fixture.grant_geometry_sample.as_deref())
+        {
+            read.committed = sample(read.committed);
+        }
+        read
     }
 
     #[cfg(test)]
@@ -5349,17 +5366,7 @@ impl Engine {
             Err(error) => return (None, Err(error)),
         };
         #[cfg(test)]
-        let after = match self
-            .wifi_writer_fixture
-            .as_ref()
-            .and_then(|fixture| fixture.provider_geometry_sample.as_deref())
-        {
-            Some(sample) => GeometryReadback {
-                committed: sample(after.committed),
-                ..after
-            },
-            None => after,
-        };
+        let after = self.sample_wifi_fixture_grant_geometry(after);
         let sample = Self::verify_provider_sample(before, &after, sample, device);
         (Some(after), sample)
     }
@@ -6920,6 +6927,8 @@ impl Engine {
         let after = self
             .geometry(from.target.runtime_id, &from.target.pane)
             .await?;
+        #[cfg(test)]
+        let after = self.sample_wifi_fixture_grant_geometry(after);
         ensure!(
             after.same_pane(from)
                 && after.epoch == Some(successor)
@@ -7047,8 +7056,11 @@ impl Engine {
             check,
             provider_read.as_ref().unwrap_or(&after),
             WriterCheckKind::PublishLease,
-            |_| self.owners(),
-            |mut owners| {
+            |observer| (observer, self.owners()),
+            |(observer, mut owners)| {
+                if let Some(observer) = observer {
+                    observer.require_readback(&after)?;
+                }
                 provider?;
                 owners.grant(runtime_id, terminal, Some(epoch), self.now())
             },
