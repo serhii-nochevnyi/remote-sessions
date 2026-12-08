@@ -89,6 +89,11 @@ impl ObserverClient {
         );
         Ok(())
     }
+
+    fn verify_writer_identity(&self, size: TerminalSize) -> Result<()> {
+        self.verify_pty(size)?;
+        self.verify_process()
+    }
 }
 
 pub(super) struct OpenObserver {
@@ -171,6 +176,12 @@ pub(super) trait ObserverAuthority: Send + Sync + 'static {
         deadline: Instant,
     ) -> impl Future<Output = Result<()>> + Send;
 
+    fn verify_writer_publication(
+        &self,
+        client: &ObserverClient,
+        proof: &ProvenObserver,
+    ) -> impl Future<Output = Result<()>> + Send;
+
     fn revalidate_writer_binding(
         &self,
         client: &ObserverClient,
@@ -205,6 +216,20 @@ impl InstalledObserver {
         self.listener
             .as_ref()
             .is_some_and(|listener| listener.runtime_live())
+    }
+
+    async fn verify_current_writer_binding(
+        engine: &Engine,
+        client: &ObserverClient,
+        proof: &ProvenObserver,
+    ) -> Result<()> {
+        ensure!(
+            engine
+                .sample_wifi_client(client, &proof.terminal, proof.server, Some(proof.committed))
+                .await?,
+            "Observer client is no longer attached"
+        );
+        Ok(())
     }
 
     pub(super) fn with_listener_control(
@@ -253,13 +278,20 @@ impl ObserverAuthority for InstalledObserver {
         Ok(())
     }
 
+    async fn verify_writer_publication(
+        &self,
+        client: &ObserverClient,
+        proof: &ProvenObserver,
+    ) -> Result<()> {
+        Self::verify_current_writer_binding(&self.engine, client, proof).await
+    }
+
     fn revalidate_writer_binding(
         &self,
         client: &ObserverClient,
         proof: &ProvenObserver,
     ) -> Result<()> {
-        client.verify_pty(proof.committed.size)?;
-        client.verify_process()
+        client.verify_writer_identity(proof.committed.size)
     }
 
     fn control(&self) -> Option<ControlAuthority<'_>> {
@@ -554,6 +586,14 @@ impl Connection {
             ObserverStatus::Unavailable
         };
         Ok(status(Some(view.scope), retired))
+    }
+
+    fn retire_lost_attachment(&mut self) -> Result<Option<ObserverMessage>, WireError> {
+        self.view
+            .as_ref()
+            .is_some_and(|view| view.attachment_lost.load(Ordering::Acquire))
+            .then(|| self.retire_view())
+            .transpose()
     }
 
     async fn reconcile_geometry(
@@ -885,11 +925,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                         let reply = connection
                             .dispatch(authority.as_ref(), message, deadline)
                             .await;
-                        let retired = connection
-                            .view
-                            .as_ref()
-                            .is_some_and(|view| view.attachment_lost.load(Ordering::Acquire));
-                        let retired = retired.then(|| connection.retire_view()).transpose();
+                        let retired = connection.retire_lost_attachment();
                         (connection, retired, reply)
                     });
                     let mut fence = None;
@@ -1071,6 +1107,7 @@ mod tests {
         reads: Arc<AtomicUsize>,
         views: Mutex<FixtureViews>,
         writer: Option<Arc<Engine>>,
+        sample_writer_publication: bool,
         listener: Arc<ListenerControl>,
     }
 
@@ -1181,6 +1218,7 @@ mod tests {
                 reads: Arc::new(AtomicUsize::new(0)),
                 views: Mutex::default(),
                 writer: None,
+                sample_writer_publication: false,
                 listener: Arc::new(ListenerControl::new(None)),
             }))
         }
@@ -1248,11 +1286,17 @@ mod tests {
             };
             let server = proof.server;
             let sample = format!(
-                "44|{reported_tty}|$3|@4|{pane}|ignore-size|{}|{}|{}",
-                server.pid, server.start, server.token
+                "{}|{reported_tty}|$3|@4|{pane}|ignore-size|{}|{}|{}",
+                client.pid, server.pid, server.start, server.token
             );
             ensure!(
-                crate::engine::verify_wifi_client_sample(&sample, client, &proof.terminal, server)?,
+                crate::engine::verify_wifi_client_sample(
+                    &sample,
+                    client,
+                    &proof.terminal,
+                    server,
+                    None
+                )?,
                 "Fixture client unavailable"
             );
             Ok(())
@@ -1306,11 +1350,17 @@ mod tests {
                 _slave: pair.slave,
             };
             let tty = pair.master.tty_name().context("Fixture PTY unavailable")?;
+            let (pid, start) = if self.0.sample_writer_publication {
+                let pid = std::process::id();
+                (pid, wifi_client_start(pid)?)
+            } else {
+                (44, 5)
+            };
             let client = ObserverClient {
-                pid: 44,
+                pid,
                 device: tty_identity(&fs::symlink_metadata(&tty)?)?,
                 tty,
-                start: 5,
+                start,
                 master: Mutex::new(pair.master),
             };
             self.verify_client(&client, &proof)?;
@@ -1358,11 +1408,30 @@ mod tests {
             Ok(())
         }
 
+        async fn verify_writer_publication(
+            &self,
+            client: &ObserverClient,
+            proof: &ProvenObserver,
+        ) -> Result<()> {
+            if self.0.sample_writer_publication {
+                let engine = self
+                    .0
+                    .writer
+                    .as_deref()
+                    .context("Fixture writer unavailable")?;
+                InstalledObserver::verify_current_writer_binding(engine, client, proof).await?;
+            }
+            Ok(())
+        }
+
         fn revalidate_writer_binding(
             &self,
             client: &ObserverClient,
             proof: &ProvenObserver,
         ) -> Result<()> {
+            if self.0.sample_writer_publication {
+                return client.verify_writer_identity(proof.committed.size);
+            }
             self.verify_client(client, proof)?;
             client.verify_pty(proof.committed.size)?;
             ensure!(
@@ -1927,6 +1996,271 @@ mod tests {
         })
         .await
         .expect("stale writer attachment fixture timed out");
+    }
+
+    #[derive(Clone, Copy)]
+    enum PublicationDrift {
+        None,
+        Pane,
+        Revision,
+    }
+
+    async fn writer_current_attachment_case(renew: bool, drift: PublicationDrift) {
+        use crate::model::{INPUT_LEASE_TTL, Request, Response};
+
+        let mut fixture = Fixture::new();
+        let state = Arc::get_mut(&mut fixture.0).unwrap();
+        state.client_start.store(
+            wifi_client_start(std::process::id()).unwrap() as usize,
+            Ordering::SeqCst,
+        );
+        if renew {
+            state.proof.committed.revision = 1;
+            state.proof.committed.intent = Some(ResizeIntent {
+                epoch: ResizeEpoch {
+                    agent: Uuid::new_v4(),
+                    owner: Uuid::new_v4(),
+                },
+                id: Uuid::new_v4(),
+            });
+            *state.committed_grid.get_mut().unwrap() = state.proof.committed;
+        }
+        let server = state.proof.server;
+        let committed = state.proof.committed;
+        let grid = committed.size;
+        let listener = state.listener.clone();
+        let paused_sample = Arc::new(Mutex::new(None::<WriterBindingPause>));
+        let sample_barrier = paused_sample.clone();
+        let sample_drift = Arc::new(Mutex::new(PublicationDrift::None));
+        let current = sample_drift.clone();
+        let samples = Arc::new(AtomicUsize::new(0));
+        let sample_count = samples.clone();
+        let engine = Arc::new(
+            Engine::new("unused-tmux".into(), "unused-socket".into())
+                .with_wifi_writer_fixture(&state.proof, |_| panic!("unexpected input"))
+                .with_wifi_client_sample(Box::new(move |client, args| {
+                    assert_eq!(&args[..2], ["list-clients", "-F"]);
+                    assert!(
+                        args[2].ends_with("|#{@rs_resize_intent}|#{window_width}|#{window_height}")
+                    );
+                    assert!(listener.submission.try_lock().is_ok());
+                    sample_count.fetch_add(1, Ordering::SeqCst);
+                    let pause = sample_barrier.lock().unwrap().take();
+                    let current = current.clone();
+                    let pid = client.pid;
+                    let tty = client.tty.clone();
+                    Box::pin(async move {
+                        if let Some(pause) = pause {
+                            pause.await;
+                        }
+                        let drift = *current.lock().unwrap();
+                        let pane = if matches!(drift, PublicationDrift::Pane) {
+                            "%6"
+                        } else {
+                            "%5"
+                        };
+                        let revision = committed.revision
+                            + u64::from(matches!(drift, PublicationDrift::Revision));
+                        let marker = committed.intent.map_or_else(String::new, |intent| {
+                            format!(
+                                "{}:{}:{}:{revision}:{}:{}",
+                                intent.epoch.agent,
+                                intent.epoch.owner,
+                                intent.id,
+                                grid.cols,
+                                grid.rows,
+                            )
+                        });
+                        Ok(format!(
+                            "{pid}|{}|$3|@4|{pane}|ignore-size|{}|{}|{}|{marker}|{}|{}\n",
+                            tty.display(),
+                            server.pid,
+                            server.start,
+                            server.token,
+                            grid.cols,
+                            grid.rows,
+                        ))
+                    })
+                })),
+        );
+        state.writer = Some(engine.clone());
+        state.sample_writer_publication = true;
+
+        let target = fixture.0.target;
+        let runtime_id = Uuid::from_bytes(target.runtime_id);
+        let (_lifetime, retired) = PeerLifetime::new(Some(&fixture.0.listener.submission));
+        let view = attach(&fixture, target, retired.clone()).await.unwrap();
+        let scope = view.scope;
+        let mut connection = Connection {
+            peer: ControlPeer {
+                key: [0; 32],
+                epoch: [0; 32],
+            },
+            retired,
+            read_fence: None,
+            continuation: None,
+            view: Some(view),
+        };
+        let clock = engine.fixture_clock();
+        let started = std::time::Instant::now();
+        *clock.lock().unwrap() = Some(started);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let request = ObserverMessage::RequestControl { target, scope };
+        let denied = ObserverMessage::ControlDenied { target, scope };
+        let (message, grant, token) = if renew {
+            let ObserverMessage::ControlGranted { grant } = connection
+                .dispatch(&fixture, request.clone(), deadline)
+                .await
+                .unwrap()
+            else {
+                panic!("initial phone writer grant missing");
+            };
+            let token = connection
+                .view
+                .as_ref()
+                .unwrap()
+                .grant
+                .as_ref()
+                .unwrap()
+                .token();
+            *clock.lock().unwrap() = Some(started + Duration::from_secs(1));
+            let stale = ControlGrant {
+                id: Uuid::new_v4().into_bytes(),
+                ..grant
+            };
+            assert_eq!(
+                connection
+                    .dispatch(
+                        &fixture,
+                        ObserverMessage::RenewControl { grant: stale },
+                        deadline
+                    )
+                    .await
+                    .unwrap(),
+                denied,
+            );
+            (
+                ObserverMessage::RenewControl { grant },
+                Some(grant),
+                Some(token),
+            )
+        } else {
+            (request.clone(), None, None)
+        };
+
+        let (entered, at_sample) = oneshot::channel();
+        let (resume, resumed) = oneshot::channel();
+        *paused_sample.lock().unwrap() = Some(Box::pin(async move {
+            entered.send(()).unwrap();
+            resumed.await.unwrap();
+        }));
+        let reply = {
+            let dispatch = connection.dispatch(&fixture, message, deadline);
+            tokio::pin!(dispatch);
+            tokio::select! {
+                reply = &mut dispatch => panic!("Control request completed before sampling: {reply:?}"),
+                entered = at_sample => entered.expect("Publication sample dropped before entry"),
+            }
+            assert!(fixture.0.listener.submission.try_lock().is_ok());
+            assert!(engine.wifi_writer_fixture_epoch().is_some());
+            if let Some(token) = token {
+                assert_eq!(
+                    engine.wifi_writer_deadline(runtime_id, token),
+                    Some(started + INPUT_LEASE_TTL),
+                );
+            }
+            *sample_drift.lock().unwrap() = drift;
+            resume.send(()).unwrap();
+            dispatch.await
+        };
+        assert_eq!(samples.load(Ordering::SeqCst), 1 + usize::from(renew));
+
+        let mac_terminal = engine.wifi_terminal_view(&fixture.0.proof.terminal, Uuid::new_v4());
+        let mac_acquire = Request::AcquireTerminal {
+            terminal: mac_terminal,
+        };
+        if matches!(drift, PublicationDrift::None) {
+            let ObserverMessage::ControlGranted { grant: granted } = reply.unwrap() else {
+                panic!("current attachment did not receive control");
+            };
+            let resulting_token = connection
+                .view
+                .as_ref()
+                .unwrap()
+                .grant
+                .as_ref()
+                .unwrap()
+                .token();
+            if let (Some(grant), Some(token)) = (grant, token) {
+                assert_eq!(granted, grant);
+                assert_eq!(resulting_token, token);
+            }
+            assert_eq!(
+                engine.wifi_writer_deadline(runtime_id, resulting_token),
+                Some(started + INPUT_LEASE_TTL + Duration::from_secs(u64::from(renew))),
+            );
+            assert_eq!(connection.retire_lost_attachment().unwrap(), None);
+            assert_eq!(
+                connection
+                    .dispatch(&fixture, request, deadline)
+                    .await
+                    .unwrap(),
+                denied
+            );
+            assert_eq!(samples.load(Ordering::SeqCst), 1 + usize::from(renew));
+            assert!(engine.handle(mac_acquire, None).await.is_err());
+        } else {
+            assert_eq!(reply.unwrap(), denied);
+            let view = connection.view.as_ref().unwrap();
+            assert!(view.grant.is_none());
+            view.client.verify_process().unwrap();
+            view.client.verify_pty(view.proof.committed.size).unwrap();
+            if let Some(token) = token {
+                assert_eq!(engine.wifi_writer_deadline(runtime_id, token), None);
+            }
+            assert_eq!(
+                connection.retire_lost_attachment().unwrap(),
+                Some(status(Some(scope), ObserverStatus::Unavailable)),
+            );
+            assert!(connection.view.is_none());
+            assert_eq!(
+                connection
+                    .dispatch(&fixture, request, deadline)
+                    .await
+                    .unwrap(),
+                denied
+            );
+            assert!(matches!(
+                engine.handle(mac_acquire, None).await.unwrap(),
+                Response::TerminalControl { .. },
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn w4_writer_current_attachment_grant() {
+        timeout(Duration::from_secs(8), async {
+            for drift in [PublicationDrift::None, PublicationDrift::Pane] {
+                writer_current_attachment_case(false, drift).await;
+            }
+        })
+        .await
+        .expect("grant publication fixture timed out");
+    }
+
+    #[tokio::test]
+    async fn w4_writer_current_attachment_renew() {
+        timeout(Duration::from_secs(8), async {
+            for drift in [
+                PublicationDrift::None,
+                PublicationDrift::Pane,
+                PublicationDrift::Revision,
+            ] {
+                writer_current_attachment_case(true, drift).await;
+            }
+        })
+        .await
+        .expect("renewal publication fixture timed out");
     }
 
     #[tokio::test]
