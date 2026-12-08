@@ -241,7 +241,13 @@ mod w4_review_gate {
             )
             .with_listener_control(listener.clone());
             #[cfg(target_os = "macos")]
-            assert!(authority.control().is_some());
+            {
+                authority
+                    .inventory(None)
+                    .await
+                    .expect("active reviewed guard denied Runtime inventory");
+                assert!(authority.control().is_some());
+            }
 
             thread::scope(|scope| {
                 let mut slot = gate.connection.lock().unwrap();
@@ -279,7 +285,38 @@ mod w4_review_gate {
             let replacement = Uuid::from_u128(2);
             activate(&gate, replacement, Instant::now());
             assert_eq!(gate.current(Instant::now()), Some(replacement));
+            assert!(!listener.runtime_live());
             assert!(!listener.listening.load(Ordering::Acquire));
+        }
+
+        #[test]
+        fn w4_review_guard_expiry_at_admission_after_guest_verification() {
+            use std::{sync::OnceLock, thread};
+
+            let gate = Gate::new(Some(fixture_review()));
+            let id = Uuid::from_u128(1);
+            let expiry = Arc::new(OnceLock::<Instant>::new());
+            let verify: Verify = {
+                let expiry = expiry.clone();
+                Arc::new(move || {
+                    if let Some(deadline) = expiry.get() {
+                        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                    }
+                    Some([1; 8])
+                })
+            };
+            gate.connect(id, verify).unwrap();
+            let now = Instant::now();
+            let challenge = gate.challenge(id, now, || [3; 32]).unwrap();
+            assert_eq!(gate.admit(id, now, challenge), Some(()));
+
+            let requested_at = Instant::now();
+            let deadline = requested_at + Duration::from_millis(100);
+            gate.connection.lock().unwrap().as_mut().unwrap().active = Some((deadline, deadline));
+            expiry.set(deadline).unwrap();
+
+            assert_eq!(gate.current(requested_at), None, "expired guard admitted");
+            assert!(gate.connection.lock().unwrap().is_none());
         }
 
         #[tokio::test]
