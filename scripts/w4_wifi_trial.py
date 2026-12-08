@@ -52,6 +52,9 @@ SOURCE_KEYS = ("repository", "pr", "base_ref", "base", "head_ref", "head", "tree
 REVIEW_KEYS = (*SOURCE_KEYS, "artifact_ref", "artifact_sha256")
 CANDIDATE_BINDING_FILE = "candidate-binding.json"
 CANDIDATE_BINDING_SCHEMA = "remote-sessions.w4-candidate-binding.v1"
+CANDIDATE_PAYLOAD_LIMIT = 16 * 1024
+CANDIDATE_BINDING_LIMIT = 32 * 1024
+EVIDENCE_LIMIT = 16 * 1024 * 1024
 APP_FIELDS = ("bundle_id", "bundle_version", "team", "cdhash")
 GIT = "/usr/bin/git"
 
@@ -121,8 +124,7 @@ def load(path):
     return decode(read_evidence(path))
 
 
-def read_evidence(path):
-    limit = 16 * 1024 * 1024
+def read_evidence(path, *, limit=EVIDENCE_LIMIT):
     require(path.is_file(), "Evidence file unavailable")
     with path.open("rb") as stream:
         data = stream.read(limit + 1)
@@ -130,8 +132,8 @@ def read_evidence(path):
     return data
 
 
-def load_retained(path, expected, label):
-    data = read_evidence(path)
+def load_retained(path, expected, label, *, limit=EVIDENCE_LIMIT):
+    data = read_evidence(path, limit=limit)
     match_hash(hashlib.sha256(data).hexdigest(), expected, 32, label)
     return decode(data)
 
@@ -445,6 +447,12 @@ def candidate_binding_payload(review, mac):
     ], separators=(",", ":")).encode()
 
 
+def validate_candidate_binding(record, payload):
+    exact(record, "payload", base64.b64encode(payload).decode("ascii"))
+    string(field(record, "signature"), "candidate binding signature", r"[A-Za-z0-9+/]{86}==")
+    require(record.keys() == {"payload", "signature"}, "Unexpected candidate binding fields")
+
+
 @contextmanager
 def candidate_signer(executable):
     with subprocess.Popen([executable], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -456,11 +464,11 @@ def candidate_signer(executable):
                     "Candidate signing public key unavailable")
 
             def sign(payload):
-                require(0 < len(payload) <= 16 * 1024, "Invalid candidate signing input")
+                require(0 < len(payload) <= CANDIDATE_PAYLOAD_LIMIT, "Invalid candidate signing input")
                 record, _ = child.communicate(input=payload, timeout=30)
                 require(child.returncode == 0, "Candidate binding signing failed")
                 signed = decode(record)
-                exact(signed, "payload", base64.b64encode(payload).decode("ascii"))
+                validate_candidate_binding(signed, payload)
                 return signed
 
             yield public_key.rstrip("\n"), sign
@@ -1485,10 +1493,9 @@ def start_installed(args, manifest):
     mac = manifest["mac"]
     binding_path = args.candidate_manifest.absolute().with_name(CANDIDATE_BINDING_FILE)
     binding_digest = hexadecimal(field(mac, "candidate_binding_sha256"), 32, "candidate binding SHA-256").hex()
-    binding = load_retained(binding_path, binding_digest, "retained candidate binding SHA-256")
-    payload = candidate_binding_payload(manifest["review"], mac)
-    exact(binding, "payload", base64.b64encode(payload).decode("ascii"))
-    string(field(binding, "signature"), "candidate binding signature", r"[A-Za-z0-9+/]{86}==")
+    binding = load_retained(binding_path, binding_digest, "retained candidate binding SHA-256",
+                            limit=CANDIDATE_BINDING_LIMIT)
+    validate_candidate_binding(binding, candidate_binding_payload(manifest["review"], mac))
     helper = mac["review_helper"]
     app = installed_app(args.installed_mac)
     executable = retained_helper(app)
@@ -2234,10 +2241,13 @@ class TrialTests(unittest.TestCase):
             binding_bytes = binding_path.read_bytes()
             manifest_path = root / "candidate.json"
             digest = write_private(manifest_path, manifest)
-            cli = ["w4_wifi_trial.py", "--start-installed", "--installed-mac", str(app),
-                   "--candidate-manifest", str(manifest_path), "--mac-candidate", str(archive),
-                   "--expected-candidate-manifest-sha256", digest]
-            with (patch.object(sys, "argv", cli),
+
+            def cli(candidate_manifest, artifact, expected_digest):
+                return ["w4_wifi_trial.py", "--start-installed", "--installed-mac", str(app),
+                        "--candidate-manifest", str(candidate_manifest), "--mac-candidate", str(artifact),
+                        "--expected-candidate-manifest-sha256", expected_digest]
+
+            with (patch.object(sys, "argv", cli(manifest_path, archive, digest)),
                   patch.multiple(sys.modules[__name__], installed_app=lambda path: path,
                                  retained_helper=lambda _: helper, sign_info=lambda _: signature,
                                  home_directory=lambda: root),
@@ -2258,6 +2268,25 @@ class TrialTests(unittest.TestCase):
                 self.assertEqual(main(), 2)
                 launch.assert_not_called()
 
+                other_manifest = root / "other-candidate.json"
+                other_archive = root / "other-mac.zip"
+                other_archive.write_bytes(b"different staged Mac artifact")
+                binding_path.write_bytes(binding_bytes)
+                other_mac = {**mac, "artifact_sha256": sha256(other_archive)}
+                other_digest = write_private(other_manifest, {**manifest, "mac": other_mac})
+                with patch.object(sys, "argv", cli(other_manifest, other_archive, other_digest)):
+                    self.assertEqual(main(), 2)
+                launch.assert_not_called()
+
+                # Although the manifest pins these bytes, Swift cannot admit a record this large.
+                binding_path.write_bytes(binding_bytes + b" " * (32 * 1024))
+                oversized_manifest = root / "oversized-candidate.json"
+                oversized_mac = {**mac, "candidate_binding_sha256": sha256(binding_path)}
+                oversized_digest = write_private(oversized_manifest, {**manifest, "mac": oversized_mac})
+                with patch.object(sys, "argv", cli(oversized_manifest, archive, oversized_digest)):
+                    self.assertEqual(main(), 2)
+                launch.assert_not_called()
+
             probe = self.candidate_probe(root, manifest, key, "refresh-probe")
             startup = {"installed": mac["outer_app"], "live": review}
             challenge = {"op": "challenge", "nonce": list(range(32)), "review": review}
@@ -2276,6 +2305,7 @@ class TrialTests(unittest.TestCase):
                 ("altered", environment, "Retained candidate binding digest changed"),
                 ("raw identity", raw_identity_env, "retained signed candidate binding"),
                 ("repinned archive digest", environment, "Staged candidate signature invalid"),
+                ("oversized", environment, "Invalid verifier input file"),
             ):
                 with self.subTest(startup=kind):
                     if kind == "altered":
@@ -2283,6 +2313,9 @@ class TrialTests(unittest.TestCase):
                     elif kind == "repinned archive digest":
                         binding_path.unlink()
                         env = {**env, "W4_CANDIDATE_BINDING_SHA256": write_private(binding_path, altered_binding)}
+                    elif kind == "oversized":
+                        binding_path.write_bytes(binding_bytes + b" " * (32 * 1024))
+                        env = {**env, "W4_CANDIDATE_BINDING_SHA256": sha256(binding_path)}
                     result = subprocess.run([probe], env=env, input=startup_line, capture_output=True, timeout=30)
                     self.assertEqual(result.returncode, 2, result.stderr.decode())
                     self.assertEqual(result.stdout, b"")
@@ -2290,11 +2323,15 @@ class TrialTests(unittest.TestCase):
 
             changed_identity = {**mac["outer_app"], "cdhash": "1" * 40}
             stale_review = {**review, "artifact_sha256": "1" * 64}
-            for kind, observation in (
-                ("valid", refresh), ("missing", refresh), ("altered", refresh),
-                ("identity drift", {**refresh, "installed": changed_identity}),
-                ("stale review", {**refresh, "live": stale_review}),
-                ("wrong challenge", {**refresh, "challenge": {**challenge, "nonce": []}}),
+            for kind, observation, reason in (
+                ("valid", refresh, None),
+                ("missing", refresh, "Verifier input unavailable"),
+                ("altered", refresh, "Retained candidate binding digest changed"),
+                ("identity drift", {**refresh, "installed": changed_identity},
+                 "Installed Mac app identity differs from the staged candidate"),
+                ("stale review", {**refresh, "live": stale_review}, "Live review does not name this signed candidate"),
+                ("wrong challenge", {**refresh, "challenge": {**challenge, "nonce": []}},
+                 "Host challenge does not name this signed candidate"),
             ):
                 with self.subTest(refresh=kind):
                     binding_path.write_bytes(binding_bytes)
@@ -2313,6 +2350,8 @@ class TrialTests(unittest.TestCase):
                                                                  timeout=30)
                             self.assertEqual(child.returncode, 0 if kind == "valid" else 2, stderr.decode())
                             self.assertEqual(response, b"PASS\n" if kind == "valid" else b"")
+                            if reason:
+                                self.assertIn(reason, stderr.decode())
                         finally:
                             if child.poll() is None:
                                 child.kill()

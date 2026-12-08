@@ -157,6 +157,8 @@ private let epic = "feat/direct-wi-fi-session-trial"
 private let helperID = "dev.remotesessions.w4-review-helper"
 private let outerAppID = "dev.remotesessions.app"
 private let candidateBindingSchema = "remote-sessions.w4-candidate-binding.v1"
+private let candidatePayloadLimit = 16 * 1024
+private let candidateBindingLimit = 32 * 1024
 private let hostGuardLifetime: TimeInterval = 30
 private let deviceCoverage: Set<String> = [
     "snow_pin_and_transitive_lock", "upstream_vectors_and_bounded_framing",
@@ -305,7 +307,7 @@ private struct InstalledCandidate {
     }
 
     private func readRecord() throws -> Data {
-        let data = try readBoundedFile(path, max: 32 * 1024)
+        let data = try readBoundedFile(path, max: candidateBindingLimit)
         try require(hex(SHA256.hash(data: data)) == digest, "Retained candidate binding digest changed")
         return data
     }
@@ -313,6 +315,8 @@ private struct InstalledCandidate {
     func verifyStartup(installedIdentity: (OuterAppIdentity) throws -> OuterAppIdentity,
         liveReview: () throws -> Review) throws -> Review {
         let signed = try decoder.decode(SignedCandidate.self, from: readRecord())
+        try require(!signed.payload.isEmpty && signed.payload.count <= candidatePayloadLimit,
+            "Invalid staged candidate payload size")
         try require(key.isValidSignature(signed.signature, for: signed.payload), "Staged candidate signature invalid")
         let candidate = try decoder.decode(CandidatePayload.self, from: signed.payload)
         try require(candidate.review == expected && candidate.outer.identifier == outerAppID
@@ -728,8 +732,13 @@ private func signCandidate() throws {
     let key = Curve25519.Signing.PrivateKey()
     let stdout = FileHandle.standardOutput
     try stdout.write(contentsOf: key.publicKey.rawRepresentation.base64EncodedData() + Data([10]))
-    guard let payload = try FileHandle.standardInput.readToEnd(), !payload.isEmpty, payload.count <= 16 * 1024
-    else { throw Hold("Invalid candidate signing input") }
+    let stdin = FileHandle.standardInput
+    var payload = Data()
+    while let chunk = try stdin.read(upToCount: candidatePayloadLimit + 1 - payload.count), !chunk.isEmpty {
+        payload.append(chunk)
+        try require(payload.count <= candidatePayloadLimit, "Invalid candidate signing input")
+    }
+    try require(!payload.isEmpty, "Invalid candidate signing input")
     let signed = try SignedCandidate(payload: payload, signature: key.signature(for: payload))
     try stdout.write(contentsOf: JSONEncoder().encode(signed))
 }
