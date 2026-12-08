@@ -1840,7 +1840,6 @@ mod tests {
         assert!(observer.view.is_none());
         assert_eq!(fixture.0.reads.load(Ordering::SeqCst), 0);
 
-        // A durable unresolved Stop also withholds liveness between callers.
         drop(lane);
         assert_inventory(
             inventory
@@ -1875,7 +1874,6 @@ mod tests {
         ));
         observer.view.take();
 
-        // A settled Stop preserves the catalog's Exited outcome.
         let stopped = StopIdentity {
             mutation_id: Uuid::new_v4(),
             ..stop

@@ -3898,7 +3898,6 @@ impl Engine {
         }
         #[cfg(test)]
         self.pause_after_wifi_proof().await;
-        // A busy Runtime can still contribute a confirmed exit from the journal.
         let _publication = self.fence_wifi_inventory(&mut records);
         timeout_at(
             deadline,
@@ -4009,8 +4008,6 @@ impl Engine {
             } else {
                 lane.lock_owned().await
             };
-            // Tmux reports the exact attachment and grid together. Refresh
-            // liveness and geometry if a resize superseded the sampled grid.
             if !self
                 .sample_wifi_client(client, &read.target, read.server, Some(read.committed))
                 .await?
