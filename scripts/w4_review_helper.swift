@@ -135,6 +135,15 @@ private struct Approval: Decodable {
     let expires_at: Date
 }
 
+private struct ReleaseAuthorization: Encodable {
+    let schema = "remote-sessions.w4-release-authorization.v1"
+    let review: Review
+    let reviewer_id: Int
+    let approval_id: Int
+    let approval_body_sha256: String
+    let expires_at: Int
+}
+
 private struct Challenge: Decodable {
     let op: String
     let nonce: [UInt8]
@@ -410,17 +419,17 @@ private final class Verifier {
     let settings: Settings
     let tools: URL
     let home: String
-    private let installed: Bool
+    private let retainedTools: Bool
 
-    init(settings: Settings, executable: URL, installed: Bool) throws {
+    init(settings: Settings, executable: URL, installed: Bool, authorityTools: URL? = nil) throws {
         self.settings = settings
-        self.installed = installed
+        self.retainedTools = installed || authorityTools != nil
         guard geteuid() != 0, let account = getpwuid(geteuid()), let dir = account.pointee.pw_dir
         else { throw Hold("A logged-in release account is required") }
         self.home = String(cString: dir)
         let parent = executable.deletingLastPathComponent()
         if !installed {
-            self.tools = parent.appendingPathComponent("W4Verifier", isDirectory: true)
+            self.tools = authorityTools ?? parent.appendingPathComponent("W4Verifier", isDirectory: true)
         } else {
             let contents = parent.deletingLastPathComponent()
             self.tools = contents.appendingPathComponent("Resources/W4Verifier", isDirectory: true)
@@ -443,13 +452,15 @@ private final class Verifier {
 
     private func run(_ tool: Tool, _ args: [String], limit: Int = 2 * 1024 * 1024) throws -> Data {
         let child = Process()
+        child.currentDirectoryURL = URL(fileURLWithPath: settings.worktree, isDirectory: true)
         switch tool {
-        case .gh: child.executableURL = tools.appendingPathComponent("bin/gh")
+        case .gh:
+            child.executableURL = tools.appendingPathComponent("bin/gh")
+            child.currentDirectoryURL = tools
         case .node: child.executableURL = tools.appendingPathComponent("bin/node")
         case .git: child.executableURL = URL(fileURLWithPath: "/usr/bin/git")
         }
         child.arguments = args
-        child.currentDirectoryURL = URL(fileURLWithPath: settings.worktree, isDirectory: true)
         let boundary = Data(nodeModuleBoundary.utf8).base64EncodedString()
         child.environment = [
             "PATH": tools.appendingPathComponent("bin").path + ":/usr/bin:/bin",
@@ -539,12 +550,16 @@ private final class Verifier {
     }
 
     func verify() throws -> Review {
+        try authenticate().review
+    }
+
+    func authenticate() throws -> ReleaseAuthorization {
         let source = settings.source
         for oid in [source.head, source.base, source.tree] {
             try require(matches(oid, #"\A[0-9a-f]{40}\z"#), "Invalid source object ID")
         }
         try require(matches(source.archive_sha256, #"\A[0-9a-f]{64}\z"#), "Invalid archive digest")
-        try verifyTools(retained: installed)
+        try verifyTools(retained: retainedTools)
         let path = "repos/\(repository)/pulls/\(source.pr)"
         let repo: Repository = try api("repos/\(repository)")
         let pull: Pull = try api(path)
@@ -590,29 +605,33 @@ private final class Verifier {
               ["OWNER", "MEMBER", "COLLABORATOR"].contains(approval.author_association),
               let submitted = approval.submitted_at
         else { throw Hold("Authorized independent current-head approval unavailable") }
-        let approvalData = try decoder.decode(Approval.self, from: Data(approval.body.utf8))
+        let approvalBody = Data(approval.body.utf8)
+        let approvalData = try decoder.decode(Approval.self, from: approvalBody)
         try require(approvalData.schema == "remote-sessions.w4-independent-review.v1"
             && approvalData.review == reviewed && approvalData.covers == deviceCoverage
             && submitted <= Date() && approvalData.expires_at > Date(),
             "Independent review is expired or does not bind this exact source and coverage")
-        let latest: Pull = try api(path)
-        try require(latest == pull, "The live PR changed during verification")
-        try validateLive(latest, repo: repo)
         let newest: [[PullReview]] = try api(path + "/reviews?per_page=100", paginated: true)
         guard let latestApproval = newest.flatMap({ $0 }).filter({
             $0.user.id == settings.reviewer_id && $0.state != "COMMENTED" && $0.state != "PENDING"
         }).max(by: { $0.id < $1.id }), latestApproval.id == approval.id
         else { throw Hold("Independent approval changed during verification") }
-        try require(latestApproval.state == approval.state && latestApproval.body == approval.body
+        try require(latestApproval.state == approval.state && latestApproval.body.utf8.elementsEqual(approvalBody)
             && latestApproval.user.id == approval.user.id && latestApproval.commit_id == approval.commit_id
             && latestApproval.author_association == approval.author_association
             && latestApproval.submitted_at == approval.submitted_at,
             "Independent approval changed during verification")
+        let currentRepo: Repository = try api("repos/\(repository)")
+        let latest: Pull = try api(path)
+        try require(latest == pull, "The live PR changed during verification")
+        try validateLive(latest, repo: currentRepo)
         let lastDigest = try hash(artifact, max: 16 * 1024 * 1024)
         try require(lastDigest == sealed, "The sealed review changed during verification")
         try require(approvalData.expires_at.timeIntervalSinceNow > hostGuardLifetime,
             "Independent approval cannot cover the host guard lifetime")
-        return reviewed
+        return ReleaseAuthorization(review: reviewed, reviewer_id: approval.user.id, approval_id: approval.id,
+            approval_body_sha256: hex(SHA256.hash(data: approvalBody)),
+            expires_at: Int(approvalData.expires_at.timeIntervalSince1970))
     }
 }
 
@@ -680,6 +699,32 @@ private func executableURL() throws -> URL {
     return URL(fileURLWithPath: String(cString: buffer))
 }
 
+private func authorizeRelease(executable: URL) throws {
+    let root = URL(fileURLWithPath: "/", isDirectory: true)
+    let library = root.appendingPathComponent("Library", isDirectory: true)
+    let kit = library.appendingPathComponent("RemoteSessionsW4ReleaseKit", isDirectory: true)
+    let authority = kit.appendingPathComponent("w4-release-authority")
+    try require(executable.path == authority.path, "Use the administrator's installed release authority")
+    for directory in [root, library, kit] {
+        let _ = try requireRetainedEntry(directory, directory: true)
+    }
+    let _ = try requireRetainedEntry(authority, directory: false)
+    let inputLimit = 2 * 1024 * 1024
+    var configuration = Data()
+    while let chunk = try FileHandle.standardInput.read(upToCount: inputLimit + 1 - configuration.count),
+          !chunk.isEmpty {
+        configuration.append(chunk)
+        try require(configuration.count <= inputLimit, "Release authority settings exceed their bound")
+    }
+    let settings = try decoder.decode(Settings.self, from: configuration)
+    try require(settings.review == nil && settings.candidate_binding_public_key == nil,
+        "External authorization must start from live source without a candidate review or signing key")
+    let tools = kit.appendingPathComponent("W4Verifier", isDirectory: true)
+    let verifier = try Verifier(settings: settings, executable: executable, installed: false, authorityTools: tools)
+    let result = try JSONEncoder().encode(verifier.authenticate())
+    try FileHandle.standardOutput.write(contentsOf: result + Data([10]))
+}
+
 @main
 private struct Main {
     static func main() {
@@ -691,6 +736,8 @@ private struct Main {
             try signCandidate()
             #elseif W4_BINDING_TEST
             try testCandidateBinding()
+            #elseif W4_RELEASE_AUTHORITY
+            try authorizeRelease(executable: executableURL())
             #else
             let executable = try executableURL()
             let settings = try releaseSettings()
