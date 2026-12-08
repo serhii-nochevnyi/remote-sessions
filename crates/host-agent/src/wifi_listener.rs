@@ -229,6 +229,15 @@ impl<P: Platform> Supervisor<P> {
     fn refresh(&mut self, now: Instant) -> Vec<InterfaceAddress> {
         let mut eligible = self.platform.interfaces();
         eligible.retain(InterfaceAddress::eligible);
+        self.last_candidates.clear();
+        self.last_candidates.extend(
+            eligible
+                .iter()
+                .filter(|interface| selected_interface(&eligible, &interface.selection).is_some())
+                .map(|interface| interface.selection.clone()),
+        );
+        self.last_candidates.sort_unstable();
+        self.last_candidates.dedup();
         if let Some(active) = &mut self.active {
             if selected_interface(&eligible, &active.interface.selection) == Some(&active.interface)
             {
@@ -354,15 +363,7 @@ impl<P: Platform> Supervisor<P> {
         now: Instant,
     ) -> OwnerEnvelope<WifiOwnerReply> {
         self.retire_review();
-        let eligible = self.refresh(now);
-        let mut candidates: Vec<_> = eligible
-            .iter()
-            .filter(|interface| selected_interface(&eligible, &interface.selection).is_some())
-            .map(|interface| interface.selection.clone())
-            .collect();
-        candidates.sort_unstable();
-        candidates.dedup();
-        self.last_candidates.clone_from(&candidates);
+        self.refresh(now);
         let paired_phone = outcome.paired_phone;
         let pairing = self
             .active
@@ -381,7 +382,7 @@ impl<P: Platform> Supervisor<P> {
             .or_else(|| paired_phone.as_ref().err().copied());
         OwnerEnvelope {
             wifi_owner: WifiOwnerReply {
-                candidates,
+                candidates: self.last_candidates.clone(),
                 endpoint: self.active.as_ref().map(|active| active.endpoint),
                 issue,
                 pairing_fingerprint: pairing.fingerprint,
@@ -1345,10 +1346,6 @@ pub(crate) mod tests {
                     address: Ipv4Addr::new(192, 168, 42, 19),
                     ..selection.clone()
                 };
-                supervisor.platform.interfaces.push(InterfaceAddress {
-                    selection: successor.clone(),
-                    netmask: Ipv4Addr::new(255, 255, 255, 0),
-                });
                 let enable = || WifiOwnerRequest::Enable {
                     selection: selection.clone(),
                 };
@@ -1365,6 +1362,11 @@ pub(crate) mod tests {
                     opened.endpoint,
                     Some(SocketAddrV4::new(selection.address, PORT))
                 );
+                assert_eq!(opened.candidates, [selection.clone()]);
+                supervisor.platform.interfaces.push(InterfaceAddress {
+                    selection: successor.clone(),
+                    netmask: Ipv4Addr::new(255, 255, 255, 0),
+                });
                 let active = supervisor.active.as_mut().unwrap();
                 let control = active.connections.control.clone();
                 let authority = active.connections.observer.clone().unwrap();
@@ -1444,7 +1446,7 @@ pub(crate) mod tests {
                         Err(oneshot::error::TryRecvError::Closed)
                     ));
                     assert_eq!(closed.endpoint, None);
-                    assert_eq!(closed.candidates, opened.candidates);
+                    assert_eq!(closed.candidates, [selection.clone(), successor.clone()]);
                     assert_eq!(closed.issue, None);
                     assert_eq!(closed.pairing_handle, None);
                     assert_eq!(closed.pairing_fingerprint, None);
