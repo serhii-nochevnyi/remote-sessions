@@ -914,10 +914,14 @@ pub mod wifi {
             self.updates.send_replace(ConnectionState::Disconnected);
         }
 
-        fn cancel(&self) {
+        pub fn retire_renderer(&self) {
             if let Some(renderer) = &self.renderer {
                 renderer.0.send_replace(None);
             }
+        }
+
+        fn cancel(&self) {
+            self.retire_renderer();
             if let Some(task) = &self.task {
                 task.abort();
             }
@@ -1822,33 +1826,32 @@ pub mod wifi {
                 },
                 id: [8; 16],
             };
-            for (disposition, receipt) in [
+            for (disposition, receipt, native_loss) in [
                 (
                     Some(InputDisposition::Accepted),
                     PhoneInputReceipt::Accepted,
+                    true,
                 ),
                 (
                     Some(InputDisposition::Rejected),
                     PhoneInputReceipt::Rejected,
+                    true,
                 ),
-                (None, PhoneInputReceipt::Unknown),
+                (None, PhoneInputReceipt::Unknown, true),
+                (
+                    Some(InputDisposition::Accepted),
+                    PhoneInputReceipt::Accepted,
+                    false,
+                ),
             ] {
                 let (old_stream, old_host) = duplex(8192);
                 let (successor_stream, successor_host) = duplex(8192);
-                let (renewed, renewal_received) = oneshot::channel();
                 let (typed, input_received) = oneshot::channel();
                 let (retired, retirement_received) = oneshot::channel();
+                let (redraw_sent, redraw_ready) = oneshot::channel();
                 let host = tokio::spawn(async move {
                     let mut host = host_channel(old_host).await;
                     grant_writer(&mut host, old).await;
-                    assert_eq!(
-                        host.next_observer_message().await,
-                        Ok(ObserverMessage::RenewControl { grant: old })
-                    );
-                    host.send_observer(ObserverMessage::ControlGranted { grant: old })
-                        .await
-                        .unwrap();
-                    renewed.send(()).unwrap();
                     assert_eq!(
                         host.next_observer_message().await,
                         Ok(ObserverMessage::TerminalInput {
@@ -1882,9 +1885,10 @@ pub mod wifi {
                     })
                     .await
                     .unwrap();
+                    redraw_sent.send(()).unwrap();
                     assert_eq!(host.next_observer_message().await, Err(WireError::Closed));
                 });
-                let mut phone = start(old_stream);
+                let phone = start(old_stream);
                 phone
                     .subscribe()
                     .wait_for(|state| *state == ConnectionState::Connected)
@@ -1892,37 +1896,45 @@ pub mod wifi {
                     .unwrap();
                 phone.attach(phone_target.clone()).await.unwrap();
                 assert!(phone.request_control(old.scope.into()).await.unwrap());
-                for _ in 0..2 {
-                    tokio::time::advance(Duration::from_secs(2)).await;
-                    assert!(phone.renderer_pulse(phone.id()));
-                }
-                tokio::time::advance(Duration::from_secs(1)).await;
-                renewal_received.await.unwrap();
                 let input = phone.type_action(old.scope.into(), PhoneTypedAction::Scalar('x'));
                 input_received.await.unwrap();
 
-                if disposition.is_some() {
-                    phone.read(old.scope.into()).await.unwrap();
+                if let Some(disposition) = disposition {
+                    let output = phone.read(old.scope.into()).await.unwrap();
+                    assert_eq!(
+                        output.control_granted,
+                        disposition == InputDisposition::Accepted
+                    );
                 }
-                if disposition == Some(InputDisposition::Rejected) {
-                    phone.disconnect().await;
-                } else {
-                    if disposition == Some(InputDisposition::Accepted) {
-                        for _ in 0..2 {
-                            tokio::time::advance(Duration::from_secs(1)).await;
-                            assert!(phone.renderer_pulse(phone.id()));
-                        }
-                        tokio::time::advance(RENDERER_TIMEOUT).await;
-                    } else {
-                        tokio::time::advance(Duration::from_secs(2)).await;
-                    }
+                let queued = if native_loss {
+                    let half_interval = CONTROL_RENEW_INTERVAL / 2;
+                    let before_renewal = Duration::from_millis(1);
+                    tokio::time::advance(half_interval).await;
+                    assert!(phone.renderer_pulse(phone.id()));
+                    tokio::time::advance(half_interval - before_renewal).await;
+                    assert!(phone.renderer_is_live());
+                    let queued = (disposition == Some(InputDisposition::Accepted)).then(|| {
+                        phone.type_action(old.scope.into(), PhoneTypedAction::Scalar('q'))
+                    });
+                    phone.retire_renderer();
                     assert!(!phone.renderer_pulse(phone.id()));
                     assert_eq!(phone.bridge_status().state, ConnectionState::Reconnect);
-                    phone
+                    tokio::time::advance(2 * before_renewal).await;
+                    queued
+                } else {
+                    tokio::time::advance(RENDERER_TIMEOUT).await;
+                    None
+                };
+                assert_eq!(
+                    *phone
                         .subscribe()
-                        .wait_for(|state| *state == ConnectionState::Reconnect)
+                        .wait_for(|state| !state.is_active())
                         .await
-                        .unwrap();
+                        .unwrap(),
+                    ConnectionState::Reconnect
+                );
+                if let Some(queued) = queued {
+                    assert_eq!(queued.await, Err(PhoneCommandError::Unavailable));
                 }
                 assert_eq!(input.await, Ok(receipt));
                 assert!(!phone.renderer_pulse(phone.id()));
@@ -1942,12 +1954,14 @@ pub mod wifi {
                 assert!(!next.renderer_pulse(phone.id()));
                 assert!(next.renderer_pulse(next.id()));
                 let attached = next.attach(phone_target.clone()).await.unwrap();
+                assert_eq!(attached.target.decode().unwrap(), target);
                 assert_eq!(attached.scope.decode().unwrap(), successor.scope);
                 assert_eq!(
                     next.detach(old.scope.into()).await,
                     Err(PhoneCommandError::Unavailable)
                 );
                 assert!(next.request_control(successor.scope.into()).await.unwrap());
+                redraw_ready.await.unwrap();
                 let output = next.read(successor.scope.into()).await.unwrap();
                 assert!(matches!(
                     output.chunks.as_slice(),
