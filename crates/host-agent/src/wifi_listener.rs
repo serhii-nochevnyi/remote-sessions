@@ -119,7 +119,6 @@ trait Platform {
 struct Generation<L> {
     interface: InterfaceAddress,
     endpoint: SocketAddrV4,
-    // Drop admission and cancel peers before dropping the listening socket.
     connections: Connections,
     listener: L,
     revalidate_at: Instant,
