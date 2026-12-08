@@ -1071,7 +1071,7 @@ enum WriterEvent<T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         catalog::{StopDisposition, StopWitness, WifiPeerStore},
@@ -1186,6 +1186,92 @@ mod tests {
 
     #[derive(Clone)]
     struct Fixture(Arc<FixtureState>);
+
+    pub(crate) struct PasteControlObserver {
+        fixture: Fixture,
+    }
+
+    pub(crate) struct PasteControlConnection<'a> {
+        fixture: &'a Fixture,
+        connection: Connection,
+    }
+
+    impl PasteControlObserver {
+        pub(crate) fn new(engine: Arc<Engine>, session: Uuid, proof: ProvenObserver) -> Self {
+            let mut fixture = Fixture::new();
+            let state = Arc::get_mut(&mut fixture.0).unwrap();
+            state.target = ManagedTarget {
+                session_id: session.into_bytes(),
+                runtime_id: proof.terminal.runtime_id.into_bytes(),
+            };
+            *state.committed_grid.get_mut().unwrap() = proof.committed;
+            state.proof = proof;
+            state.writer = Some(engine);
+            Self { fixture }
+        }
+
+        pub(crate) async fn attach(&self) -> (impl FnOnce() + '_, PasteControlConnection<'_>) {
+            let state = &self.fixture.0;
+            let (lifetime, retired) = PeerLifetime::new(Some(&state.listener.submission));
+            let view = attach(&self.fixture, state.target, retired.clone())
+                .await
+                .unwrap();
+            assert!(view.grant.is_none());
+            let mut epoch = [0; 32];
+            epoch[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+            let connection = Connection {
+                peer: ControlPeer {
+                    key: [0; 32],
+                    epoch,
+                },
+                retired,
+                read_fence: None,
+                continuation: None,
+                view: Some(view),
+            };
+            (
+                move || drop(lifetime),
+                PasteControlConnection {
+                    fixture: &self.fixture,
+                    connection,
+                },
+            )
+        }
+    }
+
+    impl PasteControlConnection<'_> {
+        pub(crate) async fn request_control(&mut self) -> Option<ControlGrant> {
+            let target = self.fixture.0.target;
+            let scope = self.connection.view.as_ref().unwrap().scope;
+            let reply = self
+                .connection
+                .dispatch(
+                    self.fixture,
+                    ObserverMessage::RequestControl { target, scope },
+                    Instant::now() + Duration::from_secs(8),
+                )
+                .await
+                .unwrap();
+            let view = self.connection.view.as_ref().unwrap();
+            assert_eq!(view.scope, scope);
+            match reply {
+                ObserverMessage::ControlGranted { grant } => {
+                    assert_eq!(grant.target, target);
+                    assert_eq!(grant.scope, scope);
+                    assert!(view.grant.is_some());
+                    Some(grant)
+                }
+                reply => {
+                    assert_eq!(reply, ObserverMessage::ControlDenied { target, scope });
+                    assert!(view.grant.is_none());
+                    if self.connection.retired.has_changed().is_ok() {
+                        assert!(!view.attachment_lost.load(Ordering::Acquire));
+                    }
+                    None
+                }
+            }
+        }
+    }
 
     struct FixtureReader {
         output: fixture_channel::Receiver<Vec<u8>>,
@@ -1363,24 +1449,19 @@ mod tests {
             } else {
                 client.tty.to_str().unwrap()
             };
+            let target = &proof.terminal;
             let pane = if self.0.wrong_client_pane.load(Ordering::SeqCst) {
                 "%6"
             } else {
-                "%5"
+                &target.pane
             };
             let server = proof.server;
             let sample = format!(
-                "{}|{reported_tty}|$3|@4|{pane}|ignore-size|{}|{}|{}",
-                client.pid, server.pid, server.start, server.token
+                "{}|{reported_tty}|{}|{}|{pane}|ignore-size|{}|{}|{}",
+                client.pid, target.session, target.window, server.pid, server.start, server.token
             );
             ensure!(
-                crate::engine::verify_wifi_client_sample(
-                    &sample,
-                    client,
-                    &proof.terminal,
-                    server,
-                    None
-                )?,
+                crate::engine::verify_wifi_client_sample(&sample, client, target, server, None)?,
                 "Fixture client unavailable"
             );
             Ok(())
