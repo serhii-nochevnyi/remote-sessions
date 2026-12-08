@@ -1205,7 +1205,7 @@ pub(crate) mod tests {
             wifi_observer::tests::{fixture_host_identity, fixture_phone, prepare_fixture_pin},
             wifi_pairing::{ActivationPoint, tests::CatalogFixture},
         };
-        use remote_sessions_protocol::wifi_wire::{Message, PinStatus, WireError};
+        use remote_sessions_protocol::wifi_wire::{Message, ObserverMessage, PinStatus, WireError};
         use tokio::io::{AsyncReadExt, duplex};
 
         tokio::time::timeout(Duration::from_secs(8), async {
@@ -1221,7 +1221,14 @@ pub(crate) mod tests {
                 Arc::new(Engine::new("unused-tmux".into(), "unused-socket".into())),
                 catalog.lane.clone(),
             ));
-            let enabled = owner(&mut supervisor, WifiOwnerRequest::Enable { selection }, now).await;
+            let enabled = owner(
+                &mut supervisor,
+                WifiOwnerRequest::Enable {
+                    selection: selection.clone(),
+                },
+                now,
+            )
+            .await;
             assert!(enabled.endpoint.is_some());
             assert_eq!(enabled.paired_phone, Some(catalog.previous));
 
@@ -1238,7 +1245,7 @@ pub(crate) mod tests {
             let mut phone = fixture_phone(phone_stream, PinStatus::NeedsHostPin).await;
             prepare_fixture_pin(&mut phone, pairing).await;
             let (mut other_phone, other_host) = duplex(256);
-            active.connections.start(other_host, host);
+            active.connections.start(other_host, host.clone());
             let (blocked, release) =
                 pairing.block_activation_fixture(ActivationPoint::AfterAdmission);
             phone.send(Message::PinStored).await.unwrap();
@@ -1272,6 +1279,38 @@ pub(crate) mod tests {
             assert!(!control.runtime_live());
             assert!(authority.control().is_none());
             assert!(pairing.status().handle.is_none());
+
+            supervisor.platform.interface_lost.set(false);
+            let enabled = owner(
+                &mut supervisor,
+                WifiOwnerRequest::Enable { selection },
+                Instant::now(),
+            )
+            .await;
+            assert!(enabled.endpoint.is_some());
+            assert_eq!(enabled.paired_phone, Some(approved));
+            let connections = &mut supervisor.active.as_mut().unwrap().connections;
+            assert!(!Arc::ptr_eq(&connections.control, &control));
+            let (phone_stream, host_stream) = duplex(256);
+            connections.start(host_stream, host);
+            let mut successor = fixture_phone(phone_stream, PinStatus::PinnedMatch).await;
+            assert_eq!(
+                successor.next_pairing_message().await,
+                Ok(Message::HostHello)
+            );
+            successor
+                .send_observer(ObserverMessage::ListManagedSessions { cursor: None })
+                .await
+                .unwrap();
+            assert_eq!(
+                successor.next_observer_message().await,
+                Ok(ObserverMessage::SessionInventory {
+                    rows: Vec::new(),
+                    next_cursor: None,
+                })
+            );
+            assert!(!control.runtime_live());
+            assert!(authority.control().is_none());
         })
         .await
         .expect("interface expiry fixture timed out");

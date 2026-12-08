@@ -236,21 +236,22 @@ impl Pairing {
                 {
                     let _submission = pending_generation.submission.lock().unwrap();
                     let mut live = pairing.live.lock().unwrap();
-                    if pending_generation.admission() == RuntimeAdmission::Closed {
-                        return Ok(None);
-                    }
                     let Some(peer) = current(&mut live, id, Stage::AwaitingPin)
                         .filter(|peer| Arc::ptr_eq(&peer.generation, &pending_generation))
                     else {
                         return Ok(None);
                     };
-                    match probe() {
+                    let read = probe();
+                    if pending_generation.admission() == RuntimeAdmission::Closed
+                        || cancelled()
+                        || Instant::now() >= peer.expires
+                    {
+                        return Ok(None);
+                    }
+                    match read {
                         ReadState::Closed => return Ok(None),
                         ReadState::Data => return Ok(Some(Activation::ReadPending)),
                         ReadState::Idle => {}
-                    }
-                    if cancelled() || Instant::now() >= peer.expires {
-                        return Ok(None);
                     }
                     peer.stage = Stage::Activating;
                 }
@@ -636,7 +637,11 @@ pub(super) mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn w4_pairing_activation_retirement_order() {
-        use crate::{wifi_listener::Connections, wifi_observer::InstalledObserver};
+        use crate::{
+            w4_review_gate::tests::{activate, fixture_gate},
+            wifi_listener::Connections,
+            wifi_observer::InstalledObserver,
+        };
         use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
         #[derive(Clone, Copy)]
@@ -645,6 +650,14 @@ pub(super) mod tests {
             RetiredGeneration,
             ClosedPeer,
             BufferedBeforeClose,
+            ReviewLostDuringProbe,
+        }
+
+        #[derive(Clone, Copy)]
+        enum AfterAdmission {
+            RetiredGeneration,
+            ReplacedPeer,
+            UnchangedPeer,
         }
 
         const NEW_KEY: [u8; 32] = [2; 32];
@@ -656,10 +669,15 @@ pub(super) mod tests {
                 BeforeAdmission::RetiredGeneration,
                 BeforeAdmission::ClosedPeer,
                 BeforeAdmission::BufferedBeforeClose,
+                BeforeAdmission::ReviewLostDuringProbe,
             ] {
                 let fixture = CatalogFixture::new().await;
                 let pairing = &fixture.pairing;
-                let generation = Arc::new(ListenerControl::new(None));
+                let review = fixture_gate();
+                let review_id = Uuid::new_v4();
+                activate(&review, review_id, Instant::now());
+                let generation = Arc::new(ListenerControl::new(Some(review.clone())));
+                assert!(generation.runtime_live());
                 let (id, _) = pending_peer(pairing, &generation, NEW_KEY, deadline());
                 let (blocked, release) =
                     pairing.block_activation_fixture(ActivationPoint::BeforeAdmission);
@@ -674,7 +692,16 @@ pub(super) mod tests {
                 let settling = tokio::spawn({
                     let pairing = pairing.clone();
                     let generation = generation.clone();
-                    async move { pairing.finish(id, &generation, probe).await }
+                    async move {
+                        pairing.finish(id, &generation, move || {
+                            let read = probe();
+                            if matches!(case, BeforeAdmission::ReviewLostDuringProbe) {
+                                assert!(matches!(read, ReadState::Idle));
+                                review.close(review_id);
+                            }
+                            read
+                        }).await
+                    }
                 });
                 blocked.await.unwrap();
 
@@ -690,6 +717,7 @@ pub(super) mod tests {
                         phone.write_u8(17).await.unwrap();
                         phone.shutdown().await.unwrap();
                     }
+                    BeforeAdmission::ReviewLostDuringProbe => {}
                 }
                 release.send(()).unwrap();
                 let result = settling.await.unwrap();
@@ -710,7 +738,13 @@ pub(super) mod tests {
                 );
             }
 
-            for (retire_listener, fail_commit) in [(true, false), (true, true), (false, true)] {
+            for (case, fail_commit) in [
+                (AfterAdmission::RetiredGeneration, false),
+                (AfterAdmission::RetiredGeneration, true),
+                (AfterAdmission::ReplacedPeer, false),
+                (AfterAdmission::ReplacedPeer, true),
+                (AfterAdmission::UnchangedPeer, true),
+            ] {
                 let fixture = CatalogFixture::new().await;
                 let pairing = &fixture.pairing;
                 if fail_commit {
@@ -740,14 +774,23 @@ pub(super) mod tests {
                 fixture.assert_retirement_locks_free(&generation);
                 assert_eq!(pairing.peer_key(id, Stage::Activating), Some(NEW_KEY));
 
-                let successor = if retire_listener {
-                    drop(Connections::<InstalledObserver>::new(
-                        pairing.clone(),
-                        generation.clone(),
-                        None,
-                    ));
+                let successor_generation = match case {
+                    AfterAdmission::RetiredGeneration => {
+                        drop(Connections::<InstalledObserver>::new(
+                            pairing.clone(),
+                            generation.clone(),
+                            None,
+                        ));
+                        Some(Arc::new(ListenerControl::new(None)))
+                    }
+                    AfterAdmission::ReplacedPeer => {
+                        pairing.retire(id, &generation);
+                        Some(generation.clone())
+                    }
+                    AfterAdmission::UnchangedPeer => None,
+                };
+                let successor = if let Some(successor_generation) = successor_generation {
                     assert_eq!(retired.try_recv(), Err(oneshot::error::TryRecvError::Closed));
-                    let successor_generation = Arc::new(ListenerControl::new(None));
                     Some(pending_peer(
                         pairing,
                         &successor_generation,

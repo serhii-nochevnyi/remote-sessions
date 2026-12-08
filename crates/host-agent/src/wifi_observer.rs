@@ -1782,6 +1782,7 @@ pub(super) mod tests {
                         generation.clone(),
                         None,
                     ));
+                    assert_eq!(phone.next_pairing_message().await, Err(WireError::Closed));
                 } else {
                     drop(phone);
                 }
