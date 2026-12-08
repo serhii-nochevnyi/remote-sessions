@@ -2704,7 +2704,6 @@ class TrialTests(unittest.TestCase):
                       self.assertRaisesRegex(Hold, "out of order")):
                     validate()
 
-            # Check stage and generation validation even when the changed receipt has a matching digest.
             validated_phones = validate_phone_samples(phones, manifest["phone"], report, directory, None)
             macs = validate_mac_samples(mac_samples, manifest["mac"], report, directory)
             resumed = attachment_path(directory, "claude_resumed")
