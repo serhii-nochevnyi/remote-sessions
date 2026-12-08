@@ -186,8 +186,12 @@ mod w4_review_gate {
 
         pub(super) fn snapshot(&self, now: Instant) -> GuardSnapshot {
             let mut state = self.state.lock().unwrap();
+            self.snapshot_locked(&mut state, now)
+        }
+
+        fn snapshot_locked(&self, state: &mut GuardState, now: Instant) -> GuardSnapshot {
             let active = self
-                .update(&mut state, None, now, |connection, _| {
+                .update(state, None, now, |connection, _| {
                     Some(connection.active.map(|_| connection.id))
                 })
                 .flatten();
@@ -195,6 +199,17 @@ mod w4_review_gate {
                 active,
                 retirements: state.retirements,
             }
+        }
+
+        pub(super) fn bind_if_current<T>(
+            &self,
+            retirements: u64,
+            now: Instant,
+            bind: impl FnOnce() -> T,
+        ) -> Option<T> {
+            let mut state = self.state.lock().unwrap();
+            // @invariant: Serialize bind with guard activation and retirement.
+            (self.snapshot_locked(&mut state, now).retirements == retirements).then(bind)
         }
 
         #[cfg(test)]
