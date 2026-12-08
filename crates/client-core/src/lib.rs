@@ -31,10 +31,61 @@ pub mod wifi {
 
     static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
     const PAIRING_POLL: Duration = Duration::from_millis(250);
+    const RENDERER_TIMEOUT: Duration = Duration::from_secs(3);
 
     #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
     #[serde(transparent)]
     pub struct AttemptId(String);
+
+    impl AttemptId {
+        pub fn reserve() -> Self {
+            Self(NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed).to_string())
+        }
+    }
+
+    #[derive(Clone)]
+    struct RendererLifetime(watch::Sender<Option<Instant>>);
+
+    impl RendererLifetime {
+        #[cfg(any(target_os = "ios", test))]
+        fn new() -> Self {
+            Self(watch::channel(Some(Instant::now() + RENDERER_TIMEOUT)).0)
+        }
+
+        fn pulse(&self) -> bool {
+            self.0.send_if_modified(|deadline| {
+                let now = Instant::now();
+                if deadline.is_some_and(|deadline| now < deadline) {
+                    *deadline = Some(now + RENDERER_TIMEOUT);
+                    true
+                } else {
+                    false
+                }
+            })
+        }
+
+        fn is_live(&self) -> bool {
+            self.0
+                .borrow()
+                .is_some_and(|deadline| Instant::now() < deadline)
+        }
+
+        async fn lost(&self) {
+            let mut observed = self.0.subscribe();
+            loop {
+                let deadline = observed
+                    .borrow_and_update()
+                    .filter(|deadline| Instant::now() < *deadline);
+                let Some(deadline) = deadline else {
+                    return;
+                };
+                tokio::select! {
+                    _ = observed.changed() => {}
+                    _ = tokio::time::sleep_until(deadline) => {}
+                }
+            }
+        }
+    }
 
     #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
     #[serde(tag = "state", rename_all = "snake_case")]
@@ -57,6 +108,19 @@ pub mod wifi {
         ProtocolRejected,
         Reconnect,
         Disconnected,
+    }
+
+    impl ConnectionState {
+        fn is_active(&self) -> bool {
+            matches!(
+                self,
+                Self::Connecting
+                    | Self::PairingPending { .. }
+                    | Self::AwaitingMacApproval { .. }
+                    | Self::SavingHostPin
+                    | Self::Connected
+            )
+        }
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -305,13 +369,15 @@ pub mod wifi {
     struct PhoneTransport<S> {
         stream: S,
         writes: Arc<Mutex<WriteProgress>>,
+        renderer: Option<RendererLifetime>,
     }
 
     impl<S> PhoneTransport<S> {
-        fn new(stream: S) -> Self {
+        fn new(stream: S, renderer: Option<RendererLifetime>) -> Self {
             Self {
                 stream,
                 writes: Arc::new(Mutex::new(WriteProgress::NotStarted)),
+                renderer,
             }
         }
     }
@@ -328,13 +394,24 @@ pub mod wifi {
 
     impl<S: AsyncWrite + Unpin> AsyncWrite for PhoneTransport<S> {
         fn poll_write(
-            mut self: Pin<&mut Self>,
+            self: Pin<&mut Self>,
             cx: &mut Context<'_>,
             bytes: &[u8],
         ) -> Poll<io::Result<usize>> {
-            let result = Pin::new(&mut self.stream).poll_write(cx, bytes);
+            let transport = self.get_mut();
+            let deadline = transport
+                .renderer
+                .as_ref()
+                .map(|renderer| renderer.0.borrow());
+            if deadline
+                .as_ref()
+                .is_some_and(|deadline| deadline.is_none_or(|until| Instant::now() >= until))
+            {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            let result = Pin::new(&mut transport.stream).poll_write(cx, bytes);
             if matches!(result, Poll::Ready(Ok(count)) if count > 0) {
-                *self.writes.lock().unwrap() = WriteProgress::Written;
+                *transport.writes.lock().unwrap() = WriteProgress::Written;
             }
             result
         }
@@ -507,8 +584,7 @@ pub mod wifi {
         observer: mpsc::Sender<ObserverRequest>,
         control_slot: Arc<Semaphore>,
         task: Option<JoinHandle<()>>,
-        #[cfg(target_os = "ios")]
-        cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        renderer: Option<RendererLifetime>,
     }
 
     struct Confirmation {
@@ -521,6 +597,7 @@ pub mod wifi {
         updates: watch::Sender<ConnectionState>,
         confirm: mpsc::Receiver<Confirmation>,
         observer: mpsc::Receiver<ObserverRequest>,
+        renderer: Option<RendererLifetime>,
     }
 
     struct ConnectionTaskStatus(watch::Sender<ConnectionState>);
@@ -534,14 +611,7 @@ pub mod wifi {
     impl Drop for ConnectionTaskStatus {
         fn drop(&mut self) {
             self.0.send_if_modified(|state| {
-                if matches!(
-                    state,
-                    ConnectionState::Connecting
-                        | ConnectionState::PairingPending { .. }
-                        | ConnectionState::AwaitingMacApproval { .. }
-                        | ConnectionState::SavingHostPin
-                        | ConnectionState::Connected
-                ) {
+                if state.is_active() {
                     *state = ConnectionState::Disconnected;
                     return true;
                 }
@@ -552,34 +622,38 @@ pub mod wifi {
 
     impl PhoneConnection {
         #[cfg(target_os = "ios")]
-        pub fn connect(endpoint: PrivateEndpoint) -> Self {
-            Self::connect_ios(endpoint, false, false)
+        pub fn connect(endpoint: PrivateEndpoint, connection_id: AttemptId) -> Self {
+            Self::connect_ios(endpoint, connection_id, false, false)
         }
 
         #[cfg(target_os = "ios")]
-        pub fn repair(endpoint: PrivateEndpoint) -> Self {
-            Self::connect_ios(endpoint, true, false)
+        pub fn repair(endpoint: PrivateEndpoint, connection_id: AttemptId) -> Self {
+            Self::connect_ios(endpoint, connection_id, true, false)
         }
 
         #[cfg(target_os = "ios")]
-        pub fn reconnect(endpoint: PrivateEndpoint) -> Self {
-            Self::connect_ios(endpoint, false, true)
+        pub fn reconnect(endpoint: PrivateEndpoint, connection_id: AttemptId) -> Self {
+            Self::connect_ios(endpoint, connection_id, false, true)
         }
 
         #[cfg(target_os = "ios")]
-        fn connect_ios(endpoint: PrivateEndpoint, reset_pin: bool, pinned_only: bool) -> Self {
+        fn connect_ios(
+            endpoint: PrivateEndpoint,
+            connection_id: AttemptId,
+            reset_pin: bool,
+            pinned_only: bool,
+        ) -> Self {
             use remote_sessions_protocol::{
                 wifi_keystore::{
                     AppleKeyStore, Slot, host_pin_status, load_or_create_identity, store_host_pin,
                 },
                 wifi_wire::CONNECT_TIMEOUT,
             };
-            use std::sync::{Arc, atomic::AtomicBool};
             use tokio::{net::TcpStream, time::timeout};
 
-            let cancelled = Arc::new(AtomicBool::new(false));
-            let running = cancelled.clone();
-            let mut connection = Self::start(move |task| async move {
+            let renderer = RendererLifetime::new();
+            let running = renderer.clone();
+            Self::start(connection_id, Some(renderer), move |task| async move {
                 let deadline = Instant::now() + CONNECT_TIMEOUT;
                 let identity = timeout_at(
                     deadline,
@@ -616,28 +690,40 @@ pub mod wifi {
                     },
                 )
                 .await
-            });
-            connection.cancelled = Some(cancelled);
-            connection
+            })
         }
 
         fn start<F: Future<Output = ConnectionState> + Send + 'static>(
+            attempt_id: AttemptId,
+            renderer: Option<RendererLifetime>,
             run: impl FnOnce(PhoneTask) -> F,
         ) -> Self {
             let (updates, state) = watch::channel(ConnectionState::Connecting);
             let (confirm, requests) = mpsc::channel(1);
             let (observer, observer_requests) = mpsc::channel(1);
-            let attempt_id = AttemptId(NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed).to_string());
             let task_status = ConnectionTaskStatus(updates.clone());
             let operation = run(PhoneTask {
                 attempt_id: attempt_id.clone(),
                 updates: updates.clone(),
                 confirm: requests,
                 observer: observer_requests,
+                renderer: renderer.clone(),
             });
+            let lifetime = renderer.clone();
             let task = tokio::spawn(async move {
-                let result = operation.await;
+                let result = if let Some(renderer) = &lifetime {
+                    tokio::select! {
+                        biased;
+                        () = renderer.lost() => ConnectionState::Reconnect,
+                        result = operation => result,
+                    }
+                } else {
+                    operation.await
+                };
                 task_status.finish(result);
+                if let Some(renderer) = lifetime {
+                    renderer.0.send_replace(None);
+                }
             });
             Self {
                 attempt_id,
@@ -647,8 +733,7 @@ pub mod wifi {
                 observer,
                 control_slot: Arc::new(Semaphore::new(1)),
                 task: Some(task),
-                #[cfg(target_os = "ios")]
-                cancelled: None,
+                renderer,
             }
         }
 
@@ -664,8 +749,22 @@ pub mod wifi {
             &self.attempt_id
         }
 
+        pub fn renderer_pulse(&self, connection_id: &AttemptId) -> bool {
+            self.id() == connection_id
+                && self.renderer.as_ref().is_some_and(RendererLifetime::pulse)
+        }
+
+        fn renderer_is_live(&self) -> bool {
+            self.renderer.as_ref().is_none_or(RendererLifetime::is_live)
+        }
+
         pub fn bridge_status(&self) -> PhoneStatus {
             let state = self.status();
+            let state = if state.is_active() && !self.renderer_is_live() {
+                ConnectionState::Reconnect
+            } else {
+                state
+            };
             let connection_id =
                 (state == ConnectionState::Connected).then(|| self.attempt_id.clone());
             PhoneStatus {
@@ -761,17 +860,21 @@ pub mod wifi {
             F: FnOnce(Reply<T>) -> Result<ObserverRequest, PhoneCommandError>,
         {
             let (reply, response) = oneshot::channel();
-            let queued = request(reply).and_then(|request| {
-                if self.status() != ConnectionState::Connected {
-                    return Err(PhoneCommandError::Unavailable);
-                }
-                self.observer
-                    .try_send(request)
-                    .map_err(|error| match error {
-                        mpsc::error::TrySendError::Full(_) => PhoneCommandError::Busy,
-                        mpsc::error::TrySendError::Closed(_) => PhoneCommandError::Unavailable,
-                    })
-            });
+            let queued = if !self.renderer_is_live() {
+                Err(PhoneCommandError::Unavailable)
+            } else {
+                request(reply).and_then(|request| {
+                    if self.status() != ConnectionState::Connected {
+                        return Err(PhoneCommandError::Unavailable);
+                    }
+                    self.observer
+                        .try_send(request)
+                        .map_err(|error| match error {
+                            mpsc::error::TrySendError::Full(_) => PhoneCommandError::Busy,
+                            mpsc::error::TrySendError::Closed(_) => PhoneCommandError::Unavailable,
+                        })
+                })
+            };
             async move {
                 queued?;
                 response.await.map_err(|_| PhoneCommandError::Unavailable)?
@@ -783,10 +886,11 @@ pub mod wifi {
             &self,
             attempt_id: AttemptId,
         ) -> impl Future<Output = Result<ConnectionState, PhoneCommandError>> + use<> {
-            let response = if matches!(
-                self.status(),
-                ConnectionState::PairingPending { attempt_id: live, .. } if live == attempt_id
-            ) {
+            let response = if self.renderer_is_live()
+                && matches!(
+                    self.status(),
+                    ConnectionState::PairingPending { attempt_id: live, .. } if live == attempt_id
+                ) {
                 let (reply, response) = oneshot::channel();
                 self.confirm
                     .try_send(Confirmation { attempt_id, reply })
@@ -811,9 +915,8 @@ pub mod wifi {
         }
 
         fn cancel(&self) {
-            #[cfg(target_os = "ios")]
-            if let Some(cancelled) = &self.cancelled {
-                cancelled.store(true, Ordering::Release);
+            if let Some(renderer) = &self.renderer {
+                renderer.0.send_replace(None);
             }
             if let Some(task) = &self.task {
                 task.abort();
@@ -830,7 +933,7 @@ pub mod wifi {
             use remote_sessions_protocol::wifi_keystore::{
                 Slot, host_pin_status, load_or_create_identity, store_host_pin,
             };
-            Self::start(move |task| async move {
+            Self::start(AttemptId::reserve(), None, move |task| async move {
                 let identity = match load_or_create_identity(&store, Slot::PhoneStatic) {
                     Ok(identity) => identity,
                     Err(_) => return ConnectionState::KeyStoreUnavailable,
@@ -867,7 +970,7 @@ pub mod wifi {
         F: Future<Output = Result<PinStatus, KeyStoreError>>,
         W: Future<Output = Result<(), KeyStoreError>>,
     {
-        let transport = PhoneTransport::new(stream);
+        let transport = PhoneTransport::new(stream, task.renderer.clone());
         let writes = Arc::clone(&transport.writes);
         let mut channel = match Channel::handshake(transport, Role::Phone, &identity).await {
             Ok(channel) => channel,
@@ -893,6 +996,7 @@ pub mod wifi {
             updates,
             confirm,
             observer,
+            ..
         } = task;
         let pairing = async {
             channel.send(Message::PhoneHello(pin)).await?;
@@ -1422,14 +1526,11 @@ pub mod wifi {
 
     #[cfg(target_os = "ios")]
     mod ios_keys {
-        use super::{Instant, KeyStoreError};
+        use super::{Instant, KeyStoreError, RendererLifetime};
         use std::{
             ffi::{c_char, c_void},
             ptr,
-            sync::{
-                Arc, Mutex,
-                atomic::{AtomicBool, Ordering},
-            },
+            sync::Mutex,
         };
 
         static KEYCHAIN: Mutex<()> = Mutex::new(());
@@ -1486,14 +1587,14 @@ pub mod wifi {
         }
 
         pub(super) async fn access<T: Send + 'static>(
-            cancelled: Arc<AtomicBool>,
+            renderer: RendererLifetime,
             deadline: Instant,
             operation: impl FnOnce() -> Result<T, KeyStoreError> + Send + 'static,
         ) -> Result<T, KeyStoreError> {
             tokio::task::spawn_blocking(move || {
                 let _guard = KEYCHAIN.lock().map_err(|_| KeyStoreError::Unavailable)?;
                 // @invariant: A blocking job can acquire the Keychain lock after its caller times out.
-                if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+                if !renderer.is_live() || Instant::now() >= deadline {
                     return Err(KeyStoreError::Unavailable);
                 }
                 operation()
@@ -1573,6 +1674,222 @@ pub mod wifi {
 
             fn add(&self, _: Slot, _: &KeyValue) -> Result<Add, KeyStoreError> {
                 panic!("fixture identities are preloaded")
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn phone_renderer_loss_retires_writer() {
+            async fn host_channel(stream: DuplexStream) -> Channel<DuplexStream> {
+                let identity = load_or_create_identity(&FixtureKeys, Slot::HostStatic).unwrap();
+                let mut host = Channel::handshake(stream, Role::Host, &identity)
+                    .await
+                    .unwrap();
+                expect(&mut host, Message::PhoneHello(PinStatus::PinnedMatch))
+                    .await
+                    .unwrap();
+                host.send(Message::HostHello).await.unwrap();
+                host.send(Message::HostHello).await.unwrap();
+                host
+            }
+
+            async fn grant_writer(host: &mut Channel<DuplexStream>, grant: ControlGrant) {
+                let ControlGrant { target, scope, .. } = grant;
+                assert_eq!(
+                    host.next_observer_message().await,
+                    Ok(ObserverMessage::AttachObserver { target })
+                );
+                host.send_observer(ObserverMessage::ViewAttached {
+                    target,
+                    scope,
+                    cols: 80,
+                    rows: 24,
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    host.next_observer_message().await,
+                    Ok(ObserverMessage::RequestControl { target, scope })
+                );
+                host.send_observer(ObserverMessage::ControlGranted { grant })
+                    .await
+                    .unwrap();
+            }
+
+            let start = |stream| {
+                PhoneConnection::start(
+                    AttemptId::reserve(),
+                    Some(RendererLifetime::new()),
+                    move |task| {
+                        let identity =
+                            load_or_create_identity(&FixtureKeys, Slot::PhoneStatic).unwrap();
+                        drive(
+                            stream,
+                            identity,
+                            task,
+                            true,
+                            |_, _| async { Ok(PinStatus::PinnedMatch) },
+                            |_, _| async { unreachable!() },
+                        )
+                    },
+                )
+            };
+            let target = ManagedTarget {
+                session_id: [1; 16],
+                runtime_id: [2; 16],
+            };
+            let phone_target = PhoneTarget {
+                session_id: encode_hex(target.session_id),
+                runtime_id: encode_hex(target.runtime_id),
+            };
+            let old = ControlGrant {
+                target,
+                scope: ObserverScope {
+                    view_id: [3; 16],
+                    epoch: [4; 16],
+                },
+                id: [5; 16],
+            };
+            let successor = ControlGrant {
+                target,
+                scope: ObserverScope {
+                    view_id: [6; 16],
+                    epoch: [7; 16],
+                },
+                id: [8; 16],
+            };
+            for (disposition, receipt) in [
+                (
+                    Some(InputDisposition::Accepted),
+                    PhoneInputReceipt::Accepted,
+                ),
+                (
+                    Some(InputDisposition::Rejected),
+                    PhoneInputReceipt::Rejected,
+                ),
+                (None, PhoneInputReceipt::Unknown),
+            ] {
+                let (old_stream, old_host) = duplex(8192);
+                let (successor_stream, successor_host) = duplex(8192);
+                let (renewed, renewal_received) = oneshot::channel();
+                let (typed, input_received) = oneshot::channel();
+                let (retired, retirement_received) = oneshot::channel();
+                let host = tokio::spawn(async move {
+                    let mut host = host_channel(old_host).await;
+                    grant_writer(&mut host, old).await;
+                    assert_eq!(
+                        host.next_observer_message().await,
+                        Ok(ObserverMessage::RenewControl { grant: old })
+                    );
+                    host.send_observer(ObserverMessage::ControlGranted { grant: old })
+                        .await
+                        .unwrap();
+                    renewed.send(()).unwrap();
+                    assert_eq!(
+                        host.next_observer_message().await,
+                        Ok(ObserverMessage::TerminalInput {
+                            grant: old,
+                            sequence: 0,
+                            action: TerminalAction::Scalar('x'),
+                        })
+                    );
+                    if let Some(disposition) = disposition {
+                        host.send_observer(ObserverMessage::InputDisposition {
+                            grant: old,
+                            sequence: 0,
+                            disposition,
+                        })
+                        .await
+                        .unwrap();
+                    }
+                    typed.send(()).unwrap();
+                    assert!(matches!(
+                        host.next_observer_message().await,
+                        Err(WireError::Closed | WireError::Io)
+                    ));
+                    retired.send(()).unwrap();
+
+                    let mut host = host_channel(successor_host).await;
+                    grant_writer(&mut host, successor).await;
+                    host.send_observer(ObserverMessage::TerminalOutput {
+                        scope: successor.scope,
+                        sequence: 1,
+                        bytes: b"runtime still running".to_vec(),
+                    })
+                    .await
+                    .unwrap();
+                    assert_eq!(host.next_observer_message().await, Err(WireError::Closed));
+                });
+                let mut phone = start(old_stream);
+                phone
+                    .subscribe()
+                    .wait_for(|state| *state == ConnectionState::Connected)
+                    .await
+                    .unwrap();
+                phone.attach(phone_target.clone()).await.unwrap();
+                assert!(phone.request_control(old.scope.into()).await.unwrap());
+                for _ in 0..2 {
+                    tokio::time::advance(Duration::from_secs(2)).await;
+                    assert!(phone.renderer_pulse(phone.id()));
+                }
+                tokio::time::advance(Duration::from_secs(1)).await;
+                renewal_received.await.unwrap();
+                let input = phone.type_action(old.scope.into(), PhoneTypedAction::Scalar('x'));
+                input_received.await.unwrap();
+
+                if disposition.is_some() {
+                    phone.read(old.scope.into()).await.unwrap();
+                }
+                if disposition == Some(InputDisposition::Rejected) {
+                    phone.disconnect().await;
+                } else {
+                    if disposition == Some(InputDisposition::Accepted) {
+                        for _ in 0..2 {
+                            tokio::time::advance(Duration::from_secs(1)).await;
+                            assert!(phone.renderer_pulse(phone.id()));
+                        }
+                        tokio::time::advance(RENDERER_TIMEOUT).await;
+                    } else {
+                        tokio::time::advance(Duration::from_secs(2)).await;
+                    }
+                    assert!(!phone.renderer_pulse(phone.id()));
+                    assert_eq!(phone.bridge_status().state, ConnectionState::Reconnect);
+                    phone
+                        .subscribe()
+                        .wait_for(|state| *state == ConnectionState::Reconnect)
+                        .await
+                        .unwrap();
+                }
+                assert_eq!(input.await, Ok(receipt));
+                assert!(!phone.renderer_pulse(phone.id()));
+                assert_eq!(
+                    phone
+                        .type_action(old.scope.into(), PhoneTypedAction::Scalar('y'))
+                        .await,
+                    Err(PhoneCommandError::Unavailable)
+                );
+                retirement_received.await.unwrap();
+
+                let mut next = start(successor_stream);
+                next.subscribe()
+                    .wait_for(|state| *state == ConnectionState::Connected)
+                    .await
+                    .unwrap();
+                assert!(!next.renderer_pulse(phone.id()));
+                assert!(next.renderer_pulse(next.id()));
+                let attached = next.attach(phone_target.clone()).await.unwrap();
+                assert_eq!(attached.scope.decode().unwrap(), successor.scope);
+                assert_eq!(
+                    next.detach(old.scope.into()).await,
+                    Err(PhoneCommandError::Unavailable)
+                );
+                assert!(next.request_control(successor.scope.into()).await.unwrap());
+                let output = next.read(successor.scope.into()).await.unwrap();
+                assert!(matches!(
+                    output.chunks.as_slice(),
+                    [OutputChunk::Bytes { sequence: 1, bytes }] if bytes.as_slice() == b"runtime still running"
+                ));
+                next.disconnect().await;
+                host.await.unwrap();
             }
         }
 
@@ -1673,7 +1990,7 @@ pub mod wifi {
                 .unwrap();
                 assert_eq!(host.next_observer_message().await, Err(WireError::Closed));
             });
-            let mut phone = PhoneConnection::start(move |task| {
+            let mut phone = PhoneConnection::start(AttemptId::reserve(), None, move |task| {
                 drive(
                     phone_stream,
                     phone_identity,
@@ -1831,7 +2148,7 @@ pub mod wifi {
                 .await
                 .unwrap();
             });
-            let phone = PhoneConnection::start(move |task| {
+            let phone = PhoneConnection::start(AttemptId::reserve(), None, move |task| {
                 drive(
                     phone_stream,
                     phone_identity,
@@ -2009,10 +2326,13 @@ pub mod wifi {
             ] {
                 let (phone_stream, host_stream) = duplex(8192);
                 let gate = Arc::new(Mutex::new(WriteGate::Open));
-                let transport = PhoneTransport::new(GatedWriter {
-                    stream: phone_stream,
-                    gate: Arc::clone(&gate),
-                });
+                let transport = PhoneTransport::new(
+                    GatedWriter {
+                        stream: phone_stream,
+                        gate: Arc::clone(&gate),
+                    },
+                    None,
+                );
                 let writes = Arc::clone(&transport.writes);
                 let (phone, host) = tokio::join!(
                     Channel::handshake(transport, Role::Phone, &phone_identity),
@@ -2123,7 +2443,7 @@ pub mod wifi {
                 ),
             ] {
                 let (phone_stream, host_stream) = duplex(8192);
-                let transport = PhoneTransport::new(phone_stream);
+                let transport = PhoneTransport::new(phone_stream, None);
                 let writes = Arc::clone(&transport.writes);
                 let (phone, host) = tokio::join!(
                     Channel::handshake(transport, Role::Phone, &phone_identity),
@@ -2255,18 +2575,19 @@ pub mod wifi {
                     }
                 }
             });
-            let phone = PhoneConnection::start(move |task| async move {
-                let transport = PhoneTransport::new(phone_stream);
-                let writes = Arc::clone(&transport.writes);
-                let mut channel = Channel::handshake(transport, Role::Phone, &phone_identity)
-                    .await
-                    .unwrap();
-                task.updates.send_replace(ConnectionState::Connected);
-                run_observer(&mut channel, &writes, task.observer)
-                    .await
-                    .unwrap_err();
-                ConnectionState::Reconnect
-            });
+            let phone =
+                PhoneConnection::start(AttemptId::reserve(), None, move |task| async move {
+                    let transport = PhoneTransport::new(phone_stream, None);
+                    let writes = Arc::clone(&transport.writes);
+                    let mut channel = Channel::handshake(transport, Role::Phone, &phone_identity)
+                        .await
+                        .unwrap();
+                    task.updates.send_replace(ConnectionState::Connected);
+                    run_observer(&mut channel, &writes, task.observer)
+                        .await
+                        .unwrap_err();
+                    ConnectionState::Reconnect
+                });
             phone
                 .subscribe()
                 .wait_for(|state| *state == ConnectionState::Connected)
@@ -2402,7 +2723,7 @@ pub mod wifi {
                 host.send(Message::HostHello).await.unwrap();
                 host.next_pairing_message().await
             });
-            let phone = PhoneConnection::start(move |task| {
+            let phone = PhoneConnection::start(AttemptId::reserve(), None, move |task| {
                 drive(
                     phone_stream,
                     phone_identity,
@@ -2431,7 +2752,7 @@ pub mod wifi {
             let phone = load_or_create_identity(&FixtureKeys, Slot::PhoneStatic).unwrap();
             let host = load_or_create_identity(&FixtureKeys, Slot::HostStatic).unwrap();
             let (phone_stream, host_stream) = duplex(256);
-            let phone = PhoneConnection::start(move |task| {
+            let phone = PhoneConnection::start(AttemptId::reserve(), None, move |task| {
                 drive(
                     phone_stream,
                     phone,

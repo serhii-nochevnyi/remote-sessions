@@ -200,22 +200,38 @@ export function WifiPhone({ initialStatus }: { readonly initialStatus: WifiPhone
   const connectionId = status.state === "connected" ? status.connectionId : null;
 
   useEffect(() => {
-    if (!wifiPhonePresentation(view).pollStatus) return;
-    const timer = setTimeout(() => void flow.refresh(), 750);
-    return () => clearTimeout(timer);
-  }, [flow, view]);
+    if (!presentation.pollStatus) return;
+    const timer = setInterval(() => { void flow.refresh(); }, 750);
+    return () => clearInterval(timer);
+  }, [flow, presentation.pollStatus]);
 
-  useEffect(() => {
-    const disconnect = () => { void flow.disconnect(); };
+  useLayoutEffect(() => {
+    let pageAvailable = true;
+    const retire = () => {
+      connectActivation.current = null;
+      void flow.setRendererActive(false);
+    };
     const visibilityChanged = () => {
-      if (document.visibilityState !== "visible") disconnect();
+      if (pageAvailable && document.visibilityState === "visible") flow.setRendererActive(true);
+      else retire();
+    };
+    const pageHidden = () => {
+      pageAvailable = false;
+      retire();
+    };
+    const pageShown = () => {
+      pageAvailable = true;
+      visibilityChanged();
     };
     document.addEventListener("visibilitychange", visibilityChanged);
-    window.addEventListener("pagehide", disconnect);
+    window.addEventListener("pagehide", pageHidden);
+    window.addEventListener("pageshow", pageShown);
     visibilityChanged();
     return () => {
+      retire();
       document.removeEventListener("visibilitychange", visibilityChanged);
-      window.removeEventListener("pagehide", disconnect);
+      window.removeEventListener("pagehide", pageHidden);
+      window.removeEventListener("pageshow", pageShown);
     };
   }, [flow]);
 

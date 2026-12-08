@@ -240,19 +240,44 @@ function parseWifiOutput(value: unknown) {
 }
 
 export function createWifiPhoneClient(call: WifiInvoke = invokeNative) {
-  const status = async () => parseWifiPhoneStatus(await call("wifi_phone_status"));
   return {
-    status,
+    async reserve() {
+      const id = await call("wifi_phone_reserve");
+      if (!matches(id, attempt)) throw new Error("Invalid Wi-Fi connection ID");
+      return id;
+    },
+    async status(connectionId: string) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const status = await Promise.race([
+          call("wifi_phone_status", { connectionId }),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("Wi-Fi phone status timed out")), 2250);
+          }),
+        ]);
+        const parsed = parseWifiPhoneStatus(status);
+        const reported = statusEpoch(parsed);
+        if (reported && reported !== connectionId) throw new Error("Invalid Wi-Fi connection ID");
+        return parsed;
+      } finally {
+        clearTimeout(timer);
+      }
+    },
     async probe() {
       try {
-        return await status();
+        const status = parseWifiPhoneStatus(await call("wifi_phone_status"));
+        return status.state === "disconnected" ? status : null;
       } catch {
         return null;
       }
     },
-    connect: async (endpoint: string) => parseWifiPhoneStatus(await call("wifi_phone_connect", { request: { endpoint } })),
-    repair: async (endpoint: string) => parseWifiPhoneStatus(await call("wifi_phone_repair", { request: { endpoint } })),
-    disconnect: async () => parseWifiPhoneStatus(await call("wifi_phone_disconnect")),
+    connect: async (endpoint: string, connectionId: string) =>
+      parseWifiPhoneStatus(await call("wifi_phone_connect", { request: { endpoint }, connectionId })),
+    repair: async (endpoint: string, connectionId: string) =>
+      parseWifiPhoneStatus(await call("wifi_phone_repair", { request: { endpoint }, connectionId })),
+    async disconnect(connectionId: string) {
+      await call("wifi_phone_disconnect", { connectionId });
+    },
     confirm: async (attemptId: string) => parseWifiPhoneStatus(await call("wifi_phone_confirm_fingerprint", { attemptId })),
     async inventory(connectionId: string, cursor?: string) {
       if (cursor !== undefined && !inventoryCursor(cursor)) throw new Error("Invalid Wi-Fi inventory cursor");
@@ -281,9 +306,10 @@ export function createWifiPhoneClient(call: WifiInvoke = invokeNative) {
       if (receipt === "accepted" || receipt === "rejected" || receipt === "unknown" || receipt === "busy") return receipt;
       throw new Error("Invalid Wi-Fi input receipt");
     },
-    async reconnect(endpoint: string, target: WifiTarget) {
-      const { connectionId, attachment } = record(await call("wifi_phone_reconnect", { request: { endpoint }, target }));
-      if (!matches(connectionId, attempt)) throw new Error("Invalid Wi-Fi connection ID");
+    async reconnect(endpoint: string, target: WifiTarget, connectionId: string) {
+      const response = record(await call("wifi_phone_reconnect", { request: { endpoint }, target, connectionId }));
+      if (response.connectionId !== connectionId) throw new Error("Invalid Wi-Fi connection ID");
+      const { attachment } = response;
       return { connectionId, attachment: parseWifiAttachment(attachment) };
     },
   };
@@ -294,7 +320,7 @@ export const wifiPhoneClient = createWifiPhoneClient();
 const disconnected = { state: "disconnected" } as const;
 
 type PhoneViewStatus = WifiPhoneStatus | { readonly state: "invalid_endpoint" | "status_unavailable" | "pairing_ended" };
-type PhoneAction = "connect" | "confirm" | "disconnect" | "reconnect" | null;
+type PhoneAction = "connect" | "confirm" | "reconnect" | null;
 type ObserverView = {
   readonly page: WifiInventory | null;
   readonly laterPage: boolean;
@@ -336,23 +362,32 @@ function canRepairPhone({ status, action }: WifiPhoneView) {
     status.state === "invalid_endpoint");
 }
 
+function statusEpoch(status: PhoneViewStatus) {
+  if (status.state === "connected") return status.connectionId;
+  if (status.state === "pairing_pending") return status.attempt_id;
+  return null;
+}
+
 export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: WifiPhoneView) => void, client = wifiPhoneClient) {
   let view: WifiPhoneView = {
     status: initial, action: null, observer: emptyObserver, control: readOnlyControl, inputReceipt: null, canReconnect: false,
   };
   let remembered: WifiTarget | null = null;
-  let starting: Promise<unknown> | null = null;
+  let epoch = statusEpoch(initial);
+  let rendererActive = true;
+  let refreshing: { readonly id: string } | null = null;
   let stream: { readonly terminal: WifiTerminal; sequence: number; reading: boolean } | null = null;
   let controlAcquisition = 0;
   const pendingInputs = new Set<WifiAttachment>();
   let latestInput = 0;
 
-  const connection = () => view.status.state === "connected" ? view.status.connectionId : null;
+  const connection = () => rendererActive && view.status.state === "connected" ? epoch : null;
   const isCurrentAction = (started: WifiPhoneView) => view.status === started.status && view.action === started.action;
 
   function update(status: PhoneViewStatus, action: PhoneAction = null, observer: Partial<ObserverView> = {}) {
     const next = status.state === "connected" ? status.connectionId : null;
-    const currentObserver = connection() === next ? view.observer : emptyObserver;
+    const current = view.status.state === "connected" ? view.status.connectionId : null;
+    const currentObserver = current === next ? view.observer : emptyObserver;
     return publish(status, action, { ...currentObserver, ...observer });
   }
 
@@ -429,49 +464,57 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
     }
   }
 
-  async function runtimeUnavailable(id: string, attachment: WifiAttachment, status = view.status) {
-    update(status, null, { attachment: null, busy: true, issue: "runtime_unavailable" });
+  async function detachView(id: string, attachment: WifiAttachment, status = view.status,
+    issue: ObserverView["issue"] = "runtime_unavailable") {
+    update(status, null, { attachment: null, busy: true, issue });
     try {
       await client.detach(id, attachment.scope);
     } catch (error) {
       if (connection() !== id) return;
-      if (error === "busy") {
-        await disconnect();
-        return;
-      }
-      const observed = await client.status().catch(() => ({ state: "status_unavailable" } as const));
-      if (connection() !== id) return;
-      if (observed.state !== "connected" || observed.connectionId !== id) {
-        update(observed, null, { issue: "runtime_unavailable" });
-        return;
-      }
+      await retire(error === "busy" ? disconnected : { state: "reconnect" },
+        { issue: "runtime_unavailable" });
+      return;
     }
     if (connection() === id) updateObserver({ busy: false });
   }
 
   async function terminalUnavailable(attachment: WifiAttachment) {
     const id = connection();
-    if (id && view.observer.attachment === attachment) await runtimeUnavailable(id, attachment);
+    if (id && view.observer.attachment === attachment) await detachView(id, attachment);
   }
 
-  async function disconnect() {
-    if (view.action === "disconnect") return;
-    if (!phoneActive(view.status) && view.status.state === "disconnected") return;
-    const pendingStart = starting;
-    const started = update(disconnected, "disconnect");
-    try {
-      const closing = client.disconnect();
-      const status = pendingStart
-        ? await Promise.allSettled([closing, pendingStart]).then(() => client.disconnect())
-        : await closing;
-      if (isCurrentAction(started)) update(status.state === "disconnected" ? status : { state: "status_unavailable" });
-    } catch {
-      if (isCurrentAction(started)) update({ state: "status_unavailable" });
+  async function retire(status: PhoneViewStatus, observer: Partial<ObserverView> = {}) {
+    const id = epoch;
+    epoch = null;
+    update(status, null, observer);
+    if (id) await client.disconnect(id).catch(() => {});
+  }
+
+  async function reserve(started: WifiPhoneView) {
+    const id = await client.reserve();
+    if (!isCurrentAction(started)) {
+      void client.disconnect(id).catch(() => {});
+      return;
     }
+    epoch = id;
+    return id;
+  }
+
+  function applyStatus(id: string, status: WifiPhoneStatus) {
+    const reported = statusEpoch(status);
+    if ((reported && reported !== id) || (connection() === id && status.state !== "connected" && phoneActive(status))) {
+      return retire({ state: "status_unavailable" });
+    }
+    if (!phoneActive(status)) return retire(status);
+    update(status);
+  }
+
+  function disconnect() {
+    if (epoch || view.action || view.status.state !== "disconnected") return retire(disconnected);
   }
 
   async function startConnection(endpoint: string, start: typeof client.connect) {
-    if (view.action || phoneActive(view.status)) return;
+    if (!rendererActive || view.action || phoneActive(view.status)) return;
     if (!wifiEndpoint(endpoint)) {
       update({ state: "invalid_endpoint" });
       return;
@@ -479,15 +522,13 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
     remembered = null;
     view = { ...view, observer: emptyObserver };
     const started = update({ state: "connecting" }, "connect");
-    const connecting = start(endpoint);
-    starting = connecting;
     try {
-      const status = await connecting;
-      if (isCurrentAction(started)) update(status);
+      const id = await reserve(started);
+      if (!id || !isCurrentAction(started)) return;
+      const status = await start(endpoint, id);
+      if (isCurrentAction(started)) await applyStatus(id, status);
     } catch (error) {
-      if (isCurrentAction(started)) update({ state: error === "invalid_endpoint" ? "invalid_endpoint" : "status_unavailable" });
-    } finally {
-      if (starting === connecting) starting = null;
+      if (isCurrentAction(started)) await retire({ state: error === "invalid_endpoint" ? "invalid_endpoint" : "status_unavailable" });
     }
   }
 
@@ -505,6 +546,11 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
     },
 
     disconnect,
+
+    setRendererActive(active: boolean) {
+      rendererActive = active;
+      if (!active) return disconnect();
+    },
 
     async requestControl(attachment: WifiAttachment, gesture: WifiTrustedGesture) {
       const id = controlConnection(attachment);
@@ -555,31 +601,38 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
 
     async refresh() {
       const observed = view;
-      if (observed.action || !phoneActive(observed.status)) return;
+      const id = epoch;
+      if (!rendererActive || !id || refreshing?.id === id || !phoneActive(observed.status)) return;
+      const request = { id };
+      refreshing = request;
       try {
-        const status = await client.status();
-        if (view.status !== observed.status || view.action !== observed.action) return;
-        const wasPairing = observed.status.state === "pairing_pending" ||
-          observed.status.state === "awaiting_mac_approval" || observed.status.state === "saving_host_pin";
-        update(status.state === "reconnect" && wasPairing ? { state: "pairing_ended" } : status);
+        const status = await client.status(id);
+        if (epoch !== id) return;
+        if (phoneActive(status) && (!isCurrentAction(observed) || observed.action)) return;
+        const state = view.status.state;
+        const wasPairing = state === "pairing_pending" || state === "awaiting_mac_approval" || state === "saving_host_pin";
+        if (status.state === "reconnect" && wasPairing) await retire({ state: "pairing_ended" });
+        else await applyStatus(id, status);
       } catch {
-        if (view.status === observed.status && view.action === observed.action) update({ state: "status_unavailable" });
+        if (epoch === id) await retire({ state: "status_unavailable" });
+      } finally {
+        if (refreshing === request) refreshing = null;
       }
     },
 
     confirmationHandler(attemptId: string, displayedFingerprint: string) {
       return async (gesture: WifiTrustedGesture, visibility: DocumentVisibilityState) => {
         const { status, action } = view;
-        if (!isForegroundGesture(gesture, visibility) || action || status.state !== "pairing_pending" ||
+        if (!rendererActive || !isForegroundGesture(gesture, visibility) || action || status.state !== "pairing_pending" ||
           status.attempt_id !== attemptId || status.fingerprint !== displayedFingerprint) return;
         const confirming = update(status, "confirm");
         try {
           const result = await client.confirm(attemptId);
           if (!isCurrentAction(confirming)) return;
-          update(result.state === "awaiting_mac_approval" && result.fingerprint === displayedFingerprint
-            ? result : { state: "status_unavailable" });
+          if (result.state === "awaiting_mac_approval" && result.fingerprint === displayedFingerprint) update(result);
+          else await retire({ state: "status_unavailable" });
         } catch (error) {
-          if (isCurrentAction(confirming)) update({ state: error === "stale_attempt" ? "pairing_ended" : "status_unavailable" });
+          if (isCurrentAction(confirming)) await retire({ state: error === "stale_attempt" ? "pairing_ended" : "status_unavailable" });
         }
       };
     },
@@ -606,7 +659,7 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
         const attached = await client.attach(id, target);
         if (connection() !== id) return;
         if (!sameTarget(target, attached.target)) {
-          await runtimeUnavailable(id, attached);
+          await detachView(id, attached);
           return;
         }
         updateObserver({ attachment: attached, busy: false });
@@ -620,19 +673,11 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
       const { attachment } = view.observer;
       if (!id || !attachment) return;
       remembered = null;
-      updateObserver({ attachment: null, busy: true });
-      try {
-        await client.detach(id, attachment.scope);
-        if (connection() === id) updateObserver({ busy: false });
-      } catch (error) {
-        if (connection() !== id) return;
-        if (error === "busy") await disconnect();
-        else updateObserver({ busy: false, issue: "runtime_unavailable" });
-      }
+      await detachView(id, attachment, view.status, null);
     },
 
     async reconnect(endpoint: string, gesture: WifiTrustedGesture, visibility: DocumentVisibilityState) {
-      if (!isForegroundGesture(gesture, visibility) || !view.canReconnect || !remembered) return;
+      if (!rendererActive || !isForegroundGesture(gesture, visibility) || !view.canReconnect || !remembered) return;
       if (!wifiEndpoint(endpoint)) {
         update({ state: "invalid_endpoint" });
         return;
@@ -640,24 +685,24 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
       const target = remembered;
       view = { ...view, observer: emptyObserver };
       const started = update({ state: "connecting" }, "reconnect");
-      const reconnecting = client.reconnect(endpoint, target);
-      starting = reconnecting;
       try {
-        const { connectionId, attachment } = await reconnecting;
+        const id = await reserve(started);
+        if (!id || !isCurrentAction(started)) return;
+        const { connectionId, attachment } = await client.reconnect(endpoint, target, id);
         if (!isCurrentAction(started)) return;
         const status = { state: "connected", connectionId } as const;
         if (!sameTarget(target, attachment.target)) {
-          await runtimeUnavailable(connectionId, attachment, status);
+          await detachView(connectionId, attachment, status);
           return;
         }
         update(status, null, { attachment });
       } catch {
+        const id = epoch;
         if (!isCurrentAction(started)) return;
-        const status = await client.status().catch(() => ({ state: "status_unavailable" } as const));
+        const status = id ? await client.status(id).catch(() => null) : null;
         if (!isCurrentAction(started)) return;
-        update(status, null, { issue: "runtime_unavailable" });
-      } finally {
-        if (starting === reconnecting) starting = null;
+        await retire(status && !phoneActive(status) ? status : { state: "status_unavailable" },
+          { issue: "runtime_unavailable" });
       }
     },
 
@@ -680,7 +725,7 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
             if (stream !== binding) return;
             if (!sameScope(attachment.scope, batch.scope)
               || !batch.chunks.every(({ sequence }, index) => sequence === binding.sequence + index + 1)) {
-              await runtimeUnavailable(id, attachment);
+              await detachView(id, attachment);
               return;
             }
             if (!batch.controlGranted && observedAcquisition === controlAcquisition &&
@@ -701,7 +746,7 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
               binding.sequence = sequence;
             }
           } catch (error) {
-            if (stream === binding && error !== "busy") await runtimeUnavailable(id, attachment);
+            if (stream === binding && error !== "busy") await detachView(id, attachment);
           } finally {
             binding.reading = false;
           }
@@ -746,12 +791,12 @@ export function wifiPhonePresentation(view: WifiPhoneView) {
   const { status, action, observer, control, inputReceipt } = view;
   const active = phoneActive(status);
   return {
-    message: action === "disconnect" ? "Роз’єднуємо…" : action === "confirm" ? "Надсилаємо підтвердження…" : phoneMessages[status.state],
+    message: action === "confirm" ? "Надсилаємо підтвердження…" : phoneMessages[status.state],
     connectLabel: status.state === "disconnected" ? "Підключитися" : "Повторити підключення",
     canConnect: !active && action === null,
     canDisconnect: active && action !== "connect",
     canRepair: canRepairPhone(view),
-    pollStatus: active && action === null,
+    pollStatus: active,
     runtimeAccess: observer.page || observer.attachment ? "observer" : "pending_review",
     controlMessage: control.notice ? controlMessages[control.notice] : null,
     inputMessage: inputReceipt ? inputMessages[inputReceipt] : null,
