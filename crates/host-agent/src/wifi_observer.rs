@@ -1690,13 +1690,25 @@ pub(super) mod tests {
         capacity: usize,
         generation: Arc<ListenerControl>,
     ) -> (Channel<DuplexStream>, JoinHandle<Result<(), WireError>>) {
+        let (phone_stream, task) =
+            start_in_generation(pairing, host_identity, authority, capacity, generation);
+        (fixture_phone(phone_stream, pin).await, task)
+    }
+
+    fn start_in_generation(
+        pairing: &Arc<Pairing>,
+        host_identity: &Arc<StaticIdentity>,
+        authority: Option<Fixture>,
+        capacity: usize,
+        generation: Arc<ListenerControl>,
+    ) -> (DuplexStream, JoinHandle<Result<(), WireError>>) {
         let (phone_stream, host_stream) = duplex(capacity);
         let host_identity = host_identity.clone();
         let pairing = pairing.clone();
         let task = tokio::spawn(async move {
             respond_observer(host_stream, &host_identity, pairing, generation, authority).await
         });
-        (fixture_phone(phone_stream, pin).await, task)
+        (phone_stream, task)
     }
 
     #[cfg(target_os = "macos")]
@@ -1708,13 +1720,18 @@ pub(super) mod tests {
         phone_stream: DuplexStream,
         pin: PinStatus,
     ) -> Channel<DuplexStream> {
+        let mut phone = send_fixture_hello(phone_stream, pin).await;
+        assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
+        phone
+    }
+
+    async fn send_fixture_hello(phone_stream: DuplexStream, pin: PinStatus) -> Channel<DuplexStream> {
         let keys = Identity(Slot::PhoneStatic, 2);
         let phone_identity = load_or_create_identity(&keys, Slot::PhoneStatic).unwrap();
         let mut phone = Channel::handshake(phone_stream, Role::Phone, &phone_identity)
             .await
             .unwrap();
         phone.send(Message::PhoneHello(pin)).await.unwrap();
-        assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
         phone
     }
 
@@ -3771,6 +3788,74 @@ pub(super) mod tests {
         })
         .await
         .expect("encrypted Runtime review hold fixture timed out");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn w4_observer_peer_eof() {
+        use crate::wifi_pairing::tests::CatalogFixture;
+
+        timeout(Duration::from_secs(8), async {
+            let catalog = CatalogFixture::new().await;
+            let pairing = &catalog.pairing;
+            let host = fixture_host_identity();
+            let (mut original, served) = connect(pairing, &host, None, PinStatus::NeedsHostPin).await;
+            approve_fixture_phone(&mut original, pairing).await;
+            let paired = pairing.paired_phone().await.unwrap().unwrap();
+            drop(original);
+            assert_eq!(served.await.unwrap(), Err(WireError::Closed));
+
+            let fixture = Fixture::new();
+            let gate = fixture_gate();
+            activate(&gate, Uuid::new_v4(), Instant::now());
+            let generation = Arc::new(ListenerControl::new(Some(gate)));
+            assert!(generation.runtime_live());
+            let start = || {
+                start_in_generation(pairing, &host, Some(fixture.clone()), 256, generation.clone())
+            };
+
+            let (blocked, release) = pairing.block_lookup_fixture();
+            let (stream, abandoned) = start();
+            let phone = send_fixture_hello(stream, PinStatus::PinnedMatch).await;
+            blocked.await.unwrap();
+            let abandoned_id = pairing.checking_peer_fixture().unwrap();
+            drop(phone);
+            let closed = timeout(Duration::from_secs(1), abandoned)
+                .await
+                .expect("EOF must retire the peer before the catalog deadline");
+            assert_eq!(closed.unwrap(), Err(WireError::Closed));
+
+            let (stream, successor) = start();
+            let mut phone = send_fixture_hello(stream, PinStatus::NeedsHostPin).await;
+            wait_until(|| pairing.checking_peer_fixture().is_some()).await;
+            let successor_id = pairing.checking_peer_fixture().unwrap();
+            assert_ne!(successor_id, abandoned_id);
+
+            let (stream, contender) = start();
+            let mut other = send_fixture_hello(stream, PinStatus::PinnedMatch).await;
+            assert_eq!(other.next_pairing_message().await, Err(WireError::Closed));
+            assert_eq!(contender.await.unwrap(), Err(WireError::Closed));
+            assert_eq!(pairing.checking_peer_fixture(), Some(successor_id));
+
+            release.send(()).unwrap();
+            assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
+            assert_eq!(phone.next_pairing_message().await, Ok(Message::PairingPending));
+            let status = pairing.status();
+            assert_eq!(status.handle, Some(successor_id));
+            assert_eq!(status.fingerprint, Some(phone.fingerprint()));
+            assert!(!status.phone_confirmed);
+            assert_eq!(pairing.paired_phone().await.unwrap(), Some(paired));
+
+            phone
+                .send_observer(ObserverMessage::ListManagedSessions { cursor: None })
+                .await
+                .unwrap();
+            assert_eq!(phone.next_observer_message().await, Err(WireError::Closed));
+            assert_eq!(successor.await.unwrap(), Err(WireError::Message));
+            assert_eq!(fixture.0.inventory_calls.load(Ordering::SeqCst), 0);
+        })
+        .await
+        .expect("stalled lookup held the peer slot after EOF");
     }
 
     #[tokio::test]
