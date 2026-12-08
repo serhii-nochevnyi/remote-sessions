@@ -295,8 +295,6 @@ impl View {
                         {
                             return false;
                         }
-                        // Lease publication has no tmux command guard. Sample again
-                        // after the proof's awaits and before taking the submission fence.
                         match kind {
                             WriterCheckKind::GuardedSubmission => true,
                             WriterCheckKind::PublishLease => authority

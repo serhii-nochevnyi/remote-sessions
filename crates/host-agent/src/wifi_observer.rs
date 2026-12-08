@@ -2014,7 +2014,8 @@ mod tests {
             wifi_client_start(std::process::id()).unwrap() as usize,
             Ordering::SeqCst,
         );
-        if renew {
+        let provider_revision_drift = !renew && matches!(drift, PublicationDrift::Revision);
+        if renew || provider_revision_drift {
             state.proof.committed.revision = 1;
             state.proof.committed.intent = Some(ResizeIntent {
                 epoch: ResizeEpoch {
@@ -2035,6 +2036,7 @@ mod tests {
         let current = sample_drift.clone();
         let samples = Arc::new(AtomicUsize::new(0));
         let sample_count = samples.clone();
+        let provider_drift = sample_drift.clone();
         let engine = Arc::new(
             Engine::new("unused-tmux".into(), "unused-socket".into())
                 .with_wifi_writer_fixture(&state.proof, |_| panic!("unexpected input"))
@@ -2081,7 +2083,17 @@ mod tests {
                             grid.rows,
                         ))
                     })
-                })),
+                }))
+                .with_wifi_provider_geometry_sample(move |mut sampled| {
+                    if provider_revision_drift {
+                        let mut drift = provider_drift.lock().unwrap();
+                        if matches!(*drift, PublicationDrift::None) {
+                            *drift = PublicationDrift::Revision;
+                            sampled.revision += 1;
+                        }
+                    }
+                    sampled
+                }),
         );
         state.writer = Some(engine.clone());
         state.sample_writer_publication = true;
@@ -2169,7 +2181,13 @@ mod tests {
                     Some(started + INPUT_LEASE_TTL),
                 );
             }
-            *sample_drift.lock().unwrap() = drift;
+            {
+                let mut current = sample_drift.lock().unwrap();
+                if provider_revision_drift {
+                    assert!(matches!(*current, PublicationDrift::Revision));
+                }
+                *current = drift;
+            }
             resume.send(()).unwrap();
             dispatch.await
         };
@@ -2240,7 +2258,11 @@ mod tests {
     #[tokio::test]
     async fn w4_writer_current_attachment_grant() {
         timeout(Duration::from_secs(8), async {
-            for drift in [PublicationDrift::None, PublicationDrift::Pane] {
+            for drift in [
+                PublicationDrift::None,
+                PublicationDrift::Pane,
+                PublicationDrift::Revision,
+            ] {
                 writer_current_attachment_case(false, drift).await;
             }
         })

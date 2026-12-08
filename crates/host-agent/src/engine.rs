@@ -243,11 +243,15 @@ async fn with_wifi_submission<'a, Prepared, Submitted>(
 type FixtureInputEffect = dyn Fn(&[&str]) -> Result<String> + Send + Sync;
 
 #[cfg(test)]
+type FixtureProviderGeometrySample = dyn Fn(CommittedGeometry) -> CommittedGeometry + Send + Sync;
+
+#[cfg(test)]
 struct WifiWriterFixture {
     read: Mutex<GeometryReadback>,
     send: Box<FixtureInputEffect>,
     before_epoch_submission: Option<Box<dyn Fn() + Send + Sync>>,
     client_sample: Option<Box<FixtureClientSample>>,
+    provider_geometry_sample: Option<Box<FixtureProviderGeometrySample>>,
 }
 
 #[cfg(test)]
@@ -1954,6 +1958,7 @@ impl Engine {
             send: Box::new(send),
             before_epoch_submission: None,
             client_sample: None,
+            provider_geometry_sample: None,
         });
         self.paste_test.provider_sample = Some(ProviderSample {
             size: proof.committed.size,
@@ -1968,6 +1973,18 @@ impl Engine {
             .as_mut()
             .expect("Wi-Fi writer fixture")
             .client_sample = Some(sample);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_wifi_provider_geometry_sample(
+        mut self,
+        sample: impl Fn(CommittedGeometry) -> CommittedGeometry + Send + Sync + 'static,
+    ) -> Self {
+        self.wifi_writer_fixture
+            .as_mut()
+            .expect("Wi-Fi writer fixture")
+            .provider_geometry_sample = Some(Box::new(sample));
         self
     }
 
@@ -3911,8 +3928,6 @@ impl Engine {
         committed: Option<CommittedGeometry>,
     ) -> Result<bool> {
         const CLIENT_FORMAT: &str = "#{client_pid}|#{client_tty}|#{session_id}|#{window_id}|#{pane_id}|#{client_flags}|#{pid}|#{start_time}|#{@rs_create_generation}";
-        // list-clients resolves these fields in each client's current pane.
-        // Sample the grid in the same tmux command as the attachment tuple.
         let format = committed.map(|_| {
             format!("{CLIENT_FORMAT}|#{{{INTENT_OPTION}}}|#{{window_width}}|#{{window_height}}")
         });
@@ -5305,6 +5320,18 @@ impl Engine {
         let after = self
             .geometry(before.target.runtime_id, &before.target.pane)
             .await?;
+        #[cfg(test)]
+        let after = match self
+            .wifi_writer_fixture
+            .as_ref()
+            .and_then(|fixture| fixture.provider_geometry_sample.as_deref())
+        {
+            Some(sample) => GeometryReadback {
+                committed: sample(after.committed),
+                ..after
+            },
+            None => after,
+        };
         Self::verify_provider_sample(before, &after, sample, device)
     }
 
@@ -6985,14 +7012,17 @@ impl Engine {
             owner: Uuid::new_v4(),
         };
         let after = self.rotate_epoch_checked(&read, epoch, check).await?;
-        self.sample_provider(&after).await?;
+        let provider = self.sample_provider(&after).await;
         let native = terminal.is_some();
         let token = with_wifi_submission(
             check,
             &after,
             WriterCheckKind::PublishLease,
             |_| self.owners(),
-            |mut owners| owners.grant(runtime_id, terminal, Some(epoch), self.now()),
+            |mut owners| {
+                provider?;
+                owners.grant(runtime_id, terminal, Some(epoch), self.now())
+            },
         )
         .await?;
         self.expire_writer(runtime_id, token, &lock);
