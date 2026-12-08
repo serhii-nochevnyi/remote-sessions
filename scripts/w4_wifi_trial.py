@@ -53,6 +53,16 @@ INSTALLED_APP = Path("/Applications") / APP
 PURPOSE = "Connect to your Mac over Wi-Fi to view and control your existing Remote Sessions."
 PROVIDERS = ("claude", "codex")
 PHONE_STAGES = ("claude", "after_relaunch", "codex")
+ATTACHMENT_STAGES = {
+    "claude_initial": ("claude", "claude_enabled"),
+    "claude_reconnected": ("claude", "claude_enabled"),
+    "claude_resumed": ("after_relaunch", "claude_resumed"),
+}
+ATTACHMENT_SEALS = {
+    "after_restart": ("claude_initial", "claude_reconnected"),
+    "claude_disabled": ("claude_resumed",),
+}
+ATTACHMENT_IDS = ("session_id", "runtime_id", "view_id", "attachment_epoch")
 PHONE_OBSERVATIONS = {"apps.json": ("info.apps", "inventory_sha256"),
                       "launch.json": ("process.launch", "launch_identity"),
                       "processes.json": ("info.processes", "processes_sha256")}
@@ -1179,7 +1189,7 @@ def validate_mac_samples(observations, mac, report, capture_directory):
         require(json.dumps(record, sort_keys=True) == json.dumps(entries[stage], sort_keys=True),
                 "Assembled observation differs from the retained collector output")
     validate_mac_capture_chain(captures, mac)
-    return bindings
+    return dict(zip(MAC_CAPTURE_ORDER, captures))
 
 
 def validate_keychain_denial(denial, observation_path, bind):
@@ -1215,7 +1225,8 @@ def validate_phone_samples(observations, phone, report, capture_directory, phone
     previous_receipt_time = 0
     for stage in PHONE_STAGES:
         receipt_path = retained_phone_path(directory / f"phone-{stage}.json")
-        retained = decode(read_evidence(receipt_path))
+        data = read_evidence(receipt_path)
+        retained = decode(data)
         require(json.dumps(retained, sort_keys=True) == json.dumps(observations[stage], sort_keys=True),
                 "Assembled iPhone observation differs from the original collector receipt")
         record = derive_phone_observation(directory, stage, phone, phone_candidate,
@@ -1230,29 +1241,105 @@ def validate_phone_samples(observations, phone, report, capture_directory, phone
         require(capture_times["processes.json"] <= receipt_time,
                 f"The iPhone running-process sample for {stage} follows its collector receipt")
         previous_receipt_time = receipt_time
-        validated[stage] = record
+        validated[stage] = record, hashlib.sha256(data).hexdigest(), receipt_time
     for _, key in PHONE_OBSERVATIONS.values():
-        require(len({record[key] for record in validated.values()}) == len(PHONE_STAGES),
+        require(len({record[key] for record, _, _ in validated.values()}) == len(PHONE_STAGES),
                 f"Reused iPhone observation for {key}")
-    first = validated["claude"]
-    after = validated["after_relaunch"]
+    first = validated["claude"][0]
+    after = validated["after_relaunch"][0]
     require(after["launch_identity"] != first["launch_identity"]
             and after["launch_pid"] != first["launch_pid"], "Phone app relaunch was not independently observed")
     exact(report, "iphone_app_restart", {"before": first["launch_identity"], "after": after["launch_identity"]})
-    return after
+    return validated
 
 
-def validate_post_restart_attachment(attachment, claude, phone, bind):
-    for key in ("session_id", "runtime_id"):
-        exact(attachment, key, claude[key])
-    for key, initial, reconnected in (("view_id", "initial_view", "reconnected_view"),
-                                      ("attachment_epoch", "initial_epoch", "reconnected_epoch")):
-        require(observer_id(attachment, key) not in (claude[initial], claude[reconnected]),
-                f"Post-restart attachment reused {key}")
-    exact(attachment, "phone_launch_identity", phone["launch_identity"])
-    exact(attachment, "mac_pid", bind["pid"])
-    exact(attachment, "mac_process_start", bind["process_start"])
-    exact(attachment, "endpoint", bind["listeners"][0])
+def attachment_path(directory, stage):
+    return directory / f"attachment-{stage}.json"
+
+
+def retained_attachment(directory, stage):
+    try:
+        path = private_path(attachment_path(directory, stage), existing=True)
+        data = read_evidence(path)
+    except (OSError, ValueError) as error:
+        raise Hold(f"Missing or non-private attachment observation for {stage}") from error
+    return decode(data), hashlib.sha256(data).hexdigest(), path.stat().st_mtime_ns // 1000
+
+
+def seal_attachment_observations(directory, mac_capture):
+    stage = mac_capture["stage"]
+    boundary = mac_capture["process_start"] if stage == "after_restart" else mac_capture["capture_begin_unix_us"]
+    digests = {}
+    for attachment_stage in ATTACHMENT_SEALS[stage]:
+        _, digests[attachment_stage], written = retained_attachment(directory, attachment_stage)
+        require(written < boundary, f"Late attachment observation for {attachment_stage}")
+    return digests
+
+
+def attachment_binding(phone_capture, mac_capture):
+    phone, phone_digest, _ = phone_capture
+    bind, bind_digest = mac_capture
+    listener = bind["event_anchor"]["after"]["listener"]
+    return {"phone_launch_identity": phone["launch_identity"], "phone_launch_pid": phone["launch_pid"],
+            "phone_receipt_sha256": phone_digest, "mac_capture_sha256": bind_digest,
+            "mac_pid": bind["pid"], "mac_process_start": bind["process_start"],
+            "listener_generation": listener["generation"], "endpoint": listener["endpoint"]}
+
+
+def validate_attachment_continuity(record, earlier):
+    for previous, written in earlier:
+        require(written < record["observed_unix_us"], "Claude attachment observations are out of order")
+        for key in ("session_id", "runtime_id"):
+            exact(record, key, observer_id(previous, key))
+        for key in ("view_id", "attachment_epoch"):
+            require(record[key] != observer_id(previous, key), f"Claude attachment reused {key}")
+
+
+def validate_resumed_phone_order(phone, phone_time, restart, bind):
+    inventory_time = positive(field(field(phone, "capture_times_unix_us"), "apps.json"), "phone inventory time")
+    require(restart["capture_end_unix_us"] < inventory_time <= phone_time < bind["capture_begin_unix_us"],
+            "Phone relaunch is out of order with the Mac restart and resumed bind")
+
+
+def validate_post_restart_attachment(attachment, claude, phones, macs, directory):
+    observations = {}
+    for seal_stage, stages in ATTACHMENT_SEALS.items():
+        seal = macs[seal_stage][0]
+        digests = {}
+        for stage in stages:
+            phone_stage, bind_stage = ATTACHMENT_STAGES[stage]
+            record, digests[stage], written = retained_attachment(directory, stage)
+            binding = attachment_binding(phones[phone_stage], macs[bind_stage])
+            ids = {key: observer_id(record, key) for key in ATTACHMENT_IDS}
+            target = {key: claude[key] for key in ("session_id", "runtime_id")}
+            observed = positive(field(record, "observed_unix_us"), "attachment observation time")
+            require(set(record) == {"stage", "observed_unix_us", "mac_target", *ids, *binding},
+                    f"Unexpected fields in attachment observation for {stage}")
+            for key, value in {"stage": stage, **target, "mac_target": target, **binding}.items():
+                exact(record, key, value)
+            starts_after = max(phones[phone_stage][2], macs[bind_stage][0]["capture_end_unix_us"])
+            ends_before = seal["process_start"] if seal_stage == "after_restart" else seal["capture_begin_unix_us"]
+            require(starts_after < observed <= written < ends_before,
+                    f"Attachment observation for {stage} is out of order")
+            validate_attachment_continuity(record, observations.values())
+            observations[stage] = (record, written)
+        exact(seal, "attachment_sha256", digests)
+
+    initial, _ = observations["claude_initial"]
+    reconnected, _ = observations["claude_reconnected"]
+    resumed, resumed_written = observations["claude_resumed"]
+    relaunched_phone, _, phone_time = phones["after_relaunch"]
+    validate_resumed_phone_order(relaunched_phone, phone_time, macs["after_restart"][0], macs["claude_resumed"][0])
+    require(resumed_written < phones["codex"][0]["capture_times_unix_us"]["apps.json"],
+            "Claude attachment and Codex inventory are out of order")
+    for key, suffix in (("view_id", "view"), ("attachment_epoch", "epoch")):
+        exact(claude, f"initial_{suffix}", initial[key])
+        exact(claude, f"reconnected_{suffix}", reconnected[key])
+    report_keys = (*ATTACHMENT_IDS, "phone_launch_identity", "mac_pid", "mac_process_start", "endpoint")
+    require(type(attachment) is dict and set(attachment) == set(report_keys),
+            "Unexpected or missing post-restart report fields")
+    for key in report_keys:
+        exact(attachment, key, resumed[key])
 
 
 def validate_evidence(report, manifest, device_observations, mac_observations, keychain_observation,
@@ -1305,12 +1392,12 @@ def validate_evidence(report, manifest, device_observations, mac_observations, k
                "no_second_runtime", "no_input_replay", "no_automatic_control")
         if provider == "codex":
             passed(journey, "explicit_phone_repair")
-    phone = validate_phone_samples(device_observations, manifest["phone"], report,
-                                   phone_capture_directory, phone_candidate)
-    bindings = validate_mac_samples(mac_observations, manifest["mac"], report, mac_capture_directory)
-    validate_keychain_denial(field(report, "keychain_denial"), keychain_observation, bindings["keychain_denied"])
-    validate_post_restart_attachment(field(recovery, "post_restart_attachment"), journeys["claude"], phone,
-                                     bindings["claude_resumed"])
+    phones = validate_phone_samples(device_observations, manifest["phone"], report,
+                                    phone_capture_directory, phone_candidate)
+    macs = validate_mac_samples(mac_observations, manifest["mac"], report, mac_capture_directory)
+    validate_keychain_denial(field(report, "keychain_denial"), keychain_observation, macs["keychain_denied"][0])
+    validate_post_restart_attachment(field(recovery, "post_restart_attachment"), journeys["claude"], phones,
+                                     macs, mac_capture_directory)
 
 
 class ProcBSDInfo(ctypes.Structure):
@@ -1415,20 +1502,45 @@ def review_channel_from_capture(capture, pid, helper, owner_socket):
     return channels[0] if channels else None, {f"{device:016x}" for device, _, _ in agent_sockets}
 
 
-def collect_owner_status(pid):
+def owner_socket_request(pid, request):
     path = home_directory() / OWNER_SOCKET_SUFFIX.lstrip("/")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(4)
         connection.connect(os.fspath(path))
         peer = connection.getsockopt(0, 0x002)
-        require(peer == pid, "Wi-Fi owner status came from a different installed process")
-        connection.sendall(b'{"wifi_owner":{"op":"status"}}\n')
+        require(peer == pid, "Owner IPC came from a different installed process")
+        connection.sendall(request)
         with connection.makefile("rb") as stream:
-            reply = stream.readline(64 * 1024)
-    require(reply.endswith(b"\n"), "Incomplete installed Wi-Fi owner status")
-    status = field(decode(reply), "wifi_owner")
-    return {"peer_pid": peer, "socket_path": os.fspath(path), "endpoint": field(status, "endpoint"),
+            reply = stream.readline(1024 * 1024)
+    require(reply.endswith(b"\n"), "Incomplete installed owner IPC response")
+    return decode(reply)
+
+
+def collect_owner_status(pid):
+    status = field(owner_socket_request(pid, b'{"wifi_owner":{"op":"status"}}\n'), "wifi_owner")
+    path = home_directory() / OWNER_SOCKET_SUFFIX.lstrip("/")
+    return {"peer_pid": pid, "socket_path": os.fspath(path), "endpoint": field(status, "endpoint"),
             "issue": field(status, "issue"), "observed_ns": time.monotonic_ns()}
+
+
+def collect_claude_target(pid, ids):
+    inventory = owner_socket_request(pid, b'{"op":"list"}\n')
+    exact(inventory, "result", "runtimes")
+    rows = field(inventory, "runtimes")
+    require(type(rows) is list and all(type(row) is dict for row in rows), "Invalid installed Runtime inventory")
+    targets = [row for row in rows if uuid.UUID(string(field(row, "runtime_id"), "Mac Runtime ID")).hex
+               == ids["runtime_id"]]
+    require(len(targets) == 1, "Phone Runtime is absent or ambiguous in installed Mac inventory")
+    target = targets[0]
+    exact(target, "command", "claude")
+    exact(target, "origin", "managed")
+    exact(target, "exited", False)
+    operation = string(field(target, "operation_id"), "managed Claude operation ID")
+    require(uuid.UUID(operation).int != 0, "Claude Runtime is missing its managed operation")
+    result = {key: uuid.UUID(string(field(target, key), f"Mac {key}")).hex
+              for key in ("session_id", "runtime_id")}
+    require(all(ids[key] == value for key, value in result.items()), "Mac and phone attachment targets differ")
+    return result
 
 
 def collect_helper_process(app):
@@ -1529,6 +1641,8 @@ def collect_mac(args, manifest):
         sample["capture_end_ns"] = time.monotonic_ns()
         sample["capture_end_unix_us"] = time.time_ns() // 1000
         sample["event_anchor"] = mac_event_anchor(sample, previous, digest, mac)
+        if stage in ATTACHMENT_SEALS:
+            sample["attachment_sha256"] = seal_attachment_observations(capture_path.parent, sample)
         validate_mac_capture_chain([*captures, (sample, None)], mac)
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
         sample["transition_error"] = (str(error) if isinstance(error, Hold)
@@ -1665,6 +1779,22 @@ def phone_signing_evidence(directory, stage, app, phone, candidate, device, pid,
             {"lldb.arm64": phone_evidence_time(executable), "lldb.json": phone_evidence_time(receipt_path)})
 
 
+def check_running_phone(live, device, pid, launch_path):
+    exact(live, "deviceIdentifier", device)
+    processes = field(live, "runningProcesses")
+    require(type(processes) is list and all(isinstance(item, dict) for item in processes),
+            "Invalid running-process sample")
+    running = [item for item in processes if item.get("processIdentifier") == pid]
+    require(len(running) == 1 and positive(field(running[0], "processIdentifier"), "running PID") == pid
+            and phone_file_url(field(running[0], "executable")) == launch_path,
+            "The installed app launch changed during observation")
+
+
+def sample_phone_processes(device, path):
+    output("/usr/bin/xcrun", "devicectl", "device", "info", "processes",
+           "--device", device, "--json-output", path)
+
+
 def derive_phone_observation(directory, stage, phone, candidate, xcode, *, retained=None, capture_processes=None):
     listing, inventory_digest, inventory_time = read_phone_capture(directory, stage, "apps.json", retained)
     launch, launch_digest, launch_time = read_phone_capture(directory, stage, "launch.json", retained)
@@ -1689,14 +1819,7 @@ def derive_phone_observation(directory, stage, phone, candidate, xcode, *, retai
     if capture_processes is not None:
         capture_processes(device)
     live, processes_digest, processes_time = read_phone_capture(directory, stage, "processes.json", retained)
-    exact(live, "deviceIdentifier", device)
-    processes = field(live, "runningProcesses")
-    require(type(processes) is list and all(isinstance(item, dict) for item in processes),
-            "Invalid running-process sample")
-    running = [item for item in processes if item.get("processIdentifier") == pid]
-    require(len(running) == 1 and positive(field(running[0], "processIdentifier"), "running PID") == pid
-            and phone_file_url(field(running[0], "executable")) == launch_path,
-            "The installed app launch changed during observation")
+    check_running_phone(live, device, pid, launch_path)
     capture_times = {"apps.json": inventory_time, "launch.json": launch_time,
                      **signature_times, "processes.json": processes_time}
     times = list(capture_times.values())
@@ -1733,14 +1856,80 @@ def collect_phone(args, manifest):
                     "Use the stage-specific iPhone evidence files in the receipt directory")
     processes = private_path(phone_capture_path(directory, stage, "processes.json"))
 
-    def capture_processes(device):
-        output("/usr/bin/xcrun", "devicectl", "device", "info", "processes",
-               "--device", device, "--json-output", processes)
-
     xcode = "; ".join(output("/usr/bin/xcodebuild", "-version").decode().splitlines())
     record = derive_phone_observation(directory, stage, manifest["phone"], args.phone_candidate, xcode,
-                                      capture_processes=capture_processes)
+                                      capture_processes=lambda device: sample_phone_processes(device, processes))
     write_private(receipt, record)
+
+
+def observe_attachment_phone(directory, stage, phone):
+    launch, _, _ = read_phone_capture(directory, stage, "launch.json", phone)
+    process = field(launch, "process")
+    exact(process, "processIdentifier", phone["launch_pid"])
+    path = phone_file_url(field(process, "executable"))
+    device = string(field(launch, "deviceIdentifier"), "Xcode physical device identifier", r"[a-fA-F0-9-]{20,64}")
+    exact(phone, "device", "iphone-" + hashlib.sha256(device.casefold().encode()).hexdigest()[:24])
+    with tempfile.TemporaryDirectory(prefix="attachment-process-", dir=directory) as scratch:
+        sample = Path(scratch) / "processes.json"
+        sample_phone_processes(device, sample)
+        live = devicectl_result(load(sample), sample, "info.processes")
+        check_running_phone(live, device, phone["launch_pid"], path)
+
+
+def collect_attachment(args, manifest):
+    stage = args.capture_attachment
+    phone_stage, bind_stage = ATTACHMENT_STAGES[stage]
+    path = private_path(args.observation_output)
+    directory = path.parent
+    require(path == attachment_path(directory, stage), "Use attachment-<stage>.json with the Mac and iPhone captures")
+    captures = retained_mac_prefix(directory)
+    validate_mac_capture_chain(captures, manifest["mac"])
+    require(captures and captures[-1][0]["stage"] == bind_stage,
+            f"Collect {stage} while the {bind_stage} listener generation is active")
+    bind, _ = captures[-1]
+    earlier = []
+    earlier_digests = {}
+    for earlier_stage in ATTACHMENT_STAGES:
+        if earlier_stage == stage:
+            break
+        previous, earlier_digests[earlier_stage], written = retained_attachment(directory, earlier_stage)
+        exact(previous, "stage", earlier_stage)
+        earlier.append((previous, written))
+    phone_path = retained_phone_path(directory / f"phone-{phone_stage}.json")
+    phone_data = read_evidence(phone_path)
+    phone = decode(phone_data)
+    exact(phone, "stage", phone_stage)
+    validate_app(phone, manifest["phone"])
+    phone_time = phone_evidence_time(phone_path)
+    if stage == "claude_resumed":
+        restart = captures[MAC_CAPTURE_ORDER.index("after_restart")][0]
+        exact(restart, "attachment_sha256", earlier_digests)
+        validate_resumed_phone_order(phone, phone_time, restart, bind)
+    binding = attachment_binding((phone, hashlib.sha256(phone_data).hexdigest(), phone_time), captures[-1])
+
+    try:
+        ids = {key: observer_id({key: input(f"Live iPhone View {key}: ")}, key) for key in ATTACHMENT_IDS}
+        connected_endpoint = endpoint(input("Endpoint used by the live iPhone View: "))
+    except EOFError as error:
+        raise Hold("Missing live iPhone attachment identifiers") from error
+    exact(binding, "endpoint", connected_endpoint)
+    observed = time.time_ns() // 1000
+    require(max(phone_time, bind["capture_end_unix_us"]) < observed, "Attachment capture precedes its bind or launch")
+    observation = {"stage": stage, "observed_unix_us": observed, **ids, **binding}
+    validate_attachment_continuity(observation, earlier)
+
+    process = process_identity(launchd_pid())
+    pid, start, _, cdhash = process
+    require((pid, start, cdhash) == (bind["pid"], bind["process_start"], bind["kernel_cdhash"]),
+            "Installed agent changed before the attachment capture")
+    listener = bind["event_anchor"]["after"]["listener"]
+    require(listeners_from_capture(collect_sockets((pid,), "-iTCP", "-sTCP:LISTEN"), pid) == [listener],
+            "Installed listener generation changed before the attachment capture")
+    target = collect_claude_target(pid, ids)
+    observe_attachment_phone(directory, phone_stage, phone)
+    require(listeners_from_capture(collect_sockets((pid,), "-iTCP", "-sTCP:LISTEN"), pid) == [listener]
+            and process_identity(launchd_pid()) == process, "Installed listener or agent changed during attachment capture")
+    write_private(path, {**observation, "mac_target": target})
 
 
 def start_installed(args, manifest):
@@ -1876,6 +2065,8 @@ def evidence_fixture(artifact):
         locator = "helpers/host-agent-" + host["executable_sha256"]
         sequence = MAC_CAPTURE_ORDER.index(name) + 1
         begin = pid * 100 + sequence * 2
+        wall_begin = begin if pid == 20 else 2100 + sequence * 20
+        wall_end = wall_begin + (1 if pid == 20 else 10)
         collector = {"stderr": "", "exit": 1, "stdout": ""}
         if name in ENABLED:
             collector.update(exit=0, stdout=f"p{pid}\nf11\nd0x{sequence:016x}\nn{binds[name]}\n")
@@ -1891,8 +2082,8 @@ def evidence_fixture(artifact):
                  "observed_ns": begin * 1000 + 100}
         terminating = {"pid": 30, "process_start": 2005, "kernel_cdhash": mac["review_helper"]["cdhash"]}
         next_helper = {"pid": 31, "process_start": 2007, "kernel_cdhash": mac["review_helper"]["cdhash"]}
-        resumed = {"pid": 32, "process_start": 2115, "kernel_cdhash": mac["review_helper"]["cdhash"]}
-        codex = {"pid": 33, "process_start": 2119, "kernel_cdhash": mac["review_helper"]["cdhash"]}
+        resumed = {"pid": 32, "process_start": 2250, "kernel_cdhash": mac["review_helper"]["cdhash"]}
+        codex = {"pid": 33, "process_start": 2290, "kernel_cdhash": mac["review_helper"]["cdhash"]}
         helper = {"helper_enabled": terminating, "keychain_denied": next_helper, "claude_before": next_helper,
                   "claude_enabled": next_helper, "claude_resumed": resumed, "claude_disabled": resumed,
                   "codex_before": codex, "codex_enabled": codex, "codex_disabled": codex}.get(name)
@@ -1924,7 +2115,7 @@ def evidence_fixture(artifact):
                 "helper_exit": {"process": terminating, "observed_ns": begin * 1000 + 950}
                 if name == "helper_terminated" else None,
                 "capture_begin_ns": begin * 1000, "capture_end_ns": (begin + 1) * 1000,
-                "capture_begin_unix_us": begin, "capture_end_unix_us": begin + 1,
+                "capture_begin_unix_us": wall_begin, "capture_end_unix_us": wall_end,
                 "bind_method": "lsof installed PID TCP LISTEN", "listeners": [binds[name]] if name in ENABLED else [],
                 "recheck": {"pid": pid, "process_start": pid * 100,
                             "kernel_cdhash": host["cdhash"], "executable_locator": locator}}
@@ -1984,19 +2175,24 @@ def evidence_fixture(artifact):
     return manifest, report, mac_observations
 
 
-def retain_fixture_mac_captures(directory, observations, stages=MAC_CAPTURE_ORDER):
-    directory.mkdir(mode=0o700)
+def retain_fixture_mac_captures(directory, observations, stages=MAC_CAPTURE_ORDER, *, before_seal=None):
+    directory.mkdir(mode=0o700, exist_ok=True)
     entries = {item["stage"]: item for item in observations["services"] + observations["binds"]}
     previous_digest = None
     for stage in stages:
         record = entries[stage]
         if "event_anchor" in record:
             record["event_anchor"]["previous_capture_sha256"] = previous_digest
+        if before_seal and stage in ATTACHMENT_SEALS:
+            for attachment_stage in ATTACHMENT_SEALS[stage]:
+                before_seal(attachment_stage)
+            record["attachment_sha256"] = seal_attachment_observations(directory, record)
         previous_digest = write_private(mac_capture_path(directory, stage), record)
 
 
-def retain_fixture_phone_captures(directory, manifest, report, *, lldb_stages=(), candidate=None):
-    directory.mkdir(mode=0o700)
+def retain_fixture_phone_captures(directory, manifest, report, *, lldb_stages=(), candidate=None,
+                                  attachment_timeline=False):
+    directory.mkdir(mode=0o700, exist_ok=True)
     directory = directory.resolve(strict=True)
     device = "12345678-9ABC-0123-4567-89ABCDEF0123"
     exported = b"fixture signed iPhone executable"
@@ -2007,7 +2203,7 @@ def retain_fixture_phone_captures(directory, manifest, report, *, lldb_stages=()
 
     def stamp_capture(path):
         nonlocal capture_time_ns
-        capture_time_ns += 1_000_000_000
+        capture_time_ns += 1000 if attachment_timeline else 1_000_000_000
         os.utime(path, ns=(capture_time_ns, capture_time_ns))
 
     def capture_file(path, kind, result):
@@ -2018,6 +2214,8 @@ def retain_fixture_phone_captures(directory, manifest, report, *, lldb_stages=()
         return digest
 
     for stage, pid in zip(PHONE_STAGES, (11, 12, 12)):
+        if attachment_timeline:
+            capture_time_ns = {"claude": 2050, "after_relaunch": 2251, "codex": 2311}[stage] * 1000
         apps_path = phone_capture_path(directory, stage, "apps.json")
         launch_path = phone_capture_path(directory, stage, "launch.json")
         normalized_path = directory / f"phone-{stage}.json"
@@ -2065,6 +2263,47 @@ def retain_fixture_phone_captures(directory, manifest, report, *, lldb_stages=()
     return records
 
 
+def retain_fixture_attachment_trial(directory, manifest, report, mac_samples):
+    phones = retain_fixture_phone_captures(directory, manifest, report, attachment_timeline=True)
+    claude = report["providers"][0]
+
+    def collect(stage):
+        phone_stage, bind_stage = ATTACHMENT_STAGES[stage]
+        bind, _ = retained_mac_capture(directory, bind_stage)
+        if stage == "claude_resumed":
+            ids = report["keychain_recovery"]["post_restart_attachment"]
+        else:
+            prefix = "initial" if stage == "claude_initial" else "reconnected"
+            ids = {"session_id": claude["session_id"], "runtime_id": claude["runtime_id"],
+                   "view_id": claude[f"{prefix}_view"], "attachment_epoch": claude[f"{prefix}_epoch"]}
+        observation = attachment_path(directory, stage)
+        args = argparse.Namespace(capture_attachment=stage, observation_output=observation)
+        process = (*process_key(bind), directory / "agent", bind["kernel_cdhash"])
+        target = {key: str(uuid.UUID(ids[key])) for key in ("session_id", "runtime_id")}
+        inventory = {"result": "runtimes", "runtimes": [{**target, "command": "claude", "origin": "managed",
+                                                        "exited": False, "operation_id": "1" * 32}]}
+        observed = {"claude_initial": 2060, "claude_reconnected": 2070, "claude_resumed": 2271}[stage]
+
+        def capture_processes(device, path):
+            raw = load(phone_capture_path(directory, phone_stage, "processes.json"))
+            assert raw["result"]["deviceIdentifier"] == device
+            raw["info"]["arguments"][-1] = str(path)
+            write_private(path, raw)
+
+        with (patch("builtins.input", side_effect=[*(ids[key] for key in ATTACHMENT_IDS), bind["listeners"][0]]),
+              patch(f"{__name__}.launchd_pid", return_value=bind["pid"]),
+              patch(f"{__name__}.process_identity", return_value=process),
+              patch(f"{__name__}.collect_sockets", return_value=bind["collector_output"]),
+              patch(f"{__name__}.owner_socket_request", return_value=inventory),
+              patch(f"{__name__}.sample_phone_processes", side_effect=capture_processes),
+              patch.object(time, "time_ns", return_value=observed * 1000)):
+            collect_attachment(args, manifest)
+        os.utime(observation, ns=((observed + 1) * 1000,) * 2)
+
+    retain_fixture_mac_captures(directory, mac_samples, before_seal=collect)
+    return phones
+
+
 @contextmanager
 def replace_fixture_evidence(path, replacement, *, mtime_ns=None):
     original = path.with_name(path.name + ".original")
@@ -2107,9 +2346,8 @@ def self_test_evidence():
         observation_path.write_text(json.dumps(native_denial), encoding="utf-8")
         report["keychain_denial"]["log_sha256"] = sha256(observation_path)
         captures = root / "captures"
-        retain_fixture_mac_captures(captures, mac_samples)
-        phone_captures = root / "phone-captures"
-        devices = retain_fixture_phone_captures(phone_captures, manifest, report)
+        phone_captures = captures
+        devices = retain_fixture_attachment_trial(captures, manifest, report, mac_samples)
 
         def validate(owner_report, candidate, phone, mac, observation=observation_path, directory=captures):
             validate_evidence(owner_report, candidate, phone, mac, observation, directory, phone_captures)
@@ -2442,6 +2680,107 @@ def self_test_evidence():
 
 
 class TrialTests(unittest.TestCase):
+    def test_post_restart_attachment_observation(self):
+        with tempfile.TemporaryDirectory(prefix="w4-attachments-") as scratch:
+            root = Path(scratch).resolve()
+            artifact = root / "mac.zip"
+            artifact.write_bytes(b"fixture Mac candidate")
+            manifest, report, mac_samples = evidence_fixture(artifact)
+            directory = root / "captures"
+            phones = retain_fixture_attachment_trial(directory, manifest, report, mac_samples)
+            denial = root / "keychain-denial.json"
+            report["keychain_denial"]["log_sha256"] = write_private(denial, {
+                "source": "installed_mac_native_host_static", "native_error": "AccessDenied",
+                "event_message": "Wi-Fi trial host-static native Keychain read: AccessDenied",
+                "pid": 20, "process_start": 2000,
+            })
+
+            def validate(owner_report=report):
+                validate_evidence(owner_report, manifest, phones, mac_samples, denial, directory, directory)
+
+            validate()
+            for stage in ATTACHMENT_STAGES:
+                path = attachment_path(directory, stage)
+                for replacement in (None, path.with_name(path.name + ".original"), path.read_bytes() + b"\n"):
+                    with (self.subTest(stage=stage, change=type(replacement).__name__),
+                          replace_fixture_evidence(path, replacement), self.assertRaises(Hold)):
+                        validate()
+                record = load(path)
+                self.assertEqual(set(record), {"stage", "observed_unix_us", "mac_target", *ATTACHMENT_IDS,
+                                               "phone_launch_identity", "phone_launch_pid", "phone_receipt_sha256",
+                                               "mac_capture_sha256", "mac_pid", "mac_process_start",
+                                               "listener_generation", "endpoint"})
+
+            for key in ATTACHMENT_IDS:
+                changed = deepcopy(report)
+                recovery = changed["keychain_recovery"]["post_restart_attachment"]
+                recovery[key] = "f" * 32
+                if key in ("session_id", "runtime_id"):
+                    changed["providers"][0][key] = recovery[key]
+                    changed["providers"][0][f"reconnected_{key}"] = recovery[key]
+                with self.subTest(owner_claim=key), self.assertRaisesRegex(Hold, key):
+                    validate(changed)
+
+            for stage, too_late in (("claude_initial", 2071), ("claude_reconnected", 2100),
+                                    ("claude_resumed", 2280)):
+                path = attachment_path(directory, stage)
+                with (self.subTest(stage=stage, late=too_late),
+                      replace_fixture_evidence(path, path.read_bytes(), mtime_ns=too_late * 1000),
+                      self.assertRaisesRegex(Hold, "out of order")):
+                    validate()
+
+            validated_phones = validate_phone_samples(phones, manifest["phone"], report, directory, None)
+            macs = validate_mac_samples(mac_samples, manifest["mac"], report, directory)
+            relaunch = directory / "phone-after_relaunch.json"
+            bind_begin = macs["claude_resumed"][0]["capture_begin_unix_us"]
+            with (replace_fixture_evidence(relaunch, relaunch.read_bytes(), mtime_ns=bind_begin * 1000),
+                  self.assertRaisesRegex(Hold, "Phone relaunch is out of order")):
+                validate()
+
+            resumed = attachment_path(directory, "claude_resumed")
+            initial = load(attachment_path(directory, "claude_initial"))
+            recovery = report["keychain_recovery"]["post_restart_attachment"]
+            original = load(resumed)
+            args = argparse.Namespace(capture_attachment="claude_resumed", observation_output=resumed)
+            prefix = [macs[stage] for stage in MAC_CAPTURE_ORDER[:MAC_CAPTURE_ORDER.index("claude_disabled")]]
+            for key, value in (("runtime_id", "f" * 32), ("view_id", initial["view_id"]),
+                               ("attachment_epoch", initial["attachment_epoch"])):
+                entered = {**original, key: value}
+                with (self.subTest(collector_conflict=key), replace_fixture_evidence(resumed, None),
+                      patch(f"{__name__}.retained_mac_prefix", return_value=prefix),
+                      patch(f"{__name__}.launchd_pid", side_effect=AssertionError("Unexpected live process lookup")),
+                      patch("builtins.input", side_effect=[*(entered[k] for k in ATTACHMENT_IDS), entered["endpoint"]]),
+                      patch.object(time, "time_ns", return_value=original["observed_unix_us"] * 1000)):
+                    with self.assertRaisesRegex(Hold, key):
+                        collect_attachment(args, manifest)
+                    self.assertFalse(resumed.exists())
+
+            changes = {
+                "stage": initial["stage"],
+                "phone_launch_identity": initial["phone_launch_identity"],
+                "phone_launch_pid": initial["phone_launch_pid"],
+                "mac_capture_sha256": initial["mac_capture_sha256"],
+                "listener_generation": initial["listener_generation"],
+                "mac_target": {"session_id": "f" * 32, "runtime_id": recovery["runtime_id"]},
+                "endpoint": "192.168.42.8:49153",
+                "view_id": initial["view_id"],
+                "attachment_epoch": initial["attachment_epoch"],
+                "observed_unix_us": macs["claude_resumed"][0]["capture_end_unix_us"],
+                "terminal_output": "fixture",
+                "credential": "fixture",
+                "key": "fixture",
+            }
+            for key, value in changes.items():
+                replacement = json.dumps({**original, key: value}).encode()
+                changed = deepcopy(macs)
+                changed["claude_disabled"][0]["attachment_sha256"]["claude_resumed"] = hashlib.sha256(
+                    replacement).hexdigest()
+                with (self.subTest(retained_conflict=key), replace_fixture_evidence(resumed, replacement),
+                      self.assertRaises(Hold)):
+                    validate_post_restart_attachment(recovery, report["providers"][0],
+                                                     validated_phones, changed, directory)
+            validate()
+
     def test_authenticated_live_review_before_candidate(self):
         source, review = staging_fixture()
         now = 1_800_000_000
@@ -2669,7 +3008,7 @@ class TrialTests(unittest.TestCase):
                 def validate(observations=devices):
                     return validate_phone_samples(observations, phone, report, directory, candidate)
 
-                self.assertEqual(validate(), devices[1])
+                self.assertEqual(validate()["after_relaunch"][0], devices[1])
                 self.assertEqual(verification.call_count, 4)
                 self.assertEqual(devices[1]["device_executable_sha256"], devices[2]["device_executable_sha256"])
                 self.assertNotEqual(devices[1]["lldb_receipt_sha256"], devices[2]["lldb_receipt_sha256"])
@@ -2763,15 +3102,14 @@ class TrialTests(unittest.TestCase):
             mac.write_bytes(b"fixture Mac candidate")
             manifest, report, mac_samples = evidence_fixture(mac)
             mac_captures = root / "mac-captures"
-            retain_fixture_mac_captures(mac_captures, mac_samples)
             denial = root / "keychain-denial.json"
             report["keychain_denial"]["log_sha256"] = write_private(denial, {
                 "source": "installed_mac_native_host_static", "native_error": "AccessDenied",
                 "event_message": "Wi-Fi trial host-static native Keychain read: AccessDenied",
                 "pid": 20, "process_start": 2000,
             })
-            directory = root / "phone-captures"
-            devices = retain_fixture_phone_captures(directory, manifest, report)
+            directory = mac_captures
+            devices = retain_fixture_attachment_trial(directory, manifest, report, mac_samples)
 
             def validate(owner_report=report, observations=devices):
                 validate_evidence(owner_report, manifest, observations, mac_samples, denial, mac_captures, directory)
@@ -3310,6 +3648,7 @@ def main():
     mode.add_argument("--validate-evidence", type=Path, metavar="REPORT")
     mode.add_argument("--capture-mac", choices=MAC_STAGES + BIND_STAGES)
     mode.add_argument("--capture-phone", choices=PHONE_STAGES)
+    mode.add_argument("--capture-attachment", choices=ATTACHMENT_STAGES)
     mode.add_argument("--start-installed", action="store_true")
     parser.add_argument("--staging-dir", type=Path)
     parser.add_argument("--release-worktree", type=Path)
@@ -3369,6 +3708,9 @@ def main():
                 require(all((args.device_apps, args.device_launch, args.observation_output)),
                         "Missing device inventory, successful launch or capture path")
                 collect_phone(args, manifest)
+            elif args.capture_attachment:
+                require(args.observation_output, "Missing attachment capture path")
+                collect_attachment(args, manifest)
             else:
                 require(args.installed_mac, "Missing installed Mac bundle")
                 start_installed(args, manifest)
