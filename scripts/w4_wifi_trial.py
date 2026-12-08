@@ -1644,7 +1644,6 @@ def installed_mac_identity(app, mac, process, artifact):
 
 def collect_keychain_observation(bind, previous, executable):
     lower, upper = keychain_event_window(bind, previous)
-    # log show accepts whole seconds. Apply the exact window to the native event below.
     start, end = (datetime.fromtimestamp(second, timezone.utc).strftime("%Y-%m-%d %H:%M:%S%z")
                   for second in (lower // 1_000_000, upper // 1_000_000 + 1))
     predicate = f'eventType == "logEvent" AND eventMessage == "{KEYCHAIN_EVENT}"'
