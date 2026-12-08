@@ -1,25 +1,63 @@
 use remote_sessions_core::wifi::{
     AttemptId, ConnectionState, PhoneAttachment, PhoneCommandError, PhoneConnectRequest,
     PhoneConnection, PhoneInputReceipt, PhoneInventory, PhoneOutput, PhoneReattachment,
-    PhoneStatus, PhoneTarget, PhoneTypedAction, PhoneViewScope,
+    PhoneStatus, PhoneTarget, PhoneTypedAction, PhoneViewScope, PrivateEndpoint,
 };
 use tauri::{Builder, Runtime, State, async_runtime::Mutex};
 
 #[derive(Default)]
-struct PhoneOwner(Mutex<Option<PhoneConnection>>);
+struct PhoneOwner(Mutex<PhoneConnections>);
+
+#[derive(Default)]
+struct PhoneConnections {
+    reserved: Option<AttemptId>,
+    active: Option<PhoneConnection>,
+}
+
+impl PhoneConnections {
+    async fn start(
+        &mut self,
+        connection_id: AttemptId,
+        endpoint: PrivateEndpoint,
+        connect: fn(PrivateEndpoint, AttemptId) -> PhoneConnection,
+    ) -> Result<&PhoneConnection, PhoneCommandError> {
+        if self.reserved.as_ref() != Some(&connection_id) {
+            return Err(PhoneCommandError::StaleAttempt);
+        }
+        self.reserved = None;
+        if let Some(mut previous) = self.active.take() {
+            previous.disconnect().await;
+        }
+        Ok(self.active.insert(connect(endpoint, connection_id)))
+    }
+
+    fn get(&self, connection_id: &AttemptId) -> Option<&PhoneConnection> {
+        self.active
+            .as_ref()
+            .filter(|phone| phone.id() == connection_id)
+    }
+}
+
+#[tauri::command]
+async fn wifi_phone_reserve(owner: State<'_, PhoneOwner>) -> Result<AttemptId, PhoneCommandError> {
+    let mut connections = owner.0.lock().await;
+    let connection_id = AttemptId::reserve();
+    connections.reserved = Some(connection_id.clone());
+    Ok(connection_id)
+}
 
 #[tauri::command]
 async fn wifi_phone_connect(
+    connection_id: AttemptId,
     request: PhoneConnectRequest,
     owner: State<'_, PhoneOwner>,
 ) -> Result<PhoneStatus, PhoneCommandError> {
-    let mut active = owner.0.lock().await;
     let endpoint = request.private_endpoint()?;
-    disconnect(&mut active).await;
-    let phone = PhoneConnection::connect(endpoint);
-    let status = phone.bridge_status();
-    *active = Some(phone);
-    Ok(status)
+    let mut connections = owner.0.lock().await;
+    let phone = connections
+        .start(connection_id, endpoint, PhoneConnection::connect)
+        .await?;
+    Ok(phone.bridge_status())
 }
 
 #[tauri::command]
@@ -28,43 +66,67 @@ async fn wifi_phone_confirm_fingerprint(
     owner: State<'_, PhoneOwner>,
 ) -> Result<ConnectionState, PhoneCommandError> {
     let response = {
-        let active = owner.0.lock().await;
-        let phone = active.as_ref().ok_or(PhoneCommandError::StaleAttempt)?;
+        let connections = owner.0.lock().await;
+        let phone = connections
+            .get(&attempt_id)
+            .ok_or(PhoneCommandError::StaleAttempt)?;
         phone.confirm_fingerprint(attempt_id)
     };
     response.await
 }
 
 #[tauri::command]
-async fn wifi_phone_status(owner: State<'_, PhoneOwner>) -> Result<PhoneStatus, PhoneCommandError> {
-    let active = owner.0.lock().await;
-    Ok(active.as_ref().map_or_else(
-        || ConnectionState::Disconnected.into(),
-        PhoneConnection::bridge_status,
-    ))
+async fn wifi_phone_status(
+    connection_id: Option<AttemptId>,
+    owner: State<'_, PhoneOwner>,
+) -> Result<PhoneStatus, PhoneCommandError> {
+    let Some(connection_id) = connection_id else {
+        // The platform probe must never adopt or pulse another renderer's connection.
+        return Ok(ConnectionState::Disconnected.into());
+    };
+    let connections = owner.0.lock().await;
+    if let Some(phone) = connections.get(&connection_id) {
+        if !phone.renderer_pulse(&connection_id) && phone.status() == ConnectionState::Connected {
+            return Ok(ConnectionState::Reconnect.into());
+        }
+        return Ok(phone.bridge_status());
+    }
+    if connections.reserved.as_ref() == Some(&connection_id) {
+        return Ok(ConnectionState::Connecting.into());
+    }
+    Err(PhoneCommandError::StaleAttempt)
 }
 
 #[tauri::command]
 async fn wifi_phone_disconnect(
+    connection_id: AttemptId,
     owner: State<'_, PhoneOwner>,
 ) -> Result<PhoneStatus, PhoneCommandError> {
-    let mut active = owner.0.lock().await;
-    disconnect(&mut active).await;
+    let mut connections = owner.0.lock().await;
+    if connections.reserved.as_ref() == Some(&connection_id) {
+        connections.reserved = None;
+    }
+    if let Some(mut phone) = connections
+        .active
+        .take_if(|phone| phone.id() == &connection_id)
+    {
+        phone.disconnect().await;
+    }
     Ok(ConnectionState::Disconnected.into())
 }
 
 #[tauri::command]
 async fn wifi_phone_repair(
+    connection_id: AttemptId,
     request: PhoneConnectRequest,
     owner: State<'_, PhoneOwner>,
 ) -> Result<PhoneStatus, PhoneCommandError> {
-    let mut active = owner.0.lock().await;
     let endpoint = request.private_endpoint()?;
-    disconnect(&mut active).await;
-    let phone = PhoneConnection::repair(endpoint);
-    let status = phone.bridge_status();
-    *active = Some(phone);
-    Ok(status)
+    let mut connections = owner.0.lock().await;
+    let phone = connections
+        .start(connection_id, endpoint, PhoneConnection::repair)
+        .await?;
+    Ok(phone.bridge_status())
 }
 
 #[tauri::command]
@@ -129,8 +191,8 @@ async fn wifi_phone_type(
     owner: State<'_, PhoneOwner>,
 ) -> Result<PhoneInputReceipt, PhoneCommandError> {
     let response = {
-        let active = owner.0.lock().await;
-        let Some(phone) = active.as_ref().filter(|phone| phone.id() == &connection_id) else {
+        let connections = owner.0.lock().await;
+        let Some(phone) = connections.get(&connection_id) else {
             return Ok(PhoneInputReceipt::Rejected);
         };
         phone.type_action(scope, action)
@@ -147,18 +209,18 @@ async fn wifi_phone_type(
 
 #[tauri::command]
 async fn wifi_phone_reconnect(
+    connection_id: AttemptId,
     request: PhoneConnectRequest,
     target: PhoneTarget,
     owner: State<'_, PhoneOwner>,
 ) -> Result<PhoneReattachment, PhoneCommandError> {
     let endpoint = request.private_endpoint()?;
-    let (connection_id, mut status) = {
-        let mut active = owner.0.lock().await;
-        disconnect(&mut active).await;
-        let phone = PhoneConnection::reconnect(endpoint);
-        let connection = (phone.id().clone(), phone.subscribe());
-        *active = Some(phone);
-        connection
+    let mut status = {
+        let mut connections = owner.0.lock().await;
+        connections
+            .start(connection_id.clone(), endpoint, PhoneConnection::reconnect)
+            .await?
+            .subscribe()
     };
     let connected = *status
         .wait_for(|state| *state != ConnectionState::Connecting)
@@ -184,27 +246,21 @@ where
     F: Future<Output = Result<T, PhoneCommandError>>,
 {
     let response = {
-        let active = owner.0.lock().await;
-        let phone = active
-            .as_ref()
-            .filter(|phone| phone.id() == connection_id)
+        let connections = owner.0.lock().await;
+        let phone = connections
+            .get(connection_id)
             .ok_or(PhoneCommandError::StaleAttempt)?;
         request(phone)
     };
     let result = response.await;
-    let active = owner.0.lock().await;
-    if active.as_ref().is_some_and(|phone| {
-        phone.id() == connection_id && phone.status() == ConnectionState::Connected
-    }) {
+    let connections = owner.0.lock().await;
+    if connections
+        .get(connection_id)
+        .is_some_and(|phone| phone.status() == ConnectionState::Connected)
+    {
         result
     } else {
         Err(PhoneCommandError::StaleAttempt)
-    }
-}
-
-async fn disconnect(active: &mut Option<PhoneConnection>) {
-    if let Some(mut phone) = active.take() {
-        phone.disconnect().await;
     }
 }
 
@@ -213,6 +269,7 @@ pub(super) fn register_ios_handler<R: Runtime>(builder: Builder<R>) -> Builder<R
         .manage(PhoneOwner::default())
         .invoke_handler(tauri::generate_handler![
             super::scaffold_status,
+            wifi_phone_reserve,
             wifi_phone_connect,
             wifi_phone_confirm_fingerprint,
             wifi_phone_status,
