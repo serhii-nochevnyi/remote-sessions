@@ -454,7 +454,11 @@ impl ListenerControl {
     }
 
     pub(super) fn runtime_live(&self) -> bool {
-        self.listening.state(Ordering::Acquire) == RuntimeAdmission::Approved
+        self.admission() == RuntimeAdmission::Approved
+    }
+
+    pub(super) fn admission(&self) -> RuntimeAdmission {
+        self.listening.state(Ordering::Acquire)
     }
 }
 
@@ -528,28 +532,19 @@ impl<A: ObserverAuthority + Clone> Connections<A> {
         let observer = self.observer.clone();
         let control = self.control.clone();
         self.tasks.spawn(async move {
-            let _ = respond_observer(
-                stream,
-                &identity,
-                pairing,
-                move || control.listening.state(Ordering::Acquire),
-                observer,
-            )
-            .await;
+            let _ = respond_observer(stream, &identity, pairing, control, observer).await;
         });
     }
 }
 
 impl<A> Drop for Connections<A> {
     fn drop(&mut self) {
-        {
-            let _submission = self.control.submission.lock().unwrap();
-            self.control
-                .listening
-                .enabled
-                .store(false, Ordering::Release);
-            self.pairing.close();
-        }
+        let _submission = self.control.submission.lock().unwrap();
+        self.control
+            .listening
+            .enabled
+            .store(false, Ordering::Release);
+        self.pairing.close_generation(&self.control);
         self.tasks.abort_all();
     }
 }
@@ -1199,6 +1194,87 @@ pub(crate) mod tests {
             operation
         );
         assert_eq!(wifi_peers::record(&reader, &[2; 32]).unwrap(), Some(true));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn w4_pairing_expiry_during_admitted_commit() {
+        use crate::{
+            engine::Engine,
+            w4_review_gate::tests::{activate, fixture_gate},
+            wifi_observer::tests::{fixture_host_identity, fixture_phone, prepare_fixture_pin},
+            wifi_pairing::{ActivationPoint, tests::CatalogFixture},
+        };
+        use remote_sessions_protocol::wifi_wire::{Message, PinStatus, WireError};
+        use tokio::io::{AsyncReadExt, duplex};
+
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let catalog = CatalogFixture::new().await;
+            let pairing = &catalog.pairing;
+            let (mut supervisor, selection) = fixture();
+            supervisor.pairing = pairing.clone();
+            let gate = fixture_gate();
+            let now = Instant::now();
+            activate(&gate, Uuid::new_v4(), now);
+            supervisor.review = Some(gate);
+            supervisor.observer = Some(InstalledObserver::for_listener(
+                Arc::new(Engine::new("unused-tmux".into(), "unused-socket".into())),
+                catalog.lane.clone(),
+            ));
+            let enabled = owner(&mut supervisor, WifiOwnerRequest::Enable { selection }, now).await;
+            assert!(enabled.endpoint.is_some());
+            assert_eq!(enabled.paired_phone, Some(catalog.previous));
+
+            let active = supervisor.active.as_mut().unwrap();
+            let expires = active.revalidate_at;
+            let control = active.connections.control.clone();
+            let authority = active.connections.observer.clone().unwrap();
+            assert!(control.runtime_live());
+            assert!(authority.control().is_some());
+
+            let host = fixture_host_identity();
+            let (phone_stream, host_stream) = duplex(256);
+            active.connections.start(host_stream, host.clone());
+            let mut phone = fixture_phone(phone_stream, PinStatus::NeedsHostPin).await;
+            prepare_fixture_pin(&mut phone, pairing).await;
+            let (mut other_phone, other_host) = duplex(256);
+            active.connections.start(other_host, host);
+            let (blocked, release) =
+                pairing.block_activation_fixture(ActivationPoint::AfterAdmission);
+            phone.send(Message::PinStored).await.unwrap();
+            blocked.await.unwrap();
+
+            catalog.assert_retirement_locks_free(&control);
+            supervisor.platform.interface_lost.set(true);
+            supervisor.revalidate(expires);
+            assert!(supervisor.active.is_none());
+            assert_eq!(supervisor.issue, Some(WifiListenerIssue::InterfaceLost));
+            assert_eq!(
+                supervisor.platform.observations.borrow().closes,
+                ["listener"]
+            );
+            assert!(!control.listening.load(Ordering::Acquire));
+            assert!(!control.runtime_live());
+            assert!(pairing.status().handle.is_none());
+            assert_eq!(phone.next_pairing_message().await, Err(WireError::Closed));
+            assert_eq!(other_phone.read(&mut [0]).await.unwrap(), 0);
+            let denied = authority
+                .inventory(None)
+                .await
+                .err()
+                .expect("retired inventory denied");
+            assert_eq!(denied.to_string(), "Reviewed Wi-Fi listener unavailable");
+            assert!(authority.control().is_none());
+
+            release.send(()).unwrap();
+            let approved = pairing.paired_phone().await.unwrap().unwrap();
+            assert_ne!(approved, catalog.previous);
+            assert!(!control.runtime_live());
+            assert!(authority.control().is_none());
+            assert!(pairing.status().handle.is_none());
+        })
+        .await
+        .expect("interface expiry fixture timed out");
     }
 
     pub(crate) async fn review_loss_only_retires_trial() {
