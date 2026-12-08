@@ -245,7 +245,6 @@ export function WifiPhone({ initialStatus }: { readonly initialStatus: WifiPhone
             event.preventDefault();
             if (!event.nativeEvent.isTrusted || document.visibilityState !== "visible") return;
             const button = event.currentTarget;
-            // A script can request a submit. Only the submit from this button can use its trusted click.
             connectActivation.current = { click: event.nativeEvent, button };
             try {
               button.form?.requestSubmit(button);
