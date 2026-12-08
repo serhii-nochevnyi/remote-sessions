@@ -81,7 +81,6 @@ async fn wifi_phone_status(
     owner: State<'_, PhoneOwner>,
 ) -> Result<PhoneStatus, PhoneCommandError> {
     let Some(connection_id) = connection_id else {
-        // The platform probe must never adopt or pulse another renderer's connection.
         return Ok(ConnectionState::Disconnected.into());
     };
     let connections = owner.0.lock().await;

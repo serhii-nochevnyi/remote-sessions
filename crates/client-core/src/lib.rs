@@ -690,7 +690,6 @@ pub mod wifi {
             let lifetime = renderer.clone();
             let task = tokio::spawn(async move {
                 let result = if let Some(renderer) = lifetime {
-                    // Dropping the connection closes the host's exact View even during a blocked send.
                     let result = tokio::select! {
                         biased;
                         () = renderer.lost() => ConnectionState::Reconnect,
@@ -1774,7 +1773,6 @@ pub mod wifi {
                         .unwrap();
                     }
                     typed.send(()).unwrap();
-                    // Closing this channel is the host's View and writer cleanup signal.
                     assert_eq!(host.next_observer_message().await, Err(WireError::Closed));
                     retired.send(()).unwrap();
 
@@ -1807,11 +1805,9 @@ pub mod wifi {
                 input_received.await.unwrap();
 
                 if disposition.is_some() {
-                    // The decoded receipt stays available after explicit renderer retirement.
                     phone.read(old.scope.into()).await.unwrap();
                     phone.disconnect().await;
                 } else {
-                    // Two seconds remain on the most recent renderer pulse.
                     tokio::time::advance(Duration::from_secs(2)).await;
                     assert!(!phone.renderer_pulse(phone.id()));
                     phone

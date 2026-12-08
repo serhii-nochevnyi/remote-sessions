@@ -484,7 +484,6 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
     const id = epoch;
     epoch = null;
     update(status, null, observer);
-    // The native renderer deadline also closes the transport if the bridge is gone.
     if (id) await client.disconnect(id).catch(() => {});
   }
 

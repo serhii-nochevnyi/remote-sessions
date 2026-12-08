@@ -1223,7 +1223,6 @@ test("W4 renderer loss retires only its connection and preserves its input recei
         case "invalid status": oldStatus.resolve({ state: "connected" }); break;
         case "different epoch": oldStatus.resolve({ state: "connected", connectionId: "2" }); break;
       }
-      // The old flow drops control before the native cleanup returns.
       await new Promise<void>(resolve => setImmediate(resolve));
       assert.ok(calls.some(([command]) => command === "wifi_phone_disconnect"));
       assert.equal(old.view.observer.attachment, null);
