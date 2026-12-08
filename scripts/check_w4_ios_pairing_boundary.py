@@ -4,33 +4,30 @@
 import plistlib
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 
 
 TAURI = Path(__file__).resolve().parents[1] / "apps/client/src-tauri"
 PURPOSE = "Connect to your Mac over Wi-Fi to view and control your existing Remote Sessions."
-PAIRING = {
+PHONE_COMMANDS = {
+    "wifi_phone_begin_renderer",
+    "wifi_phone_reserve",
     "wifi_phone_connect",
     "wifi_phone_confirm_fingerprint",
     "wifi_phone_status",
     "wifi_phone_disconnect",
     "wifi_phone_repair",
-}
-OBSERVATION = {
     "wifi_phone_inventory",
     "wifi_phone_attach",
     "wifi_phone_read",
     "wifi_phone_detach",
     "wifi_phone_reconnect",
-}
-CONTROL = {
     "wifi_phone_request_control",
     "wifi_phone_release_control",
     "wifi_phone_type",
 }
-PAIRING_INVOKES = {"scaffold_status"} | PAIRING
-OBSERVATION_INVOKES = PAIRING_INVOKES | OBSERVATION
-CONTROL_INVOKES = OBSERVATION_INVOKES | CONTROL
+IOS_INVOKES = PHONE_COMMANDS | {"scaffold_status"}
 HANDLER = re.compile(r"\bgenerate_handler\s*!\s*(?:\[([^]]*)\]|\(([^)]*)\)|\{([^}]*)\})")
 INVOKE = re.compile(r"\.invoke_handler\s*\(")
 COMMAND = re.compile(
@@ -57,6 +54,24 @@ def source_text(path):
         lambda match: match.group("string") or "\n" * match[0].count("\n") + " ",
         path.read_text(),
     )
+
+
+def require_exact_inventory(names, expected, description):
+    counts = Counter(names)
+    missing = sorted(expected - counts.keys())
+    extra = sorted(counts.keys() - expected)
+    duplicates = sorted(name for name, count in counts.items() if count > 1)
+    require(not (missing or extra or duplicates),
+            f"unexpected {description} (missing {missing}, extra {extra}, duplicates {duplicates})")
+
+
+def check_ios_commands(trial, handler):
+    require_exact_inventory(COMMAND.findall(trial), PHONE_COMMANDS, "phone Tauri command definitions")
+    registered = [
+        "scaffold_status" if entry == "super::scaffold_status" else entry
+        for entry in entries(handler)
+    ]
+    require_exact_inventory(registered, IOS_INVOKES, "iOS invoke list")
 
 
 def check():
@@ -101,23 +116,7 @@ def check():
             and re.fullmatch(r"\s*\)\s*", body[handler.end():]),
             "the iOS builder must return the installed Tauri handler list")
 
-    commands = {name for name in COMMAND.findall(trial) if name.startswith("wifi_phone_")}
-    require(PAIRING <= commands, "one or more pairing Tauri commands are missing")
-    observation = commands & OBSERVATION
-    control = commands & CONTROL
-    require(not observation or observation == OBSERVATION, "the observation command group is incomplete")
-    require(not control or (control == CONTROL and observation == OBSERVATION),
-            "the control command group is incomplete or observation is missing")
-    expected = CONTROL_INVOKES if control else OBSERVATION_INVOKES if observation else PAIRING_INVOKES
-    require(commands == expected - {"scaffold_status"}, "unexpected phone Tauri command definition")
-
-    registered = [
-        "scaffold_status" if entry == "super::scaffold_status" else entry
-        for entry in entries(handler)
-    ]
-    require(len(registered) == len(expected) and set(registered) == expected,
-            f"unexpected iOS invoke list (missing {sorted(expected - set(registered))}, "
-            f"extra {sorted(set(registered) - expected)})")
+    check_ios_commands(trial, handler)
 
     for path in (TAURI / "src").rglob("*.rs"):
         source = source_text(path)
@@ -128,9 +127,33 @@ def check():
                     f"phone command registered outside the iOS builder in {path.name}")
 
 
+def check_negative_fixtures():
+    definitions = "".join(f"#[tauri::command]\nfn {name}() {{}}\n" for name in sorted(PHONE_COMMANDS))
+    registrations = "super::scaffold_status, " + ", ".join(sorted(PHONE_COMMANDS))
+    fixtures = (
+        (definitions + "#[tauri::command]\nfn unexpected_command() {}\n", registrations,
+         "unexpected phone Tauri command definitions (missing [], extra ['unexpected_command'], duplicates [])"),
+        (definitions.replace("#[tauri::command]\nfn wifi_phone_reserve() {}\n", ""), registrations,
+         "unexpected phone Tauri command definitions (missing ['wifi_phone_reserve'], extra [], duplicates [])"),
+        (definitions, registrations + ", unexpected_command",
+         "unexpected iOS invoke list (missing [], extra ['unexpected_command'], duplicates [])"),
+        (definitions, registrations.replace("wifi_phone_reserve, ", ""),
+         "unexpected iOS invoke list (missing ['wifi_phone_reserve'], extra [], duplicates [])"),
+    )
+    for trial, registered, diagnostic in fixtures:
+        handler = HANDLER.search(f"tauri::generate_handler![{registered}]")
+        try:
+            check_ios_commands(trial, handler)
+        except ValueError as error:
+            require(str(error) == diagnostic, f"expected fixture diagnostic {diagnostic!r}, got {error}")
+        else:
+            raise ValueError(f"fixture was accepted, expected {diagnostic!r}")
+
+
 if __name__ == "__main__":
     try:
         check()
+        check_negative_fixtures()
     except (OSError, ValueError, plistlib.InvalidFileException) as error:
         print(f"iOS pairing boundary check failed: {error}", file=sys.stderr)
         sys.exit(1)
