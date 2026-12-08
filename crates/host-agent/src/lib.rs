@@ -15,7 +15,10 @@ mod wifi_pairing;
 mod w4_review_gate {
     use serde::{Deserialize, Serialize};
     use std::{
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicU64, Ordering},
+        },
         time::Duration,
     };
     use tokio::{sync::Notify, time::Instant};
@@ -65,7 +68,6 @@ mod w4_review_gate {
     #[derive(Default)]
     struct GuardState {
         connection: Option<Connection>,
-        retirements: u64,
     }
 
     pub(super) struct GuardSnapshot {
@@ -76,6 +78,7 @@ mod w4_review_gate {
     pub(super) struct Gate {
         review: Option<Review>,
         state: Mutex<GuardState>,
+        retirements: AtomicU64,
         retired: Notify,
         clock: fn(Instant) -> Instant,
     }
@@ -85,6 +88,7 @@ mod w4_review_gate {
             Self {
                 review,
                 state: Mutex::new(GuardState::default()),
+                retirements: AtomicU64::new(0),
                 retired: Notify::new(),
                 clock: |_| Instant::now(),
             }
@@ -138,7 +142,7 @@ mod w4_review_gate {
                 .is_some_and(|connection| connection.active.is_some())
             {
                 // @invariant: Record verified guard loss before a successor can activate.
-                state.retirements += 1;
+                self.retirements.fetch_add(1, Ordering::Release);
                 self.retired.notify_one();
             }
         }
@@ -184,6 +188,10 @@ mod w4_review_gate {
             self.review.is_some()
         }
 
+        pub(super) fn retirements(&self) -> u64 {
+            self.retirements.load(Ordering::Acquire)
+        }
+
         pub(super) fn snapshot(&self, now: Instant) -> GuardSnapshot {
             let mut state = self.state.lock().unwrap();
             self.snapshot_locked(&mut state, now)
@@ -197,7 +205,7 @@ mod w4_review_gate {
                 .flatten();
             GuardSnapshot {
                 active,
-                retirements: state.retirements,
+                retirements: self.retirements(),
             }
         }
 
@@ -6916,7 +6924,7 @@ async fn serve_local_with_check_in(
                                 ..
                             }) = request else { return };
                             let Ok(_disable_permit) = disable_slot.try_acquire_owned() else { return };
-                            let result = wifi_owner.call(request, wifi_owner.revision()).await;
+                            let result = wifi_owner.call(request, wifi_owner.disable_revision()).await;
                             write_local_reply(&mut stream, result).await;
                         });
                     }
@@ -6930,7 +6938,7 @@ async fn serve_local_with_check_in(
                 #[cfg(target_os = "macos")]
                 let shutdown = shutdown.clone();
                 #[cfg(target_os = "macos")]
-                let wifi_owner = wifi_owner.as_ref().map(|owner| (owner.clone(), owner.revision()));
+                let wifi_owner = wifi_owner.as_ref().map(|owner| (owner.clone(), owner.disable_revision()));
                 #[cfg(target_os = "macos")]
                 let review_gate = review_gate.clone();
                 jobs.spawn(async move {
@@ -6954,10 +6962,10 @@ async fn serve_local_with_check_in(
                         }
                         #[cfg(target_os = "macos")]
                         if !_registration_socket
-                            && let Some((wifi_owner, revision)) = wifi_owner
+                            && let Some((wifi_owner, disable_revision)) = wifi_owner
                             && let Ok(request) = serde_json::from_slice::<wifi_listener::OwnerRequestEnvelope>(&bytes)
                         {
-                            return wifi_owner.call(request, revision).await;
+                            return wifi_owner.call(request, disable_revision).await;
                         }
                         dispatch(&bytes, &engine, &creations, catalog.as_ref()).await
                     }.await;
