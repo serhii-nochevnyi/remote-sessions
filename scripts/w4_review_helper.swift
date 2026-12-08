@@ -43,6 +43,12 @@ private struct Review: Codable, Equatable {
         try fields.encode(artifact_ref, forKey: .artifact_ref)
         try fields.encode(artifact_sha256, forKey: .artifact_sha256)
     }
+
+    static func == (left: Self, right: Self) -> Bool {
+        left.source == right.source
+            && left.artifact_ref.utf8.elementsEqual(right.artifact_ref.utf8)
+            && left.artifact_sha256 == right.artifact_sha256
+    }
 }
 
 private struct Settings: Decodable {

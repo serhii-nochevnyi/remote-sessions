@@ -1488,6 +1488,7 @@ def start_installed(args, manifest):
     binding = load_retained(binding_path, binding_digest, "retained candidate binding SHA-256")
     payload = candidate_binding_payload(manifest["review"], mac)
     exact(binding, "payload", base64.b64encode(payload).decode("ascii"))
+    string(field(binding, "signature"), "candidate binding signature", r"[A-Za-z0-9+/]{86}==")
     helper = mac["review_helper"]
     app = installed_app(args.installed_mac)
     executable = retained_helper(app)
@@ -2145,6 +2146,7 @@ class TrialTests(unittest.TestCase):
             archive.write_bytes(b"fixture signed Mac artifact")
             manifest, _, _, _ = evidence_fixture(archive)
             review, mac = manifest["review"], manifest["mac"]
+            review["artifact_ref"] = "/sealed/r\u00e9view.json"
             payload = candidate_binding_payload(review, mac)
             signer = build_swift(ROOT, root, "candidate-signer", mode="W4_BINDING_SIGNER")
             binding_path = root / CANDIDATE_BINDING_FILE
@@ -2168,6 +2170,9 @@ class TrialTests(unittest.TestCase):
             probe = self.candidate_probe(root, manifest, key, "binding-probe")
             environment = retain(exact_binding)
             check(probe, environment, passes=True)
+            different_path = {**review, "artifact_ref": "/sealed/re\u0301view.json"}
+            check(probe, environment, observed={**observation, "live": different_path},
+                  reason="Live review does not name this signed candidate")
             binding_path.unlink()
             check(probe, environment, reason="Verifier input unavailable")
             signature = bytearray(base64.b64decode(exact_binding["signature"]))
@@ -2262,13 +2267,26 @@ class TrialTests(unittest.TestCase):
             raw_identity_env.update(W4_STAGED_MAC_CDHASH=mac["outer_app"]["cdhash"],
                                     W4_STAGED_MAC_EXECUTABLE_SHA256=mac["outer_app"]["executable_sha256"])
             binding_path.unlink()
-            for kind, env in (("missing", environment), ("altered", environment), ("raw identity", raw_identity_env)):
+            changed_payload = decode(base64.b64decode(binding["payload"]))
+            changed_payload[-1] = "0" * 64
+            changed_payload_bytes = json.dumps(changed_payload, separators=(",", ":")).encode()
+            altered_binding = {**binding, "payload": base64.b64encode(changed_payload_bytes).decode("ascii")}
+            for kind, env, reason in (
+                ("missing", environment, "Verifier input unavailable"),
+                ("altered", environment, "Retained candidate binding digest changed"),
+                ("raw identity", raw_identity_env, "retained signed candidate binding"),
+                ("repinned archive digest", environment, "Staged candidate signature invalid"),
+            ):
                 with self.subTest(startup=kind):
                     if kind == "altered":
                         binding_path.write_bytes(binding_bytes + b"\n")
+                    elif kind == "repinned archive digest":
+                        binding_path.unlink()
+                        env = {**env, "W4_CANDIDATE_BINDING_SHA256": write_private(binding_path, altered_binding)}
                     result = subprocess.run([probe], env=env, input=startup_line, capture_output=True, timeout=30)
                     self.assertEqual(result.returncode, 2, result.stderr.decode())
                     self.assertEqual(result.stdout, b"")
+                    self.assertIn(reason, result.stderr.decode())
 
             changed_identity = {**mac["outer_app"], "cdhash": "1" * 40}
             stale_review = {**review, "artifact_sha256": "1" * 64}
@@ -2336,9 +2354,16 @@ class TrialTests(unittest.TestCase):
                   patch.object(os, "execve") as launch):
                 mac.update(signed_mac_app(app, signature["team"]))
                 binding_path = root / CANDIDATE_BINDING_FILE
-                mac["candidate_binding_sha256"] = write_private(binding_path, {
+                binding = {
                     "payload": base64.b64encode(candidate_binding_payload(manifest["review"], mac)).decode(),
-                })
+                }
+                mac["candidate_binding_sha256"] = write_private(binding_path, binding)
+                with self.assertRaisesRegex(Hold, "Missing signature"):
+                    start_installed(args, manifest)
+                launch.assert_not_called()
+                binding_path.unlink()
+                binding["signature"] = base64.b64encode(bytes(64)).decode("ascii")
+                mac["candidate_binding_sha256"] = write_private(binding_path, binding)
                 start_installed(args, manifest)
                 self.assertEqual(launch.call_args.args[2], {
                     "PATH": "/usr/bin:/bin", "HOME": str(root), "W4_CANDIDATE_BINDING": str(binding_path),
