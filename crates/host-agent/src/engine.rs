@@ -961,6 +961,7 @@ struct PasteTest {
     now: Arc<Mutex<Option<Instant>>>,
     custody_claim: Mutex<Option<Arc<PasteBarrier>>>,
     admission: Mutex<Option<Arc<PasteBarrier>>>,
+    phone_acquire_admitted: Mutex<Option<Arc<PasteBarrier>>>,
     sender_fixture: bool,
     provider_sample: Option<ProviderSample>,
     geometry_watchdog: Option<Duration>,
@@ -7161,6 +7162,7 @@ impl Engine {
         catalog: Option<&CatalogLane>,
         check: Option<&WriterCheck<'_>>,
     ) -> Result<Response> {
+        let local = check.is_none();
         let read_scope = async || match &terminal {
             Some(terminal) => self.scoped_geometry(terminal).await,
             None => {
@@ -7187,17 +7189,21 @@ impl Engine {
             Err(error) => return Err(error),
         };
         with_wifi_submission(check, &read, WriterCheckKind::GuardedSubmission, |_| (), Ok).await?;
+        #[cfg(test)]
+        if !local {
+            PasteBarrier::pause_once(&self.paste_test.phone_acquire_admitted).await;
+        }
         if let Err(error) = self.authorize_terminal_writer(&read, catalog).await {
             return read.writer_refusal(error);
         }
-        if lane.holds_pane(&read) {
+        if lane.holds_pane(&read) || (!local && lane.has_paste_hold()) {
             return Ok(control_hold());
         }
         if !read.sender_supported {
             let hold = read
                 .paste_admission_hold()
                 .unwrap_or(PasteAdmission::Unavailable);
-            if hold == PasteAdmission::PriorSendUnknown {
+            if local && hold == PasteAdmission::PriorSendUnknown {
                 lane.retain_paste(PasteScope::sampled(&read));
             }
             return Ok(control_recovering(hold));
@@ -7219,6 +7225,9 @@ impl Engine {
                     .is_some_and(|active| active.identity().0 == runtime_id)
             })
         {
+            if !local {
+                return Ok(control_hold());
+            }
             if terminal.is_some() {
                 let current = self
                     .geometry_for_runtime(&self.find(runtime_id).await?, read.server)
@@ -7243,7 +7252,7 @@ impl Engine {
             }
         }
         if let Some(hold) = read.paste_admission_hold() {
-            if hold == PasteAdmission::PriorSendUnknown {
+            if local && hold == PasteAdmission::PriorSendUnknown {
                 lane.retain_paste(PasteScope::sampled(&read));
             }
             return Ok(control_recovering(hold));
@@ -8840,6 +8849,7 @@ fn validate_launch(cwd: &Path, argv: &[String]) -> Result<()> {
 pub(super) mod tests {
     use super::w1_resize_tests::Fixture;
     use super::*;
+    use crate::wifi_observer::{ProvenObserver, tests::PasteControlObserver};
 
     #[tokio::test]
     async fn w4_writer_epoch_submission_fences_listener_retirement() {
@@ -9697,6 +9707,160 @@ pub(super) mod tests {
             paste_reply(engine, commit(&next, DRAFT.len())).await,
             PasteResult::Unknown {} | PasteResult::Stale {}
         ));
+    }
+
+    async fn paste_control_observer(
+        engine: &Arc<Engine>,
+        terminal: &TerminalView,
+    ) -> PasteControlObserver {
+        let read = engine.scoped_geometry(terminal).await.unwrap();
+        let (session, _) = parse_name(&read.name).unwrap();
+        PasteControlObserver::new(
+            engine.clone(),
+            session,
+            ProvenObserver {
+                terminal: read.target,
+                server: read.server,
+                committed: read.committed,
+            },
+        )
+    }
+
+    async fn replace_pane_with_unsettled_paste(
+        f: &Fixture,
+        binding: &PasteBinding,
+    ) -> (TerminalView, tokio::process::Child, String) {
+        set(f, "paste-mode", "lost-before");
+        stage(f, binding, DRAFT).await;
+        assert_eq!(
+            paste_reply(&f.engine, commit(binding, DRAFT.len())).await,
+            PasteResult::Unknown {}
+        );
+        let buffer = text(f, "last-load");
+        assert_eq!(file(f, &buffer), DRAFT);
+        let (replacement, process) = f.second_pane(true);
+        set(f, "removed-0", "1");
+        assert_eq!(
+            replacement.target.runtime_id,
+            binding.terminal.target.runtime_id
+        );
+        (replacement, process, buffer)
+    }
+
+    #[tokio::test]
+    async fn w4_phone_acquisition_holds_paste_custody() {
+        for restart in [false, true] {
+            let f = Fixture::paste();
+            let binding = writer(&f).await;
+            let (mut replacement, _process, buffer) =
+                replace_pane_with_unsettled_paste(&f, &binding).await;
+            let engine = if restart {
+                let (engine, _) = f.restart();
+                Arc::new(engine)
+            } else {
+                f.engine.clone()
+            };
+            replacement.agent_epoch = engine.agent_epoch;
+            let runtime = replacement.target.runtime_id;
+            let observer = paste_control_observer(&engine, &replacement).await;
+            let last_write = file(&f, "last-write");
+            let custody_writes = file(&f, "custody-writes");
+            let (retire, mut phone) = observer.attach().await;
+            let admitted = Arc::new(PasteBarrier::default());
+            *engine.paste_test.phone_acquire_admitted.lock().unwrap() = Some(admitted.clone());
+            let request = phone.request_control();
+            tokio::pin!(request);
+            tokio::select! {
+                grant = &mut request => panic!("Phone returned before preliminary admission: {grant:?}"),
+                reached = tokio::time::timeout(Duration::from_secs(3), admitted.reached.notified()) => {
+                    reached.expect("Phone did not reach preliminary Engine admission");
+                }
+            }
+            retire();
+            admitted.proceed.notify_one();
+            assert!(request.await.is_none());
+            assert_eq!(
+                observer.take_control_recovery(),
+                Some(PasteAdmission::PriorSendUnknown)
+            );
+            assert_eq!(file(&f, "last-write"), last_write);
+            assert_eq!(file(&f, "custody-writes"), custody_writes);
+            assert!(file(&f, "deletions").is_empty());
+            assert!(engine.owners().unowned(runtime, engine.now()).is_ok());
+
+            let (_live, mut phone) = observer.attach().await;
+            assert!(phone.request_control().await.is_none());
+            assert_eq!(
+                observer.take_control_recovery(),
+                Some(PasteAdmission::PriorSendUnknown)
+            );
+            assert_eq!(file(&f, "last-write"), last_write);
+            assert_eq!(file(&f, "custody-writes"), custody_writes);
+            assert!(file(&f, "deletions").is_empty());
+            assert_eq!(file(&f, &buffer), DRAFT);
+            assert!(engine.owners().unowned(runtime, engine.now()).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn w4_phone_acquisition_preserves_local_custody_recovery() {
+        let f = Fixture::paste();
+        let binding = writer(&f).await;
+        let initial_observer = paste_control_observer(&f.engine, &binding.terminal).await;
+        let (retire, mut phone) = initial_observer.attach().await;
+        set(&f, "paste-mode", "hold-reply");
+        stage(&f, &binding, DRAFT).await;
+        let submitted = spawn_commit(&f, &binding);
+        witness(&f, "effects").await;
+        assert!(!submitted.is_finished());
+        assert!(phone.request_control().await.is_none());
+        retire();
+        set(&f, "allow-reply", "1");
+        let receipt = receipt(submitted.await.unwrap());
+        f.engine.handle(release(&binding), None).await.unwrap();
+        assert_eq!(
+            paste_reply(&f.engine, ack(&binding, receipt)).await,
+            PasteResult::Acknowledged { writable: false }
+        );
+        assert_eq!(file(&f, "pane0-bytes"), DRAFT);
+
+        let binding = writer(&f).await;
+        let (replacement, _process, buffer) = replace_pane_with_unsettled_paste(&f, &binding).await;
+        let observer = paste_control_observer(&f.engine, &replacement).await;
+        let (retire, mut phone) = observer.attach().await;
+        let last_write = file(&f, "last-write");
+        let custody_writes = file(&f, "custody-writes");
+        assert!(phone.request_control().await.is_none());
+        retire();
+        assert_eq!(
+            observer.take_control_recovery(),
+            Some(PasteAdmission::PriorSendUnknown)
+        );
+        assert_eq!(file(&f, "last-write"), last_write);
+        assert_eq!(file(&f, "custody-writes"), custody_writes);
+        assert!(file(&f, "deletions").is_empty());
+
+        let runtime_id = replacement.target.runtime_id;
+        let (token, _) = f.acquire(replacement).await;
+        assert_eq!(text(&f, "deletions"), format!("{buffer}\n"));
+        assert!(!f.temp.path().join(&buffer).exists());
+        let server = f.engine.generation().await.unwrap();
+        let custody = f.engine.read_custody(server).await.unwrap();
+        assert!(custody.iter().flatten().all(|slot| slot.active.is_none()));
+        assert!(!f.engine.lane(runtime_id).lock().await.has_paste_hold());
+        f.engine
+            .handle(Request::Release { runtime_id, token }, None)
+            .await
+            .unwrap();
+
+        let (_live, mut phone) = observer.attach().await;
+        let grant = phone.request_control().await.expect("fresh phone grant");
+        assert_eq!(grant.target.runtime_id, runtime_id.into_bytes());
+        assert_eq!(file(&f, "submissions"), b"11");
+        assert_eq!(file(&f, "effects"), b"1");
+        assert_eq!(file(&f, "pane0-bytes"), DRAFT);
+        assert!(file(&f, "pane1-bytes").is_empty());
+        assert_eq!(text(&f, "deletions"), format!("{buffer}\n"));
     }
 
     #[tokio::test]

@@ -362,6 +362,10 @@ impl Connection {
                     .ok()?
             };
             let Response::TerminalControl { token, .. } = outcome else {
+                #[cfg(test)]
+                if let Response::ControlRecovering { paste_admission } = outcome {
+                    authority.record_control_recovery(paste_admission);
+                }
                 return None;
             };
             let grant = ControlGrant {
