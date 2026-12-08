@@ -12,6 +12,9 @@ const attemptB = { state: "pairing_pending", attempt_id: "2", fingerprint: finge
 const waitingB = { state: "awaiting_mac_approval", fingerprint: fingerprintB } as const;
 const closed = { state: "disconnected" } as const;
 const trustedGesture = { isTrusted: true };
+const connectButton = new EventTarget();
+const trustedSubmit = { ...trustedGesture, submitter: connectButton };
+const trustedConnectClick = { click: trustedGesture, button: connectButton };
 
 function deferred() {
   let resolve!: (value: unknown) => void;
@@ -28,14 +31,19 @@ test("W4 Connect requires a trusted foreground form activation", async () => {
   });
   const flow = createWifiPhoneFlow(closed, () => {}, client);
 
-  await flow.connect(addressA, new Event("submit"), trustedGesture, "visible");
-  await flow.connect(addressA, trustedGesture, new Event("click"), "visible");
-  await flow.connect(addressA, trustedGesture, null, "visible");
-  await flow.connect(addressA, trustedGesture, trustedGesture, "hidden");
+  const syntheticSubmit = Object.assign(new Event("submit"), { submitter: connectButton });
+  await flow.connect(addressA, syntheticSubmit, trustedConnectClick, "visible");
+  await flow.connect(addressA, trustedSubmit, { click: new Event("click"), button: connectButton }, "visible");
+  await flow.connect(addressA, trustedSubmit, null, "visible");
+  await flow.connect(addressA, trustedSubmit, trustedConnectClick, "hidden");
+  await flow.connect(addressA, { ...trustedSubmit, submitter: new EventTarget() }, trustedConnectClick, "visible");
+  await flow.connect(addressA, { ...trustedSubmit, submitter: null }, trustedConnectClick, "visible");
   assert.deepEqual(calls, []);
   assert.deepEqual(flow.view.status, closed);
 
-  await flow.connect(addressA, trustedGesture, trustedGesture, "visible");
+  const connecting = flow.connect(addressA, trustedSubmit, trustedConnectClick, "visible");
+  await flow.connect(addressA, trustedSubmit, trustedConnectClick, "visible");
+  await connecting;
   assert.deepEqual(calls, [{ command: "wifi_phone_connect", args: { request: { endpoint: addressA } } }]);
   assert.deepEqual(flow.view.status, attemptA);
 });
@@ -60,7 +68,7 @@ test("W4 pairing keeps attempts and approval scoped", async () => {
   const flow = createWifiPhoneFlow(closed, () => {}, createWifiPhoneClient(native));
   const confirmations = () => calls.filter(({ command }) => command === "wifi_phone_confirm_fingerprint");
 
-  await flow.connect(addressA, trustedGesture, trustedGesture, "visible");
+  await flow.connect(addressA, trustedSubmit, trustedConnectClick, "visible");
   const confirmA = flow.confirmationHandler(attemptA.attempt_id, attemptA.fingerprint);
   const refreshA = flow.refresh();
   assert.deepEqual(calls, [
@@ -71,10 +79,11 @@ test("W4 pairing keeps attempts and approval scoped", async () => {
 
   await flow.disconnect();
   nextAttempt = attemptB;
-  await flow.connect(addressB, trustedGesture, trustedGesture, "visible");
+  await flow.connect(addressB, trustedSubmit, trustedConnectClick, "visible");
   assert.deepEqual(flow.view.status, attemptB);
   const confirmB = flow.confirmationHandler(attemptB.attempt_id, attemptB.fingerprint);
   await confirmA(trustedGesture, "visible");
+  await flow.confirmationHandler(attemptA.attempt_id, attemptB.fingerprint)(trustedGesture, "visible");
   assert.equal(confirmations().length, 0);
 
   const syntheticB = confirmB(new Event("click"), "visible");
@@ -124,7 +133,7 @@ test("W4 pairing renders approval, ended attempts, permission advice and pin-mis
 
   const flow = createWifiPhoneFlow(initial, () => {}, client);
   status = attemptB;
-  await flow.connect(addressB, trustedGesture, trustedGesture, "visible");
+  await flow.connect(addressB, trustedSubmit, trustedConnectClick, "visible");
   assert.match(wifiPhonePresentation(flow.view).message, /Звірте відбиток/);
   status = waitingB;
   await flow.confirmationHandler(attemptB.attempt_id, attemptB.fingerprint)(trustedGesture, "visible");
@@ -135,12 +144,12 @@ test("W4 pairing renders approval, ended attempts, permission advice and pin-mis
   assert.equal(wifiPhonePresentation(flow.view).connectLabel, "Повторити підключення");
 
   status = { state: "unreachable", advice: "Check Local Network and retry." };
-  await flow.connect(addressA, trustedGesture, trustedGesture, "visible");
+  await flow.connect(addressA, trustedSubmit, trustedConnectClick, "visible");
   assert.match(wifiPhonePresentation(flow.view).message, /Локальна мережа/);
   assert.equal(wifiPhonePresentation(flow.view).connectLabel, "Повторити підключення");
 
   status = { state: "host_pin_changed" };
-  await flow.connect(addressB, trustedGesture, trustedGesture, "visible");
+  await flow.connect(addressB, trustedSubmit, trustedConnectClick, "visible");
   assert.equal(wifiPhonePresentation(flow.view).canRepair, true);
   assert.equal("fingerprint" in flow.view.status, false);
   status = attemptB;
@@ -195,7 +204,7 @@ test("W4 deliberate same-Mac re-pair forces a fresh fingerprint after disconnect
   assert.equal(wifiPhonePresentation(flow.view).canConnect, true);
   assert.equal(wifiPhonePresentation(flow.view).canRepair, true);
   await flow.repair(addressA, { isTrusted: false });
-  await flow.connect(addressA, trustedGesture, trustedGesture, "visible");
+  await flow.connect(addressA, trustedSubmit, trustedConnectClick, "visible");
   assert.deepEqual(flow.view.status, connected);
   assert.deepEqual(calls, ["wifi_phone_disconnect", "wifi_phone_connect"]);
 
@@ -243,7 +252,7 @@ test("W4 post-restart matching pin attaches to the same Session and Runtime with
   });
   const relaunched = createWifiPhoneFlow(closed, () => {}, client);
   assert.equal(relaunched.view.canReconnect, false);
-  await relaunched.connect(addressB, trustedGesture, trustedGesture, "visible");
+  await relaunched.connect(addressB, trustedSubmit, trustedConnectClick, "visible");
   await relaunched.loadInitialPage("2");
   const selected = relaunched.view.observer.page?.rows[0];
   assert.ok(selected);
@@ -269,12 +278,12 @@ test("W4 pairing drops a late confirmation reply after disconnect", async () => 
     }
   });
   const flow = createWifiPhoneFlow(closed, () => {}, client);
-  await flow.connect(addressA, trustedGesture, trustedGesture, "visible");
+  await flow.connect(addressA, trustedSubmit, trustedConnectClick, "visible");
   const confirmingA = flow.confirmationHandler(attemptA.attempt_id, attemptA.fingerprint)(trustedGesture, "visible");
   assert.equal(flow.view.action, "confirm");
   await flow.disconnect();
   nextAttempt = attemptB;
-  await flow.connect(addressB, trustedGesture, trustedGesture, "visible");
+  await flow.connect(addressB, trustedSubmit, trustedConnectClick, "visible");
   response.resolve({ state: "awaiting_mac_approval", fingerprint: fingerprintA });
   await confirmingA;
   assert.deepEqual(flow.view.status, attemptB);
@@ -298,6 +307,22 @@ test("W4 pairing rejects confirmation for a superseded fingerprint", async () =>
   assert.equal(wifiPhonePresentation(flow.view).runtimeAccess, "pending_review");
 });
 
+test("W4 fingerprint confirmation cannot promote the phone directly to connected", async () => {
+  const calls: string[] = [];
+  const client = createWifiPhoneClient(async command => {
+    calls.push(command);
+    return { state: "connected", connectionId: "2" };
+  });
+  const flow = createWifiPhoneFlow(attemptB, () => {}, client);
+  const confirm = flow.confirmationHandler(attemptB.attempt_id, attemptB.fingerprint);
+
+  await confirm(trustedGesture, "visible");
+
+  assert.deepEqual(calls, ["wifi_phone_confirm_fingerprint"]);
+  assert.deepEqual(flow.view.status, { state: "status_unavailable" });
+  assert.equal(wifiPhonePresentation(flow.view).runtimeAccess, "pending_review");
+});
+
 test("W4 pairing validates the private Mac endpoint before connecting", async () => {
   const endpoints: unknown[] = [];
   const client = createWifiPhoneClient(async (command, args) => {
@@ -308,14 +333,14 @@ test("W4 pairing validates the private Mac endpoint before connecting", async ()
   const flow = createWifiPhoneFlow(closed, () => {}, client);
 
   for (const endpoint of ["172.15.0.1:7332", "172.32.0.1:7332", "127.0.0.1:7332", "192.168.01.12:7332", "10.0.0.1:65536"]) {
-    await flow.connect(endpoint, trustedGesture, trustedGesture, "visible");
+    await flow.connect(endpoint, trustedSubmit, trustedConnectClick, "visible");
     assert.equal(flow.view.status.state, "invalid_endpoint");
     assert.equal(wifiPhonePresentation(flow.view).canConnect, true);
   }
   assert.deepEqual(endpoints, []);
 
   for (const endpoint of ["10.0.0.1:1", "172.16.0.1:7332", "172.31.0.1:65535", addressB]) {
-    await flow.connect(endpoint, trustedGesture, trustedGesture, "visible");
+    await flow.connect(endpoint, trustedSubmit, trustedConnectClick, "visible");
     assert.deepEqual(endpoints[endpoints.length - 1], { endpoint });
   }
 });
@@ -430,7 +455,7 @@ test("W4 observer reset discards stale View output", async () => {
     dispose() { rendered.push([label, "dispose"]); },
   });
 
-  await flow.connect(addressA, trustedGesture, trustedGesture, "visible");
+  await flow.connect(addressA, trustedSubmit, trustedConnectClick, "visible");
   await flow.loadInitialPage(freshId);
   await flow.loadInitialPage(firstId);
   await flow.loadInitialPage(firstId);
@@ -480,7 +505,9 @@ test("W4 observer reset discards stale View output", async () => {
   await flow.reconnect(addressA, trustedGesture, "hidden");
   assert.deepEqual(reconnectCalls(), []);
   assert.equal(updates.length, reconnectStart);
+  const reconnecting = flow.reconnect(addressA, trustedGesture, "visible");
   await flow.reconnect(addressA, trustedGesture, "visible");
+  await reconnecting;
   assert.deepEqual(reconnectCalls(), [
     { command: "wifi_phone_reconnect", args: { request: { endpoint: addressA }, target } },
   ]);
@@ -526,7 +553,7 @@ test("W4 observer reset discards stale View output", async () => {
   const stalePage = flow.firstPage();
   assert.deepEqual(lastCall(), { command: "wifi_phone_inventory", args: { connectionId: freshId } });
   await flow.disconnect();
-  await flow.connect(addressA, trustedGesture, trustedGesture, "visible");
+  await flow.connect(addressA, trustedSubmit, trustedConnectClick, "visible");
   lateInventory.resolve({ rows: firstPage, nextCursor });
   await stalePage;
   assert.equal(view().observer.page, null);

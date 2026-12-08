@@ -193,7 +193,7 @@ export function WifiPhone({ initialStatus }: { readonly initialStatus: WifiPhone
   const [endpoint, setEndpoint] = useState("");
   const [snapshot, setView] = useState<WifiPhoneView | null>(null);
   const [flow] = useState(() => createWifiPhoneFlow(initialStatus, setView));
-  const connectActivation = useRef<MouseEvent | null>(null);
+  const connectActivation = useRef<{ click: MouseEvent; button: HTMLButtonElement } | null>(null);
   const view = snapshot ?? flow.view;
   const { status, action, observer, control, canReconnect } = view;
   const presentation = wifiPhonePresentation(view);
@@ -243,9 +243,10 @@ export function WifiPhone({ initialStatus }: { readonly initialStatus: WifiPhone
         <div className="terminal-controls">
           {presentation.canConnect && <button type="submit" disabled={!endpoint.trim()} onClick={event => {
             event.preventDefault();
-            if (!event.nativeEvent.isTrusted) return;
+            if (!event.nativeEvent.isTrusted || document.visibilityState !== "visible") return;
             const button = event.currentTarget;
-            connectActivation.current = event.nativeEvent;
+            // A script can request a submit. Only the submit from this button can use its trusted click.
+            connectActivation.current = { click: event.nativeEvent, button };
             try {
               button.form?.requestSubmit(button);
             } finally {

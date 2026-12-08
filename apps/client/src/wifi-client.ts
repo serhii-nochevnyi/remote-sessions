@@ -134,6 +134,8 @@ type WifiTypedAction =
 type WifiInputReceipt = "accepted" | "rejected" | "unknown" | "busy";
 type WifiTextGesture = Pick<InputEvent, "isTrusted" | "isComposing" | "inputType" | "data">;
 type WifiTrustedGesture = Pick<Event, "isTrusted">;
+type WifiSubmitGesture = WifiTrustedGesture & { readonly submitter: EventTarget | null };
+type WifiConnectActivation = { readonly click: WifiTrustedGesture; readonly button: EventTarget };
 
 function isForegroundGesture(gesture: WifiTrustedGesture, visibility: DocumentVisibilityState): boolean {
   return gesture.isTrusted && visibility === "visible";
@@ -492,9 +494,10 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
   return {
     get view() { return view; },
 
-    async connect(endpoint: string, submit: WifiTrustedGesture, activation: WifiTrustedGesture | null,
+    async connect(endpoint: string, submit: WifiSubmitGesture, activation: WifiConnectActivation | null,
       visibility: DocumentVisibilityState) {
-      if (activation?.isTrusted && isForegroundGesture(submit, visibility)) await startConnection(endpoint, client.connect);
+      if (!activation?.click.isTrusted || submit.submitter !== activation.button || !isForegroundGesture(submit, visibility)) return;
+      await startConnection(endpoint, client.connect);
     },
 
     async repair(endpoint: string, gesture: WifiTrustedGesture) {
