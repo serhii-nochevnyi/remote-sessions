@@ -241,8 +241,6 @@ impl Pairing {
                 else {
                     return Ok(None);
                 };
-                // Acquire the catalog write lock before the activation check.
-                // In rollback-journal mode this also waits out existing readers.
                 let proposal = db
                     .transaction_with_behavior(TransactionBehavior::Exclusive)
                     .map_err(|_| ProductIssue::CatalogUnavailable)?;
@@ -438,7 +436,6 @@ pub(super) async fn respond_observer<S: PeerStream>(
         _ = &mut retired => return Err(WireError::Closed),
         _ = sleep_until(expires) => return Err(WireError::Timeout),
         result = async {
-            // Read EOF and service heartbeats while the catalog worker is busy.
             let stage = match channel.next_observer_event(pairing.lookup_stage(id, pin)).await? {
                 ObserverEvent::Ready(stage) => stage?,
                 ObserverEvent::Message(_) => return Err(WireError::Message),
@@ -449,7 +446,6 @@ pub(super) async fn respond_observer<S: PeerStream>(
                 let peer = current(&mut live, id, Stage::Checking)
                     .filter(|peer| Arc::ptr_eq(&peer.generation, &generation))
                     .ok_or(WireError::Closed)?;
-                // EOF can reach the socket before its readiness notification.
                 if generation.admission() == RuntimeAdmission::Closed
                     || matches!(probe(), ReadState::Closed)
                 {
@@ -474,7 +470,6 @@ pub(super) async fn respond_observer<S: PeerStream>(
                 loop {
                     let check_transport = Arc::clone(&probe);
                     let finish = pairing.finish(id, &generation, move || check_transport());
-                    // The channel handles heartbeats between activation attempts.
                     match channel.next_observer_event(finish).await? {
                         ObserverEvent::Ready(saved) => {
                             if saved? == Activation::Applied {

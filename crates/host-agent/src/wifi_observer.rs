@@ -113,8 +113,6 @@ pub(super) struct ObserverPty {
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
 }
 
-// Keep the shared reader-only adapter compiled while the Wi-Fi path uses the
-// identity-bearing launch result from the same module.
 const _: () = {
     let _ = AttachmentSpec::launch_observer;
 };
@@ -418,7 +416,6 @@ impl GridStream {
         let fence = submission.clone();
         let producer = tokio::spawn(async move {
             let mut buffer = [0; MAX_OUTPUT_BYTES];
-            // A writer can outlive the peer while settling a submitted action.
             while retired.has_changed().is_ok() {
                 match reader.read(&mut buffer) {
                     Ok(0) => break,
@@ -428,8 +425,6 @@ impl GridStream {
                             committed,
                             bytes: buffer[..count].to_vec(),
                         };
-                        // This is the only sender. Spare capacity cannot shrink
-                        // before its send, so only a possible overflow needs the fence.
                         let _submission = fence
                             .as_ref()
                             .filter(|_| sender.capacity() == 0)
@@ -655,8 +650,6 @@ impl Connection {
                     .transpose()?;
                 return Ok((None, bytes));
             }
-            // Hold the Runtime lane through the fresh PTY open and geometry boundary.
-            // The old PTY can still contain unread, partial output.
             let redraw = fence
                 .as_ref()
                 .map_or(WifiPublication::Output, WifiPublication::Redraw);
@@ -743,8 +736,6 @@ fn status(scope: Option<ObserverScope>, status: ObserverStatus) -> ObserverMessa
     ObserverMessage::Status { scope, status }
 }
 
-// The channel owns framing and encryption. An admission probe can look ahead
-// one byte, preserving that byte (or read failure) for the channel.
 pub(super) struct PeerTransport<S>(Arc<Mutex<TransportRead<S>>>);
 
 pub(super) trait PeerStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {
@@ -755,8 +746,6 @@ pub(super) trait PeerStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {
 impl PeerStream for tokio::net::TcpStream {
     fn probe_read(&mut self, _: &mut TaskContext<'_>) -> Poll<io::Result<Option<u8>>> {
         let mut byte = [0];
-        // The socket is nonblocking. Ask the kernel directly so an EOF that
-        // has yet to reach Tokio's readiness cache still blocks admission.
         match nix::unistd::read(&*self, &mut byte) {
             Ok(count) => Poll::Ready(Ok((count != 0).then_some(byte[0]))),
             Err(nix::errno::Errno::EAGAIN) => Poll::Pending,
@@ -770,7 +759,6 @@ impl PeerStream for tokio::io::DuplexStream {
     fn probe_read(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<Option<u8>>> {
         let mut byte = [0];
         let mut buf = ReadBuf::new(&mut byte);
-        // A cooperative yield must never be mistaken for an idle stream.
         let read = std::pin::pin!(tokio::task::coop::unconstrained(std::future::poll_fn(
             |cx| Poll::Ready(Pin::new(&mut *self).poll_read(cx, &mut buf))
         )));
@@ -983,9 +971,6 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                         | ObserverMessage::RenewControl { .. }
                         | ObserverMessage::TerminalInput { .. }
                 ) {
-                    // Keep decoding the channel while the Engine waits for admission.
-                    // Dropping the channel closes the permit. An admitted Engine
-                    // call still runs to its bounded disposition.
                     let authority = Arc::clone(authority);
                     let mut writer = tokio::spawn(async move {
                         let reply = connection
@@ -998,8 +983,6 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                     loop {
                         let ready = async {
                             if fence.is_some() {
-                                // If the read hit Tokio's cooperative budget, yield
-                                // so the transport is polled again before approval.
                                 tokio::task::consume_budget().await;
                                 return WriterEvent::Fenced;
                             }
@@ -1010,8 +993,6 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                         };
                         match channel.next_observer_event(ready).await? {
                             ObserverEvent::Ready(WriterEvent::Fence(request)) => {
-                                // The preceding read could predate this request.
-                                // Poll the read side again with the fence pending.
                                 fence = Some(request);
                             }
                             ObserverEvent::Ready(WriterEvent::Fenced) => {
@@ -1023,7 +1004,6 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                                 connection = current;
                                 break (retired?, Some(reply?));
                             }
-                            // The phone may detach while its one control request is in flight.
                             ObserverEvent::Message(message) if queued.is_none() => {
                                 queued = Some(message);
                             }
@@ -3047,8 +3027,6 @@ pub(super) mod tests {
             at_binding.await.unwrap();
             pause_reader.send(()).unwrap();
             paused.await.unwrap();
-            // The fence has already cleared. Make EOF readable while the
-            // post-fence proof runs, with the channel reader still paused.
             drop(phone);
             resume_binding.send(()).unwrap();
             done.await.unwrap();
@@ -3186,8 +3164,6 @@ pub(super) mod tests {
                 panic!("phone writer grant missing");
             };
             let producer = fixture.clone();
-            // The producer can block a runtime worker on the submission fence.
-            // Coordinate its release without relying on Tokio timers on that worker.
             let race = tokio::task::spawn_blocking(move || {
                 submitted.recv_timeout(Duration::from_secs(2)).unwrap();
                 for _ in 0..=MAX_VIEW_OUTPUT_CHUNKS {
@@ -3611,8 +3587,6 @@ pub(super) mod tests {
             phone.send_observer(input.clone()).await.unwrap();
             wait_until(|| effects.load(Ordering::SeqCst) == 1).await;
             drop(phone);
-            // The close can surface as EOF while observing the peer or as a
-            // failed write while returning the settled disposition.
             assert!(matches!(
                 disconnected.await.unwrap(),
                 Err(WireError::Closed | WireError::Io)
