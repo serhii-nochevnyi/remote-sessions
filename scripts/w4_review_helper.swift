@@ -321,9 +321,13 @@ private struct InstalledCandidate {
         let candidate = try decoder.decode(CandidatePayload.self, from: signed.payload)
         try require(candidate.review == expected && candidate.outer.identifier == outerAppID
             && candidate.outer.team == team, "Staged candidate differs from the signed review settings")
+        func checkInstalledIdentity() throws {
+            try require(try installedIdentity(candidate.outer) == candidate.outer,
+                "Installed Mac app identity differs from the staged candidate")
+        }
+        try checkInstalledIdentity()
         try require(try liveReview() == candidate.review, "Live review does not name this signed candidate")
-        try require(try installedIdentity(candidate.outer) == candidate.outer,
-            "Installed Mac app identity differs from the staged candidate")
+        try checkInstalledIdentity()
         let _ = try readRecord()
         return candidate.review
     }
@@ -507,19 +511,12 @@ private final class Verifier {
         }
     }
 
-    func installedCustody(executable: URL) throws -> URL {
+    func installedIdentity(executable: URL, expected: OuterAppIdentity) throws -> OuterAppIdentity {
         let contents = executable.deletingLastPathComponent().deletingLastPathComponent()
         let app = contents.deletingLastPathComponent()
         try require(app.path == "/Applications/Remote Sessions.app", "Use the installed Mac application")
         let host = contents.appendingPathComponent("Resources/host-agent")
         try requireInstalledCustody(app, helper: executable, host: host)
-        return app
-    }
-
-    func installedIdentity(executable: URL, expected: OuterAppIdentity) throws -> OuterAppIdentity {
-        let app = try installedCustody(executable: executable)
-        let contents = app.appendingPathComponent("Contents")
-        let host = contents.appendingPathComponent("Resources/host-agent")
         let anchor = "anchor apple generic and certificate leaf[subject.OU] = \"\(settings.team)\""
         let binaries = contents.appendingPathComponent("MacOS")
         let _ = try requireRetainedEntry(contents.appendingPathComponent("Info.plist"), directory: false)
@@ -706,18 +703,14 @@ private struct Main {
             let candidate = try InstalledCandidate(settings: settings, environment: ProcessInfo.processInfo.environment)
             let verifier = try Verifier(settings: settings, executable: executable, installed: true)
             let installedIdentity = { try verifier.installedIdentity(executable: executable, expected: $0) }
-            let liveReview = {
-                let _ = try verifier.installedCustody(executable: executable)
-                return try verifier.verify()
-            }
-            let _ = try candidate.verifyStartup(installedIdentity: installedIdentity, liveReview: liveReview)
+            let _ = try candidate.verifyStartup(installedIdentity: installedIdentity, liveReview: verifier.verify)
             let socket = try Socket(home: verifier.home)
             try socket.write(Data(#"{"w4_review":{"op":"guard"}}"#.utf8))
             var activated = false
             while true {
                 let challenge = try socket.read(Challenge.self)
                 let review = try candidate.verifyRefresh(challenge, installedIdentity: installedIdentity,
-                    liveReview: liveReview)
+                    liveReview: verifier.verify)
                 try socket.write(JSONEncoder().encode(Verified(nonce: challenge.nonce, review: review)))
                 let status = try socket.read(Status.self)
                 try require(status.op == "active", "Installed host denied review authorization")

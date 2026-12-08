@@ -2194,6 +2194,9 @@ class TrialTests(unittest.TestCase):
             environment = retain(exact_binding)
             check(probe, environment, passes=True)
             drifted_executable = {**observation["installed"], "executable_sha256": "0" * 64}
+            check(probe, environment, observed={**observation, "installed": drifted_executable,
+                                                "installed_after_review": observation["installed"]},
+                  reason="Installed Mac app identity differs from the staged candidate")
             check(probe, environment, observed={**observation, "installed_after_review": drifted_executable},
                   reason="Installed Mac app identity differs from the staged candidate")
             different_path = {**review, "artifact_ref": "/sealed/re\u0301view.json"}
@@ -2355,6 +2358,9 @@ class TrialTests(unittest.TestCase):
                 ("altered", refresh, "Retained candidate binding digest changed"),
                 ("symlink", refresh, "Verifier input unavailable"),
                 ("identity drift", {**refresh, "installed": changed_identity},
+                 "Installed Mac app identity differs from the staged candidate"),
+                ("identity restored during review", {**refresh, "installed": changed_identity,
+                                                     "installed_after_review": mac["outer_app"]},
                  "Installed Mac app identity differs from the staged candidate"),
                 ("identity drift during review", {**refresh, "installed_after_review": changed_identity},
                  "Installed Mac app identity differs from the staged candidate"),
