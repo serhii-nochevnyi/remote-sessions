@@ -151,15 +151,27 @@ pub(crate) struct OwnerHandle {
 }
 
 impl OwnerHandle {
+    pub(super) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     async fn submit(
         &self,
         request: WifiOwnerRequest,
+    ) -> Option<oneshot::Receiver<OwnerEnvelope<WifiOwnerReply>>> {
+        self.submit_at_revision(request, self.revision()).await
+    }
+
+    async fn submit_at_revision(
+        &self,
+        request: WifiOwnerRequest,
+        revision: u64,
     ) -> Option<oneshot::Receiver<OwnerEnvelope<WifiOwnerReply>>> {
         let (reply, result) = oneshot::channel();
         if matches!(request, WifiOwnerRequest::Disable {}) {
             self.disable.send(reply).await.ok()?;
         } else {
-            let revision = self.revision.load(Ordering::Acquire);
             self.ordinary
                 .send(OwnerCall {
                     request,
@@ -454,8 +466,8 @@ async fn supervise<
             biased;
             reply = requests.disable.recv() => {
                 let Some(reply) = reply else { break };
-                requests.revision.fetch_add(1, Ordering::AcqRel);
                 let disabled = supervisor.disable();
+                requests.revision.fetch_add(1, Ordering::AcqRel);
                 in_flight = None;
                 let _ = reply.send(disabled);
             }
@@ -928,9 +940,10 @@ mod macos {
         pub(crate) async fn call(
             &self,
             request: OwnerEnvelope<WifiOwnerRequest>,
+            revision: u64,
         ) -> Result<Vec<u8>> {
             let result = self
-                .submit(request.wifi_owner)
+                .submit_at_revision(request.wifi_owner, revision)
                 .await
                 .context("Wi-Fi listener supervisor is unavailable")?;
             Ok(serde_json::to_vec(
@@ -946,6 +959,19 @@ mod macos {
     }
 
     impl OwnerListener {
+        #[cfg(test)]
+        pub(super) fn for_fixture(
+            sender: OwnerHandle,
+            task: JoinHandle<()>,
+            review: Arc<Gate>,
+        ) -> Self {
+            Self {
+                sender,
+                task,
+                review,
+            }
+        }
+
         pub(crate) fn start(
             catalog: crate::catalog::CatalogLane,
             engine: Arc<crate::engine::Engine>,
@@ -1312,6 +1338,167 @@ pub(crate) mod tests {
             operation
         );
         assert_eq!(wifi_peers::active(&reader).unwrap(), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn w4_owner_disable_priority_under_ipc_saturation() {
+        use crate::{
+            AgentLock, LOCAL_REQUEST_SLOTS, RESPONSE_LIMIT, connect_agent,
+            engine::Engine,
+            model::{ProductEnvelope, ProductResponse, Response},
+            read_frame, serve_local_with_check_in,
+            w4_review_gate::tests::{activate, fixture_gate},
+            wifi_observer::tests::{fixture_host_identity, fixture_phone},
+            wifi_owner_request,
+            wifi_pairing::tests::CatalogFixture,
+        };
+        use remote_sessions_protocol::wifi_wire::{Message, PinStatus, WireError};
+        use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt, duplex},
+            net::UnixStream,
+            task::{LocalSet, spawn_local, yield_now},
+            time::timeout,
+        };
+
+        async fn send(directory: &Path, frame: &[u8]) -> UnixStream {
+            let mut stream = connect_agent(directory).await.unwrap();
+            stream.write_all(frame).await.unwrap();
+            stream.write_all(b"\n").await.unwrap();
+            stream
+        }
+
+        let exercise = async {
+            let catalog = CatalogFixture::new().await;
+            let run = tempfile::tempdir_in("/tmp").unwrap();
+            let directory = run.path().canonicalize().unwrap();
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+            let guard = Arc::new(AgentLock::acquire(&directory).unwrap());
+            let engine = Arc::new(Engine::new(
+                "unused-tmux".into(),
+                directory.join("tmux.sock"),
+            ));
+            let (mut supervisor, selection) = fixture();
+            let gate = fixture_gate();
+            activate(&gate, Uuid::new_v4(), Instant::now());
+            supervisor.pairing = catalog.pairing.clone();
+            supervisor.review = Some(gate.clone());
+            supervisor.observer = Some(InstalledObserver::for_listener(
+                engine.clone(),
+                catalog.lane.clone(),
+            ));
+            let enable = OwnerEnvelope {
+                wifi_owner: WifiOwnerRequest::Enable { selection },
+            };
+            let enable_frame = serde_json::to_vec(&enable).unwrap();
+            assert!(
+                owner(&mut supervisor, enable.wifi_owner, Instant::now())
+                    .await
+                    .endpoint
+                    .is_some()
+            );
+            let observations = supervisor.platform.observations.clone();
+            let connections = &mut supervisor.active.as_mut().unwrap().connections;
+            let control = connections.control.clone();
+            let authority = connections.observer.clone().unwrap();
+            let host = fixture_host_identity();
+            let (phone_stream, host_stream) = duplex(256);
+            connections.start(host_stream, host.clone());
+            let mut phone = fixture_phone(phone_stream, PinStatus::NeedsHostPin).await;
+            assert_eq!(
+                phone.next_pairing_message().await,
+                Ok(Message::PairingPending)
+            );
+            assert!(authority.control().is_some());
+            assert!(catalog.pairing.status().handle.is_some());
+
+            let (sender, receiver) = owner_channel(LOCAL_REQUEST_SLOTS);
+            let ordinary = sender.ordinary.clone();
+            let task = spawn_local(supervise(supervisor, receiver, move || {
+                std::future::ready(Some(host.clone()))
+            }));
+            let wifi = OwnerListener::for_fixture(sender, task, gate);
+            let server = tokio::spawn(serve_local_with_check_in(
+                engine,
+                guard,
+                Some(catalog.lane.clone()),
+                None,
+                Some(wifi),
+            ));
+            while !directory.join("agent.sock").exists() {
+                yield_now().await;
+            }
+
+            let release = catalog.lane.hold_stop_worker_fixture(2).await;
+            let status = send(&directory, br#"{"wifi_owner":{"op":"status"}}"#).await;
+            let mut product = send(&directory, br#"{"product":{"op":"catalog_readiness"}}"#).await;
+            while !catalog.lane.fixture_queue_full() {
+                yield_now().await;
+            }
+            let mut partial_enable = connect_agent(&directory).await.unwrap();
+            partial_enable.write_all(&enable_frame).await.unwrap();
+            let mut queued = vec![status];
+            for _ in 0..LOCAL_REQUEST_SLOTS - 3 {
+                queued.push(send(&directory, &enable_frame).await);
+            }
+            while ordinary.capacity() != 3 {
+                yield_now().await;
+            }
+
+            for frame in [
+                enable_frame.as_slice(),
+                br#"{"wifi_owner":{"op":"disable","extra":true}}"#,
+            ] {
+                let mut rejected = send(&directory, frame).await;
+                assert_eq!(rejected.read(&mut [0]).await.unwrap(), 0);
+                assert!(control.runtime_live());
+            }
+
+            let disabled = wifi_owner_request(&directory, &WifiOwnerRequest::Disable {})
+                .await
+                .unwrap();
+            assert_eq!(disabled.endpoint, None);
+            assert_eq!(disabled.issue, None);
+            assert_eq!(observations.borrow().closes, ["listener"]);
+            assert!(!control.runtime_live());
+            assert!(authority.control().is_none());
+            assert!(catalog.pairing.status().handle.is_none());
+            assert_eq!(phone.next_pairing_message().await, Err(WireError::Closed));
+            assert!(catalog.lane.fixture_queue_full());
+            assert_eq!(
+                product.try_read(&mut [0]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+
+            partial_enable.write_all(b"\n").await.unwrap();
+            queued.push(partial_enable);
+            for mut stream in queued {
+                let reply = read_frame(&mut stream, RESPONSE_LIMIT).await.unwrap();
+                assert!(matches!(
+                    serde_json::from_slice::<Response>(&reply).unwrap(),
+                    Response::Error { message } if message == "Wi-Fi owner action was interrupted"
+                ));
+            }
+            release.send(()).unwrap();
+            let reply = read_frame(&mut product, RESPONSE_LIMIT).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<ProductEnvelope<ProductResponse>>(&reply)
+                    .unwrap()
+                    .product,
+                ProductResponse::Ready {}
+            );
+            let status = wifi_owner_request(&directory, &WifiOwnerRequest::Status {})
+                .await
+                .unwrap();
+            assert_eq!(status.endpoint, None);
+            assert_eq!(observations.borrow().binds.len(), 1);
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+        };
+        timeout(Duration::from_secs(10), LocalSet::new().run_until(exercise))
+            .await
+            .expect("local IPC saturation fixture timed out");
     }
 
     #[cfg(target_os = "macos")]
