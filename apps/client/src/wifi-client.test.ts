@@ -266,14 +266,18 @@ test("W4 post-restart matching pin attaches to the same Session and Runtime with
   assert.deepEqual(calls, ["wifi_phone_connect", "wifi_phone_inventory", "wifi_phone_attach"]);
 });
 
-test("W4 pairing drops a late confirmation reply after disconnect", async () => {
-  const response = deferred();
+test("W4 pairing drops a late confirmation reply while a newer confirmation is pending", async () => {
+  const responseA = deferred();
+  const responseB = deferred();
+  const confirmations: unknown[] = [];
   let nextAttempt: typeof attemptA | typeof attemptB = attemptA;
-  const client = createWifiPhoneClient(async command => {
+  const client = createWifiPhoneClient(async (command, args) => {
     switch (command) {
       case "wifi_phone_connect": return nextAttempt;
       case "wifi_phone_disconnect": return closed;
-      case "wifi_phone_confirm_fingerprint": return response.promise;
+      case "wifi_phone_confirm_fingerprint":
+        confirmations.push(args);
+        return args?.attemptId === attemptA.attempt_id ? responseA.promise : responseB.promise;
       default: throw new Error(command);
     }
   });
@@ -284,9 +288,19 @@ test("W4 pairing drops a late confirmation reply after disconnect", async () => 
   await flow.disconnect();
   nextAttempt = attemptB;
   await flow.connect(addressB, trustedSubmit, trustedConnectClick, "visible");
-  response.resolve({ state: "awaiting_mac_approval", fingerprint: fingerprintA });
+  const confirmingB = flow.confirmationHandler(attemptB.attempt_id, attemptB.fingerprint)(trustedGesture, "visible");
+  assert.deepEqual(confirmations, [{ attemptId: attemptA.attempt_id }, { attemptId: attemptB.attempt_id }]);
+
+  responseA.resolve({ state: "awaiting_mac_approval", fingerprint: fingerprintA });
   await confirmingA;
   assert.deepEqual(flow.view.status, attemptB);
+  assert.equal(flow.view.action, "confirm");
+  assert.equal(wifiPhonePresentation(flow.view).runtimeAccess, "pending_review");
+
+  responseB.resolve(waitingB);
+  await confirmingB;
+  assert.deepEqual(flow.view.status, waitingB);
+  assert.equal(flow.view.action, null);
   assert.equal(wifiPhonePresentation(flow.view).runtimeAccess, "pending_review");
 });
 
