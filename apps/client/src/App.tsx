@@ -281,6 +281,7 @@ function LocalApp() {
   const statusReads = useRef(new Set<string>());
   const localDesktop = isTauri() && navigator.userAgent.includes("Macintosh");
   const [services, setServices] = useState<LocalServiceStatus | null>(null);
+  const [labMode, setLabMode] = useState(false);
   const [providers, setProviders] = useState<ProviderReadiness | null>(null);
   const currentServices = useRef<LocalServiceStatus | null>(null);
   const providerRequest = useRef<object | null>(null);
@@ -354,6 +355,7 @@ function LocalApp() {
           (previous && (previous.setup === "lab") !== (status.setup === "lab"))) advanceHistoryRevision();
       currentServices.current = status;
       setServices(status);
+      setLabMode(status.setup === "lab");
       setServiceFault(false);
       if (action !== "check" && serviceReady(status)) {
         setServiceResult(action === "setup" ? "Локальні служби налаштовано." : "Агент відновлено.");
@@ -401,7 +403,7 @@ function LocalApp() {
   const inventoryRef = useRef<Inventory | null>(null);
   const inventorySequence = useRef(0);
   const appliedInventory = useRef(0);
-  const installed = localDesktop && services?.setup !== "lab";
+  const installed = localDesktop && !labMode;
   const [history, setHistory] = useState<{
     rows: readonly DesktopSessionHistoryRow[] | null;
     fault: string | null;
@@ -1551,7 +1553,7 @@ function LocalApp() {
             <small>Claude Code · {diagnostics.providers.claude_code}</small>
             <small>Codex · {diagnostics.providers.codex}</small>
             {services?.agent_ready && <small>Сховище сесій · {services.catalog_ready ? "Готове" : "Недоступне"}</small>}
-            {services && <WifiOwner />}
+            <WifiOwner />
             {!showServicePanel && <>
               {serviceMessage && <small role="status">{serviceMessage}</small>}
               {serviceControls(false)}

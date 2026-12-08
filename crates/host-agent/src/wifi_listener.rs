@@ -9,9 +9,10 @@ use std::{
     future::{Future, pending},
     io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -129,13 +130,71 @@ struct Supervisor<P: Platform> {
     pairing: Arc<Pairing>,
     observer: Option<InstalledObserver>,
     active: Option<Generation<P::Listener>>,
+    last_candidates: Vec<WifiAddress>,
     issue: Option<WifiListenerIssue>,
     review: Option<Arc<Gate>>,
 }
 
+type OwnerReply = oneshot::Sender<OwnerEnvelope<WifiOwnerReply>>;
+
 struct OwnerCall {
-    request: OwnerEnvelope<WifiOwnerRequest>,
-    reply: oneshot::Sender<OwnerEnvelope<WifiOwnerReply>>,
+    request: WifiOwnerRequest,
+    revision: u64,
+    reply: OwnerReply,
+}
+
+#[derive(Clone)]
+pub(crate) struct OwnerHandle {
+    ordinary: mpsc::Sender<OwnerCall>,
+    disable: mpsc::Sender<OwnerReply>,
+    revision: Arc<AtomicU64>,
+}
+
+impl OwnerHandle {
+    async fn submit(
+        &self,
+        request: WifiOwnerRequest,
+    ) -> Option<oneshot::Receiver<OwnerEnvelope<WifiOwnerReply>>> {
+        let (reply, result) = oneshot::channel();
+        if matches!(request, WifiOwnerRequest::Disable {}) {
+            self.disable.send(reply).await.ok()?;
+        } else {
+            let revision = self.revision.load(Ordering::Acquire);
+            self.ordinary
+                .send(OwnerCall {
+                    request,
+                    revision,
+                    reply,
+                })
+                .await
+                .ok()?;
+        }
+        Some(result)
+    }
+}
+
+struct OwnerRequests {
+    ordinary: mpsc::Receiver<OwnerCall>,
+    disable: mpsc::Receiver<OwnerReply>,
+    revision: Arc<AtomicU64>,
+}
+
+fn owner_channel(capacity: usize) -> (OwnerHandle, OwnerRequests) {
+    let (ordinary, ordinary_requests) = mpsc::channel(capacity);
+    let (disable, disable_requests) = mpsc::channel(1);
+    let revision = Arc::new(AtomicU64::new(0));
+    (
+        OwnerHandle {
+            ordinary,
+            disable,
+            revision: revision.clone(),
+        },
+        OwnerRequests {
+            ordinary: ordinary_requests,
+            disable: disable_requests,
+            revision,
+        },
+    )
 }
 
 struct OwnerOutcome {
@@ -152,6 +211,7 @@ impl<P: Platform> Supervisor<P> {
             pairing,
             observer: None,
             active: None,
+            last_candidates: Vec::new(),
             issue: None,
             review: None,
         }
@@ -169,6 +229,15 @@ impl<P: Platform> Supervisor<P> {
     fn refresh(&mut self, now: Instant) -> Vec<InterfaceAddress> {
         let mut eligible = self.platform.interfaces();
         eligible.retain(InterfaceAddress::eligible);
+        self.last_candidates.clear();
+        self.last_candidates.extend(
+            eligible
+                .iter()
+                .filter(|interface| selected_interface(&eligible, &interface.selection).is_some())
+                .map(|interface| interface.selection.clone()),
+        );
+        self.last_candidates.sort_unstable();
+        self.last_candidates.dedup();
         if let Some(active) = &mut self.active {
             if selected_interface(&eligible, &active.interface.selection) == Some(&active.interface)
             {
@@ -191,6 +260,22 @@ impl<P: Platform> Supervisor<P> {
         }
     }
 
+    fn disable(&mut self) -> OwnerEnvelope<WifiOwnerReply> {
+        self.active = None;
+        self.issue = None;
+        OwnerEnvelope {
+            wifi_owner: WifiOwnerReply {
+                candidates: self.last_candidates.clone(),
+                endpoint: None,
+                issue: None,
+                pairing_fingerprint: None,
+                pairing_handle: None,
+                pairing_phone_confirmed: false,
+                paired_phone: None,
+            },
+        }
+    }
+
     fn begin_owner(
         &mut self,
         request: WifiOwnerRequest,
@@ -198,10 +283,6 @@ impl<P: Platform> Supervisor<P> {
         preflight_issue: Option<WifiListenerIssue>,
     ) -> impl Future<Output = OwnerOutcome> + use<P> {
         self.retire_review();
-        if matches!(request, WifiOwnerRequest::Disable {}) {
-            self.active = None;
-            self.issue = None;
-        }
         let was_active = self.active.is_some();
         let eligible = self.refresh(now);
         let mut request_issue = preflight_issue;
@@ -282,16 +363,13 @@ impl<P: Platform> Supervisor<P> {
         now: Instant,
     ) -> OwnerEnvelope<WifiOwnerReply> {
         self.retire_review();
-        let eligible = self.refresh(now);
-        let mut candidates: Vec<_> = eligible
-            .iter()
-            .filter(|interface| selected_interface(&eligible, &interface.selection).is_some())
-            .map(|interface| interface.selection.clone())
-            .collect();
-        candidates.sort_unstable();
-        candidates.dedup();
+        self.refresh(now);
         let paired_phone = outcome.paired_phone;
-        let pairing = self.pairing.status();
+        let pairing = self
+            .active
+            .as_ref()
+            .map(|_| self.pairing.status())
+            .unwrap_or_default();
         let listener_issue =
             if outcome.had_listener && self.issue == Some(WifiListenerIssue::InterfaceLost) {
                 self.issue
@@ -304,7 +382,7 @@ impl<P: Platform> Supervisor<P> {
             .or_else(|| paired_phone.as_ref().err().copied());
         OwnerEnvelope {
             wifi_owner: WifiOwnerReply {
-                candidates,
+                candidates: self.last_candidates.clone(),
                 endpoint: self.active.as_ref().map(|active| active.endpoint),
                 issue,
                 pairing_fingerprint: pairing.fingerprint,
@@ -341,22 +419,46 @@ impl<P: Platform> Supervisor<P> {
     }
 }
 
-async fn supervise<P: Platform + 'static, L: Future<Output = Option<Arc<StaticIdentity>>>>(
+enum OwnerProgress {
+    Identity(WifiAddress, Option<Arc<StaticIdentity>>),
+    Settled(OwnerOutcome),
+}
+
+type OwnerWork = Pin<Box<dyn Future<Output = OwnerProgress> + Send>>;
+
+fn owner_work<P: Platform + 'static>(
+    supervisor: &mut Supervisor<P>,
+    request: WifiOwnerRequest,
+    issue: Option<WifiListenerIssue>,
+) -> OwnerWork {
+    let work = supervisor.begin_owner(request, Instant::now(), issue);
+    Box::pin(async move { OwnerProgress::Settled(work.await) })
+}
+
+async fn supervise<
+    P: Platform + 'static,
+    L: Future<Output = Option<Arc<StaticIdentity>>> + Send + 'static,
+>(
     mut supervisor: Supervisor<P>,
-    mut requests: mpsc::Receiver<OwnerCall>,
+    mut requests: OwnerRequests,
     load_identity: impl Fn() -> L,
 ) {
     let review = supervisor.review.clone();
     let mut identity: Option<Arc<StaticIdentity>> = None;
     let mut guest_watch = tokio::time::interval(Duration::from_millis(100));
     guest_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Keep owner actions serialized while the supervisor owns the live generation.
-    let mut owner_work: JoinSet<(oneshot::Sender<OwnerEnvelope<WifiOwnerReply>>, OwnerOutcome)> =
-        JoinSet::new();
+    let mut in_flight: Option<(OwnerReply, OwnerWork)> = None;
     loop {
         let active = supervisor.active.as_ref();
         tokio::select! {
             biased;
+            reply = requests.disable.recv() => {
+                let Some(reply) = reply else { break };
+                requests.revision.fetch_add(1, Ordering::AcqRel);
+                let disabled = supervisor.disable();
+                in_flight = None;
+                let _ = reply.send(disabled);
+            }
             _ = async {
                 #[cfg(target_os = "macos")]
                 if let Some(review) = &review {
@@ -373,34 +475,53 @@ async fn supervise<P: Platform + 'static, L: Future<Output = Option<Arc<StaticId
                     None => pending().await,
                 }
             } => supervisor.revalidate(Instant::now()),
-            settled = owner_work.join_next(), if !owner_work.is_empty() => {
-                if let Some(Ok((reply, outcome))) = settled {
-                    let _ = reply.send(supervisor.finish_owner(outcome, Instant::now()));
+            progress = async {
+                match &mut in_flight {
+                    Some((_, work)) => work.await,
+                    None => pending().await,
                 }
-            }
-            call = requests.recv(), if owner_work.is_empty() => {
-                let Some(call) = call else { break };
-                supervisor.retire_review();
-                let mut preflight_issue = None;
-                if let WifiOwnerRequest::Enable { selection } = &call.request.wifi_owner
-                    && supervisor.active.is_none()
-                {
-                    let eligible = supervisor.refresh(Instant::now());
-                    if selected_interface(&eligible, selection).is_none() {
-                        // End this enable attempt even if the interface reappears.
-                        preflight_issue = Some(WifiListenerIssue::AddressUnavailable);
-                    } else {
-                        identity = load_identity().await;
-                        if identity.is_none() {
+            } => {
+                let (reply, _) = in_flight.take().unwrap();
+                match progress {
+                    OwnerProgress::Identity(selection, loaded) => {
+                        identity = loaded;
+                        let issue = if identity.is_none() {
                             supervisor.issue = Some(WifiListenerIssue::KeyStoreUnavailable);
-                            preflight_issue = supervisor.issue;
-                        }
+                            supervisor.issue
+                        } else {
+                            None
+                        };
+                        let work = owner_work(&mut supervisor, WifiOwnerRequest::Enable { selection }, issue);
+                        in_flight = Some((reply, work));
+                    }
+                    OwnerProgress::Settled(outcome) => {
+                        let _ = reply.send(supervisor.finish_owner(outcome, Instant::now()));
                     }
                 }
-                let work = supervisor.begin_owner(
-                    call.request.wifi_owner, Instant::now(), preflight_issue,
-                );
-                owner_work.spawn(async move { (call.reply, work.await) });
+            }
+            call = requests.ordinary.recv(), if in_flight.is_none() => {
+                let Some(call) = call else { break };
+                if call.revision != requests.revision.load(Ordering::Acquire) {
+                    continue;
+                }
+                supervisor.retire_review();
+                let work: OwnerWork = match call.request {
+                    WifiOwnerRequest::Enable { selection } if supervisor.active.is_none() => {
+                        let eligible = supervisor.refresh(Instant::now());
+                        if selected_interface(&eligible, &selection).is_some() {
+                            let load = load_identity();
+                            Box::pin(async move { OwnerProgress::Identity(selection, load.await) })
+                        } else {
+                            owner_work(
+                                &mut supervisor,
+                                WifiOwnerRequest::Enable { selection },
+                                Some(WifiListenerIssue::AddressUnavailable),
+                            )
+                        }
+                    }
+                    request => owner_work(&mut supervisor, request, None),
+                };
+                in_flight = Some((call.reply, work));
             }
             accepted = async {
                 match active {
@@ -803,19 +924,15 @@ mod macos {
         }
     }
 
-    #[derive(Clone)]
-    pub(crate) struct OwnerHandle(mpsc::Sender<OwnerCall>);
-
     impl OwnerHandle {
         pub(crate) async fn call(
             &self,
             request: OwnerEnvelope<WifiOwnerRequest>,
         ) -> Result<Vec<u8>> {
-            let (reply, result) = oneshot::channel();
-            self.0
-                .send(OwnerCall { request, reply })
+            let result = self
+                .submit(request.wifi_owner)
                 .await
-                .map_err(|_| anyhow::anyhow!("Wi-Fi listener supervisor is unavailable"))?;
+                .context("Wi-Fi listener supervisor is unavailable")?;
             Ok(serde_json::to_vec(
                 &result.await.context("Wi-Fi owner action was interrupted")?,
             )?)
@@ -835,7 +952,7 @@ mod macos {
         ) -> Self {
             let observer = InstalledObserver::for_listener(engine, catalog.clone());
             let review = crate::w4_review_gate::mac::gate();
-            let (sender, receiver) = mpsc::channel(16);
+            let (sender, receiver) = owner_channel(16);
             let mut supervisor = Supervisor::new(
                 MacWifi,
                 Arc::new(Pairing::new(crate::catalog::WifiPeerStore::Installed(
@@ -845,7 +962,7 @@ mod macos {
             supervisor.observer = Some(observer);
             supervisor.review = Some(review.clone());
             Self {
-                sender: OwnerHandle(sender),
+                sender,
                 task: tokio::spawn(supervise(supervisor, receiver, load_identity)),
                 review,
             }
@@ -918,6 +1035,7 @@ pub(crate) mod tests {
     struct Observations {
         binds: Vec<InterfaceAddress>,
         closes: Vec<&'static str>,
+        interface_reads_after_close: usize,
     }
 
     struct FakeSocket {
@@ -953,6 +1071,10 @@ pub(crate) mod tests {
         type Stream = tokio::io::DuplexStream;
 
         fn interfaces(&mut self) -> Vec<InterfaceAddress> {
+            let mut observations = self.observations.borrow_mut();
+            if observations.closes.contains(&"listener") {
+                observations.interface_reads_after_close += 1;
+            }
             if self.interface_lost.get() {
                 Vec::new()
             } else {
@@ -1021,6 +1143,9 @@ pub(crate) mod tests {
         })
         .unwrap();
         let request: OwnerEnvelope<_> = serde_json::from_slice(&frame).unwrap();
+        if matches!(request.wifi_owner, WifiOwnerRequest::Disable {}) {
+            return supervisor.disable().wifi_owner;
+        }
         let outcome = supervisor.begin_owner(request.wifi_owner, now, None).await;
         supervisor.finish_owner(outcome, now).wifi_owner
     }
@@ -1047,18 +1172,12 @@ pub(crate) mod tests {
         });
         let interface_lost = supervisor.platform.interface_lost.clone();
         let observations = supervisor.platform.observations.clone();
-        let (requests, receiver) = mpsc::channel(1);
+        let (requests, receiver) = owner_channel(1);
         let operation = async {
             let permit = control.revocation.read().await;
-            let (reply, mut result) = oneshot::channel();
-            requests
-                .send(OwnerCall {
-                    request: OwnerEnvelope {
-                        wifi_owner: WifiOwnerRequest::Revoke {
-                            device_id: Uuid::new_v4(),
-                        },
-                    },
-                    reply,
+            let mut result = requests
+                .submit(WifiOwnerRequest::Revoke {
+                    device_id: Uuid::new_v4(),
                 })
                 .await
                 .unwrap();
@@ -1101,31 +1220,34 @@ pub(crate) mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn w4_listener_expiry_during_durable_revoke_commit() {
-        use crate::catalog::{WifiPeerStore, provision, wifi_peers};
+        use crate::{
+            catalog::{WifiPeerStore, wifi_peers},
+            wifi_pairing::tests::CatalogFixture,
+        };
 
-        let directory = tempfile::tempdir().unwrap();
-        let state = directory.path().canonicalize().unwrap().join("state");
-        provision(&state).unwrap();
-        let db_path = state.join("catalog.sqlite3");
-        let mut db = rusqlite::Connection::open(&db_path).unwrap();
-        let tx = wifi_peers::transaction(&mut db).unwrap();
-        assert!(wifi_peers::approve(&tx, &[2; 32]).unwrap());
-        wifi_peers::commit(tx).unwrap();
-        let device_id = wifi_peers::active(&db).unwrap().unwrap();
-
+        let catalog = CatalogFixture::new().await;
+        let device_id = catalog.previous;
         let (committing, commit_blocked) = oneshot::channel();
         let (release_commit, release) = std::sync::mpsc::channel();
-        let mut committing = Some(committing);
-        db.busy_handler(Some(move |_| {
-            committing.take().is_some_and(|committing| {
-                committing.send(()).is_ok() && release.recv_timeout(Duration::from_secs(6)).is_ok()
+        WifiPeerStore::Installed(catalog.lane.clone())
+            .run(move |db, _| {
+                let mut committing = Some(committing);
+                db.busy_handler(Some(move |_| {
+                    committing.take().is_some_and(|committing| {
+                        committing.send(()).is_ok()
+                            && release.recv_timeout(Duration::from_secs(6)).is_ok()
+                    })
+                }))
+                .unwrap();
+                Ok(())
             })
-        }))
-        .unwrap();
+            .await
+            .unwrap();
         let (mut supervisor, selection) = fixture();
-        supervisor.pairing = Arc::new(Pairing::new(WifiPeerStore::Memory(Mutex::new(db))));
+        supervisor.pairing = catalog.pairing.clone();
         let enabled = owner(
             &mut supervisor,
             WifiOwnerRequest::Enable { selection },
@@ -1137,10 +1259,12 @@ pub(crate) mod tests {
 
         // A shared SQLite read lock allows the revoke transaction to begin
         // and write, but holds its commit until the interface has expired.
-        let mut reader = rusqlite::Connection::open(&db_path).unwrap();
+        let mut reader = rusqlite::Connection::open(&catalog.db_path).unwrap();
         let read = reader.transaction().unwrap();
         assert_eq!(wifi_peers::active(&read).unwrap(), Some(device_id));
-        let connections = &mut supervisor.active.as_mut().unwrap().connections;
+        let active = supervisor.active.as_mut().unwrap();
+        active.revalidate_at = Instant::now() + REVALIDATE_INTERVAL / 2;
+        let connections = &mut active.connections;
         let control = connections.control.clone();
         let (view, view_retired) = oneshot::channel::<()>();
         connections.tasks.spawn(async move {
@@ -1148,16 +1272,10 @@ pub(crate) mod tests {
             pending::<()>().await;
         });
         let interface_lost = supervisor.platform.interface_lost.clone();
-        let (requests, receiver) = mpsc::channel(1);
+        let (requests, receiver) = owner_channel(1);
         let operation = async {
-            let (reply, mut result) = oneshot::channel();
-            requests
-                .send(OwnerCall {
-                    request: OwnerEnvelope {
-                        wifi_owner: WifiOwnerRequest::Revoke { device_id },
-                    },
-                    reply,
-                })
+            let mut result = requests
+                .submit(WifiOwnerRequest::Revoke { device_id })
                 .await
                 .unwrap();
             tokio::time::timeout(Duration::from_secs(1), commit_blocked)
@@ -1193,7 +1311,209 @@ pub(crate) mod tests {
             supervise(supervisor, receiver, || async { None }),
             operation
         );
-        assert_eq!(wifi_peers::record(&reader, &[2; 32]).unwrap(), Some(true));
+        assert_eq!(wifi_peers::active(&reader).unwrap(), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn w4_owner_disable_bypasses_blocked_store() {
+        use crate::{
+            engine::Engine,
+            w4_review_gate::tests::{activate, fixture_gate},
+            wifi_observer::tests::{fixture_host_identity, fixture_phone},
+            wifi_pairing::tests::CatalogFixture,
+        };
+        use remote_sessions_protocol::wifi_wire::{Message, PinStatus, WireError};
+        use tokio::{io::duplex, time::timeout};
+
+        #[derive(Clone, Copy, Debug)]
+        enum BlockedOwner {
+            Status,
+            Approve,
+            Revoke,
+        }
+
+        for blocked_owner in [
+            BlockedOwner::Status,
+            BlockedOwner::Approve,
+            BlockedOwner::Revoke,
+        ] {
+            timeout(Duration::from_secs(8), async {
+                let catalog = CatalogFixture::new().await;
+                let pairing = &catalog.pairing;
+                let (mut supervisor, selection) = fixture();
+                let successor = WifiAddress {
+                    address: Ipv4Addr::new(192, 168, 42, 19),
+                    ..selection.clone()
+                };
+                let enable = || WifiOwnerRequest::Enable {
+                    selection: selection.clone(),
+                };
+                supervisor.pairing = pairing.clone();
+                let gate = fixture_gate();
+                activate(&gate, Uuid::new_v4(), Instant::now());
+                supervisor.review = Some(gate);
+                supervisor.observer = Some(InstalledObserver::for_listener(
+                    Arc::new(Engine::new("unused-tmux".into(), "unused-socket".into())),
+                    catalog.lane.clone(),
+                ));
+                let opened = owner(&mut supervisor, enable(), Instant::now()).await;
+                assert_eq!(
+                    opened.endpoint,
+                    Some(SocketAddrV4::new(selection.address, PORT))
+                );
+                assert_eq!(
+                    opened.candidates.as_slice(),
+                    std::slice::from_ref(&selection)
+                );
+                supervisor.platform.interfaces.push(InterfaceAddress {
+                    selection: successor.clone(),
+                    netmask: Ipv4Addr::new(255, 255, 255, 0),
+                });
+                let active = supervisor.active.as_mut().unwrap();
+                let control = active.connections.control.clone();
+                let authority = active.connections.observer.clone().unwrap();
+                assert!(authority.control().is_some());
+
+                let host = fixture_host_identity();
+                let (phone_stream, host_stream) = duplex(256);
+                active.connections.start(host_stream, host.clone());
+                let mut phone = fixture_phone(phone_stream, PinStatus::NeedsHostPin).await;
+                assert_eq!(
+                    phone.next_pairing_message().await,
+                    Ok(Message::PairingPending)
+                );
+                phone.send(Message::PhoneConfirmed).await.unwrap();
+                assert_eq!(
+                    phone.next_pairing_message().await,
+                    Ok(Message::PairingPending)
+                );
+                let pending = pairing.status();
+                assert!(pending.phone_confirmed);
+                let handle = pending.handle.unwrap();
+                let fingerprint = phone.fingerprint();
+                assert_eq!(pending.fingerprint.as_deref(), Some(fingerprint.as_str()));
+                let approval = || WifiOwnerRequest::Approve {
+                    handle,
+                    fingerprint: fingerprint.clone(),
+                };
+
+                let observations = supervisor.platform.observations.clone();
+                let (requests, receiver) = owner_channel(3);
+                let operation = async {
+                    let release = catalog.lane.hold_stop_worker_fixture(1).await;
+                    let mut blocked = requests
+                        .submit(match blocked_owner {
+                            BlockedOwner::Status => WifiOwnerRequest::Status {},
+                            BlockedOwner::Approve => approval(),
+                            BlockedOwner::Revoke => WifiOwnerRequest::Revoke {
+                                device_id: catalog.previous,
+                            },
+                        })
+                        .await
+                        .unwrap();
+                    while !catalog.lane.fixture_queue_full() {
+                        tokio::task::yield_now().await;
+                    }
+                    if matches!(blocked_owner, BlockedOwner::Approve) {
+                        phone
+                            .send(Message::PhoneHello(PinStatus::NeedsHostPin))
+                            .await
+                            .unwrap();
+                        assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
+                    }
+                    let queued = [
+                        requests.submit(enable()).await.unwrap(),
+                        requests.submit(approval()).await.unwrap(),
+                        requests
+                            .submit(WifiOwnerRequest::Revoke {
+                                device_id: catalog.previous,
+                            })
+                            .await
+                            .unwrap(),
+                    ];
+                    let mut waiting_enable = Box::pin(requests.submit(enable()));
+                    tokio::select! {
+                        biased;
+                        _ = &mut waiting_enable => panic!("the ordinary queue should be full"),
+                        _ = std::future::ready(()) => {}
+                    }
+                    assert!(matches!(
+                        blocked.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    ));
+                    let disabled = requests.submit(WifiOwnerRequest::Disable {}).await.unwrap();
+                    let closed = disabled.await.unwrap().wifi_owner;
+                    assert!(matches!(
+                        blocked.try_recv(),
+                        Err(oneshot::error::TryRecvError::Closed)
+                    ));
+                    assert_eq!(closed.endpoint, None);
+                    assert_eq!(closed.candidates, [selection.clone(), successor.clone()]);
+                    assert_eq!(closed.issue, None);
+                    assert_eq!(closed.pairing_handle, None);
+                    assert_eq!(closed.pairing_fingerprint, None);
+                    assert!(!closed.pairing_phone_confirmed);
+                    assert_eq!(closed.paired_phone, None);
+                    assert_eq!(observations.borrow().closes, ["listener"]);
+                    assert_eq!(observations.borrow().interface_reads_after_close, 0);
+                    assert!(!control.listening.load(Ordering::Acquire));
+                    assert!(authority.control().is_none());
+                    assert!(pairing.status().handle.is_none());
+                    assert_eq!(phone.next_pairing_message().await, Err(WireError::Closed));
+                    for old in queued {
+                        assert!(old.await.is_err());
+                    }
+                    assert!(waiting_enable.await.unwrap().await.is_err());
+                    assert!(catalog.lane.fixture_queue_full());
+                    assert_eq!(observations.borrow().binds.len(), 1);
+                    release.send(()).unwrap();
+                    while catalog.lane.fixture_queue_full() {
+                        tokio::task::yield_now().await;
+                    }
+                    catalog.lane.run(|_, _| Ok(())).await.unwrap();
+
+                    let status = requests.submit(WifiOwnerRequest::Status {}).await.unwrap();
+                    let status = status.await.unwrap().wifi_owner;
+                    assert_eq!(status.endpoint, None);
+                    assert_eq!(status.pairing_handle, None);
+                    assert_eq!(status.paired_phone, Some(catalog.previous));
+                    let enabled = requests
+                        .submit(WifiOwnerRequest::Enable {
+                            selection: successor.clone(),
+                        })
+                        .await
+                        .unwrap();
+                    let enabled = enabled.await.unwrap().wifi_owner;
+                    assert_eq!(
+                        enabled.endpoint,
+                        Some(SocketAddrV4::new(successor.address, PORT))
+                    );
+                    assert_eq!(enabled.issue, None);
+                    assert_eq!(enabled.pairing_handle, None);
+                    assert_eq!(enabled.paired_phone, Some(catalog.previous));
+                    assert_eq!(observations.borrow().binds.len(), 2);
+                    assert!(!control.runtime_live());
+                    assert!(authority.control().is_none());
+
+                    let stale = requests.submit(approval()).await.unwrap();
+                    let stale = stale.await.unwrap().wifi_owner;
+                    assert_eq!(stale.issue, Some(WifiListenerIssue::PairingNotPending));
+                    assert_eq!(stale.endpoint, enabled.endpoint);
+                    assert_eq!(stale.pairing_handle, None);
+                    assert_eq!(stale.paired_phone, Some(catalog.previous));
+                    drop(requests);
+                };
+                tokio::join!(
+                    supervise(supervisor, receiver, || std::future::ready(Some(
+                        host.clone()
+                    ))),
+                    operation,
+                );
+            })
+            .await
+            .unwrap_or_else(|_| panic!("Disable fixture timed out with {blocked_owner:?} blocked"));
+        }
     }
 
     #[cfg(target_os = "macos")]
