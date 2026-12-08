@@ -6833,7 +6833,6 @@ async fn serve_local_with_check_in(
                     {
                         jobs.spawn(async move {
                             let _permit = permit;
-                            // Only the strict Disable envelope can use the reserved slot.
                             if let Ok(bytes) = read_frame(&mut stream, REQUEST_LIMIT).await
                                 && let Ok(request @ wifi_listener::OwnerEnvelope {
                                     wifi_owner: WifiOwnerRequest::Disable {},

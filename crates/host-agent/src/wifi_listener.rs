@@ -1417,8 +1417,6 @@ pub(crate) mod tests {
                 yield_now().await;
             }
 
-            // Hold one catalog reply from each dispatch lane. The queued Enables
-            // then occupy the remaining ordinary IPC slots behind the owner Status.
             let release = catalog.lane.hold_stop_worker_fixture(2).await;
             let status = send(&directory, br#"{"wifi_owner":{"op":"status"}}"#).await;
             let mut product = send(&directory, br#"{"product":{"op":"catalog_readiness"}}"#).await;
