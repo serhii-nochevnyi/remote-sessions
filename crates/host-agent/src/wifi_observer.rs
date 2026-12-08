@@ -218,20 +218,6 @@ impl InstalledObserver {
             .is_some_and(|listener| listener.runtime_live())
     }
 
-    async fn verify_current_writer_binding(
-        engine: &Engine,
-        client: &ObserverClient,
-        proof: &ProvenObserver,
-    ) -> Result<()> {
-        ensure!(
-            engine
-                .sample_wifi_client(client, &proof.terminal, proof.server, Some(proof.committed))
-                .await?,
-            "Observer client is no longer attached"
-        );
-        Ok(())
-    }
-
     pub(super) fn with_listener_control(
         mut self,
         listener: Arc<crate::wifi_listener::ListenerControl>,
@@ -283,7 +269,13 @@ impl ObserverAuthority for InstalledObserver {
         client: &ObserverClient,
         proof: &ProvenObserver,
     ) -> Result<()> {
-        Self::verify_current_writer_binding(&self.engine, client, proof).await
+        ensure!(
+            self.engine
+                .sample_wifi_client(client, &proof.terminal, proof.server, Some(proof.committed))
+                .await?,
+            "Observer client is no longer attached"
+        );
+        Ok(())
     }
 
     fn revalidate_writer_binding(
@@ -1107,7 +1099,7 @@ mod tests {
         reads: Arc<AtomicUsize>,
         views: Mutex<FixtureViews>,
         writer: Option<Arc<Engine>>,
-        sample_writer_publication: bool,
+        writer_publication: Option<InstalledObserver>,
         listener: Arc<ListenerControl>,
     }
 
@@ -1218,7 +1210,7 @@ mod tests {
                 reads: Arc::new(AtomicUsize::new(0)),
                 views: Mutex::default(),
                 writer: None,
-                sample_writer_publication: false,
+                writer_publication: None,
                 listener: Arc::new(ListenerControl::new(None)),
             }))
         }
@@ -1350,7 +1342,7 @@ mod tests {
                 _slave: pair.slave,
             };
             let tty = pair.master.tty_name().context("Fixture PTY unavailable")?;
-            let (pid, start) = if self.0.sample_writer_publication {
+            let (pid, start) = if self.0.writer_publication.is_some() {
                 let pid = std::process::id();
                 (pid, wifi_client_start(pid)?)
             } else {
@@ -1413,13 +1405,8 @@ mod tests {
             client: &ObserverClient,
             proof: &ProvenObserver,
         ) -> Result<()> {
-            if self.0.sample_writer_publication {
-                let engine = self
-                    .0
-                    .writer
-                    .as_deref()
-                    .context("Fixture writer unavailable")?;
-                InstalledObserver::verify_current_writer_binding(engine, client, proof).await?;
+            if let Some(installed) = &self.0.writer_publication {
+                installed.verify_writer_publication(client, proof).await?;
             }
             Ok(())
         }
@@ -1429,8 +1416,8 @@ mod tests {
             client: &ObserverClient,
             proof: &ProvenObserver,
         ) -> Result<()> {
-            if self.0.sample_writer_publication {
-                return client.verify_writer_identity(proof.committed.size);
+            if let Some(installed) = &self.0.writer_publication {
+                return installed.revalidate_writer_binding(client, proof);
             }
             self.verify_client(client, proof)?;
             client.verify_pty(proof.committed.size)?;
@@ -2001,13 +1988,23 @@ mod tests {
     #[derive(Clone, Copy)]
     enum PublicationDrift {
         None,
+        Session,
+        Window,
         Pane,
+        ServerGeneration,
         Revision,
     }
 
     async fn writer_current_attachment_case(renew: bool, drift: PublicationDrift) {
-        use crate::model::{INPUT_LEASE_TTL, Request, Response};
+        use crate::{
+            model::{INPUT_LEASE_TTL, Request, Response},
+            product_launch::ServiceProfiles,
+        };
 
+        let catalog = CatalogLane::start(
+            || anyhow::bail!("Writer publication fixture has no catalog"),
+            ServiceProfiles::new(None),
+        );
         let mut fixture = Fixture::new();
         let state = Arc::get_mut(&mut fixture.0).unwrap();
         state.client_start.store(
@@ -2056,10 +2053,14 @@ mod tests {
                             pause.await;
                         }
                         let drift = *current.lock().unwrap();
-                        let pane = if matches!(drift, PublicationDrift::Pane) {
-                            "%6"
-                        } else {
-                            "%5"
+                        let (session, window, pane, generation) = match drift {
+                            PublicationDrift::Session => ("$7", "@4", "%5", server.token),
+                            PublicationDrift::Window => ("$3", "@7", "%5", server.token),
+                            PublicationDrift::Pane => ("$3", "@4", "%6", server.token),
+                            PublicationDrift::ServerGeneration => ("$3", "@4", "%5", Uuid::nil()),
+                            PublicationDrift::None | PublicationDrift::Revision => {
+                                ("$3", "@4", "%5", server.token)
+                            }
                         };
                         let revision = committed.revision
                             + u64::from(matches!(drift, PublicationDrift::Revision));
@@ -2074,11 +2075,10 @@ mod tests {
                             )
                         });
                         Ok(format!(
-                            "{pid}|{}|$3|@4|{pane}|ignore-size|{}|{}|{}|{marker}|{}|{}\n",
+                            "{pid}|{}|{session}|{window}|{pane}|ignore-size|{}|{}|{generation}|{marker}|{}|{}\n",
                             tty.display(),
                             server.pid,
                             server.start,
-                            server.token,
                             grid.cols,
                             grid.rows,
                         ))
@@ -2095,8 +2095,12 @@ mod tests {
                     sampled
                 }),
         );
+        state.writer_publication = Some(InstalledObserver {
+            engine: engine.clone(),
+            catalog,
+            listener: Some(state.listener.clone()),
+        });
         state.writer = Some(engine.clone());
-        state.sample_writer_publication = true;
 
         let target = fixture.0.target;
         let runtime_id = Uuid::from_bytes(target.runtime_id);
@@ -2252,6 +2256,22 @@ mod tests {
                 engine.handle(mac_acquire, None).await.unwrap(),
                 Response::TerminalControl { .. },
             ));
+            *sample_drift.lock().unwrap() = PublicationDrift::None;
+            let ObserverMessage::ViewAttached {
+                scope: recovered, ..
+            } = connection
+                .dispatch(
+                    &fixture,
+                    ObserverMessage::AttachObserver { target },
+                    deadline,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("read-only reattachment failed after writer retirement");
+            };
+            assert_ne!(recovered, scope);
+            assert!(connection.view.as_ref().unwrap().grant.is_none());
         }
     }
 
@@ -2260,7 +2280,10 @@ mod tests {
         timeout(Duration::from_secs(8), async {
             for drift in [
                 PublicationDrift::None,
+                PublicationDrift::Session,
+                PublicationDrift::Window,
                 PublicationDrift::Pane,
+                PublicationDrift::ServerGeneration,
                 PublicationDrift::Revision,
             ] {
                 writer_current_attachment_case(false, drift).await;
@@ -2275,7 +2298,10 @@ mod tests {
         timeout(Duration::from_secs(8), async {
             for drift in [
                 PublicationDrift::None,
+                PublicationDrift::Session,
+                PublicationDrift::Window,
                 PublicationDrift::Pane,
+                PublicationDrift::ServerGeneration,
                 PublicationDrift::Revision,
             ] {
                 writer_current_attachment_case(true, drift).await;
