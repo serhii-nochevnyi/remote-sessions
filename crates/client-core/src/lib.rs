@@ -333,6 +333,7 @@ pub mod wifi {
             bytes: &[u8],
         ) -> Poll<io::Result<usize>> {
             let result = Pin::new(&mut self.stream).poll_write(cx, bytes);
+            // Only accepted bytes count, and later polls cannot erase that progress.
             if matches!(result, Poll::Ready(Ok(count)) if count > 0) {
                 *self.writes.lock().unwrap() = WriteProgress::Written;
             }
@@ -1879,6 +1880,7 @@ pub mod wifi {
         #[derive(Debug, PartialEq, Eq)]
         enum WriteGate {
             Open,
+            ReturnZero,
             AllowPrefix,
             Blocked,
             PolledPending,
@@ -1909,6 +1911,7 @@ pub mod wifi {
                 let mut gate = writer.gate.lock().unwrap();
                 match *gate {
                     WriteGate::Open => Pin::new(&mut writer.stream).poll_write(cx, bytes),
+                    WriteGate::ReturnZero => Poll::Ready(Ok(0)),
                     WriteGate::AllowPrefix => {
                         let prefix = &bytes[..bytes.len().min(1)];
                         let result = Pin::new(&mut writer.stream).poll_write(cx, prefix);
@@ -1928,7 +1931,10 @@ pub mod wifi {
                 Pin::new(&mut self.stream).poll_flush(cx)
             }
 
-            fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
                 Pin::new(&mut self.stream).poll_shutdown(cx)
             }
         }
@@ -1939,6 +1945,7 @@ pub mod wifi {
             enum SendCase {
                 Expired,
                 Closed,
+                Zero,
                 Blocked,
                 Partial,
             }
@@ -1965,6 +1972,12 @@ pub mod wifi {
                 ),
                 (
                     SendCase::Closed,
+                    WireError::Io,
+                    WriteProgress::NotStarted,
+                    PhoneInputReceipt::Rejected,
+                ),
+                (
+                    SendCase::Zero,
                     WireError::Io,
                     WriteProgress::NotStarted,
                     PhoneInputReceipt::Rejected,
@@ -1998,11 +2011,12 @@ pub mod wifi {
                 if case == SendCase::Closed {
                     drop(host.take());
                 }
-                match case {
-                    SendCase::Blocked => *gate.lock().unwrap() = WriteGate::Blocked,
-                    SendCase::Partial => *gate.lock().unwrap() = WriteGate::AllowPrefix,
-                    _ => {}
-                }
+                *gate.lock().unwrap() = match case {
+                    SendCase::Expired | SendCase::Blocked => WriteGate::Blocked,
+                    SendCase::Closed => WriteGate::Open,
+                    SendCase::Zero => WriteGate::ReturnZero,
+                    SendCase::Partial => WriteGate::AllowPrefix,
+                };
                 let (reply, mut response) = oneshot::channel();
                 let send_window = if case == SendCase::Expired {
                     Duration::ZERO
@@ -2037,10 +2051,17 @@ pub mod wifi {
                     Err(error),
                     "{case:?}"
                 );
-                if matches!(case, SendCase::Blocked | SendCase::Partial) {
-                    assert_eq!(*gate.lock().unwrap(), WriteGate::PolledPending);
-                }
-                assert_eq!(response.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+                let expected_gate = match case {
+                    SendCase::Expired => WriteGate::Blocked,
+                    SendCase::Closed => WriteGate::Open,
+                    SendCase::Zero => WriteGate::ReturnZero,
+                    SendCase::Blocked | SendCase::Partial => WriteGate::PolledPending,
+                };
+                assert_eq!(*gate.lock().unwrap(), expected_gate, "{case:?}");
+                assert_eq!(
+                    response.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                );
                 drop(host);
                 drop(control);
                 assert_eq!(response.await.unwrap(), Ok(receipt), "{case:?}");
