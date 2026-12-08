@@ -2378,8 +2378,6 @@ mod w1_create_tests {
         };
         assert_eq!(saved.disposition, disposition);
         if !refuse {
-            // Hold the final exact-absence transition after the guarded reply
-            // is durable. Refresh must settle from that witness without a new Stop.
             reader.execute_batch("BEGIN DEFERRED").unwrap();
             assert_eq!(armed(), "witnessed");
             let (entered, commit) = lane.pause_stop_commit_fixture().await;
@@ -2580,8 +2578,6 @@ mod w1_create_tests {
         } else {
             None
         };
-        // Keep the worker parked until the caller's arm deadline actually
-        // expires, so the test stays ordered regardless of launch timing.
         assert_eq!(
             submit.await,
             DesktopSessionResponse::Blocked {
@@ -4247,8 +4243,6 @@ mod w1_create_tests {
         let write_provision = |id| {
             let path = catalog_path.clone();
             async move {
-                // A separate process tests the actual VFS locks. A second
-                // SQLite connection in this process can see cached lock state.
                 tokio::time::timeout(
                     IO_TIMEOUT,
                     tokio::process::Command::new("/usr/bin/sqlite3")
@@ -6139,7 +6133,6 @@ pub mod w1_history {
             engine.generation().await? == generation,
             "Original W1 tmux generation changed"
         );
-        // Check the bounded batch together within the retention deadline.
         let engine = Arc::new(engine);
         let mut probes = JoinSet::new();
         for (operation, runtime, original) in targets {
@@ -6312,7 +6305,6 @@ pub mod w1_history {
                         accepted = tmux_listener.accept() => {
                             let (mut peer, _) = accepted.unwrap();
                             connections.spawn(async move {
-                                // Keep peer credentials available until the client drops its proof.
                                 let _ = peer.read(&mut [0]).await;
                             });
                         }
@@ -6914,12 +6906,15 @@ async fn serve_local_with_check_in(
                         let disable_slot = disable_slot.clone();
                         jobs.spawn(async move {
                             // @invariant: One incomplete overflow read leaves capacity to classify Disable.
-                            let Ok(bytes) = read_frame(&mut stream, REQUEST_LIMIT).await else { return };
-                            let Ok(request @ wifi_listener::OwnerRequestEnvelope {
+                            let request = read_frame(&mut stream, REQUEST_LIMIT)
+                                .await
+                                .ok()
+                                .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+                            drop(read_permit);
+                            let Some(request @ wifi_listener::OwnerRequestEnvelope {
                                 wifi_owner: WifiOwnerRequest::Disable {},
                                 ..
-                            }) = serde_json::from_slice(&bytes) else { return };
-                            drop(read_permit);
+                            }) = request else { return };
                             let Ok(_disable_permit) = disable_slot.try_acquire_owned() else { return };
                             let result = wifi_owner.call(request, wifi_owner.revision()).await;
                             write_local_reply(&mut stream, result).await;
@@ -6977,7 +6972,7 @@ async fn serve_local_with_check_in(
     }
     jobs.abort_all();
     while jobs.join_next().await.is_some() {}
-    // Deliberately no tmux/session stop: the separate service owns all runtimes.
+    // @invariant: Agent shutdown leaves runtimes owned by the separate tmux service.
     drop(listener);
     drop(catalog);
     drop(guard);

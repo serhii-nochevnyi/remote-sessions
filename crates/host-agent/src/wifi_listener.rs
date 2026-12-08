@@ -1567,8 +1567,6 @@ pub(crate) mod tests {
         assert!(enabled.endpoint.is_some());
         assert_eq!(enabled.paired_phone, Some(device_id));
 
-        // A shared SQLite read lock allows the revoke transaction to begin
-        // and write, but holds its commit until the interface has expired.
         let mut reader = rusqlite::Connection::open(&catalog.db_path).unwrap();
         let read = reader.transaction().unwrap();
         assert_eq!(wifi_peers::active(&read).unwrap(), Some(device_id));
@@ -1897,9 +1895,11 @@ pub(crate) mod tests {
                 yield_now().await;
             }
 
-            let mut overflow = connect_agent(&directory).await.unwrap();
-            overflow.write_all(br#"{"op":"health"}"#).await.unwrap();
-            // The later rejection witnesses that the earlier connection reached overflow ingress.
+            let mut pending_overflow = connect_agent(&directory).await.unwrap();
+            pending_overflow
+                .write_all(br#"{"op":"health"}"#)
+                .await
+                .unwrap();
             for frame in [
                 enable_frame.as_slice(),
                 br#"{"wifi_owner":{"op":"disable","extra":true}}"#,
@@ -1909,7 +1909,7 @@ pub(crate) mod tests {
                 assert!(control.runtime_live());
             }
             assert_eq!(
-                overflow.try_read(&mut [0]).unwrap_err().kind(),
+                pending_overflow.try_read(&mut [0]).unwrap_err().kind(),
                 io::ErrorKind::WouldBlock
             );
 
@@ -1936,12 +1936,12 @@ pub(crate) mod tests {
                 io::ErrorKind::WouldBlock
             );
             assert_eq!(
-                overflow.try_read(&mut [0]).unwrap_err().kind(),
+                pending_overflow.try_read(&mut [0]).unwrap_err().kind(),
                 io::ErrorKind::WouldBlock
             );
 
-            overflow.write_all(b"\n").await.unwrap();
-            assert_eq!(overflow.read(&mut [0]).await.unwrap(), 0);
+            pending_overflow.write_all(b"\n").await.unwrap();
+            assert_eq!(pending_overflow.read(&mut [0]).await.unwrap(), 0);
             partial_enable.write_all(b"\n").await.unwrap();
             queued.push(partial_enable);
             for mut stream in queued {
