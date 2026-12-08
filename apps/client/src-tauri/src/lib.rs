@@ -13,9 +13,9 @@ mod desktop {
         DesktopSessionResponse, GeometryEvent, GridAcknowledgement, HistoryTarget, Inventory,
         LocalCreateStatus, PasteAction, PasteResult, ProductIssue, ProviderProfile, ResizeEpoch,
         ResizeResult, TerminalInputError, TerminalInventoryBinding, TerminalObserverUpgrade,
-        TerminalRestoration, TerminalSize, TerminalStatus, TerminalView, WifiOwnerReply,
-        WifiOwnerRequest, WorkspaceReadiness, WorkspaceSelection, encode_local_observation,
-        encode_renderer_observation, installed_services::ServiceStatus,
+        TerminalRestoration, TerminalSize, TerminalStatus, TerminalView, WifiOwnerGeneration,
+        WifiOwnerReply, WifiOwnerRequest, WorkspaceReadiness, WorkspaceSelection,
+        encode_local_observation, encode_renderer_observation, installed_services::ServiceStatus,
     };
     use tauri::{AppHandle, Manager, State, WebviewWindow, async_runtime, menu::MenuItem};
     use tauri_plugin_dialog::{DialogExt, FilePath};
@@ -95,10 +95,11 @@ mod desktop {
     #[tauri::command]
     pub async fn wifi_owner_listener(
         request: WifiOwnerRequest,
+        owner_generation: Option<WifiOwnerGeneration>,
         bridge: State<'_, DesktopBridge>,
     ) -> Result<WifiOwnerReply, String> {
         bridge
-            .wifi_owner_listener(request)
+            .wifi_owner_listener(request, owner_generation)
             .await
             .map_err(|error| error.to_string())
     }

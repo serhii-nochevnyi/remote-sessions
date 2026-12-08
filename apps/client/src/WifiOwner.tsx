@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { wifiOwnerClient } from "./wifi-client.ts";
-import type { WifiAddress, WifiOwnerRequest, WifiOwnerStatus } from "./wifi-client.ts";
+import type { WifiAddress, WifiOwnerGeneration, WifiOwnerRequest, WifiOwnerStatus } from "./wifi-client.ts";
 
 const wifiIssues = {
   address_unavailable: "Вибрана адреса Wi-Fi більше не доступна.",
@@ -30,7 +30,7 @@ export function WifiOwner() {
   const disableInFlight = useRef(false);
   const revision = useRef(0);
 
-  const exchange = useCallback(async (request: WifiOwnerRequest) => {
+  const exchange = useCallback(async (request: WifiOwnerRequest, generation?: WifiOwnerGeneration) => {
     const disabling = request.op === "disable";
     const changing = request.op !== "status";
     if (disableInFlight.current || (!disabling && (ordinary.current === "mutation" ||
@@ -41,6 +41,7 @@ export function WifiOwner() {
         (request.op === "approve" && !pending.phoneConfirmed)) return;
     }
     if (request.op === "revoke" && latest.current?.pairedPhone !== request.device_id) return;
+    if (request.op === "enable" && !generation) return;
     const current = ++revision.current;
     if (disabling) {
       disableInFlight.current = true;
@@ -53,7 +54,7 @@ export function WifiOwner() {
       if (changing) setBusy(true);
     }
     try {
-      const reply = await wifiOwnerClient(request);
+      const reply = await wifiOwnerClient(request, generation);
       if (current !== revision.current) return;
       latest.current = reply;
       setStatus(reply);
@@ -92,6 +93,7 @@ export function WifiOwner() {
   }, [exchange]);
 
   const selected = status?.candidates.find(address => wifiAddressKey(address) === selection);
+  const generation = status?.generation;
   const endpoint = status?.endpoint;
   const pending = unavailable || disabling ? null : status?.pending;
   const pairedPhone = unavailable || disabling ? null : status?.pairedPhone;
@@ -115,8 +117,8 @@ export function WifiOwner() {
     <small role="status">{message}</small>
     {!unavailable && status?.issue && <small role="status">{wifiIssues[status.issue]}</small>}
     <div className="terminal-controls">
-      <button type="button" disabled={busy || disabling || unavailable || !!endpoint || !selected}
-        onClick={() => selected && void exchange({ op: "enable", selection: selected })}>Увімкнути</button>
+      <button type="button" disabled={busy || disabling || unavailable || !!endpoint || !selected || !generation}
+        onClick={() => selected && generation && void exchange({ op: "enable", selection: selected }, generation)}>Увімкнути</button>
       <button type="button" disabled={disabling}
         onClick={() => void exchange({ op: "disable" })}>Вимкнути</button>
     </div>

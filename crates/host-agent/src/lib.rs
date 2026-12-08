@@ -5010,7 +5010,9 @@ use tokio::{
 
 pub use catalog::{initialize_catalog, product_catalog_directory};
 #[cfg(target_os = "macos")]
-pub use wifi_listener::{WifiAddress, WifiListenerIssue, WifiOwnerReply, WifiOwnerRequest};
+pub use wifi_listener::{
+    WifiAddress, WifiListenerIssue, WifiOwnerGeneration, WifiOwnerReply, WifiOwnerRequest,
+};
 
 #[doc(hidden)]
 pub fn encode_local_observation(value: &impl Serialize) -> Result<String> {
@@ -5143,11 +5145,18 @@ pub async fn product_request(
 #[cfg(target_os = "macos")]
 pub async fn wifi_owner_request(
     directory: &Path,
-    wifi_owner: &WifiOwnerRequest,
+    wifi_owner: WifiOwnerRequest,
+    owner_generation: Option<WifiOwnerGeneration>,
 ) -> Result<WifiOwnerReply> {
-    use wifi_listener::OwnerEnvelope;
-    let reply: OwnerEnvelope<WifiOwnerReply> =
-        exchange(directory, &OwnerEnvelope { wifi_owner }).await?;
+    use wifi_listener::{OwnerEnvelope, OwnerRequestEnvelope};
+    let reply: OwnerEnvelope<WifiOwnerReply> = exchange(
+        directory,
+        &OwnerRequestEnvelope {
+            wifi_owner,
+            owner_generation,
+        },
+    )
+    .await?;
     Ok(reply.wifi_owner)
 }
 
@@ -6901,8 +6910,9 @@ async fn serve_local_with_check_in(
                         jobs.spawn(async move {
                             let _permit = permit;
                             if let Ok(bytes) = read_frame(&mut stream, REQUEST_LIMIT).await
-                                && let Ok(request @ wifi_listener::OwnerEnvelope {
+                                && let Ok(request @ wifi_listener::OwnerRequestEnvelope {
                                     wifi_owner: WifiOwnerRequest::Disable {},
+                                    ..
                                 }) = serde_json::from_slice(&bytes)
                             {
                                 let result = wifi_owner.call(request, wifi_owner.revision()).await;
@@ -6945,7 +6955,7 @@ async fn serve_local_with_check_in(
                         #[cfg(target_os = "macos")]
                         if !_registration_socket
                             && let Some((wifi_owner, revision)) = wifi_owner
-                            && let Ok(request) = serde_json::from_slice::<wifi_listener::OwnerEnvelope<WifiOwnerRequest>>(&bytes)
+                            && let Ok(request) = serde_json::from_slice::<wifi_listener::OwnerRequestEnvelope>(&bytes)
                         {
                             return wifi_owner.call(request, revision).await;
                         }
