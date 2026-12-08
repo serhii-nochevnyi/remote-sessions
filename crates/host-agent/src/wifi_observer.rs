@@ -1,6 +1,9 @@
 use crate::{
     catalog::{CatalogLane, ServerGeneration},
-    engine::{Engine, TtyIdentity, WifiPublicationFence, tty_identity, wifi_client_start},
+    engine::{
+        Engine, HISTORY_PAGE_BUDGET, TtyIdentity, WifiPublication, WifiPublicationFence,
+        tty_identity, wifi_client_start,
+    },
     model::{CommittedGeometry, TerminalSize, TerminalTarget},
     terminal_attachment::{AttachmentSpec, LaunchedAttachment, poll_child, pty_size},
     wifi_listener::RuntimeAdmission,
@@ -42,6 +45,7 @@ const GRID_POLL: Duration = Duration::from_millis(500);
 pub(super) struct InventoryPage {
     pub rows: Vec<ManagedSession>,
     pub after: Option<Uuid>,
+    pub fences: Vec<WifiPublicationFence>,
 }
 
 #[derive(Clone)]
@@ -172,7 +176,7 @@ pub(super) trait ObserverAuthority: Send + Sync + 'static {
         &self,
         target: ManagedTarget,
         client: &ObserverClient,
-        _new_view: bool,
+        _publication: WifiPublication<'_>,
     ) -> impl Future<Output = Result<(ProvenObserver, Option<WifiPublicationFence>)>> + Send {
         async move { Ok((self.resolve_attachment(target, client).await?, None)) }
     }
@@ -262,14 +266,12 @@ impl ObserverAuthority for InstalledObserver {
         &self,
         target: ManagedTarget,
         client: &ObserverClient,
-        new_view: bool,
+        publication: WifiPublication<'_>,
     ) -> Result<(ProvenObserver, Option<WifiPublicationFence>)> {
         ensure!(self.listener_live(), "Reviewed Wi-Fi listener unavailable");
-        let (proof, fence) = self
-            .engine
-            .wifi_observer_publication(&self.catalog, target, client, new_view)
-            .await?;
-        Ok((proof, Some(fence)))
+        self.engine
+            .wifi_observer_publication(&self.catalog, target, client, publication)
+            .await
     }
 
     async fn verify_writer_binding(
@@ -507,15 +509,20 @@ impl Connection {
                 if after.is_none() {
                     self.continuation = None;
                 }
-                let Ok(page) = authority.inventory(after).await else {
+                let Ok(InventoryPage {
+                    rows,
+                    after,
+                    fences: _fences,
+                }) = authority.inventory(after).await
+                else {
                     return Ok(status(None, ObserverStatus::Unavailable));
                 };
-                if page.rows.len() > MAX_INVENTORY_ROWS {
+                if rows.len() > MAX_INVENTORY_ROWS {
                     return Err(WireError::Length);
                 }
-                self.continuation = page.after.map(|after| (continuation(), after));
+                self.continuation = after.map(|after| (continuation(), after));
                 Ok(ObserverMessage::SessionInventory {
-                    rows: page.rows,
+                    rows,
                     next_cursor: self.continuation.map(|(token, _)| token),
                 })
             }
@@ -611,10 +618,17 @@ impl Connection {
         output: Option<GridOutput>,
     ) -> Result<(Option<ObserverMessage>, Option<ObserverMessage>), WireError> {
         let view = self.view.as_mut().ok_or(WireError::Closed)?;
+        let deadline = Instant::now() + HISTORY_PAGE_BUDGET;
         if !view.grid.overflow.load(Ordering::Acquire)
-            && let Ok((fresh, fence)) = authority
-                .publication_attachment(view.target, &view.client, false)
-                .await
+            && let Ok(Ok((fresh, fence))) = timeout_at(
+                deadline,
+                authority.publication_attachment(
+                    view.target,
+                    &view.client,
+                    WifiPublication::Output,
+                ),
+            )
+            .await
             && view.proof.matches_attachment(&fresh)
             && !view.grid.overflow.load(Ordering::Acquire)
             && view.client.verify_pty(view.proof.committed.size).is_ok()
@@ -636,11 +650,14 @@ impl Connection {
                     .transpose()?;
                 return Ok((None, bytes));
             }
-            drop(fence);
-            // A fresh ignore-size PTY supplies the new grid's full redraw. The
-            // old PTY and its queue can still contain unread, partial output.
+            // Hold the Runtime lane through the fresh PTY open and geometry boundary.
+            // The old PTY can still contain unread, partial output.
+            let redraw = fence
+                .as_ref()
+                .map_or(WifiPublication::Output, WifiPublication::Redraw);
             if fresh.committed.revision > view.proof.committed.revision
-                && let Ok((open, _fence)) = open_verified(authority, view.target, false).await
+                && let Ok(Ok((open, _fence))) =
+                    timeout_at(deadline, open_verified(authority, view.target, redraw)).await
                 && view.proof.same_target(&open.proof)
                 && (open.proof.committed == fresh.committed
                     || open.proof.committed.revision > fresh.committed.revision)
@@ -678,7 +695,7 @@ async fn attach_fenced(
     target: ManagedTarget,
     retired: watch::Receiver<()>,
 ) -> Result<(View, Option<WifiPublicationFence>)> {
-    let (open, fence) = open_verified(authority, target, true).await?;
+    let (open, fence) = open_verified(authority, target, WifiPublication::Attach).await?;
     let view = View::start(
         target,
         open,
@@ -700,11 +717,11 @@ async fn attach(
 async fn open_verified(
     authority: &impl ObserverAuthority,
     target: ManagedTarget,
-    new_view: bool,
+    publication: WifiPublication<'_>,
 ) -> Result<(OpenObserver, Option<WifiPublicationFence>)> {
     let mut open = authority.open(target).await?;
     let (fresh, fence) = authority
-        .publication_attachment(target, &open.client, new_view)
+        .publication_attachment(target, &open.client, publication)
         .await?;
     ensure!(
         open.proof.terminal.runtime_id.as_bytes() == &target.runtime_id
@@ -1145,6 +1162,7 @@ mod tests {
         wrong_client_pty: AtomicBool,
         wrong_client_pane: AtomicBool,
         drift_after_open: AtomicBool,
+        next_open_requires_runtime_fence: AtomicBool,
         before_writer_binding: Mutex<Option<WriterBindingPause>>,
         after_writer_binding: Mutex<Option<WriterBindingPause>>,
         client_start: Arc<AtomicUsize>,
@@ -1257,6 +1275,7 @@ mod tests {
                 wrong_client_pty: AtomicBool::new(false),
                 wrong_client_pane: AtomicBool::new(false),
                 drift_after_open: AtomicBool::new(false),
+                next_open_requires_runtime_fence: AtomicBool::new(false),
                 before_writer_binding: Mutex::new(None),
                 after_writer_binding: Mutex::new(None),
                 client_start: Arc::new(AtomicUsize::new(5)),
@@ -1398,12 +1417,21 @@ mod tests {
                 rows: self.0.rows[start..end].to_vec(),
                 after: (end < self.0.rows.len())
                     .then(|| Uuid::from_bytes(self.0.rows[end - 1].session_id)),
+                fences: Vec::new(),
             })
         }
 
         async fn open(&self, target: ManagedTarget) -> Result<OpenObserver> {
             let proof = self.resolve(target).await?;
             ensure!(proof.same_target(&self.0.proof), "Fixture target changed");
+            if self
+                .0
+                .next_open_requires_runtime_fence
+                .swap(false, Ordering::SeqCst)
+            {
+                let (engine, _) = self.0.observer_publication.as_ref().unwrap();
+                assert!(!engine.wifi_runtime_lane_available(proof.terminal.runtime_id));
+            }
             let pair = portable_pty::native_pty_system().openpty(pty_size(proof.committed.size))?;
             let (send, receive) = fixture_channel::channel();
             let mut views = self.0.views.lock().unwrap();
@@ -1457,13 +1485,12 @@ mod tests {
             &self,
             target: ManagedTarget,
             client: &ObserverClient,
-            new_view: bool,
+            publication: WifiPublication<'_>,
         ) -> Result<(ProvenObserver, Option<WifiPublicationFence>)> {
             if let Some((engine, catalog)) = &self.0.observer_publication {
-                let (proof, fence) = engine
-                    .wifi_observer_publication(catalog, target, client, new_view)
-                    .await?;
-                return Ok((proof, Some(fence)));
+                return engine
+                    .wifi_observer_publication(catalog, target, client, publication)
+                    .await;
             }
             Ok((self.resolve_attachment(target, client).await?, None))
         }
@@ -1798,6 +1825,12 @@ mod tests {
             );
         };
 
+        let page = fixture.inventory(None).await.unwrap();
+        assert_eq!(page.rows[0].state, ManagedState::Running);
+        assert!(!engine.wifi_runtime_lane_available(runtime_id));
+        drop(page);
+        assert!(engine.wifi_runtime_lane_available(runtime_id));
+
         assert_inventory(
             inventory
                 .dispatch(&fixture, list.clone(), deadline)
@@ -1945,6 +1978,10 @@ mod tests {
             let old = output.try_recv().unwrap();
             assert_eq!(old.bytes, b"old grid in flight");
             assert_eq!(output.len(), 1);
+            fixture
+                .0
+                .next_open_requires_runtime_fence
+                .store(true, Ordering::SeqCst);
             let (sampled, publish) = engine.pause_wifi_publication(2);
             let resize = async {
                 sampled.wait().await;
@@ -1974,6 +2011,7 @@ mod tests {
                     None
                 )
             );
+            assert!(engine.wifi_runtime_lane_available(Uuid::from_bytes(target.runtime_id)));
             timeout(
                 Duration::from_secs(1),
                 wait_until(|| fixture.cleanups().len() == index + 1),

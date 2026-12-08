@@ -319,7 +319,14 @@ struct ResizeLane {
 
 #[cfg(any(target_os = "macos", test))]
 pub(super) struct WifiPublicationFence {
-    _lane: tokio::sync::OwnedMutexGuard<ResizeLane>,
+    lane: tokio::sync::OwnedMutexGuard<ResizeLane>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) enum WifiPublication<'a> {
+    Attach,
+    Output,
+    Redraw(&'a WifiPublicationFence),
 }
 
 #[cfg(test)]
@@ -2050,6 +2057,11 @@ impl Engine {
         let runtime = read.lock().unwrap().target.runtime_id;
         let _lane = self.lane(runtime).lock_owned().await;
         read.lock().unwrap().committed = committed;
+    }
+
+    #[cfg(test)]
+    pub(super) fn wifi_runtime_lane_available(&self, runtime: Uuid) -> bool {
+        self.lane(runtime).try_lock_owned().is_ok()
     }
 
     #[cfg(test)]
@@ -3898,7 +3910,7 @@ impl Engine {
         }
         #[cfg(test)]
         self.pause_after_wifi_proof().await;
-        let _publication = self.fence_wifi_inventory(&mut records);
+        let fences = self.fence_wifi_inventory(&mut records);
         timeout_at(
             deadline,
             Self::reconcile_wifi_history(catalog, &mut records),
@@ -3930,6 +3942,7 @@ impl Engine {
                 .as_deref()
                 .map(Uuid::try_parse)
                 .transpose()?,
+            fences,
         })
     }
 
@@ -3942,7 +3955,7 @@ impl Engine {
                 if let Some(runtime) = record.row.runtime_id
                     && let Ok(lane) = self.lane(runtime).try_lock_owned()
                 {
-                    Some(WifiPublicationFence { _lane: lane })
+                    Some(WifiPublicationFence { lane })
                 } else {
                     record.row.observation = HistoryObservation::Unavailable;
                     None
@@ -3993,8 +4006,11 @@ impl Engine {
         catalog: &CatalogLane,
         target: remote_sessions_protocol::wifi_wire::ManagedTarget,
         client: &crate::wifi_observer::ObserverClient,
-        new_view: bool,
-    ) -> Result<(crate::wifi_observer::ProvenObserver, WifiPublicationFence)> {
+        publication: WifiPublication<'_>,
+    ) -> Result<(
+        crate::wifi_observer::ProvenObserver,
+        Option<WifiPublicationFence>,
+    )> {
         let deadline = AsyncInstant::now() + HISTORY_PAGE_BUDGET;
         timeout_at(deadline, async {
             let record = Self::wifi_observer_record(catalog, target).await?;
@@ -4002,11 +4018,19 @@ impl Engine {
             #[cfg(test)]
             self.pause_after_wifi_proof().await;
             let lane = self.lane(Uuid::from_bytes(target.runtime_id));
-            let _lane = if new_view {
-                lane.try_lock_owned()
-                    .context("Runtime mutation in progress")?
-            } else {
-                lane.lock_owned().await
+            let guard = match publication {
+                WifiPublication::Attach => Some(
+                    lane.try_lock_owned()
+                        .context("Runtime mutation in progress")?,
+                ),
+                WifiPublication::Output => Some(lane.lock_owned().await),
+                WifiPublication::Redraw(fence) => {
+                    ensure!(
+                        Arc::ptr_eq(&lane, tokio::sync::OwnedMutexGuard::mutex(&fence.lane)),
+                        "Redraw fence belongs to another Runtime"
+                    );
+                    None
+                }
             };
             if !self
                 .sample_wifi_client(client, &read.target, read.server, Some(read.committed))
@@ -4026,7 +4050,7 @@ impl Engine {
             }
             let proof = Self::finish_wifi_observer(catalog, record, read).await?;
             client.verify_process()?;
-            Ok((proof, WifiPublicationFence { _lane }))
+            Ok((proof, guard.map(|lane| WifiPublicationFence { lane })))
         })
         .await?
     }
