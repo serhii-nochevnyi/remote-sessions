@@ -135,6 +135,10 @@ type WifiInputReceipt = "accepted" | "rejected" | "unknown" | "busy";
 type WifiTextGesture = Pick<InputEvent, "isTrusted" | "isComposing" | "inputType" | "data">;
 type WifiTrustedGesture = Pick<Event, "isTrusted">;
 
+function isForegroundGesture(gesture: WifiTrustedGesture, visibility: DocumentVisibilityState): boolean {
+  return gesture.isTrusted && visibility === "visible";
+}
+
 function isOrdinaryKey(value: string): value is WifiOrdinaryKey {
   return wifiOrdinaryKeys.some(key => key === value);
 }
@@ -488,7 +492,10 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
   return {
     get view() { return view; },
 
-    connect: (endpoint: string) => startConnection(endpoint, client.connect),
+    async connect(endpoint: string, submit: WifiTrustedGesture, activation: WifiTrustedGesture | null,
+      visibility: DocumentVisibilityState) {
+      if (activation?.isTrusted && isForegroundGesture(submit, visibility)) await startConnection(endpoint, client.connect);
+    },
 
     async repair(endpoint: string, gesture: WifiTrustedGesture) {
       if (gesture.isTrusted && canRepairPhone(view)) await startConnection(endpoint, client.repair);
@@ -558,10 +565,10 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
     },
 
     confirmationHandler(attemptId: string, displayedFingerprint: string) {
-      return async () => {
+      return async (gesture: WifiTrustedGesture, visibility: DocumentVisibilityState) => {
         const { status, action } = view;
-        if (action || status.state !== "pairing_pending" || status.attempt_id !== attemptId ||
-          status.fingerprint !== displayedFingerprint) return;
+        if (!isForegroundGesture(gesture, visibility) || action || status.state !== "pairing_pending" ||
+          status.attempt_id !== attemptId || status.fingerprint !== displayedFingerprint) return;
         const confirming = update(status, "confirm");
         try {
           const result = await client.confirm(attemptId);
@@ -621,8 +628,8 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
       }
     },
 
-    async reconnect(endpoint: string) {
-      if (!view.canReconnect || !remembered) return;
+    async reconnect(endpoint: string, gesture: WifiTrustedGesture, visibility: DocumentVisibilityState) {
+      if (!isForegroundGesture(gesture, visibility) || !view.canReconnect || !remembered) return;
       if (!wifiEndpoint(endpoint)) {
         update({ state: "invalid_endpoint" });
         return;
