@@ -73,6 +73,10 @@ ATTACHMENT_IDS = ("session_id", "runtime_id", "view_id", "attachment_epoch")
 ATTACHMENT_EVENT_PREFIX = "Wi-Fi trial native View "
 ATTACHMENT_NATIVE_FIELDS = {*ATTACHMENT_IDS, "connection_id", "native_listener_generation",
                             "endpoint", "socket_descriptor", "peer_port", "socket_generation"}
+HOST_TRUST_PREFIX = "Wi-Fi trial native host trust "
+PHONE_TRUST_PREFIX = "Wi-Fi trial native phone trust "
+HOST_TRUST_FIELDS = {"connection_id", "approved_phone_id", "pin_status", "decision"}
+PHONE_TRUST_FIELDS = {*ATTACHMENT_IDS, "connection_id", "host_pin_sha256", "pin_status", "decision"}
 PHONE_OBSERVATIONS = {"apps.json": ("info.apps", "inventory_sha256"),
                       "launch.json": ("process.launch", "launch_sha256"),
                       "processes.json": ("info.processes", "processes_sha256")}
@@ -1399,6 +1403,60 @@ def validate_native_attachment(record, bind, lower, earlier):
                     "Claude attachment reused the accepted TCP socket generation")
 
 
+def validate_attachment_trust(record, lower, earlier):
+    trust = field(record, "native_trust")
+    require(type(trust) is dict and set(trust) == {"host", "phone"}, "Missing or unexpected native trust observations")
+    host, phone = trust["host"], trust["phone"]
+    require(type(host) is dict and set(host) == HOST_TRUST_FIELDS | {"pid", "event_unix_us", "boot_session"}
+            and type(phone) is dict and set(phone) == PHONE_TRUST_FIELDS | {"pid", "event_unix_us"},
+            "Invalid redacted native trust observation")
+    view = record["native_attachment"]
+    for event, pid, upper in ((host, record["mac_pid"], view["event_unix_us"]),
+                              (phone, record["phone_launch_pid"], record["observed_unix_us"])):
+        exact(event, "connection_id", view["connection_id"])
+        exact(event, "pid", pid)
+        require(lower < positive(field(event, "event_unix_us"), "native trust event time") <= upper,
+                "Native trust event is outside its connection window")
+    exact(host, "boot_session", view["boot_session"])
+    for key in ATTACHMENT_IDS:
+        exact(phone, key, record[key])
+    approved_id = observer_id(host, "approved_phone_id")
+    pin_id = string(phone["host_pin_sha256"], "redacted host pin SHA-256", r"[0-9a-f]{64}")
+    require(pin_id != "0" * 64, "Invalid redacted host pin SHA-256")
+    exact(host, "pin_status", phone["pin_status"])
+    if record["stage"] == "claude_initial":
+        exact(host, "decision", "fresh_approval")
+        exact(phone, "decision", "fresh_pairing")
+        require(phone["pin_status"] in ("needs_host_pin", "pinned_match"), "Invalid original native pin status")
+    else:
+        exact(host, "decision", "existing_approval")
+        exact(phone, "decision", "existing_pin")
+        exact(phone, "pin_status", "pinned_match")
+        original = field(next(iter(earlier))[0], "native_trust")
+        exact(original["host"], "approved_phone_id", approved_id)
+        exact(original["phone"], "host_pin_sha256", pin_id)
+
+
+def validate_attachment_receipt(stage, record, written, phone, mac, earlier, ends_before):
+    binding = attachment_binding(phone, mac)
+    require(type(record) is dict and set(record) == {
+        "stage", "observed_unix_us", "mac_target", "native_attachment", "native_trust",
+        "tcp_connection", *ATTACHMENT_IDS, *binding,
+    }, f"Unexpected fields in attachment observation for {stage}")
+    ids = {key: observer_id(record, key) for key in ATTACHMENT_IDS}
+    target = {key: ids[key] for key in ("session_id", "runtime_id")}
+    for key, value in {"stage": stage, "mac_target": target, **binding}.items():
+        exact(record, key, value)
+    observed = positive(record["observed_unix_us"], "attachment observation time")
+    bind = mac[0]
+    lower = attachment_window(phone[2], bind, earlier)
+    require(lower < observed <= written < ends_before,
+            f"Attachment observation for {stage} is out of order")
+    validate_attachment_continuity(record, earlier)
+    validate_native_attachment(record, bind, lower, earlier)
+    validate_attachment_trust(record, lower, earlier)
+
+
 def validate_post_restart_attachment(attachment, claude, phones, macs, directory):
     observations = {}
     for seal_stage, stages in ATTACHMENT_SEALS.items():
@@ -1407,22 +1465,11 @@ def validate_post_restart_attachment(attachment, claude, phones, macs, directory
         for stage in stages:
             phone_stage, bind_stage = ATTACHMENT_STAGES[stage]
             record, digests[stage], written = retained_attachment(directory, stage)
-            binding = attachment_binding(phones[phone_stage], macs[bind_stage])
-            bind = macs[bind_stage][0]
-            ids = {key: observer_id(record, key) for key in ATTACHMENT_IDS}
-            target = {key: claude[key] for key in ("session_id", "runtime_id")}
-            observed = positive(field(record, "observed_unix_us"), "attachment observation time")
-            require(set(record) == {"stage", "observed_unix_us", "mac_target", "native_attachment",
-                                    "tcp_connection", *ids, *binding},
-                    f"Unexpected fields in attachment observation for {stage}")
-            for key, value in {"stage": stage, **target, "mac_target": target, **binding}.items():
-                exact(record, key, value)
-            starts_after = attachment_window(phones[phone_stage][2], bind, observations.values())
             ends_before = seal["process_start"] if seal_stage == "after_restart" else seal["capture_begin_unix_us"]
-            require(starts_after < observed <= written < ends_before,
-                    f"Attachment observation for {stage} is out of order")
-            validate_attachment_continuity(record, observations.values())
-            validate_native_attachment(record, bind, starts_after, observations.values())
+            validate_attachment_receipt(stage, record, written, phones[phone_stage], macs[bind_stage],
+                                        observations.values(), ends_before)
+            for key in ("session_id", "runtime_id"):
+                exact(record, key, claude[key])
             observations[stage] = (record, written)
         exact(seal, "attachment_sha256", digests)
 
@@ -1464,13 +1511,7 @@ def validate_evidence(report, manifest, device_observations, mac_observations, k
     passed(helper, "same_uid_non_helper_denied", "fresh_activation", "refreshed", "termination_retired_guard",
            "termination_closed_listener", "termination_preserved_mac_view")
     recovery = field(report, "keychain_recovery")
-    passed(recovery, "mac_native_key_recovered", "phone_native_key_recovered", "native_host_pin_match",
-           "no_new_pairing_prompt", "no_new_approval", "control_unclaimed")
-    for key in ("host", "phone"):
-        original = string(field(recovery, f"{key}_identity_before"), f"redacted {key} endpoint identity")
-        exact(recovery, f"{key}_identity_after", original)
-    pin = string(field(recovery, "phone_host_pin_before"), "redacted persisted native phone pin")
-    exact(recovery, "phone_host_pin_after", pin)
+    passed(recovery, "control_unclaimed")
 
     journeys = unique_records(field(report, "providers"), PROVIDERS)
     for key in ("session_id", "runtime_id"):
@@ -2194,12 +2235,20 @@ def sample_attachment_tcp(pid, listener):
     return peers[0]
 
 
+def log_time(second):
+    return datetime.fromtimestamp(second, timezone.utc).strftime("%Y-%m-%d %H:%M:%S%z")
+
+
+def log_event_time(event):
+    timestamp = datetime.strptime(field(event, "timestamp"), "%Y-%m-%d %H:%M:%S.%f%z")
+    return (timestamp - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1)
+
+
 def collect_native_attachment(bind, executable, lower, upper):
-    start, end = (datetime.fromtimestamp(second, timezone.utc).strftime("%Y-%m-%d %H:%M:%S%z")
-                  for second in (lower // 1_000_000, upper // 1_000_000 + 1))
     predicate = f'eventType == "logEvent" AND eventMessage BEGINSWITH "{ATTACHMENT_EVENT_PREFIX}"'
     data = output("/usr/bin/log", "show", "--style", "json", "--no-pager", "--process", str(bind["pid"]),
-                  "--start", start, "--end", end, "--predicate", predicate)
+                  "--start", log_time(lower // 1_000_000), "--end", log_time(upper // 1_000_000 + 1),
+                  "--predicate", predicate)
     events = decode(data)
     require(type(events) is list, "Invalid native View log output")
     candidates = []
@@ -2209,8 +2258,7 @@ def collect_native_attachment(bind, executable, lower, upper):
         exact(event, "processImagePath", str(executable))
         require(uuid.UUID(field(event, "bootUUID")).hex == bind["boot_session"],
                 "Native View event belongs to a different Mac boot")
-        timestamp = datetime.strptime(field(event, "timestamp"), "%Y-%m-%d %H:%M:%S.%f%z")
-        event_us = (timestamp - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1)
+        event_us = log_event_time(event)
         if lower < event_us <= upper:
             message = string(field(event, "eventMessage"), "native View event")
             require(message.startswith(ATTACHMENT_EVENT_PREFIX), "Invalid native View event prefix")
@@ -2234,6 +2282,91 @@ def collect_native_attachment(bind, executable, lower, upper):
     return {**native, "pid": bind["pid"], "boot_session": bind["boot_session"], "event_unix_us": event_us}
 
 
+def matching_native_trust(data, prefix, fields, connection_id, pid, executable, lower, *, boot_session=None):
+    events = decode(data)
+    require(type(events) is list, "Invalid native trust log output")
+    candidates = []
+    for event in events:
+        event_us = log_event_time(event)
+        if event_us <= lower:
+            continue
+        exact(event, "eventType", "logEvent")
+        exact(event, "processID", pid)
+        image = string(field(event, "processImagePath"), "native trust process image")
+        if prefix == PHONE_TRUST_PREFIX and image.startswith("/var/containers/Bundle/Application/"):
+            image = "/private" + image
+        require(image == str(executable), "Native trust observation belongs to a different executable")
+        message = string(field(event, "eventMessage"), "native trust event")
+        require(message.startswith(prefix), "Invalid native trust event prefix")
+        trust = decode(message[len(prefix):])
+        require(type(trust) is dict and set(trust) == fields, "Invalid native trust event fields")
+        if trust["connection_id"] == connection_id:
+            observation = {**trust, "pid": pid, "event_unix_us": event_us}
+            if boot_session is not None:
+                require(uuid.UUID(field(event, "bootUUID")).hex == boot_session,
+                        "Native host trust event belongs to a different Mac boot")
+                observation["boot_session"] = boot_session
+            candidates.append(observation)
+    require(len(candidates) == 1, f"Missing or conflicting {prefix.strip()} observations for the View connection")
+    return candidates[0]
+
+
+def collect_host_trust(bind, executable, attachment, lower):
+    predicate = f'eventType == "logEvent" AND eventMessage BEGINSWITH "{HOST_TRUST_PREFIX}"'
+    data = output("/usr/bin/log", "show", "--style", "json", "--no-pager", "--process", str(bind["pid"]),
+                  "--start", log_time(lower // 1_000_000),
+                  "--end", log_time(attachment["event_unix_us"] // 1_000_000 + 1), "--predicate", predicate)
+    return matching_native_trust(data, HOST_TRUST_PREFIX, HOST_TRUST_FIELDS, attachment["connection_id"],
+                                 bind["pid"], executable, lower, boot_session=bind["boot_session"])
+
+
+def phone_log_udid(device, path):
+    arguments = ["devicectl", "list", "devices", "--json-output", str(path)]
+    os.close(os.open(private_path(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    output("/usr/bin/xcrun", *arguments, env=phone_tool_environment())
+    listing = load(retained_phone_path(path))
+    info = field(listing, "info")
+    exact(info, "commandType", "devicectl.list.devices")
+    exact(info, "arguments", arguments)
+    exact(info, "outcome", "success")
+    devices = field(field(listing, "result"), "devices")
+    require(type(devices) is list, "Invalid CoreDevice list")
+    matches = [row for row in devices if phone_device(field(row, "identifier")).casefold() == device.casefold()]
+    require(len(matches) == 1, "Missing or ambiguous iPhone for native log collection")
+    match = matches[0]
+    hardware = field(field(match, "properties"), "hardware") if "properties" in match else field(match, "hardwareProperties")
+    exact(hardware, "deviceType", "iPhone")
+    return string(field(hardware, "udid"), "iPhone log UDID", r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{8}-[a-fA-F0-9]{16})")
+
+
+def collect_phone_trust(directory, phone, attachment, lower):
+    device, executable = phone_launch_target(directory, phone)
+    pid = phone["launch_pid"]
+    predicate = f'eventType == "logEvent" AND eventMessage BEGINSWITH "{PHONE_TRUST_PREFIX}"'
+    start = log_time(lower // 1_000_000)
+    with tempfile.TemporaryDirectory(prefix="attachment-log-", dir=directory) as scratch:
+        udid = phone_log_udid(device, Path(scratch) / "devices.json")
+        archive = Path(scratch) / "phone.logarchive"
+        output("/usr/bin/log", "collect", "--device-udid", udid, "--start", start, "--predicate", predicate,
+               "--output", str(archive), timeout=90)
+        data = output("/usr/bin/log", "show", "--style", "json", "--no-pager", "--archive", str(archive),
+                      "--process", str(pid), "--start", start, "--predicate", predicate)
+    return matching_native_trust(data, PHONE_TRUST_PREFIX, PHONE_TRUST_FIELDS, attachment["connection_id"],
+                                 pid, executable, lower)
+
+
+def attachment_phone_capture(directory, stage, expected_digest, signed_phone, captures):
+    phone, digest = load_phone_receipt(directory, stage, expected_digest)
+    validate_app(phone, signed_phone)
+    provenance = field(phone, "provenance")
+    exact(provenance, "phone_artifact_sha256", signed_phone["artifact_sha256"])
+    before, after = PHONE_MAC_WINDOWS[stage]
+    predecessor, successor = (captures[MAC_CAPTURE_ORDER.index(name)] for name in (before, after))
+    validate_phone_event(phone, predecessor, successor[0])
+    validate_mac_phone_check(directory, successor[0], phone, digest)
+    return phone, digest, provenance["completed_unix_us"]
+
+
 def collect_attachment(args, manifest):
     stage = args.capture_attachment
     phone_stage, bind_stage = ATTACHMENT_STAGES[stage]
@@ -2245,26 +2378,35 @@ def collect_attachment(args, manifest):
     require(captures and captures[-1][0]["stage"] == bind_stage,
             f"Collect {stage} while the {bind_stage} listener generation is active")
     bind, _ = captures[-1]
+    phone_capture = attachment_phone_capture(directory, phone_stage, args.expected_phone_receipt_sha256,
+                                             manifest["phone"], captures)
+    phone, _, phone_time = phone_capture
     earlier = []
+    ends_before = time.time_ns() // 1000
+    original_phone = phone_capture
+    if stage == "claude_resumed":
+        restart = captures[MAC_CAPTURE_ORDER.index("after_restart")][0]
+        ends_before = restart["process_start"]
+        claude_before = captures[MAC_CAPTURE_ORDER.index("claude_before")][0]
+        original_phone = attachment_phone_capture(directory, "claude", claude_before["phone_check"]["receipt_sha256"],
+                                                  manifest["phone"], captures)
+        claude_phone, claude_digest, _ = original_phone
+        exact(phone["provenance"], "previous_receipt_sha256", claude_digest)
+        exact(phone, "device", claude_phone["device"])
+        require(phone["launch_pid"] != claude_phone["launch_pid"]
+                and phone["launch_identity"] != claude_phone["launch_identity"],
+                "Phone app relaunch was not independently observed")
     earlier_digests = {}
-    for earlier_stage in ATTACHMENT_STAGES:
+    for earlier_stage, (_, earlier_bind) in ATTACHMENT_STAGES.items():
         if earlier_stage == stage:
             break
         previous, earlier_digests[earlier_stage], written = retained_attachment(directory, earlier_stage)
-        exact(previous, "stage", earlier_stage)
+        validate_attachment_receipt(earlier_stage, previous, written, original_phone,
+                                    captures[MAC_CAPTURE_ORDER.index(earlier_bind)], earlier, ends_before)
         earlier.append((previous, written))
-    phone, phone_digest = load_phone_receipt(directory, phone_stage, args.expected_phone_receipt_sha256)
-    validate_app(phone, manifest["phone"])
-    exact(phone["provenance"], "phone_artifact_sha256", manifest["phone"]["artifact_sha256"])
-    before, after = PHONE_MAC_WINDOWS[phone_stage]
-    predecessor, successor = (captures[MAC_CAPTURE_ORDER.index(name)] for name in (before, after))
-    validate_phone_event(phone, predecessor, successor[0])
-    validate_mac_phone_check(directory, successor[0], phone, phone_digest)
-    phone_time = phone["provenance"]["completed_unix_us"]
     if stage == "claude_resumed":
-        restart = captures[MAC_CAPTURE_ORDER.index("after_restart")][0]
         exact(restart, "attachment_sha256", earlier_digests)
-    binding = attachment_binding((phone, phone_digest, phone_time), captures[-1])
+    binding = attachment_binding(phone_capture, captures[-1])
 
     try:
         ids = {key: observer_id({key: input(f"Live iPhone View {key}: ")}, key) for key in ATTACHMENT_IDS}
@@ -2287,13 +2429,20 @@ def collect_attachment(args, manifest):
     connection = sample_attachment_tcp(pid, listener)
     target = collect_claude_target(pid, ids)
     require(sample_attachment_tcp(pid, listener) == connection, "Live TCP connection changed during attachment capture")
-    observe_attachment_phone(directory, phone_stage, phone)
     observed = time.time_ns() // 1000
     native = collect_native_attachment(bind, executable, lower, observed)
-    require(sample_attachment_tcp(pid, listener) == connection and process_identity(launchd_pid()) == process,
-            "Live TCP connection or installed agent changed during attachment capture")
     observation.update(observed_unix_us=observed, mac_target=target, native_attachment=native, tcp_connection=connection)
     validate_native_attachment(observation, bind, lower, earlier)
+    trust = {"host": collect_host_trust(bind, executable, native, lower),
+             "phone": collect_phone_trust(directory, phone, native, lower)}
+    observe_attachment_phone(directory, phone_stage, phone)
+    require(sample_attachment_tcp(pid, listener) == connection and process_identity(launchd_pid()) == process,
+            "Live TCP connection or installed agent changed during attachment capture")
+    rechecked_at = time.time_ns() // 1000
+    require(rechecked_at >= observed and collect_native_attachment(bind, executable, lower, rechecked_at) == native,
+            "Live native View changed during trust collection")
+    observation.update(observed_unix_us=rechecked_at, native_trust=trust)
+    validate_attachment_trust(observation, lower, earlier)
     write_private(path, observation)
 
 
@@ -2524,17 +2673,12 @@ def evidence_fixture(artifact):
         "keychain_denial": {"source": KEYCHAIN_SOURCE, "native_error": "AccessDenied",
                             "before_trusted_approval": True, "metadata_rows": 0, "views": 0, "grants": 0,
                             "listener_bound": False, "pid": 20, "process_start": 2000},
-        "keychain_recovery": {"host_identity_before": "host", "host_identity_after": "host",
-                              "phone_identity_before": "phone", "phone_identity_after": "phone",
-                              "phone_host_pin_before": "pin", "phone_host_pin_after": "pin",
+        "keychain_recovery": {"control_unclaimed": True,
                               "post_restart_attachment": {
                                   "session_id": journeys[0]["session_id"], "runtime_id": journeys[0]["runtime_id"],
                                   "view_id": "d" * 32, "attachment_epoch": "e" * 32,
                                   "mac_pid": 21, "mac_process_start": 2100, "endpoint": binds["claude_resumed"],
-                              },
-                              **dict.fromkeys(("mac_native_key_recovered", "phone_native_key_recovered",
-                                               "native_host_pin_match", "no_new_pairing_prompt",
-                                               "no_new_approval", "control_unclaimed"), True)},
+                              }},
         "providers": journeys,
     }
     return manifest, report, mac_observations
@@ -2623,7 +2767,7 @@ def collect_fixture_phone(directory, stage, manifest, previous_digest, *, lldb=F
 
 
 def retain_fixture_attachment_trial(directory, manifest, report, mac_samples, *, lldb_stages=(), candidate=None,
-                                    edit_native_events=None):
+                                    edit_native_events=None, edit_trust_events=None):
     directory = directory.resolve()
     phones, phone_digests = [], {}
 
@@ -2686,6 +2830,7 @@ def retain_fixture_attachment_trial(directory, manifest, report, mac_samples, *,
         inventory = {"result": "runtimes", "runtimes": [{**target, "command": "claude", "origin": "managed",
                                                         "exited": False, "operation_id": "1" * 32}]}
         observed = {"claude_initial": 2060, "claude_reconnected": 2070, "claude_resumed": 2274}[stage]
+        capture_times = (observed, observed, observed, observed + 2)
         connection = tuple(ATTACHMENT_STAGES).index(stage) + 1
         native = {key: ids[key] for key in ATTACHMENT_IDS}
         native.update(connection_id=f"{connection:064x}",
@@ -2696,12 +2841,50 @@ def retain_fixture_attachment_trial(directory, manifest, report, mac_samples, *,
                  "bootUUID": str(uuid.UUID(bind["boot_session"])),
                  "timestamp": f"1970-01-01 00:00:00.{observed - 1:06d}+0000",
                  "eventMessage": ATTACHMENT_EVENT_PREFIX + "attached " + json.dumps(native)}
+        phone = next(phone for phone in phones if phone["stage"] == phone_stage)
+        _, phone_executable = phone_launch_target(directory, phone)
+        initial = stage == "claude_initial"
+        pin = "needs_host_pin" if initial else "pinned_match"
+        host_trust = {"connection_id": native["connection_id"], "approved_phone_id": "a" * 32,
+                      "pin_status": pin, "decision": "fresh_approval" if initial else "existing_approval"}
+        phone_trust = {**{key: ids[key] for key in ATTACHMENT_IDS}, "connection_id": native["connection_id"],
+                       "host_pin_sha256": "b" * 64, "pin_status": pin,
+                       "decision": "fresh_pairing" if initial else "existing_pin"}
+        host_event = {**event, "timestamp": f"1970-01-01 00:00:00.{observed - 2:06d}+0000",
+                      "eventMessage": HOST_TRUST_PREFIX + json.dumps(host_trust)}
+        phone_event = {**event, "processID": phone["launch_pid"], "processImagePath": str(phone_executable),
+                       "eventMessage": PHONE_TRUST_PREFIX + json.dumps(phone_trust)}
         tcp = deepcopy(bind["tcp_output"])
         tcp["stdout"] += (f'f12\nd0x{0x80 + connection:x}\nn{bind["listeners"][0]}->192.168.42.9:49153\n'
                           "TST=ESTABLISHED\n")
 
         def capture_log(*argv, **kwargs):
+            udid = "00008003-012301230123ABCD"
+            if argv[:4] == ("/usr/bin/xcrun", "devicectl", "list", "devices"):
+                assert argv[4] == "--json-output"
+                hardware = {"deviceType": "iPhone", "udid": udid}
+                properties = ({"hardwareProperties": hardware} if initial
+                              else {"properties": {"hardware": hardware}})
+                Path(argv[5]).write_text(json.dumps({
+                    "info": {"commandType": "devicectl.list.devices", "arguments": argv[1:], "outcome": "success"},
+                    "result": {"devices": [{"identifier": FIXTURE_PHONE_DEVICE, **properties}]},
+                }), encoding="utf-8")
+                return b""
+            if argv[:3] == ("/usr/bin/log", "collect", "--device-udid"):
+                assert argv[3] == udid and PHONE_TRUST_PREFIX in argv[argv.index("--predicate") + 1]
+                Path(argv[argv.index("--output") + 1]).mkdir()
+                return b""
             assert argv[:3] == ("/usr/bin/log", "show", "--style")
+            predicate = argv[argv.index("--predicate") + 1]
+            for role, prefix, trust_event, trust in (
+                ("host", HOST_TRUST_PREFIX, host_event, host_trust),
+                ("phone", PHONE_TRUST_PREFIX, phone_event, phone_trust),
+            ):
+                if prefix in predicate:
+                    assert ("--archive" in argv) == (role == "phone")
+                    assert argv[argv.index("--process") + 1] == str(trust_event["processID"])
+                    events = edit_trust_events(stage, role, trust_event, trust) if edit_trust_events else [trust_event]
+                    return json.dumps(events).encode()
             events = edit_native_events(stage, event, native) if edit_native_events else [event]
             return json.dumps(events).encode()
 
@@ -2718,9 +2901,9 @@ def retain_fixture_attachment_trial(directory, manifest, report, mac_samples, *,
               patch(f"{__name__}.owner_socket_request", return_value=inventory),
               patch(f"{__name__}.output", side_effect=capture_log),
               patch(f"{__name__}.run_phone_command", side_effect=capture_processes),
-              patch.object(time, "time_ns", return_value=observed * 1000)):
+              patch.object(time, "time_ns", side_effect=(tick * 1000 for tick in capture_times))):
             collect_attachment(args, manifest)
-        os.utime(observation, ns=((observed + 1) * 1000,) * 2)
+        os.utime(observation, ns=((observed + 3) * 1000,) * 2)
 
     retain_fixture_mac_captures(directory, mac_samples, before_seal=collect, before_capture=collect_mac_phone,
                                 after_capture=collect_phone_at)
@@ -3219,6 +3402,146 @@ class TrialTests(unittest.TestCase):
                   self.assertRaisesRegex(Hold, "file was replaced or modified")):
                 grade()
 
+    def test_trust_recovery_requires_native_observation(self):
+        with tempfile.TemporaryDirectory(prefix="w4-trust-") as scratch:
+            root = Path(scratch).resolve()
+            artifact = root / "mac.zip"
+            artifact.write_bytes(b"fixture Mac candidate")
+            manifest, report, mac_samples = evidence_fixture(artifact)
+            directory = root / "captures"
+            phones, digests = retain_fixture_attachment_trial(directory, manifest, report, mac_samples)
+            validate_evidence(report, manifest, phones, mac_samples, directory / KEYCHAIN_OBSERVATION_FILE,
+                              directory, directory, phone_receipt_digest=digests["codex"])
+
+            macs = validate_mac_samples(mac_samples, manifest["mac"], report, directory)
+            validated_phones = validate_phone_samples(phones, manifest["phone"], report, directory,
+                                                      macs, digests["codex"], None)
+            resumed = attachment_path(directory, "claude_resumed")
+            original = load(resumed)
+            before_path = attachment_path(directory, "claude_reconnected")
+            before = load(before_path)
+            recovery = report["keychain_recovery"]["post_restart_attachment"]
+            for trust in ({}, before["native_trust"], {**original["native_trust"], "phone": {
+                    **original["native_trust"]["phone"], "host_pin_sha256": "c" * 64}}):
+                record = {**original, "native_trust": trust}
+                replacement = json.dumps(record).encode()
+                resealed = deepcopy(macs)
+                resealed["claude_disabled"][0]["attachment_sha256"]["claude_resumed"] = hashlib.sha256(
+                    replacement).hexdigest()
+                with replace_fixture_evidence(resumed, replacement), self.assertRaises(Hold):
+                    validate_post_restart_attachment(recovery, report["providers"][0], validated_phones, resealed,
+                                                     directory)
+
+            args = argparse.Namespace(capture_attachment="claude_resumed", observation_output=resumed,
+                                      expected_phone_receipt_sha256=digests["after_relaunch"])
+            capture_prefix = [macs[stage] for stage in MAC_CAPTURE_ORDER[:MAC_CAPTURE_ORDER.index("claude_disabled")]]
+            original_processes = mac_phone_check_path(directory, macs["claude_before"][0])
+            with (replace_fixture_evidence(original_processes, None),
+                  replace_fixture_evidence(resumed, None),
+                  patch(f"{__name__}.retained_mac_prefix", return_value=capture_prefix),
+                  patch("builtins.input", side_effect=AssertionError("Unexpected live View prompt"))):
+                with self.assertRaisesRegex(Hold, "Missing or non-private retained iPhone file"):
+                    collect_attachment(args, manifest)
+                self.assertFalse(resumed.exists())
+            initial = load(attachment_path(directory, "claude_initial"))
+            reused_view = deepcopy(before)
+            reused_view["view_id"] = initial["view_id"]
+            reused_view["native_attachment"]["view_id"] = initial["view_id"]
+            reused_view["native_trust"]["phone"]["view_id"] = initial["view_id"]
+            for record, mtime_ns, message in (
+                (reused_view, None, "reused view_id"),
+                ({**before, "mac_target": {**before["mac_target"], "runtime_id": "f" * 32}},
+                 None, "mac_target mismatch"),
+                (before, macs["after_restart"][0]["process_start"] * 1000, "out of order"),
+            ):
+                replacement = json.dumps(record).encode()
+                resealed = deepcopy(macs)
+                resealed["after_restart"][0]["attachment_sha256"]["claude_reconnected"] = hashlib.sha256(
+                    replacement).hexdigest()
+                prefix = [resealed[stage] for stage in MAC_CAPTURE_ORDER[:MAC_CAPTURE_ORDER.index("claude_disabled")]]
+                with (self.subTest(earlier_receipt=message),
+                      replace_fixture_evidence(before_path, replacement, mtime_ns=mtime_ns)):
+                    with self.assertRaisesRegex(Hold, message):
+                        validate_post_restart_attachment(recovery, report["providers"][0], validated_phones,
+                                                         resealed, directory)
+                    with (replace_fixture_evidence(resumed, None),
+                          patch(f"{__name__}.retained_mac_prefix", return_value=prefix),
+                          patch("builtins.input", side_effect=AssertionError("Unexpected live View prompt")),
+                          self.assertRaisesRegex(Hold, message)):
+                        collect_attachment(args, manifest)
+            for role, key, value, message in (
+                ("host", "approved_phone_id", "c" * 32, "approved_phone_id mismatch"),
+                ("phone", "decision", "fresh_pairing", "decision mismatch"),
+                ("phone", "host_pin_sha256", "c" * 64, "host_pin_sha256 mismatch"),
+                ("phone", "connection_id", original["native_attachment"]["connection_id"], "connection_id mismatch"),
+            ):
+                changed = deepcopy(before)
+                changed["native_trust"][role][key] = value
+                replacement = json.dumps(changed).encode()
+                prefix = deepcopy(capture_prefix)
+                restart, _ = prefix[MAC_CAPTURE_ORDER.index("after_restart")]
+                restart["attachment_sha256"]["claude_reconnected"] = hashlib.sha256(replacement).hexdigest()
+                with (self.subTest(earlier_role=role, earlier_field=key),
+                      replace_fixture_evidence(before_path, replacement), replace_fixture_evidence(resumed, None),
+                      patch(f"{__name__}.retained_mac_prefix", return_value=prefix),
+                      patch("builtins.input", side_effect=AssertionError("Unexpected live View prompt")),
+                      self.assertRaisesRegex(Hold, message)):
+                    collect_attachment(args, manifest)
+
+            cases = (
+                ("claude_reconnected", "host", None, "Missing or conflicting"),
+                ("claude_reconnected", "phone", {"decision": "fresh_pairing"}, "decision mismatch"),
+                ("claude_resumed", "phone", None, "Missing or conflicting"),
+                ("claude_resumed", "host", {"decision": "fresh_approval"}, "decision mismatch"),
+                ("claude_resumed", "phone", {"pin_status": "needs_host_pin"}, "pin_status mismatch"),
+                ("claude_resumed", "host", {"approved_phone_id": "c" * 32}, "approved_phone_id mismatch"),
+                ("claude_resumed", "phone", {"host_pin_sha256": "c" * 64}, "host_pin_sha256 mismatch"),
+                ("claude_resumed", "phone", {"connection_id": f"{2:064x}"}, "Missing or conflicting"),
+                ("claude_resumed", "host", {"connection_id": f"{2:064x}"}, "Missing or conflicting"),
+                ("claude_resumed", "phone", {"attachment_epoch": "f" * 32}, "attachment_epoch mismatch"),
+                ("claude_resumed", "host", {"terminal_output": "fixture"}, "Invalid native trust event fields"),
+                ("claude_resumed", "phone", {"conflict": True}, "Missing or conflicting"),
+                ("claude_resumed", "phone", {"wrong_launch": True}, "processID mismatch"),
+            )
+            for index, (stage, role, changes, message) in enumerate(cases):
+                def edit(event_stage, event_role, event, trust):
+                    if (event_stage, event_role) != (stage, role):
+                        return [event]
+                    if changes is None:
+                        return []
+                    if "wrong_launch" in changes:
+                        return [{**event, "processID": phones[0]["launch_pid"]}]
+                    prefix = HOST_TRUST_PREFIX if role == "host" else PHONE_TRUST_PREFIX
+                    if "conflict" in changes:
+                        return [event, {**event, "eventMessage": prefix + json.dumps(
+                            {**trust, "host_pin_sha256": "c" * 64})}]
+                    return [{**event, "eventMessage": prefix + json.dumps({**trust, **changes})}]
+
+                with self.subTest(stage=stage, role=role, changes=changes), self.assertRaisesRegex(Hold, message):
+                    retain_fixture_attachment_trial(root / f"hold-{index}", manifest, deepcopy(report), mac_samples,
+                                                    edit_trust_events=edit)
+                self.assertFalse(attachment_path(root / f"hold-{index}", stage).exists())
+
+            for replaced in (False, True):
+                def retire_resumed(stage, event, native):
+                    if stage != "claude_resumed":
+                        return [event]
+                    retired = {**event, "timestamp": "1970-01-01 00:00:00.002275+0000",
+                               "eventMessage": ATTACHMENT_EVENT_PREFIX + "retired " + json.dumps(native)}
+                    if not replaced:
+                        return [event, retired]
+                    replacement = {**native, "view_id": "f" * 32, "attachment_epoch": "e" * 32}
+                    attached = {**event, "timestamp": "1970-01-01 00:00:00.002276+0000",
+                                "eventMessage": ATTACHMENT_EVENT_PREFIX + "attached " + json.dumps(replacement)}
+                    return [event, retired, attached]
+
+                directory = root / f"retired-{replaced}"
+                message = "Live native View changed" if replaced else "Missing or conflicting live native View"
+                with self.subTest(replaced=replaced), self.assertRaisesRegex(Hold, message):
+                    retain_fixture_attachment_trial(directory, manifest, deepcopy(report), mac_samples,
+                                                    edit_native_events=retire_resumed)
+                self.assertFalse(attachment_path(directory, "claude_resumed").exists())
+
     def test_post_restart_attachment_observation(self):
         with tempfile.TemporaryDirectory(prefix="w4-attachments-") as scratch:
             root = Path(scratch).resolve()
@@ -3242,7 +3565,7 @@ class TrialTests(unittest.TestCase):
                         validate()
                 record = load(path)
                 self.assertEqual(set(record), {"stage", "observed_unix_us", "mac_target", "native_attachment",
-                                               "tcp_connection", *ATTACHMENT_IDS,
+                                               "native_trust", "tcp_connection", *ATTACHMENT_IDS,
                                                "phone_launch_identity", "phone_launch_pid", "phone_receipt_sha256",
                                                "mac_capture_sha256", "mac_pid", "mac_process_start",
                                                "listener_generation", "endpoint"})

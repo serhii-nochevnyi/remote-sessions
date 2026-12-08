@@ -8,7 +8,7 @@ use remote_sessions_protocol::{
     wifi_keystore::StaticIdentity,
     wifi_wire::{Channel, Message, ObserverEvent, PinStatus, Role, WireError},
 };
-use rusqlite::TransactionBehavior;
+use rusqlite::{Connection, TransactionBehavior};
 use std::sync::{Arc, Mutex};
 use tokio::{
     sync::oneshot,
@@ -29,7 +29,7 @@ enum Stage {
 
 #[derive(Debug, Eq, PartialEq)]
 enum Activation {
-    Applied,
+    Applied(Option<Uuid>),
     ReadPending,
 }
 
@@ -189,7 +189,11 @@ impl Pairing {
             .ok_or(WifiListenerIssue::PhoneNotPaired)
     }
 
-    async fn lookup_stage(self: &Arc<Self>, id: Uuid, pin: PinStatus) -> Result<Stage, WireError> {
+    async fn lookup_stage(
+        self: &Arc<Self>,
+        id: Uuid,
+        pin: PinStatus,
+    ) -> Result<(Stage, Option<Uuid>), WireError> {
         let pairing = Arc::clone(self);
         self.store
             .run(move |db, cancelled| {
@@ -199,15 +203,15 @@ impl Pairing {
                 else {
                     return Ok(None);
                 };
-                let stage = match wifi_peers::record(db, &key)? {
+                let decision = match wifi_peers::record(db, &key)? {
                     Some(true) => return Ok(None),
                     Some(false) if pin == PinStatus::PinnedMatch => {
                         if cancelled() || !wifi_peers::touch(db, &key)? {
                             return Ok(None);
                         }
-                        Stage::Authorized
+                        (Stage::Authorized, approved_phone_id(db, &key))
                     }
-                    _ => Stage::Comparing,
+                    _ => (Stage::Comparing, None),
                 };
                 #[cfg(all(test, target_os = "macos"))]
                 {
@@ -217,7 +221,7 @@ impl Pairing {
                         let _ = pause.release.blocking_recv();
                     }
                 }
-                Ok(Some(stage))
+                Ok(Some(decision))
             })
             .await
             .map_err(|_| WireError::Closed)?
@@ -273,13 +277,14 @@ impl Pairing {
                 }
                 #[cfg(all(test, target_os = "macos"))]
                 pairing.pause_activation(ActivationPoint::AfterAdmission);
+                let approved_peer = approved_phone_id(&proposal, &key);
                 wifi_peers::commit(proposal)?;
-                Ok(Some(Activation::Applied))
+                Ok(Some(Activation::Applied(approved_peer)))
             })
             .await;
         match saved {
             Ok(Some(Activation::ReadPending)) => return Ok(Activation::ReadPending),
-            Ok(Some(Activation::Applied)) => {
+            Ok(Some(Activation::Applied(approved_peer))) => {
                 let _submission = generation.submission.lock().unwrap();
                 let mut live = self.live.lock().unwrap();
                 if generation.admission() != RuntimeAdmission::Closed
@@ -287,7 +292,7 @@ impl Pairing {
                         .filter(|peer| Arc::ptr_eq(&peer.generation, generation))
                 {
                     peer.stage = Stage::Authorized;
-                    return Ok(Activation::Applied);
+                    return Ok(Activation::Applied(approved_peer));
                 }
             }
             _ => {}
@@ -382,6 +387,18 @@ impl Pairing {
     }
 }
 
+fn approved_phone_id(db: &Connection, key: &[u8; 32]) -> Option<Uuid> {
+    // @security: Record the approved identity for trial evidence without changing admission.
+    let id: String = db
+        .query_row(
+            "SELECT device_id FROM wifi_peers WHERE public_key = ?1 AND revoked = 0",
+            [key],
+            |row| row.get(0),
+        )
+        .ok()?;
+    Uuid::parse_str(&id).ok()
+}
+
 fn current(live: &mut Option<LivePeer>, id: Uuid, stage: Stage) -> Option<&mut LivePeer> {
     live.as_mut()
         .filter(|peer| peer.id == id && peer.stage == stage && Instant::now() < peer.expires)
@@ -431,12 +448,12 @@ pub(super) async fn respond_observer<S: PeerStream>(
         });
     }
     let _retire = Retire(&pairing, id, &generation);
-    tokio::select! {
+    let (fresh_approval, approved_peer) = tokio::select! {
         biased;
         _ = &mut retired => return Err(WireError::Closed),
         _ = sleep_until(expires) => return Err(WireError::Timeout),
         result = async {
-            let stage = match channel.next_observer_event(pairing.lookup_stage(id, pin)).await? {
+            let (stage, mut approved_peer) = match channel.next_observer_event(pairing.lookup_stage(id, pin)).await? {
                 ObserverEvent::Ready(stage) => stage?,
                 ObserverEvent::Message(_) => return Err(WireError::Message),
             };
@@ -454,7 +471,8 @@ pub(super) async fn respond_observer<S: PeerStream>(
                 peer.stage = stage;
             }
             channel.send(Message::HostHello).await?;
-            if stage != Stage::Authorized {
+            let fresh_approval = stage != Stage::Authorized;
+            if fresh_approval {
                 channel.send(Message::PairingPending).await?;
                 loop {
                     let message = channel.next_pairing_message().await?;
@@ -472,7 +490,8 @@ pub(super) async fn respond_observer<S: PeerStream>(
                     let finish = pairing.finish(id, &generation, move || check_transport());
                     match channel.next_observer_event(finish).await? {
                         ObserverEvent::Ready(saved) => {
-                            if saved? == Activation::Applied {
+                            if let Activation::Applied(peer) = saved? {
+                                approved_peer = peer;
                                 break;
                             }
                         }
@@ -483,15 +502,22 @@ pub(super) async fn respond_observer<S: PeerStream>(
             if generation.admission() == RuntimeAdmission::Closed {
                 return Err(WireError::Closed);
             }
-            channel.send(Message::HostHello).await
+            channel.send(Message::HostHello).await?;
+            Ok::<_, WireError>((fresh_approval, approved_peer))
         } => result?,
-    }
+    };
     let deadline = channel.lifetime_deadline();
     {
         let mut live = pairing.live.lock().unwrap();
         let peer = current(&mut live, id, Stage::Authorized).ok_or(WireError::Closed)?;
         peer.expires = deadline;
     }
+    observe_host_trust(
+        channel.connection_epoch(),
+        approved_peer,
+        pin,
+        fresh_approval,
+    );
     let admission = || generation.admission();
     tokio::select! {
         biased;
@@ -501,6 +527,38 @@ pub(super) async fn respond_observer<S: PeerStream>(
             pairing.peer_key(id, Stage::Authorized).is_some()
         }) => result,
     }
+}
+
+fn observe_host_trust(
+    connection: [u8; 32],
+    approved_peer: Option<Uuid>,
+    pin: PinStatus,
+    fresh_approval: bool,
+) {
+    #[cfg(target_os = "macos")]
+    if let Some(peer) = approved_peer {
+        let connection_id = format!(
+            "{}{}",
+            Uuid::from_slice(&connection[..16]).unwrap().simple(),
+            Uuid::from_slice(&connection[16..]).unwrap().simple(),
+        );
+        let event = serde_json::json!({
+            "connection_id": connection_id,
+            "approved_phone_id": peer.simple().to_string(),
+            "pin_status": match pin {
+                PinStatus::PinnedMatch => "pinned_match",
+                PinStatus::NeedsHostPin => "needs_host_pin",
+            },
+            "decision": if fresh_approval { "fresh_approval" } else { "existing_approval" },
+        });
+        let message = std::ffi::CString::new(format!("Wi-Fi trial native host trust {event}"))
+            .expect("native trust evidence contains only fixed fields");
+        unsafe {
+            nix::libc::syslog(nix::libc::LOG_NOTICE, c"%s".as_ptr(), message.as_ptr());
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (connection, approved_peer, pin, fresh_approval);
 }
 
 #[cfg(test)]
@@ -528,6 +586,66 @@ pub(super) mod tests {
             _cancel_on_remove: cancel,
         });
         (id, retired)
+    }
+
+    #[tokio::test]
+    async fn w4_pairing_trust_observes_the_approved_identity() {
+        let pairing = Arc::new(Pairing::new(WifiPeerStore::memory()));
+        let generation = Arc::new(ListenerControl::new(None));
+        let key = [2; 32];
+        let expires = Instant::now() + Duration::from_secs(30);
+        let (initial, _retired) = pending_peer(&pairing, &generation, key, expires);
+        let Activation::Applied(Some(approved)) = pairing
+            .finish(initial, &generation, || ReadState::Idle)
+            .await
+            .unwrap()
+        else {
+            panic!("fresh approval did not observe the committed phone ID");
+        };
+        assert_eq!(pairing.paired_phone().await.unwrap(), Some(approved));
+        pairing.retire(initial, &generation);
+
+        for (remote, pin, expected) in [
+            (key, PinStatus::PinnedMatch, Some(approved)),
+            (key, PinStatus::NeedsHostPin, None),
+            ([3; 32], PinStatus::PinnedMatch, None),
+        ] {
+            let (id, _retired) = pending_peer(&pairing, &generation, remote, expires);
+            pairing.live.lock().unwrap().as_mut().unwrap().stage = Stage::Checking;
+            let (stage, observed) = pairing.lookup_stage(id, pin).await.unwrap();
+            assert_eq!(stage == Stage::Authorized, expected.is_some());
+            assert_eq!(observed, expected);
+            pairing.retire(id, &generation);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn w4_pairing_trust_recovers_approved_identity_from_reopened_catalog() {
+        use crate::{catalog::CatalogLane, product_launch::ServiceProfiles};
+
+        let CatalogFixture {
+            db_path,
+            previous,
+            _directory,
+            ..
+        } = CatalogFixture::new().await;
+        let state = db_path.parent().unwrap().to_path_buf();
+        let lane = CatalogLane::start_fixture(move || Ok(state), ServiceProfiles::new(None), None)
+            .await
+            .unwrap();
+        let pairing = Arc::new(Pairing::new(WifiPeerStore::Installed(lane)));
+        let generation = Arc::new(ListenerControl::new(None));
+        let (id, _retired) = pending_peer(
+            &pairing,
+            &generation,
+            CatalogFixture::PREVIOUS_KEY,
+            Instant::now() + Duration::from_secs(30),
+        );
+        pairing.live.lock().unwrap().as_mut().unwrap().stage = Stage::Checking;
+        let (stage, observed) = pairing.lookup_stage(id, PinStatus::PinnedMatch).await.unwrap();
+        assert!(stage == Stage::Authorized);
+        assert_eq!(observed, Some(previous));
     }
 
     #[cfg(target_os = "macos")]
