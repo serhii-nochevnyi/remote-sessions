@@ -1099,9 +1099,10 @@ def validate_phone_samples(observations, phone, report, capture_directory, phone
     observations = unique_records(observations, PHONE_STAGES)
     directory = private_directory(capture_directory)
     validated = {}
-    previous_processes_time = 0
+    previous_receipt_time = 0
     for stage in PHONE_STAGES:
-        retained = decode(read_evidence(retained_phone_path(directory / f"phone-{stage}.json")))
+        receipt_path = retained_phone_path(directory / f"phone-{stage}.json")
+        retained = decode(read_evidence(receipt_path))
         require(json.dumps(retained, sort_keys=True) == json.dumps(observations[stage], sort_keys=True),
                 "Assembled iPhone observation differs from the original collector receipt")
         record = derive_phone_observation(directory, stage, phone, phone_candidate,
@@ -1110,9 +1111,12 @@ def validate_phone_samples(observations, phone, report, capture_directory, phone
                 "Original iPhone collector receipt differs from the retained raw observations")
         exact(record, "device", alias)
         capture_times = record["capture_times_unix_us"]
-        require(previous_processes_time < capture_times["apps.json"],
+        require(previous_receipt_time < capture_times["apps.json"],
                 f"iPhone observations for {stage} overlap or precede the previous stage")
-        previous_processes_time = capture_times["processes.json"]
+        receipt_time = phone_evidence_time(receipt_path)
+        require(capture_times["processes.json"] <= receipt_time,
+                f"The iPhone running-process sample for {stage} follows its collector receipt")
+        previous_receipt_time = receipt_time
         validated[stage] = record
     for _, key in PHONE_OBSERVATIONS.values():
         require(len({record[key] for record in validated.values()}) == len(PHONE_STAGES),
@@ -1441,6 +1445,10 @@ def retained_phone_path(path):
         raise Hold(f"Missing or non-private retained iPhone file: {path.name}") from error
 
 
+def phone_evidence_time(path):
+    return path.stat().st_mtime_ns // 1000
+
+
 def devicectl_result(capture, path, kind):
     info = field(capture, "info")
     exact(info, "commandType", f"devicectl.device.{kind}")
@@ -1461,7 +1469,7 @@ def read_phone_capture(directory, stage, suffix, retained):
     digest = hashlib.sha256(data).hexdigest()
     if retained is not None:
         match_hash(digest, field(retained, key), 32, f"{stage} {kind} SHA-256")
-    return devicectl_result(decode(data), path, kind), digest, path.stat().st_mtime_ns // 1000
+    return devicectl_result(decode(data), path, kind), digest, phone_evidence_time(path)
 
 
 def phone_file_url(value):
@@ -1506,7 +1514,7 @@ def phone_signing_evidence(directory, stage, app, phone, candidate, device, pid,
     team, cdhash = app.get("teamIdentifier"), app.get("cdHash")
     arm64 = app.get("architecture") == "arm64"
     if arm64 and team is not None and cdhash is not None:
-        return {"team": team, "cdhash": cdhash, "signature_method": "devicectl device info apps arm64"}
+        return {"team": team, "cdhash": cdhash, "signature_method": "devicectl device info apps arm64"}, {}
 
     receipt_path = retained_phone_path(phone_capture_path(directory, stage, "lldb.json"))
     executable = retained_phone_path(phone_capture_path(directory, stage, "lldb.arm64"))
@@ -1537,10 +1545,11 @@ def phone_signing_evidence(directory, stage, app, phone, candidate, device, pid,
         require(team == signature["team"], "Device inventory and LLDB signing team differ")
     if arm64 and cdhash is not None:
         match_hash(cdhash, signature["cdhash"], 20, "device inventory and LLDB arm64 CDHash")
-    return {"team": signature["team"], "cdhash": signature["cdhash"],
-            "signature_method": "LLDB SBProcess.ReadMemory + codesign arm64",
-            "device_executable_sha256": digest, "lldb_receipt_sha256": receipt_digest,
-            "detached_before_trial": True}
+    return ({"team": signature["team"], "cdhash": signature["cdhash"],
+             "signature_method": "LLDB SBProcess.ReadMemory + codesign arm64",
+             "device_executable_sha256": digest, "lldb_receipt_sha256": receipt_digest,
+             "detached_before_trial": True},
+            {"lldb.arm64": phone_evidence_time(executable), "lldb.json": phone_evidence_time(receipt_path)})
 
 
 def derive_phone_observation(directory, stage, phone, candidate, xcode, *, retained=None, capture_processes=None):
@@ -1562,8 +1571,8 @@ def derive_phone_observation(directory, stage, phone, candidate, xcode, *, retai
             and launch_path.name == phone_executable_name(field(phone, "executable"))
             and str(app_path).startswith("/private/var/containers/Bundle/Application/"),
             "The launch did not name the reported installed iPhone app")
-    signature = phone_signing_evidence(directory, stage, app, phone, candidate, device, pid, launch_path,
-                                       launch_digest, retained)
+    signature, signature_times = phone_signing_evidence(directory, stage, app, phone, candidate, device, pid,
+                                                        launch_path, launch_digest, retained)
     if capture_processes is not None:
         capture_processes(device)
     live, processes_digest, processes_time = read_phone_capture(directory, stage, "processes.json", retained)
@@ -1575,7 +1584,10 @@ def derive_phone_observation(directory, stage, phone, candidate, xcode, *, retai
     require(len(running) == 1 and positive(field(running[0], "processIdentifier"), "running PID") == pid
             and phone_file_url(field(running[0], "executable")) == launch_path,
             "The installed app launch changed during observation")
-    require(0 < inventory_time <= launch_time <= processes_time,
+    capture_times = {"apps.json": inventory_time, "launch.json": launch_time,
+                     **signature_times, "processes.json": processes_time}
+    times = list(capture_times.values())
+    require(0 < inventory_time and times == sorted(times),
             f"iPhone captures for {stage} are out of observation order")
 
     record = {
@@ -1584,8 +1596,7 @@ def derive_phone_observation(directory, stage, phone, candidate, xcode, *, retai
         "physical": True, "xcode": string(xcode, "Xcode version"),
         "launch_pid": pid, "launch_identity": launch_digest,
         "inventory_sha256": inventory_digest, "processes_sha256": processes_digest,
-        "capture_times_unix_us": {"apps.json": inventory_time, "launch.json": launch_time,
-                                  "processes.json": processes_time},
+        "capture_times_unix_us": capture_times,
         "inventory_method": "devicectl device info apps",
         "launch_method": "devicectl device process launch + device info processes",
         **signature,
@@ -1900,13 +1911,16 @@ def retain_fixture_phone_captures(directory, manifest, report, *, lldb_stages=()
     records = []
     capture_time_ns = 1_700_000_000_000_000_000
 
-    def capture_file(path, kind, result):
+    def stamp_capture(path):
         nonlocal capture_time_ns
+        capture_time_ns += 1_000_000_000
+        os.utime(path, ns=(capture_time_ns, capture_time_ns))
+
+    def capture_file(path, kind, result):
         digest = write_private(path, {"info": {"commandType": f"devicectl.device.{kind}", "outcome": "success",
                                                "arguments": ["--device", device, "--json-output", str(path)]},
                                       "result": {"deviceIdentifier": device, **result}})
-        capture_time_ns += 1_000_000_000
-        os.utime(path, ns=(capture_time_ns, capture_time_ns))
+        stamp_capture(path)
         return digest
 
     for stage, pid in zip(PHONE_STAGES, (11, 12, 12)):
@@ -1925,11 +1939,13 @@ def retain_fixture_phone_captures(directory, manifest, report, *, lldb_stages=()
             binary_path = phone_capture_path(directory, stage, "lldb.arm64")
             binary_path.touch(mode=0o600)
             binary_path.write_bytes(exported)
+            stamp_capture(binary_path)
             receipt_path = phone_capture_path(directory, stage, "lldb.json")
             write_private(receipt_path, {"stage": stage, "device_identifier": device, "pid": pid,
                                          "executable_path": executable, "launch_sha256": launch_digest,
                                          "size": len(exported), "sha256": sha256(binary_path),
                                          "method": PHONE_EXPORT_METHOD, "detached": True})
+            stamp_capture(receipt_path)
 
         def capture_tool(*argv):
             if argv == ("/usr/bin/xcodebuild", "-version"):
@@ -1945,6 +1961,7 @@ def retain_fixture_phone_captures(directory, manifest, report, *, lldb_stages=()
                                   phone_candidate=candidate)
         with patch(f"{__name__}.output", side_effect=capture_tool):
             collect_phone(args, manifest)
+        stamp_capture(normalized_path)
         records.append(load(normalized_path))
 
     first, after, _ = records
@@ -2429,6 +2446,14 @@ class TrialTests(unittest.TestCase):
                     validate(changed)
 
                 receipt = phone_capture_path(directory, "after_relaunch", "lldb.json")
+                binary = phone_capture_path(directory, "after_relaunch", "lldb.arm64")
+                earlier_time = launch.stat().st_mtime_ns
+                live_time = phone_capture_path(directory, "after_relaunch", "processes.json").stat().st_mtime_ns
+                for path, timestamp in ((binary, earlier_time), (receipt, live_time + 1_000_000_000)):
+                    with (self.subTest(signature_file=path.name),
+                          replace_fixture_evidence(path, path.read_bytes(), mtime_ns=timestamp),
+                          self.assertRaisesRegex(Hold, "out of observation order")):
+                        validate()
                 for key, wrong in (("stage", "claude"), ("pid", 99), ("device_identifier", "0" * 36),
                                    ("executable_path", "/another/path"), ("launch_sha256", "0" * 64),
                                    ("size", 1), ("sha256", "0" * 64), ("detached", False)):
@@ -2475,6 +2500,16 @@ class TrialTests(unittest.TestCase):
                 validate_evidence(owner_report, manifest, observations, mac_samples, denial, mac_captures, directory)
 
             validate()
+            previous_receipt = directory / "phone-claude.json"
+            previous_launch = phone_capture_path(directory, "claude", "launch.json")
+            following_inventory = phone_capture_path(directory, "after_relaunch", "apps.json")
+            for boundary, reason in ((previous_launch, "follows its collector receipt"),
+                                     (following_inventory, "overlap or precede the previous stage")):
+                with (self.subTest(receipt_time_from=boundary.name),
+                      replace_fixture_evidence(previous_receipt, previous_receipt.read_bytes(),
+                                               mtime_ns=boundary.stat().st_mtime_ns),
+                      self.assertRaisesRegex(Hold, reason)):
+                    validate()
             for index, stage in enumerate(PHONE_STAGES):
                 other = PHONE_STAGES[(index + 1) % len(PHONE_STAGES)]
                 receipt = directory / f"phone-{stage}.json"
