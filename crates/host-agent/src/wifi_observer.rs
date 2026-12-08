@@ -1,6 +1,6 @@
 use crate::{
     catalog::{CatalogLane, ServerGeneration},
-    engine::{Engine, TtyIdentity, tty_identity, wifi_client_start},
+    engine::{Engine, TtyIdentity, WifiPublicationFence, tty_identity, wifi_client_start},
     model::{CommittedGeometry, TerminalSize, TerminalTarget},
     terminal_attachment::{AttachmentSpec, LaunchedAttachment, poll_child, pty_size},
     wifi_listener::RuntimeAdmission,
@@ -168,6 +168,15 @@ pub(super) trait ObserverAuthority: Send + Sync + 'static {
         client: &ObserverClient,
     ) -> impl Future<Output = Result<ProvenObserver>> + Send;
 
+    fn publication_attachment(
+        &self,
+        target: ManagedTarget,
+        client: &ObserverClient,
+        _new_view: bool,
+    ) -> impl Future<Output = Result<(ProvenObserver, Option<WifiPublicationFence>)>> + Send {
+        async move { Ok((self.resolve_attachment(target, client).await?, None)) }
+    }
+
     fn verify_writer_binding(
         &self,
         target: ManagedTarget,
@@ -247,6 +256,20 @@ impl ObserverAuthority for InstalledObserver {
         self.engine
             .wifi_observer_target(&self.catalog, target, Some(client))
             .await
+    }
+
+    async fn publication_attachment(
+        &self,
+        target: ManagedTarget,
+        client: &ObserverClient,
+        new_view: bool,
+    ) -> Result<(ProvenObserver, Option<WifiPublicationFence>)> {
+        ensure!(self.listener_live(), "Reviewed Wi-Fi listener unavailable");
+        let (proof, fence) = self
+            .engine
+            .wifi_observer_publication(&self.catalog, target, client, new_view)
+            .await?;
+        Ok((proof, Some(fence)))
     }
 
     async fn verify_writer_binding(
@@ -500,8 +523,8 @@ impl Connection {
                 if self.view.is_some() {
                     return Ok(status(None, ObserverStatus::Busy));
                 }
-                match attach(authority, target, self.retired.clone()).await {
-                    Ok(view) => {
+                match attach_fenced(authority, target, self.retired.clone()).await {
+                    Ok((view, _fence)) => {
                         let scope = view.scope;
                         let TerminalSize { cols, rows } = view.proof.committed.size;
                         self.view = Some(view);
@@ -546,23 +569,10 @@ impl Connection {
         authority: &impl ObserverAuthority,
         output: Option<GridOutput>,
     ) -> Result<(Option<ObserverMessage>, Option<ObserverMessage>), WireError> {
-        let Some(output) = output else {
+        if output.is_none() {
             return Ok((Some(self.retire_view()?), None));
-        };
-        let boundary = self.reconcile_geometry(authority).await?;
-        let Some(view) = self.view.as_mut().filter(|view| {
-            view.grid.generation == output.generation && view.proof.committed == output.committed
-        }) else {
-            return Ok((boundary, None));
-        };
-        Ok((
-            boundary,
-            Some(ObserverMessage::TerminalOutput {
-                scope: view.scope,
-                sequence: view.next_sequence()?,
-                bytes: output.bytes,
-            }),
-        ))
+        }
+        self.geometry_output(authority, output).await
     }
 
     fn retire_view(&mut self) -> Result<ObserverMessage, WireError> {
@@ -592,20 +602,45 @@ impl Connection {
         &mut self,
         authority: &impl ObserverAuthority,
     ) -> Result<Option<ObserverMessage>, WireError> {
+        Ok(self.geometry_output(authority, None).await?.0)
+    }
+
+    async fn geometry_output(
+        &mut self,
+        authority: &impl ObserverAuthority,
+        output: Option<GridOutput>,
+    ) -> Result<(Option<ObserverMessage>, Option<ObserverMessage>), WireError> {
         let view = self.view.as_mut().ok_or(WireError::Closed)?;
         if !view.grid.overflow.load(Ordering::Acquire)
-            && let Some(fresh) = view.reconcile_attachment(authority).await
+            && let Ok((fresh, fence)) = authority
+                .publication_attachment(view.target, &view.client, false)
+                .await
+            && view.proof.matches_attachment(&fresh)
             && !view.grid.overflow.load(Ordering::Acquire)
             && view.client.verify_pty(view.proof.committed.size).is_ok()
         {
             view.grid_due = Instant::now() + GRID_POLL;
             if view.proof.committed == fresh.committed {
-                return Ok(None);
+                let bytes = output
+                    .filter(|output| {
+                        output.generation == view.grid.generation
+                            && output.committed == fresh.committed
+                    })
+                    .map(|output| {
+                        Ok::<_, WireError>(ObserverMessage::TerminalOutput {
+                            scope: view.scope,
+                            sequence: view.next_sequence()?,
+                            bytes: output.bytes,
+                        })
+                    })
+                    .transpose()?;
+                return Ok((None, bytes));
             }
+            drop(fence);
             // A fresh ignore-size PTY supplies the new grid's full redraw. The
             // old PTY and its queue can still contain unread, partial output.
             if fresh.committed.revision > view.proof.committed.revision
-                && let Ok(open) = open_verified(authority, view.target).await
+                && let Ok((open, _fence)) = open_verified(authority, view.target, false).await
                 && view.proof.same_target(&open.proof)
                 && (open.proof.committed == fresh.committed
                     || open.proof.committed.revision > fresh.committed.revision)
@@ -622,38 +657,55 @@ impl Connection {
                     );
                     view.client = open.client;
                     view.proof = open.proof;
-                    return Ok(Some(ObserverMessage::ViewGeometry {
-                        scope: view.scope,
-                        sequence: view.next_sequence()?,
-                        cols,
-                        rows,
-                    }));
+                    return Ok((
+                        Some(ObserverMessage::ViewGeometry {
+                            scope: view.scope,
+                            sequence: view.next_sequence()?,
+                            cols,
+                            rows,
+                        }),
+                        None,
+                    ));
                 }
             }
         }
-        Ok(Some(self.retire_view()?))
+        Ok((Some(self.retire_view()?), None))
     }
 }
 
+async fn attach_fenced(
+    authority: &impl ObserverAuthority,
+    target: ManagedTarget,
+    retired: watch::Receiver<()>,
+) -> Result<(View, Option<WifiPublicationFence>)> {
+    let (open, fence) = open_verified(authority, target, true).await?;
+    let view = View::start(
+        target,
+        open,
+        retired,
+        authority.writer_submission().cloned(),
+    );
+    Ok((view, fence))
+}
+
+#[cfg(test)]
 async fn attach(
     authority: &impl ObserverAuthority,
     target: ManagedTarget,
     retired: watch::Receiver<()>,
 ) -> Result<View> {
-    Ok(View::start(
-        target,
-        open_verified(authority, target).await?,
-        retired,
-        authority.writer_submission().cloned(),
-    ))
+    Ok(attach_fenced(authority, target, retired).await?.0)
 }
 
 async fn open_verified(
     authority: &impl ObserverAuthority,
     target: ManagedTarget,
-) -> Result<OpenObserver> {
+    new_view: bool,
+) -> Result<(OpenObserver, Option<WifiPublicationFence>)> {
     let mut open = authority.open(target).await?;
-    let fresh = authority.resolve_attachment(target, &open.client).await?;
+    let (fresh, fence) = authority
+        .publication_attachment(target, &open.client, new_view)
+        .await?;
     ensure!(
         open.proof.terminal.runtime_id.as_bytes() == &target.runtime_id
             && open.proof.matches_attachment(&fresh)
@@ -662,7 +714,7 @@ async fn open_verified(
     );
     open.client.verify_pty(fresh.committed.size)?;
     open.proof = fresh;
-    Ok(open)
+    Ok((open, fence))
 }
 
 fn status(scope: Option<ObserverScope>, status: ObserverStatus) -> ObserverMessage {
@@ -1005,8 +1057,9 @@ enum WriterEvent<T> {
 mod tests {
     use super::*;
     use crate::{
-        catalog::WifiPeerStore,
-        model::{ResizeEpoch, ResizeIntent},
+        catalog::{StopDisposition, StopWitness, WifiPeerStore},
+        engine::tests::wifi_history_catalog_fixture,
+        model::{ResizeEpoch, ResizeIntent, StopIdentity},
         w4_review_gate::tests::{activate, fixture_gate},
         wifi_listener::{Connections, ListenerControl},
         wifi_pairing::{Pairing, respond_observer},
@@ -1100,6 +1153,7 @@ mod tests {
         views: Mutex<FixtureViews>,
         writer: Option<Arc<Engine>>,
         writer_publication: Option<InstalledObserver>,
+        observer_publication: Option<(Engine, CatalogLane)>,
         listener: Arc<ListenerControl>,
     }
 
@@ -1211,6 +1265,7 @@ mod tests {
                 views: Mutex::default(),
                 writer: None,
                 writer_publication: None,
+                observer_publication: None,
                 listener: Arc::new(ListenerControl::new(None)),
             }))
         }
@@ -1225,6 +1280,24 @@ mod tests {
                     .with_wifi_writer_fixture(&state.proof, send),
             ));
             self
+        }
+
+        async fn with_observer_publication(mut self) -> (Self, tempfile::TempDir) {
+            let state = Arc::get_mut(&mut self.0).unwrap();
+            let (temp, catalog) = wifi_history_catalog_fixture(
+                Uuid::from_bytes(state.target.session_id),
+                &state.proof.terminal,
+                state.proof.server,
+            )
+            .await;
+            let engine = Engine::new("unused-tmux".into(), "unused-socket".into())
+                .with_wifi_observer_fixture(&state.proof);
+            state.observer_publication = Some((engine, catalog));
+            state.client_start.store(
+                wifi_client_start(std::process::id()).unwrap() as usize,
+                Ordering::SeqCst,
+            );
+            (self, temp)
         }
 
         fn mac_view(&self, target: ManagedTarget) -> MacAttachment {
@@ -1308,6 +1381,9 @@ mod tests {
 
     impl ObserverAuthority for Fixture {
         async fn inventory(&self, after: Option<Uuid>) -> Result<InventoryPage> {
+            if let Some((engine, catalog)) = &self.0.observer_publication {
+                return engine.wifi_inventory(catalog, after).await;
+            }
             self.0.inventory_calls.fetch_add(1, Ordering::SeqCst);
             let start = after.map_or(0, |id| {
                 self.0
@@ -1342,12 +1418,13 @@ mod tests {
                 _slave: pair.slave,
             };
             let tty = pair.master.tty_name().context("Fixture PTY unavailable")?;
-            let (pid, start) = if self.0.writer_publication.is_some() {
-                let pid = std::process::id();
-                (pid, wifi_client_start(pid)?)
-            } else {
-                (44, 5)
-            };
+            let (pid, start) =
+                if self.0.writer_publication.is_some() || self.0.observer_publication.is_some() {
+                    let pid = std::process::id();
+                    (pid, wifi_client_start(pid)?)
+                } else {
+                    (44, 5)
+                };
             let client = ObserverClient {
                 pid,
                 device: tty_identity(&fs::symlink_metadata(&tty)?)?,
@@ -1374,6 +1451,21 @@ mod tests {
             let proof = self.resolve(target).await?;
             self.verify_client(client, &proof)?;
             Ok(proof)
+        }
+
+        async fn publication_attachment(
+            &self,
+            target: ManagedTarget,
+            client: &ObserverClient,
+            new_view: bool,
+        ) -> Result<(ProvenObserver, Option<WifiPublicationFence>)> {
+            if let Some((engine, catalog)) = &self.0.observer_publication {
+                let (proof, fence) = engine
+                    .wifi_observer_publication(catalog, target, client, new_view)
+                    .await?;
+                return Ok((proof, Some(fence)));
+            }
+            Ok((self.resolve_attachment(target, client).await?, None))
         }
 
         async fn verify_writer_binding(
@@ -1639,6 +1731,277 @@ mod tests {
     async fn wait_until(test: impl Fn() -> bool) {
         while !test() {
             tokio::time::sleep(PTY_POLL).await;
+        }
+    }
+
+    fn publication_connection(retired: watch::Receiver<()>) -> Connection {
+        Connection {
+            peer: ControlPeer {
+                key: [0; 32],
+                epoch: [0; 32],
+            },
+            retired,
+            read_fence: None,
+            continuation: None,
+            view: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn w4_observer_publication_fences_armed_stop() {
+        let (fixture, _temp) = Fixture::new().with_observer_publication().await;
+        let (engine, catalog) = fixture.0.observer_publication.as_ref().unwrap();
+        let target = fixture.0.target;
+        let runtime_id = Uuid::from_bytes(target.runtime_id);
+        let session_id = Uuid::from_bytes(target.session_id);
+        let attempt = catalog
+            .run(move |db, _| {
+                Ok(db
+                    .managed_history_exact(session_id, runtime_id)?
+                    .unwrap()
+                    .operation
+                    .unwrap()
+                    .launched_identity()
+                    .unwrap())
+            })
+            .await
+            .unwrap();
+        let witness = StopWitness {
+            agent_epoch: Uuid::new_v4(),
+            generation: fixture.0.proof.server,
+            terminal: fixture.0.proof.terminal.clone(),
+            attempt: Some(attempt),
+        };
+        let stop = StopIdentity {
+            mutation_id: Uuid::new_v4(),
+            session_id,
+            runtime_id,
+        };
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let list = ObserverMessage::ListManagedSessions { cursor: None };
+        let attach = ObserverMessage::AttachObserver { target };
+        let (_live, retired) = watch::channel(());
+        let mut inventory = publication_connection(retired.clone());
+        let mut observer = publication_connection(retired);
+        let assert_inventory = |reply, state, runtime_id| {
+            assert_eq!(
+                reply,
+                ObserverMessage::SessionInventory {
+                    rows: vec![ManagedSession {
+                        session_id: target.session_id,
+                        runtime_id,
+                        provider: ManagedProvider::Codex,
+                        state,
+                    }],
+                    next_cursor: None,
+                }
+            );
+        };
+
+        assert_inventory(
+            inventory
+                .dispatch(&fixture, list.clone(), deadline)
+                .await
+                .unwrap(),
+            ManagedState::Running,
+            Some(target.runtime_id),
+        );
+        assert!(matches!(
+            observer.dispatch(&fixture, attach.clone(), deadline).await.unwrap(),
+            ObserverMessage::ViewAttached { target: attached, .. } if attached == target
+        ));
+        observer.view.take();
+
+        let (sampled, publish) = engine.pause_wifi_publication(3);
+        let admitted = engine.stops.admit().unwrap();
+        let arm = async {
+            sampled.wait().await;
+            let lane = engine.hold_runtime_lane_fixture(runtime_id).await;
+            let dispatch = catalog
+                .arm_stop(stop, witness.clone(), &admitted, deadline)
+                .await
+                .unwrap()
+                .unwrap();
+            engine.resume_wifi_publication();
+            publish.wait().await;
+            (lane, dispatch)
+        };
+        let (page, view, (lane, dispatch)) = timeout_at(deadline, async {
+            tokio::join!(
+                inventory.dispatch(&fixture, list.clone(), deadline),
+                observer.dispatch(&fixture, attach.clone(), deadline),
+                arm,
+            )
+        })
+        .await
+        .unwrap();
+        assert_inventory(page.unwrap(), ManagedState::Unavailable, None);
+        assert_eq!(view.unwrap(), status(None, ObserverStatus::Unavailable));
+        assert!(observer.view.is_none());
+        assert_eq!(fixture.0.reads.load(Ordering::SeqCst), 0);
+
+        // A durable unresolved Stop also withholds liveness between callers.
+        drop(lane);
+        assert_inventory(
+            inventory
+                .dispatch(&fixture, list.clone(), deadline)
+                .await
+                .unwrap(),
+            ManagedState::Unavailable,
+            None,
+        );
+        assert_eq!(
+            observer
+                .dispatch(&fixture, attach.clone(), deadline)
+                .await
+                .unwrap(),
+            status(None, ObserverStatus::Unavailable),
+        );
+        assert!(dispatch.abandon().await.unwrap());
+        assert_inventory(
+            inventory
+                .dispatch(&fixture, list.clone(), deadline)
+                .await
+                .unwrap(),
+            ManagedState::Running,
+            Some(target.runtime_id),
+        );
+        assert!(matches!(
+            observer
+                .dispatch(&fixture, attach.clone(), deadline)
+                .await
+                .unwrap(),
+            ObserverMessage::ViewAttached { .. }
+        ));
+        observer.view.take();
+
+        // A settled Stop preserves the catalog's Exited outcome.
+        let stopped = StopIdentity {
+            mutation_id: Uuid::new_v4(),
+            ..stop
+        };
+        let lane = engine.hold_runtime_lane_fixture(runtime_id).await;
+        assert!(
+            catalog
+                .arm_stop(stopped, witness.clone(), &admitted, deadline)
+                .await
+                .unwrap()
+                .unwrap()
+                .dispatched()
+                .wait_for_settlement(StopDisposition::Witnessed)
+                .await
+                .unwrap()
+        );
+        assert!(
+            catalog
+                .run(move |db, _| {
+                    db.advance_stop(
+                        stopped,
+                        &witness,
+                        StopDisposition::Witnessed,
+                        StopDisposition::Stopped,
+                    )
+                })
+                .await
+                .unwrap()
+        );
+        drop(lane);
+        assert_inventory(
+            inventory.dispatch(&fixture, list, deadline).await.unwrap(),
+            ManagedState::Exited,
+            Some(target.runtime_id),
+        );
+        assert_eq!(
+            observer.dispatch(&fixture, attach, deadline).await.unwrap(),
+            status(None, ObserverStatus::Unavailable),
+        );
+        assert!(observer.view.is_none());
+    }
+
+    #[tokio::test]
+    async fn w4_observer_publication_fences_resize() {
+        let (fixture, _temp) = Fixture::new().with_observer_publication().await;
+        let (engine, _) = fixture.0.observer_publication.as_ref().unwrap();
+        let target = fixture.0.target;
+        let (_live, retired) = watch::channel(());
+        let mut connection = publication_connection(retired);
+        let attached = connection
+            .dispatch(
+                &fixture,
+                ObserverMessage::AttachObserver { target },
+                Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        let ObserverMessage::ViewAttached { scope, .. } = attached else {
+            panic!("expected initial View, got {attached:?}");
+        };
+        let resized = TerminalSize { cols: 90, rows: 27 };
+        for (index, sizes) in [vec![resized], vec![GRID, resized]].into_iter().enumerate() {
+            fixture.emit(target, b"old grid in flight");
+            fixture.emit(target, b"old grid still queued");
+            let output = &mut connection.view.as_mut().unwrap().grid.output;
+            timeout(Duration::from_secs(1), wait_until(|| output.len() == 2))
+                .await
+                .unwrap();
+            let old = output.try_recv().unwrap();
+            assert_eq!(old.bytes, b"old grid in flight");
+            assert_eq!(output.len(), 1);
+            let (sampled, publish) = engine.pause_wifi_publication(2);
+            let resize = async {
+                sampled.wait().await;
+                for size in sizes {
+                    fixture.commit_grid(size);
+                    let committed = *fixture.0.committed_grid.lock().unwrap();
+                    engine.commit_wifi_observer_grid_fixture(committed).await;
+                }
+                engine.resume_wifi_publication();
+                publish.wait().await;
+            };
+            let (result, ()) = timeout(Duration::from_secs(4), async {
+                tokio::join!(connection.output(&fixture, Some(old)), resize)
+            })
+            .await
+            .unwrap();
+            let sequence = 2 * index as u64 + 1;
+            assert_eq!(
+                result.unwrap(),
+                (
+                    Some(ObserverMessage::ViewGeometry {
+                        scope,
+                        sequence,
+                        cols: resized.cols,
+                        rows: resized.rows,
+                    }),
+                    None
+                )
+            );
+            timeout(
+                Duration::from_secs(1),
+                wait_until(|| fixture.cleanups().len() == index + 1),
+            )
+            .await
+            .unwrap();
+            fixture.emit(target, b"fresh redraw");
+            let view = connection.view.as_mut().unwrap();
+            assert_eq!(view.target, target);
+            assert_eq!(view.scope, scope);
+            let redraw = timeout(Duration::from_secs(1), view.grid.output.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(redraw.committed.revision, if index == 0 { 1 } else { 3 });
+            assert_eq!(
+                connection.output(&fixture, Some(redraw)).await.unwrap(),
+                (
+                    None,
+                    Some(ObserverMessage::TerminalOutput {
+                        scope,
+                        sequence: sequence + 1,
+                        bytes: b"fresh redraw".to_vec(),
+                    })
+                )
+            );
         }
     }
 

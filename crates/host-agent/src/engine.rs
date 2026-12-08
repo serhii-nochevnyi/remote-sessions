@@ -68,6 +68,8 @@ pub struct Engine {
     paste_test: PasteTest,
     #[cfg(test)]
     wifi_writer_fixture: Option<WifiWriterFixture>,
+    #[cfg(test)]
+    wifi_observer_fixture: Option<Mutex<Option<WifiPublicationPause>>>,
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) stop_after_arm: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     #[cfg(all(test, target_os = "macos"))]
@@ -314,6 +316,14 @@ struct ResizeLane {
     pending_paste: Option<PendingPaste>,
     paste_quarantines: Vec<PasteScope>,
 }
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) struct WifiPublicationFence {
+    _lane: tokio::sync::OwnedMutexGuard<ResizeLane>,
+}
+
+#[cfg(test)]
+type WifiPublicationPause = (Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>);
 
 struct PendingPaste {
     binding: PasteBinding,
@@ -1405,7 +1415,7 @@ pub(super) fn verify_wifi_client_sample(
             committed.size.rows
         )
     });
-    let mut matched = false;
+    let mut matched = None;
     for line in sample.lines() {
         let mut fields = line.splitn(7, '|');
         let observed_pid = fields.next().unwrap_or_default();
@@ -1413,29 +1423,36 @@ pub(super) fn verify_wifi_client_sample(
         if observed_pid != pid && Path::new(observed_tty) != client.tty {
             continue;
         }
+        let session = fields.next();
+        let window = fields.next();
+        let pane = fields.next();
+        let flags = fields.next();
+        let sample = fields.next().unwrap_or_default();
+        let (server_sample, grid_matches) = match &grid {
+            Some(expected) => {
+                let (separator, _) = sample
+                    .match_indices('|')
+                    .nth(2)
+                    .context("Observer tmux grid proof missing")?;
+                let (server, actual) = sample.split_at(separator);
+                (server, actual == expected)
+            }
+            None => (sample, true),
+        };
         ensure!(
-            !matched
+            matched.is_none()
                 && observed_pid == pid
                 && Path::new(observed_tty) == client.tty
-                && fields.next() == Some(target.session.as_str())
-                && fields.next() == Some(target.window.as_str())
-                && fields.next() == Some(target.pane.as_str())
-                && fields
-                    .next()
-                    .is_some_and(|flags| flags.split(',').any(|flag| flag == "ignore-size"))
-                && fields
-                    .next()
-                    .and_then(|sample| match &grid {
-                        Some(expected) => sample.strip_suffix(expected.as_str()),
-                        None => Some(sample),
-                    })
-                    .and_then(generation)
-                    == Some(server),
+                && session == Some(target.session.as_str())
+                && window == Some(target.window.as_str())
+                && pane == Some(target.pane.as_str())
+                && flags.is_some_and(|flags| flags.split(',').any(|flag| flag == "ignore-size"))
+                && generation(server_sample) == Some(server),
             "Observer tmux client attachment changed"
         );
-        matched = true;
+        matched = Some(grid_matches);
     }
-    Ok(matched)
+    Ok(matched.unwrap_or(false))
 }
 
 fn pane_identity(fields: &[&str]) -> Option<PaneIdentity> {
@@ -1921,6 +1938,8 @@ impl Engine {
             paste_test: PasteTest::default(),
             #[cfg(test)]
             wifi_writer_fixture: None,
+            #[cfg(test)]
+            wifi_observer_fixture: None,
             #[cfg(all(test, target_os = "macos"))]
             stop_after_arm: None,
             #[cfg(all(test, target_os = "macos"))]
@@ -1981,6 +2000,56 @@ impl Engine {
             .expect("Wi-Fi writer fixture")
             .client_sample = Some(sample);
         self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_wifi_observer_fixture(
+        mut self,
+        proof: &crate::wifi_observer::ProvenObserver,
+    ) -> Self {
+        self = self.with_wifi_writer_fixture(proof, |_| panic!("unexpected writer command"));
+        self.wifi_observer_fixture = Some(Mutex::new(None));
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn pause_wifi_publication(&self, participants: usize) -> WifiPublicationPause {
+        let pause = (
+            Arc::new(tokio::sync::Barrier::new(participants)),
+            Arc::new(tokio::sync::Barrier::new(participants)),
+        );
+        *self.wifi_observer_fixture.as_ref().unwrap().lock().unwrap() = Some(pause.clone());
+        pause
+    }
+
+    #[cfg(test)]
+    pub(super) fn resume_wifi_publication(&self) {
+        self.wifi_observer_fixture
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .take();
+    }
+
+    #[cfg(test)]
+    async fn pause_after_wifi_proof(&self) {
+        let pause = self
+            .wifi_observer_fixture
+            .as_ref()
+            .and_then(|pause| pause.lock().unwrap().clone());
+        if let Some((sampled, publish)) = pause {
+            sampled.wait().await;
+            publish.wait().await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn commit_wifi_observer_grid_fixture(&self, committed: CommittedGeometry) {
+        let read = &self.wifi_writer_fixture.as_ref().unwrap().read;
+        let runtime = read.lock().unwrap().target.runtime_id;
+        let _lane = self.lane(runtime).lock_owned().await;
+        read.lock().unwrap().committed = committed;
     }
 
     #[cfg(test)]
@@ -2214,7 +2283,7 @@ impl Engine {
             .clone()
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     pub(crate) async fn hold_runtime_lane_fixture(&self, runtime: Uuid) -> impl Send + use<> {
         self.lane(runtime).lock_owned().await
     }
@@ -3695,10 +3764,22 @@ impl Engine {
         let attempt = operation
             .launched_identity()
             .context("Managed launch unresolved")?;
-        let observed = self.observe_history_attempt(operation, &attempt).await?;
-        let read = self
-            .prove_history_live(operation, &observed.runtime)
-            .await?;
+        let read = async {
+            #[cfg(test)]
+            if self.wifi_observer_fixture.is_some() {
+                let read = self
+                    .geometry(attempt.runtime_id, &attempt.pane.pane)
+                    .await?;
+                ensure!(
+                    read.server == operation.generation,
+                    "Fixture generation changed"
+                );
+                return Ok(read);
+            }
+            let observed = self.observe_history_attempt(operation, &attempt).await?;
+            self.prove_history_live(operation, &observed.runtime).await
+        }
+        .await?;
         ensure!(
             record
                 .stop
@@ -3758,7 +3839,7 @@ impl Engine {
                 Some(current) if record.same_runtime_proof(&current) => {
                     if current.row.observation == HistoryObservation::ConfirmedExited {
                         HistoryObservation::ConfirmedExited
-                    } else if !intervening_stop && record.stop == current.stop {
+                    } else if !intervening_stop && record.stop.is_none() && current.stop.is_none() {
                         record.row.observation
                     } else {
                         HistoryObservation::Unavailable
@@ -3815,6 +3896,10 @@ impl Engine {
                 record.row.observation = HistoryObservation::Running;
             }
         }
+        #[cfg(test)]
+        self.pause_after_wifi_proof().await;
+        // A busy Runtime can still contribute a confirmed exit from the journal.
+        let _publication = self.fence_wifi_inventory(&mut records);
         timeout_at(
             deadline,
             Self::reconcile_wifi_history(catalog, &mut records),
@@ -3847,6 +3932,24 @@ impl Engine {
                 .map(Uuid::try_parse)
                 .transpose()?,
         })
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn fence_wifi_inventory(&self, records: &mut [HistoryRecord]) -> Vec<WifiPublicationFence> {
+        records
+            .iter_mut()
+            .filter(|record| record.row.observation == HistoryObservation::Running)
+            .filter_map(|record| {
+                if let Some(runtime) = record.row.runtime_id
+                    && let Ok(lane) = self.lane(runtime).try_lock_owned()
+                {
+                    Some(WifiPublicationFence { _lane: lane })
+                } else {
+                    record.row.observation = HistoryObservation::Unavailable;
+                    None
+                }
+            })
+            .collect()
     }
 
     #[cfg(any(target_os = "macos", test))]
@@ -3883,6 +3986,52 @@ impl Engine {
             server: read.server,
             committed: read.committed,
         })
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) async fn wifi_observer_publication(
+        &self,
+        catalog: &CatalogLane,
+        target: remote_sessions_protocol::wifi_wire::ManagedTarget,
+        client: &crate::wifi_observer::ObserverClient,
+        new_view: bool,
+    ) -> Result<(crate::wifi_observer::ProvenObserver, WifiPublicationFence)> {
+        let deadline = AsyncInstant::now() + HISTORY_PAGE_BUDGET;
+        timeout_at(deadline, async {
+            let record = Self::wifi_observer_record(catalog, target).await?;
+            let mut read = self.wifi_history_geometry(&record).await?;
+            #[cfg(test)]
+            self.pause_after_wifi_proof().await;
+            let lane = self.lane(Uuid::from_bytes(target.runtime_id));
+            let _lane = if new_view {
+                lane.try_lock_owned()
+                    .context("Runtime mutation in progress")?
+            } else {
+                lane.lock_owned().await
+            };
+            // Tmux reports the exact attachment and grid together. Refresh
+            // liveness and geometry if a resize superseded the sampled grid.
+            if !self
+                .sample_wifi_client(client, &read.target, read.server, Some(read.committed))
+                .await?
+            {
+                read = self.wifi_history_geometry(&record).await?;
+                ensure!(
+                    self.sample_wifi_client(
+                        client,
+                        &read.target,
+                        read.server,
+                        Some(read.committed)
+                    )
+                    .await?,
+                    "Observer attachment or grid changed"
+                );
+            }
+            let proof = Self::finish_wifi_observer(catalog, record, read).await?;
+            client.verify_process()?;
+            Ok((proof, WifiPublicationFence { _lane }))
+        })
+        .await?
     }
 
     #[cfg(any(target_os = "macos", test))]
@@ -3983,6 +4132,38 @@ impl Engine {
         #[cfg(test)]
         let output = match fixture_sample {
             Some(sample) => sample(client, &args).await?,
+            None if self.wifi_observer_fixture.is_some() => {
+                let read = self
+                    .wifi_writer_fixture
+                    .as_ref()
+                    .unwrap()
+                    .read
+                    .lock()
+                    .unwrap();
+                let mut sample = format!(
+                    "{}|{}|{}|{}|{}|ignore-size|{}|{}|{}",
+                    client.pid,
+                    client.tty.display(),
+                    read.target.session,
+                    read.target.window,
+                    read.target.pane,
+                    read.server.pid,
+                    read.server.start,
+                    read.server.token,
+                );
+                if committed.is_some() {
+                    use std::fmt::Write as _;
+                    let grid = read.committed;
+                    write!(
+                        sample,
+                        "|{}|{}|{}",
+                        intent_text(grid),
+                        grid.size.cols,
+                        grid.size.rows
+                    )?;
+                }
+                sample
+            }
             None => self.command(&args).await?,
         };
         client.verify_process()?;
@@ -8635,7 +8816,7 @@ fn validate_launch(cwd: &Path, argv: &[String]) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::w1_resize_tests::Fixture;
     use super::*;
 
@@ -8763,8 +8944,11 @@ mod tests {
         assert!(engine.owners().unowned(runtime_id, engine.now()).is_ok());
     }
 
-    #[tokio::test]
-    async fn w4_inventory_withholds_liveness_after_settled_stop_or_catalog_collision() {
+    pub(crate) async fn wifi_history_catalog_fixture(
+        session: Uuid,
+        terminal: &TerminalTarget,
+        server: ServerGeneration,
+    ) -> (tempfile::TempDir, CatalogLane) {
         use crate::{
             model::{ProductRequest, ProductResponse},
             product_launch::{PreparedLaunch, ServiceProfiles, resolve_workspace},
@@ -8787,22 +8971,7 @@ mod tests {
         else {
             panic!("workspace fixture must register");
         };
-        let session = Uuid::new_v4();
-        let runtime = Uuid::new_v4();
-        let server = ServerGeneration {
-            pid: 19,
-            start: 20,
-            token: Uuid::new_v4(),
-        };
-        let terminal = TerminalTarget {
-            runtime_id: runtime,
-            generation: server.token,
-            session: "$1".into(),
-            window: "@2".into(),
-            pane: "%3".into(),
-            pid: 21,
-            process_start: 22,
-        };
+        let runtime = terminal.runtime_id;
         let operation = Operation {
             key: Uuid::new_v4(),
             id: Uuid::new_v4(),
@@ -8848,10 +9017,6 @@ mod tests {
                 setup_issue: None,
             }),
         };
-        let target = remote_sessions_protocol::wifi_wire::ManagedTarget {
-            session_id: session.into_bytes(),
-            runtime_id: runtime.into_bytes(),
-        };
         catalog
             .run(move |db, _| {
                 assert!(db.reserve(&operation)?);
@@ -8862,6 +9027,32 @@ mod tests {
             .await
             .unwrap();
 
+        (temp, catalog)
+    }
+
+    #[tokio::test]
+    async fn w4_inventory_withholds_liveness_after_settled_stop_or_catalog_collision() {
+        let session = Uuid::new_v4();
+        let runtime = Uuid::new_v4();
+        let server = ServerGeneration {
+            pid: 19,
+            start: 20,
+            token: Uuid::new_v4(),
+        };
+        let terminal = TerminalTarget {
+            runtime_id: runtime,
+            generation: server.token,
+            session: "$1".into(),
+            window: "@2".into(),
+            pane: "%3".into(),
+            pid: 21,
+            process_start: 22,
+        };
+        let target = remote_sessions_protocol::wifi_wire::ManagedTarget {
+            session_id: session.into_bytes(),
+            runtime_id: runtime.into_bytes(),
+        };
+        let (_temp, catalog) = wifi_history_catalog_fixture(session, &terminal, server).await;
         let snapshot = || async {
             let mut record = Engine::wifi_observer_record(&catalog, target)
                 .await
