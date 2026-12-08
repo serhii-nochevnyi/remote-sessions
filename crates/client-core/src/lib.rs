@@ -1880,9 +1880,10 @@ pub mod wifi {
         enum WriteGate {
             Open,
             ReturnZero,
-            AllowPrefix,
+            AllowPrefix { fail_next: bool },
             Blocked,
             PolledPending,
+            Fail,
         }
 
         struct GatedWriter {
@@ -1911,11 +1912,15 @@ pub mod wifi {
                 match *gate {
                     WriteGate::Open => Pin::new(&mut writer.stream).poll_write(cx, bytes),
                     WriteGate::ReturnZero => Poll::Ready(Ok(0)),
-                    WriteGate::AllowPrefix => {
+                    WriteGate::AllowPrefix { fail_next } => {
                         let prefix = &bytes[..bytes.len().min(1)];
                         let result = Pin::new(&mut writer.stream).poll_write(cx, prefix);
                         if matches!(result, Poll::Ready(Ok(count)) if count > 0) {
-                            *gate = WriteGate::Blocked;
+                            *gate = if fail_next {
+                                WriteGate::Fail
+                            } else {
+                                WriteGate::Blocked
+                            };
                         }
                         result
                     }
@@ -1923,6 +1928,7 @@ pub mod wifi {
                         *gate = WriteGate::PolledPending;
                         Poll::Pending
                     }
+                    WriteGate::Fail => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
                 }
             }
 
@@ -1947,6 +1953,7 @@ pub mod wifi {
                 Zero,
                 Blocked,
                 Partial,
+                PartialThenError,
             }
 
             let phone_identity = load_or_create_identity(&FixtureKeys, Slot::PhoneStatic).unwrap();
@@ -1993,6 +2000,12 @@ pub mod wifi {
                     WriteProgress::Written,
                     PhoneInputReceipt::Unknown,
                 ),
+                (
+                    SendCase::PartialThenError,
+                    WireError::Io,
+                    WriteProgress::Written,
+                    PhoneInputReceipt::Unknown,
+                ),
             ] {
                 let (phone_stream, host_stream) = duplex(8192);
                 let gate = Arc::new(Mutex::new(WriteGate::Open));
@@ -2014,7 +2027,8 @@ pub mod wifi {
                     SendCase::Expired | SendCase::Blocked => WriteGate::Blocked,
                     SendCase::Closed => WriteGate::Open,
                     SendCase::Zero => WriteGate::ReturnZero,
-                    SendCase::Partial => WriteGate::AllowPrefix,
+                    SendCase::Partial => WriteGate::AllowPrefix { fail_next: false },
+                    SendCase::PartialThenError => WriteGate::AllowPrefix { fail_next: true },
                 };
                 let (reply, mut response) = oneshot::channel();
                 let send_window = if case == SendCase::Expired {
@@ -2055,6 +2069,7 @@ pub mod wifi {
                     SendCase::Closed => WriteGate::Open,
                     SendCase::Zero => WriteGate::ReturnZero,
                     SendCase::Blocked | SendCase::Partial => WriteGate::PolledPending,
+                    SendCase::PartialThenError => WriteGate::Fail,
                 };
                 assert_eq!(*gate.lock().unwrap(), expected_gate, "{case:?}");
                 assert_eq!(
