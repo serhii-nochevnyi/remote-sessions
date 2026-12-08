@@ -1852,7 +1852,6 @@ pub(crate) mod tests {
                 Ok(Message::PairingPending)
             );
 
-            // Both guard transitions happen before any admission or supervisor sample.
             let first = Uuid::new_v4();
             activate(&gate, first, Instant::now());
             gate.close(first);
