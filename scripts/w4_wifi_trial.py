@@ -2379,6 +2379,21 @@ def collect_attachment(args, manifest):
         exact(restart, "attachment_sha256", earlier_digests)
     binding = attachment_binding((phone, phone_digest, phone_time), captures[-1])
 
+    if earlier:
+        claude_bind = captures[MAC_CAPTURE_ORDER.index("claude_enabled")]
+        claude_before = captures[MAC_CAPTURE_ORDER.index("claude_before")][0]
+        claude_phone, claude_digest = load_phone_receipt(directory, "claude",
+                                                        claude_before["phone_check"]["receipt_sha256"])
+        claude_time = claude_phone["provenance"]["completed_unix_us"]
+        claude_binding = attachment_binding((claude_phone, claude_digest, claude_time), claude_bind)
+        for index, (previous, _) in enumerate(earlier):
+            for key, value in claude_binding.items():
+                exact(previous, key, value)
+            preceding = earlier[:index]
+            lower = attachment_window(claude_time, claude_bind[0], preceding)
+            validate_native_attachment(previous, claude_bind[0], lower, preceding)
+            validate_attachment_trust(previous, lower, preceding)
+
     try:
         ids = {key: observer_id({key: input(f"Live iPhone View {key}: ")}, key) for key in ATTACHMENT_IDS}
         connected_endpoint = endpoint(input("Endpoint used by the live iPhone View: "))
@@ -3385,7 +3400,8 @@ class TrialTests(unittest.TestCase):
                                                       macs, digests["codex"], None)
             resumed = attachment_path(directory, "claude_resumed")
             original = load(resumed)
-            before = load(attachment_path(directory, "claude_reconnected"))
+            before_path = attachment_path(directory, "claude_reconnected")
+            before = load(before_path)
             recovery = report["keychain_recovery"]["post_restart_attachment"]
             for trust in ({}, before["native_trust"], {**original["native_trust"], "phone": {
                     **original["native_trust"]["phone"], "host_pin_sha256": "c" * 64}}):
@@ -3397,6 +3413,28 @@ class TrialTests(unittest.TestCase):
                 with replace_fixture_evidence(resumed, replacement), self.assertRaises(Hold):
                     validate_post_restart_attachment(recovery, report["providers"][0], validated_phones, resealed,
                                                      directory)
+
+            args = argparse.Namespace(capture_attachment="claude_resumed", observation_output=resumed,
+                                      expected_phone_receipt_sha256=digests["after_relaunch"])
+            capture_prefix = [macs[stage] for stage in MAC_CAPTURE_ORDER[:MAC_CAPTURE_ORDER.index("claude_disabled")]]
+            for role, key, value, message in (
+                ("host", "approved_phone_id", "c" * 32, "approved_phone_id mismatch"),
+                ("phone", "decision", "fresh_pairing", "decision mismatch"),
+                ("phone", "host_pin_sha256", "c" * 64, "host_pin_sha256 mismatch"),
+                ("phone", "connection_id", original["native_attachment"]["connection_id"], "connection_id mismatch"),
+            ):
+                changed = deepcopy(before)
+                changed["native_trust"][role][key] = value
+                replacement = json.dumps(changed).encode()
+                prefix = deepcopy(capture_prefix)
+                restart, _ = prefix[MAC_CAPTURE_ORDER.index("after_restart")]
+                restart["attachment_sha256"]["claude_reconnected"] = hashlib.sha256(replacement).hexdigest()
+                with (self.subTest(earlier_role=role, earlier_field=key),
+                      replace_fixture_evidence(before_path, replacement), replace_fixture_evidence(resumed, None),
+                      patch(f"{__name__}.retained_mac_prefix", return_value=prefix),
+                      patch("builtins.input", side_effect=AssertionError("Unexpected live View prompt")),
+                      self.assertRaisesRegex(Hold, message)):
+                    collect_attachment(args, manifest)
 
             cases = (
                 ("claude_reconnected", "host", None, "Missing or conflicting"),
