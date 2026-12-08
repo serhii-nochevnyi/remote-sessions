@@ -1437,6 +1437,26 @@ def validate_attachment_trust(record, lower, earlier):
         exact(original["phone"], "host_pin_sha256", pin_id)
 
 
+def validate_attachment_receipt(stage, record, written, phone, mac, earlier, ends_before):
+    binding = attachment_binding(phone, mac)
+    require(type(record) is dict and set(record) == {
+        "stage", "observed_unix_us", "mac_target", "native_attachment", "native_trust",
+        "tcp_connection", *ATTACHMENT_IDS, *binding,
+    }, f"Unexpected fields in attachment observation for {stage}")
+    ids = {key: observer_id(record, key) for key in ATTACHMENT_IDS}
+    target = {key: ids[key] for key in ("session_id", "runtime_id")}
+    for key, value in {"stage": stage, "mac_target": target, **binding}.items():
+        exact(record, key, value)
+    observed = positive(record["observed_unix_us"], "attachment observation time")
+    bind = mac[0]
+    lower = attachment_window(phone[2], bind, earlier)
+    require(lower < observed <= written < ends_before,
+            f"Attachment observation for {stage} is out of order")
+    validate_attachment_continuity(record, earlier)
+    validate_native_attachment(record, bind, lower, earlier)
+    validate_attachment_trust(record, lower, earlier)
+
+
 def validate_post_restart_attachment(attachment, claude, phones, macs, directory):
     observations = {}
     for seal_stage, stages in ATTACHMENT_SEALS.items():
@@ -1445,23 +1465,11 @@ def validate_post_restart_attachment(attachment, claude, phones, macs, directory
         for stage in stages:
             phone_stage, bind_stage = ATTACHMENT_STAGES[stage]
             record, digests[stage], written = retained_attachment(directory, stage)
-            binding = attachment_binding(phones[phone_stage], macs[bind_stage])
-            bind = macs[bind_stage][0]
-            ids = {key: observer_id(record, key) for key in ATTACHMENT_IDS}
-            target = {key: claude[key] for key in ("session_id", "runtime_id")}
-            observed = positive(field(record, "observed_unix_us"), "attachment observation time")
-            require(set(record) == {"stage", "observed_unix_us", "mac_target", "native_attachment",
-                                    "native_trust", "tcp_connection", *ids, *binding},
-                    f"Unexpected fields in attachment observation for {stage}")
-            for key, value in {"stage": stage, **target, "mac_target": target, **binding}.items():
-                exact(record, key, value)
-            starts_after = attachment_window(phones[phone_stage][2], bind, observations.values())
             ends_before = seal["process_start"] if seal_stage == "after_restart" else seal["capture_begin_unix_us"]
-            require(starts_after < observed <= written < ends_before,
-                    f"Attachment observation for {stage} is out of order")
-            validate_attachment_continuity(record, observations.values())
-            validate_native_attachment(record, bind, starts_after, observations.values())
-            validate_attachment_trust(record, starts_after, observations.values())
+            validate_attachment_receipt(stage, record, written, phones[phone_stage], macs[bind_stage],
+                                        observations.values(), ends_before)
+            for key in ("session_id", "runtime_id"):
+                exact(record, key, claude[key])
             observations[stage] = (record, written)
         exact(seal, "attachment_sha256", digests)
 
@@ -2358,14 +2366,6 @@ def collect_attachment(args, manifest):
     require(captures and captures[-1][0]["stage"] == bind_stage,
             f"Collect {stage} while the {bind_stage} listener generation is active")
     bind, _ = captures[-1]
-    earlier = []
-    earlier_digests = {}
-    for earlier_stage in ATTACHMENT_STAGES:
-        if earlier_stage == stage:
-            break
-        previous, earlier_digests[earlier_stage], written = retained_attachment(directory, earlier_stage)
-        exact(previous, "stage", earlier_stage)
-        earlier.append((previous, written))
     phone, phone_digest = load_phone_receipt(directory, phone_stage, args.expected_phone_receipt_sha256)
     validate_app(phone, manifest["phone"])
     exact(phone["provenance"], "phone_artifact_sha256", manifest["phone"]["artifact_sha256"])
@@ -2374,25 +2374,28 @@ def collect_attachment(args, manifest):
     validate_phone_event(phone, predecessor, successor[0])
     validate_mac_phone_check(directory, successor[0], phone, phone_digest)
     phone_time = phone["provenance"]["completed_unix_us"]
+    phone_capture = (phone, phone_digest, phone_time)
+    earlier = []
+    ends_before = time.time_ns() // 1000
+    original_phone = phone_capture
     if stage == "claude_resumed":
         restart = captures[MAC_CAPTURE_ORDER.index("after_restart")][0]
-        exact(restart, "attachment_sha256", earlier_digests)
-    binding = attachment_binding((phone, phone_digest, phone_time), captures[-1])
-
-    if earlier:
-        claude_bind = captures[MAC_CAPTURE_ORDER.index("claude_enabled")]
+        ends_before = restart["process_start"]
         claude_before = captures[MAC_CAPTURE_ORDER.index("claude_before")][0]
         claude_phone, claude_digest = load_phone_receipt(directory, "claude",
                                                         claude_before["phone_check"]["receipt_sha256"])
-        claude_time = claude_phone["provenance"]["completed_unix_us"]
-        claude_binding = attachment_binding((claude_phone, claude_digest, claude_time), claude_bind)
-        for index, (previous, _) in enumerate(earlier):
-            for key, value in claude_binding.items():
-                exact(previous, key, value)
-            preceding = earlier[:index]
-            lower = attachment_window(claude_time, claude_bind[0], preceding)
-            validate_native_attachment(previous, claude_bind[0], lower, preceding)
-            validate_attachment_trust(previous, lower, preceding)
+        original_phone = (claude_phone, claude_digest, claude_phone["provenance"]["completed_unix_us"])
+    earlier_digests = {}
+    for earlier_stage, (_, earlier_bind) in ATTACHMENT_STAGES.items():
+        if earlier_stage == stage:
+            break
+        previous, earlier_digests[earlier_stage], written = retained_attachment(directory, earlier_stage)
+        validate_attachment_receipt(earlier_stage, previous, written, original_phone,
+                                    captures[MAC_CAPTURE_ORDER.index(earlier_bind)], earlier, ends_before)
+        earlier.append((previous, written))
+    if stage == "claude_resumed":
+        exact(restart, "attachment_sha256", earlier_digests)
+    binding = attachment_binding(phone_capture, captures[-1])
 
     try:
         ids = {key: observer_id({key: input(f"Live iPhone View {key}: ")}, key) for key in ATTACHMENT_IDS}
@@ -3417,6 +3420,32 @@ class TrialTests(unittest.TestCase):
             args = argparse.Namespace(capture_attachment="claude_resumed", observation_output=resumed,
                                       expected_phone_receipt_sha256=digests["after_relaunch"])
             capture_prefix = [macs[stage] for stage in MAC_CAPTURE_ORDER[:MAC_CAPTURE_ORDER.index("claude_disabled")]]
+            initial = load(attachment_path(directory, "claude_initial"))
+            reused_view = deepcopy(before)
+            reused_view["view_id"] = initial["view_id"]
+            reused_view["native_attachment"]["view_id"] = initial["view_id"]
+            reused_view["native_trust"]["phone"]["view_id"] = initial["view_id"]
+            for record, mtime_ns, message in (
+                (reused_view, None, "reused view_id"),
+                ({**before, "mac_target": {**before["mac_target"], "runtime_id": "f" * 32}},
+                 None, "mac_target mismatch"),
+                (before, macs["after_restart"][0]["process_start"] * 1000, "out of order"),
+            ):
+                replacement = json.dumps(record).encode()
+                resealed = deepcopy(macs)
+                resealed["after_restart"][0]["attachment_sha256"]["claude_reconnected"] = hashlib.sha256(
+                    replacement).hexdigest()
+                prefix = [resealed[stage] for stage in MAC_CAPTURE_ORDER[:MAC_CAPTURE_ORDER.index("claude_disabled")]]
+                with (self.subTest(earlier_receipt=message),
+                      replace_fixture_evidence(before_path, replacement, mtime_ns=mtime_ns)):
+                    with self.assertRaisesRegex(Hold, message):
+                        validate_post_restart_attachment(recovery, report["providers"][0], validated_phones,
+                                                         resealed, directory)
+                    with (replace_fixture_evidence(resumed, None),
+                          patch(f"{__name__}.retained_mac_prefix", return_value=prefix),
+                          patch("builtins.input", side_effect=AssertionError("Unexpected live View prompt")),
+                          self.assertRaisesRegex(Hold, message)):
+                        collect_attachment(args, manifest)
             for role, key, value, message in (
                 ("host", "approved_phone_id", "c" * 32, "approved_phone_id mismatch"),
                 ("phone", "decision", "fresh_pairing", "decision mismatch"),

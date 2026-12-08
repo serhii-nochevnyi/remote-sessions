@@ -1017,12 +1017,10 @@ pub mod wifi {
                 Message::HostHello if pin == PinStatus::PinnedMatch => false,
                 _ => return Err(WireError::Message),
             };
-            let connection = channel.connection_epoch();
+            let observe_attachment =
+                phone_trust_observer(channel.connection_epoch(), host, pin, fresh_pairing);
             updates.send_replace(ConnectionState::Connected);
-            run_observer(&mut channel, &writes, observer, |target, scope| {
-                observe_phone_trust(connection, host, pin, fresh_pairing, target, scope);
-            })
-            .await?;
+            run_observer(&mut channel, &writes, observer, observe_attachment).await?;
             Ok(ConnectionState::Reconnect)
         };
         match pairing.await {
@@ -1031,14 +1029,12 @@ pub mod wifi {
         }
     }
 
-    fn observe_phone_trust(
+    fn phone_trust_observer(
         connection: [u8; 32],
         host: [u8; 32],
         pin: PinStatus,
         fresh_pairing: bool,
-        target: ManagedTarget,
-        scope: ObserverScope,
-    ) {
+    ) -> impl Fn(ManagedTarget, ObserverScope) {
         #[cfg(target_os = "ios")]
         {
             use std::ffi::{CString, c_char, c_int};
@@ -1048,10 +1044,11 @@ pub mod wifi {
                 fn syslog(priority: c_int, format: *const c_char, ...);
             }
 
-            // @security: Hash the authenticated public identity. The pin status comes from
-            // the Keychain comparison before pairing can write a pin.
+            // @security: Retain the authenticated public identity digest and pin decision from before pairing can write a pin.
             let mut digest = [0; 32];
             unsafe { CC_SHA256(host.as_ptr(), host.len() as u32, digest.as_mut_ptr()) };
+            let connection_id = encode_hex(connection);
+            let host_pin_sha256 = encode_hex(digest);
             let pin_status = match pin {
                 PinStatus::PinnedMatch => "pinned_match",
                 PinStatus::NeedsHostPin => "needs_host_pin",
@@ -1061,29 +1058,34 @@ pub mod wifi {
             } else {
                 "existing_pin"
             };
-            let message = CString::new(format!(
-                concat!(
-                    "Wi-Fi trial native phone trust ",
-                    "{{\"connection_id\":\"{}\",\"host_pin_sha256\":\"{}\",",
-                    "\"pin_status\":\"{}\",\"decision\":\"{}\",",
-                    "\"session_id\":\"{}\",\"runtime_id\":\"{}\",",
-                    "\"view_id\":\"{}\",\"attachment_epoch\":\"{}\"}}"
-                ),
-                encode_hex(connection),
-                encode_hex(digest),
-                pin_status,
-                decision,
-                encode_hex(target.session_id),
-                encode_hex(target.runtime_id),
-                encode_hex(scope.view_id),
-                encode_hex(scope.epoch),
-            ))
-            .expect("native trust evidence contains only fixed fields");
-            const LOG_NOTICE: c_int = 5;
-            unsafe { syslog(LOG_NOTICE, c"%s".as_ptr(), message.as_ptr()) };
+            move |target: ManagedTarget, scope: ObserverScope| {
+                let message = CString::new(format!(
+                    concat!(
+                        "Wi-Fi trial native phone trust ",
+                        "{{\"connection_id\":\"{}\",\"host_pin_sha256\":\"{}\",",
+                        "\"pin_status\":\"{}\",\"decision\":\"{}\",",
+                        "\"session_id\":\"{}\",\"runtime_id\":\"{}\",",
+                        "\"view_id\":\"{}\",\"attachment_epoch\":\"{}\"}}"
+                    ),
+                    connection_id,
+                    host_pin_sha256,
+                    pin_status,
+                    decision,
+                    encode_hex(target.session_id),
+                    encode_hex(target.runtime_id),
+                    encode_hex(scope.view_id),
+                    encode_hex(scope.epoch),
+                ))
+                .expect("native trust evidence contains only fixed fields");
+                const LOG_NOTICE: c_int = 5;
+                unsafe { syslog(LOG_NOTICE, c"%s".as_ptr(), message.as_ptr()) };
+            }
         }
         #[cfg(not(target_os = "ios"))]
-        let _ = (connection, host, pin, fresh_pairing, target, scope);
+        {
+            let _ = (connection, host, pin, fresh_pairing);
+            |_, _| {}
+        }
     }
 
     async fn expect<S: AsyncRead + AsyncWrite + Unpin>(

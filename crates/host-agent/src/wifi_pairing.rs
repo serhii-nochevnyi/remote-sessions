@@ -620,6 +620,35 @@ pub(super) mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn w4_pairing_trust_recovers_approved_identity_from_reopened_catalog() {
+        use crate::{catalog::CatalogLane, product_launch::ServiceProfiles};
+
+        let CatalogFixture {
+            db_path,
+            previous,
+            _directory,
+            ..
+        } = CatalogFixture::new().await;
+        let state = db_path.parent().unwrap().to_path_buf();
+        let lane = CatalogLane::start_fixture(move || Ok(state), ServiceProfiles::new(None), None)
+            .await
+            .unwrap();
+        let pairing = Arc::new(Pairing::new(WifiPeerStore::Installed(lane)));
+        let generation = Arc::new(ListenerControl::new(None));
+        let (id, _retired) = pending_peer(
+            &pairing,
+            &generation,
+            CatalogFixture::PREVIOUS_KEY,
+            Instant::now() + Duration::from_secs(30),
+        );
+        pairing.live.lock().unwrap().as_mut().unwrap().stage = Stage::Checking;
+        let (stage, observed) = pairing.lookup_stage(id, PinStatus::PinnedMatch).await.unwrap();
+        assert!(stage == Stage::Authorized);
+        assert_eq!(observed, Some(previous));
+    }
+
+    #[cfg(target_os = "macos")]
     pub(crate) struct CatalogFixture {
         pub(crate) db_path: std::path::PathBuf,
         pub(crate) lane: crate::catalog::CatalogLane,
