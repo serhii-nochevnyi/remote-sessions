@@ -54,6 +54,7 @@ private struct Settings: Decodable {
     let graph: String
     let tools: [String: String]
     let expected_verifier_install_sha256: String
+    let candidate_binding_public_key: Data?
 }
 
 private struct Gate: Decodable {
@@ -148,6 +149,8 @@ private struct Hold: Error {
 private let repository = "serhii-nochevnyi/remote-sessions"
 private let epic = "feat/direct-wi-fi-session-trial"
 private let helperID = "dev.remotesessions.w4-review-helper"
+private let outerAppID = "dev.remotesessions.app"
+private let candidateBindingSchema = "remote-sessions.w4-candidate-binding.v1"
 private let hostGuardLifetime: TimeInterval = 30
 private let deviceCoverage: Set<String> = [
     "snow_pin_and_transitive_lock", "upstream_vectors_and_bounded_framing",
@@ -171,7 +174,7 @@ private func hex(_ digest: SHA256.Digest) -> String {
     digest.map { String(format: "%02x", $0) }.joined()
 }
 
-private func hash(_ url: URL, max: Int) throws -> String {
+private func readBoundedFile(_ url: URL, max: Int) throws -> Data {
     let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
     try require(fd >= 0, "Verifier input unavailable")
     let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -181,7 +184,11 @@ private func hash(_ url: URL, max: Int) throws -> String {
         && info.st_size > 0 && info.st_size <= max, "Invalid verifier input file")
     let data = try file.read(upToCount: max + 1) ?? Data()
     try require(data.count == info.st_size, "Verifier input size changed")
-    return hex(SHA256.hash(data: data))
+    return data
+}
+
+private func hash(_ url: URL, max: Int) throws -> String {
+    try hex(SHA256.hash(data: readBoundedFile(url, max: max)))
 }
 
 private func codeRequirement(_ expression: String) throws -> SecRequirement {
@@ -232,47 +239,108 @@ private func requireInstalledCustody(_ app: URL, helper: URL, host: URL) throws 
     }
 }
 
-private struct OuterAppIdentity {
+private struct OuterAppIdentity: Decodable, Equatable {
+    let identifier: String
+    let team: String
     let cdhash: String
-    let executableSHA256: String
+    let executable_sha256: String
+}
 
-    init(environment: [String: String]) throws {
-        guard let cdhash = environment["W4_STAGED_MAC_CDHASH"],
-              let executableSHA256 = environment["W4_STAGED_MAC_EXECUTABLE_SHA256"],
-              matches(cdhash, #"\A[0-9a-f]{40}\z"#),
-              matches(executableSHA256, #"\A[0-9a-f]{64}\z"#)
-        else { throw Hold("Start the review helper with the retained Mac candidate identity") }
-        self.cdhash = cdhash
-        self.executableSHA256 = executableSHA256
-    }
+private struct CandidatePayload: Decodable {
+    let review: Review
+    let outer: OuterAppIdentity
 
-    func verify(_ app: URL, requirement: String) throws {
-        let contents = app.appendingPathComponent("Contents")
-        let binaries = contents.appendingPathComponent("MacOS")
-        let _ = try requireRetainedEntry(contents.appendingPathComponent("Info.plist"), directory: false)
-        let _ = try requireRetainedEntry(binaries, directory: true)
-        guard let executable = Bundle(url: app)?.executableURL,
-              executable.deletingLastPathComponent().path == binaries.path
-        else { throw Hold("Installed Mac app executable unavailable") }
-        let _ = try requireRetainedEntry(executable, directory: false)
-        try validateCode(app, requirement: "\(requirement) and cdhash H\"\(cdhash)\"",
-            flags: SecCSFlags(rawValue: UInt32(kSecCSStrictValidate | kSecCSCheckNestedCode)))
-        try verifyExecutable(executable)
-    }
-
-    func verifyExecutable(_ executable: URL) throws {
-        let digest = try hash(executable, max: 256 * 1024 * 1024)
-        try require(digest == executableSHA256, "Installed Mac app executable differs from the staged candidate")
+    // The signed bytes contain a version and fixed-order arrays of typed fields.
+    // Arrays avoid duplicate keys and each version fixes the order and arity.
+    init(from decoder: Decoder) throws {
+        var fields = try decoder.unkeyedContainer()
+        try require(try fields.decode(String.self) == candidateBindingSchema, "Unknown candidate binding version")
+        var tuple = try fields.nestedUnkeyedContainer()
+        let source = try Ref(repository: tuple.decode(String.self), pr: tuple.decode(Int.self),
+            base_ref: tuple.decode(String.self), base: tuple.decode(String.self),
+            head_ref: tuple.decode(String.self), head: tuple.decode(String.self),
+            tree: tuple.decode(String.self), archive_sha256: tuple.decode(String.self))
+        review = try Review(source: source, artifact_ref: tuple.decode(String.self),
+            artifact_sha256: tuple.decode(String.self))
+        var identity = try fields.nestedUnkeyedContainer()
+        outer = try OuterAppIdentity(identifier: identity.decode(String.self), team: identity.decode(String.self),
+            cdhash: identity.decode(String.self), executable_sha256: identity.decode(String.self))
+        let artifactDigest = try fields.decode(String.self)
+        try require(fields.isAtEnd && tuple.isAtEnd && identity.isAtEnd
+            && matches(outer.cdhash, #"\A[0-9a-f]{40}\z"#)
+            && matches(outer.executable_sha256, #"\A[0-9a-f]{64}\z"#)
+            && matches(artifactDigest, #"\A[0-9a-f]{64}\z"#), "Invalid staged candidate payload")
     }
 }
 
-private func validateRunningHelper(_ installed: SecStaticCode, requirement: String) throws {
+private struct SignedCandidate: Codable {
+    let payload: Data
+    let signature: Data
+}
+
+private struct InstalledCandidate {
+    private let path: URL
+    private let digest: String
+    private let key: Curve25519.Signing.PublicKey
+    private let expected: Review
+    private let team: String
+
+    init(settings: Settings, environment: [String: String]) throws {
+        guard let review = settings.review, review.source == settings.source,
+              let publicKey = settings.candidate_binding_public_key else {
+            throw Hold("Signed candidate settings unavailable")
+        }
+        guard let recordPath = environment["W4_CANDIDATE_BINDING"], recordPath.hasPrefix("/"),
+              let digest = environment["W4_CANDIDATE_BINDING_SHA256"], matches(digest, #"\A[0-9a-f]{64}\z"#)
+        else { throw Hold("Start the review helper with the retained signed candidate binding") }
+        self.path = URL(fileURLWithPath: recordPath)
+        self.digest = digest
+        self.key = try Curve25519.Signing.PublicKey(rawRepresentation: publicKey)
+        self.expected = review
+        self.team = settings.team
+    }
+
+    private func readRecord() throws -> Data {
+        let data = try readBoundedFile(path, max: 32 * 1024)
+        try require(hex(SHA256.hash(data: data)) == digest, "Retained candidate binding digest changed")
+        return data
+    }
+
+    func verifyStartup(installedIdentity: (OuterAppIdentity) throws -> OuterAppIdentity,
+        liveReview: () throws -> Review) throws -> Review {
+        let signed = try decoder.decode(SignedCandidate.self, from: readRecord())
+        try require(key.isValidSignature(signed.signature, for: signed.payload), "Staged candidate signature invalid")
+        let candidate = try decoder.decode(CandidatePayload.self, from: signed.payload)
+        try require(candidate.review == expected && candidate.outer.identifier == outerAppID
+            && candidate.outer.team == team, "Staged candidate differs from the signed review settings")
+        try require(try installedIdentity(candidate.outer) == candidate.outer,
+            "Installed Mac app identity differs from the staged candidate")
+        let review = try liveReview()
+        try require(review == candidate.review, "Live review does not name this signed candidate")
+        // The live review may take time. Require the same retained record at admission.
+        let _ = try readRecord()
+        return review
+    }
+
+    func verifyRefresh(_ challenge: Challenge, installedIdentity: (OuterAppIdentity) throws -> OuterAppIdentity,
+        liveReview: () throws -> Review) throws -> Review {
+        try require(challenge.op == "challenge" && challenge.nonce.count == 32
+            && challenge.review == expected, "Host challenge does not name this signed candidate")
+        return try verifyStartup(installedIdentity: installedIdentity, liveReview: liveReview)
+    }
+}
+
+private func codeHash(_ installed: SecStaticCode) throws -> String {
     var information: CFDictionary?
     guard SecCodeCopySigningInformation(installed, [], &information) == errSecSuccess,
           let info = information as? [String: Any],
           let digest = info[kSecCodeInfoUnique as String] as? Data, digest.count == 20
-    else { throw Hold("Installed helper CDHash unavailable") }
-    let cdhash = digest.map { String(format: "%02x", $0) }.joined()
+    else { throw Hold("Installed code CDHash unavailable") }
+    return digest.map { String(format: "%02x", $0) }.joined()
+}
+
+private func validateRunningHelper(_ installed: SecStaticCode, requirement: String) throws {
+    let cdhash = try codeHash(installed)
     let required = try codeRequirement("\(requirement) and cdhash H\"\(cdhash)\"")
     var running: SecCode?
     try require(SecCodeCopySelf([], &running) == errSecSuccess, "Running helper identity unavailable")
@@ -332,16 +400,16 @@ private final class Verifier {
     let settings: Settings
     let tools: URL
     let home: String
-    private let outerApp: OuterAppIdentity?
+    private let installed: Bool
 
-    init(settings: Settings, executable: URL, outerApp: OuterAppIdentity?) throws {
+    init(settings: Settings, executable: URL, installed: Bool) throws {
         self.settings = settings
-        self.outerApp = outerApp
+        self.installed = installed
         guard geteuid() != 0, let account = getpwuid(geteuid()), let dir = account.pointee.pw_dir
         else { throw Hold("A logged-in release account is required") }
         self.home = String(cString: dir)
         let parent = executable.deletingLastPathComponent()
-        if outerApp == nil {
+        if !installed {
             self.tools = parent.appendingPathComponent("W4Verifier", isDirectory: true)
         } else {
             let contents = parent.deletingLastPathComponent()
@@ -433,15 +501,22 @@ private final class Verifier {
         }
     }
 
-    func verifyInstalledCode(executable: URL) throws {
-        guard let outerApp else { throw Hold("Missing installed Mac candidate identity") }
+    func installedIdentity(executable: URL, expected: OuterAppIdentity) throws -> OuterAppIdentity {
         let contents = executable.deletingLastPathComponent().deletingLastPathComponent()
         let app = contents.deletingLastPathComponent()
         try require(app.path == "/Applications/Remote Sessions.app", "Use the installed Mac application")
         let host = contents.appendingPathComponent("Resources/host-agent")
         try requireInstalledCustody(app, helper: executable, host: host)
         let anchor = "anchor apple generic and certificate leaf[subject.OU] = \"\(settings.team)\""
-        try outerApp.verify(app, requirement: "\(anchor) and identifier \"dev.remotesessions.app\"")
+        let binaries = contents.appendingPathComponent("MacOS")
+        let _ = try requireRetainedEntry(contents.appendingPathComponent("Info.plist"), directory: false)
+        let _ = try requireRetainedEntry(binaries, directory: true)
+        guard let main = Bundle(url: app)?.executableURL, main.deletingLastPathComponent().path == binaries.path
+        else { throw Hold("Installed Mac app executable unavailable") }
+        let _ = try requireRetainedEntry(main, directory: false)
+        let outer = try validateCode(app,
+            requirement: "\(anchor) and identifier \"\(outerAppID)\" and cdhash H\"\(expected.cdhash)\"",
+            flags: SecCSFlags(rawValue: UInt32(kSecCSStrictValidate | kSecCSCheckNestedCode)))
         let requirement = "\(anchor) and identifier \"\(helperID)\""
         let installed = try validateCode(executable, requirement: requirement,
             flags: SecCSFlags(rawValue: UInt32(kSecCSStrictValidate)))
@@ -449,20 +524,17 @@ private final class Verifier {
         try validateCode(host,
             requirement: "\(anchor) and identifier \"dev.remotesessions.w4-host-agent\"",
             flags: SecCSFlags(rawValue: UInt32(kSecCSStrictValidate)))
+        return try OuterAppIdentity(identifier: outerAppID, team: settings.team, cdhash: codeHash(outer),
+            executable_sha256: hash(main, max: 256 * 1024 * 1024))
     }
 
-    func verify(executable: URL) throws -> Review {
+    func verify() throws -> Review {
         let source = settings.source
         for oid in [source.head, source.base, source.tree] {
             try require(matches(oid, #"\A[0-9a-f]{40}\z"#), "Invalid source object ID")
         }
         try require(matches(source.archive_sha256, #"\A[0-9a-f]{64}\z"#), "Invalid archive digest")
-        if outerApp == nil {
-            try verifyTools(retained: false)
-        } else {
-            try verifyInstalledCode(executable: executable)
-            try verifyTools(retained: true)
-        }
+        try verifyTools(retained: installed)
         let path = "repos/\(repository)/pulls/\(source.pr)"
         let repo: Repository = try api("repos/\(repository)")
         let pull: Pull = try api(path)
@@ -605,28 +677,30 @@ private struct Main {
             try require(CommandLine.arguments.count == 1, "The release helper takes no arguments")
             #if W4_CUSTODY_TEST
             try testCustody()
+            #elseif W4_BINDING_SIGNER
+            try signCandidate()
+            #elseif W4_BINDING_TEST
+            try testCandidateBinding()
             #else
             let executable = try executableURL()
             let settings = try releaseSettings()
             #if W4_PREFLIGHT
-            let verifier = try Verifier(settings: settings, executable: executable, outerApp: nil)
-            let review = try verifier.verify(executable: executable)
+            let verifier = try Verifier(settings: settings, executable: executable, installed: false)
+            let review = try verifier.verify()
             let result = try JSONEncoder().encode(review)
             try FileHandle.standardOutput.write(contentsOf: result + Data([10]))
             #else
-            guard let expected = settings.review else { throw Hold("Missing signed review identity") }
-            let outerApp = try OuterAppIdentity(environment: ProcessInfo.processInfo.environment)
-            let verifier = try Verifier(settings: settings, executable: executable, outerApp: outerApp)
-            try verifier.verifyInstalledCode(executable: executable)
+            let candidate = try InstalledCandidate(settings: settings, environment: ProcessInfo.processInfo.environment)
+            let verifier = try Verifier(settings: settings, executable: executable, installed: true)
+            let installedIdentity = { try verifier.installedIdentity(executable: executable, expected: $0) }
+            let _ = try candidate.verifyStartup(installedIdentity: installedIdentity, liveReview: verifier.verify)
             let socket = try Socket(home: verifier.home)
             try socket.write(Data(#"{"w4_review":{"op":"guard"}}"#.utf8))
             var activated = false
             while true {
                 let challenge = try socket.read(Challenge.self)
-                try require(challenge.op == "challenge" && challenge.nonce.count == 32
-                    && challenge.review == expected, "Host challenge does not name this signed candidate")
-                let review = try verifier.verify(executable: executable)
-                try require(review == expected, "Live review does not name this signed candidate")
+                let review = try candidate.verifyRefresh(challenge, installedIdentity: installedIdentity,
+                    liveReview: verifier.verify)
                 try socket.write(JSONEncoder().encode(Verified(nonce: challenge.nonce, review: review)))
                 let status = try socket.read(Status.self)
                 try require(status.op == "active", "Installed host denied review authorization")
@@ -646,6 +720,41 @@ private struct Main {
     }
 }
 
+#if W4_BINDING_SIGNER
+private func signCandidate() throws {
+    let key = Curve25519.Signing.PrivateKey()
+    let stdout = FileHandle.standardOutput
+    try stdout.write(contentsOf: key.publicKey.rawRepresentation.base64EncodedData() + Data([10]))
+    guard let payload = try FileHandle.standardInput.readToEnd(), !payload.isEmpty, payload.count <= 16 * 1024
+    else { throw Hold("Invalid candidate signing input") }
+    let signed = try SignedCandidate(payload: payload, signature: key.signature(for: payload))
+    try stdout.write(contentsOf: JSONEncoder().encode(signed))
+}
+#endif
+
+#if W4_BINDING_TEST
+private struct CandidateObservation: Decodable {
+    let installed: OuterAppIdentity
+    let live: Review
+    let challenge: Challenge?
+}
+
+private func testCandidateBinding() throws {
+    let candidate = try InstalledCandidate(settings: releaseSettings(), environment: ProcessInfo.processInfo.environment)
+    while let line = readLine() {
+        let observation = try decoder.decode(CandidateObservation.self, from: Data(line.utf8))
+        let installedIdentity: (OuterAppIdentity) throws -> OuterAppIdentity = { _ in observation.installed }
+        if let challenge = observation.challenge {
+            let _ = try candidate.verifyRefresh(challenge, installedIdentity: installedIdentity,
+                liveReview: { observation.live })
+        } else {
+            let _ = try candidate.verifyStartup(installedIdentity: installedIdentity, liveReview: { observation.live })
+        }
+        try FileHandle.standardOutput.write(contentsOf: Data("PASS\n".utf8))
+    }
+}
+#endif
+
 #if W4_CUSTODY_TEST
 private func expectHold(_ operation: () throws -> Void) throws {
     do { try operation() }
@@ -663,24 +772,14 @@ private func testCustody() throws {
     let original = Data("verified bytes".utf8)
     let replacement = Data("replaced bytes".utf8)
     try original.write(to: helper)
-    let outerAppEnvironment = [
-        "W4_STAGED_MAC_CDHASH": String(repeating: "a", count: 40),
-        "W4_STAGED_MAC_EXECUTABLE_SHA256": hex(SHA256.hash(data: original)),
-    ]
-    try expectHold { _ = try OuterAppIdentity(environment: [:]) }
-    for key in outerAppEnvironment.keys {
-        var invalid = outerAppEnvironment
-        invalid[key] = "invalid"
-        try expectHold { _ = try OuterAppIdentity(environment: invalid) }
-    }
-    let outerApp = try OuterAppIdentity(environment: outerAppEnvironment)
-    try outerApp.verifyExecutable(helper)
+    let originalDigest = hex(SHA256.hash(data: original))
+    try require(hash(helper, max: 1024) == originalDigest, "Original installed bytes did not match")
     try manager.setAttributes([.posixPermissions: 0o555], ofItemAtPath: helper.path)
     // Same-UID ownership can replace this executable even though its mode is 0555.
     try expectHold { _ = try requireRetainedEntry(helper, directory: false) }
     try replacement.write(to: helper, options: .atomic)
     try expectHold { _ = try requireRetainedEntry(helper, directory: false) }
-    try expectHold { try outerApp.verifyExecutable(helper) }
+    try require(hash(helper, max: 1024) != originalDigest, "Replaced installed bytes matched the original")
 
     let tools = root.appendingPathComponent("W4Verifier")
     var digests: [String: String] = [:]
