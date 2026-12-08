@@ -24,24 +24,34 @@ export function WifiOwner() {
   const latest = useRef<WifiOwnerStatus | null>(null);
   const [selection, setSelection] = useState("");
   const [busy, setBusy] = useState(false);
+  const [disabling, setDisabling] = useState(false);
   const [unavailable, setUnavailable] = useState(false);
-  const mutation = useRef(false);
+  const ordinary = useRef<"status" | "mutation" | null>(null);
+  const disableInFlight = useRef(false);
   const revision = useRef(0);
 
   const exchange = useCallback(async (request: WifiOwnerRequest) => {
-    if (mutation.current) return;
+    const disabling = request.op === "disable";
+    const changing = request.op !== "status";
+    if (disableInFlight.current || (!disabling && (ordinary.current === "mutation" ||
+      (!changing && ordinary.current !== null)))) return;
     if (request.op === "approve" || request.op === "deny") {
       const pending = latest.current?.pending;
       if (pending?.handle !== request.handle || pending.fingerprint !== request.fingerprint ||
         (request.op === "approve" && !pending.phoneConfirmed)) return;
     }
     if (request.op === "revoke" && latest.current?.pairedPhone !== request.device_id) return;
-    const changing = request.op !== "status";
-    if (changing) {
-      mutation.current = true;
-      setBusy(true);
-    }
     const current = ++revision.current;
+    if (disabling) {
+      disableInFlight.current = true;
+      ordinary.current = null;
+      latest.current = null;
+      setDisabling(true);
+      setBusy(false);
+    } else {
+      ordinary.current = changing ? "mutation" : "status";
+      if (changing) setBusy(true);
+    }
     try {
       const reply = await wifiOwnerClient(request);
       if (current !== revision.current) return;
@@ -55,32 +65,36 @@ export function WifiOwner() {
         setUnavailable(true);
       }
     } finally {
-      if (changing && current === revision.current) {
-        mutation.current = false;
-        setBusy(false);
+      if (current === revision.current) {
+        if (disabling) {
+          disableInFlight.current = false;
+          setDisabling(false);
+        } else {
+          ordinary.current = null;
+          if (changing) setBusy(false);
+        }
       }
     }
   }, []);
 
   useEffect(() => {
-    let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const refresh = async () => {
-      await exchange({ op: "status" });
-      if (active) timer = setTimeout(() => void refresh(), 2_000);
+    const refresh = () => {
+      timer = setTimeout(refresh, 2_000);
+      void exchange({ op: "status" });
     };
-    void refresh();
+    refresh();
     return () => {
-      active = false;
       revision.current += 1;
+      ordinary.current = null;
       clearTimeout(timer);
     };
   }, [exchange]);
 
   const selected = status?.candidates.find(address => wifiAddressKey(address) === selection);
   const endpoint = status?.endpoint;
-  const pending = unavailable ? null : status?.pending;
-  const pairedPhone = unavailable ? null : status?.pairedPhone;
+  const pending = unavailable || disabling ? null : status?.pending;
+  const pairedPhone = unavailable || disabling ? null : status?.pairedPhone;
   const message = unavailable ? "Не вдалося перевірити стан порту Wi-Fi."
     : endpoint ? `Порт Wi-Fi відкрито · ${endpoint}`
     : status?.candidates.length === 0 ? "Немає доступних приватних адрес Wi-Fi."
@@ -89,7 +103,7 @@ export function WifiOwner() {
     {status && status.candidates.length > 0 && <>
       <label htmlFor="wifi-owner-address">Приватна адреса Wi-Fi</label>
       <select id="wifi-owner-address" value={selection} style={{ display: "block", width: "100%" }}
-        disabled={busy || unavailable || !!endpoint}
+        disabled={busy || disabling || unavailable || !!endpoint}
         onChange={event => setSelection(event.currentTarget.value)}>
         <option value="">Виберіть адресу</option>
         {status.candidates.map(address => {
@@ -101,9 +115,9 @@ export function WifiOwner() {
     <small role="status">{message}</small>
     {!unavailable && status?.issue && <small role="status">{wifiIssues[status.issue]}</small>}
     <div className="terminal-controls">
-      <button type="button" disabled={busy || unavailable || !!endpoint || !selected}
+      <button type="button" disabled={busy || disabling || unavailable || !!endpoint || !selected}
         onClick={() => selected && void exchange({ op: "enable", selection: selected })}>Увімкнути</button>
-      <button type="button" disabled={busy || (!endpoint && !unavailable)}
+      <button type="button" disabled={disabling}
         onClick={() => void exchange({ op: "disable" })}>Вимкнути</button>
     </div>
     {pending && <div key={pending.handle}>
