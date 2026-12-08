@@ -54,7 +54,15 @@ pub(super) struct Pairing {
     store: WifiPeerStore,
     live: Mutex<Option<LivePeer>>,
     #[cfg(all(test, target_os = "macos"))]
+    lookup_pause: Mutex<Option<LookupPause>>,
+    #[cfg(all(test, target_os = "macos"))]
     activation_pause: Mutex<Option<ActivationPause>>,
+}
+
+#[cfg(all(test, target_os = "macos"))]
+struct LookupPause {
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -76,6 +84,8 @@ impl Pairing {
         Self {
             store,
             live: Mutex::new(None),
+            #[cfg(all(test, target_os = "macos"))]
+            lookup_pause: Mutex::new(None),
             #[cfg(all(test, target_os = "macos"))]
             activation_pause: Mutex::new(None),
         }
@@ -179,7 +189,7 @@ impl Pairing {
             .ok_or(WifiListenerIssue::PhoneNotPaired)
     }
 
-    async fn admit(self: &Arc<Self>, id: Uuid, pin: PinStatus) -> Result<Stage, WireError> {
+    async fn lookup_stage(self: &Arc<Self>, id: Uuid, pin: PinStatus) -> Result<Stage, WireError> {
         let pairing = Arc::clone(self);
         self.store
             .run(move |db, cancelled| {
@@ -199,7 +209,15 @@ impl Pairing {
                     }
                     _ => Stage::Comparing,
                 };
-                Ok(pairing.advance(id, Stage::Checking, stage).then_some(stage))
+                #[cfg(all(test, target_os = "macos"))]
+                {
+                    let pause = pairing.lookup_pause.lock().unwrap().take();
+                    if let Some(pause) = pause {
+                        let _ = pause.entered.send(());
+                        let _ = pause.release.blocking_recv();
+                    }
+                }
+                Ok(Some(stage))
             })
             .await
             .map_err(|_| WireError::Closed)?
@@ -223,8 +241,6 @@ impl Pairing {
                 else {
                     return Ok(None);
                 };
-                // Acquire the catalog write lock before the activation check.
-                // In rollback-journal mode this also waits out existing readers.
                 let proposal = db
                     .transaction_with_behavior(TransactionBehavior::Exclusive)
                     .map_err(|_| ProductIssue::CatalogUnavailable)?;
@@ -278,6 +294,27 @@ impl Pairing {
         }
         self.retire(id, generation);
         Err(WireError::Closed)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn block_lookup_fixture(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, blocked) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        *self.lookup_pause.lock().unwrap() = Some(LookupPause {
+            entered,
+            release: wait,
+        });
+        (blocked, release)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn checking_peer_fixture(&self) -> Option<Uuid> {
+        self.live
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|peer| peer.stage == Stage::Checking)
+            .map(|peer| peer.id)
     }
 
     #[cfg(all(test, target_os = "macos"))]
@@ -343,15 +380,6 @@ impl Pairing {
     fn peer_key(&self, id: Uuid, stage: Stage) -> Option<[u8; 32]> {
         current(&mut self.live.lock().unwrap(), id, stage).map(|peer| peer.key)
     }
-
-    fn advance(&self, id: Uuid, from: Stage, to: Stage) -> bool {
-        let mut live = self.live.lock().unwrap();
-        let Some(peer) = current(&mut live, id, from) else {
-            return false;
-        };
-        peer.stage = to;
-        true
-    }
 }
 
 fn current(live: &mut Option<LivePeer>, id: Uuid, stage: Stage) -> Option<&mut LivePeer> {
@@ -406,10 +434,25 @@ pub(super) async fn respond_observer<S: PeerStream>(
     tokio::select! {
         biased;
         _ = &mut retired => return Err(WireError::Closed),
-        // Channel frame deadlines do not cover time spent waiting on the catalog.
         _ = sleep_until(expires) => return Err(WireError::Timeout),
         result = async {
-            let stage = pairing.admit(id, pin).await?;
+            let stage = match channel.next_observer_event(pairing.lookup_stage(id, pin)).await? {
+                ObserverEvent::Ready(stage) => stage?,
+                ObserverEvent::Message(_) => return Err(WireError::Message),
+            };
+            {
+                let _submission = generation.submission.lock().unwrap();
+                let mut live = pairing.live.lock().unwrap();
+                let peer = current(&mut live, id, Stage::Checking)
+                    .filter(|peer| Arc::ptr_eq(&peer.generation, &generation))
+                    .ok_or(WireError::Closed)?;
+                if generation.admission() == RuntimeAdmission::Closed
+                    || matches!(probe(), ReadState::Closed)
+                {
+                    return Err(WireError::Closed);
+                }
+                peer.stage = stage;
+            }
             channel.send(Message::HostHello).await?;
             if stage != Stage::Authorized {
                 channel.send(Message::PairingPending).await?;
@@ -427,7 +470,6 @@ pub(super) async fn respond_observer<S: PeerStream>(
                 loop {
                     let check_transport = Arc::clone(&probe);
                     let finish = pairing.finish(id, &generation, move || check_transport());
-                    // The channel handles heartbeats between activation attempts.
                     match channel.next_observer_event(finish).await? {
                         ObserverEvent::Ready(saved) => {
                             if saved? == Activation::Applied {

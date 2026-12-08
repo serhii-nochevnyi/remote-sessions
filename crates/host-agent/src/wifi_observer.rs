@@ -113,8 +113,6 @@ pub(super) struct ObserverPty {
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
 }
 
-// Keep the shared reader-only adapter compiled while the Wi-Fi path uses the
-// identity-bearing launch result from the same module.
 const _: () = {
     let _ = AttachmentSpec::launch_observer;
 };
@@ -418,7 +416,6 @@ impl GridStream {
         let fence = submission.clone();
         let producer = tokio::spawn(async move {
             let mut buffer = [0; MAX_OUTPUT_BYTES];
-            // A writer can outlive the peer while settling a submitted action.
             while retired.has_changed().is_ok() {
                 match reader.read(&mut buffer) {
                     Ok(0) => break,
@@ -428,8 +425,6 @@ impl GridStream {
                             committed,
                             bytes: buffer[..count].to_vec(),
                         };
-                        // This is the only sender. Spare capacity cannot shrink
-                        // before its send, so only a possible overflow needs the fence.
                         let _submission = fence
                             .as_ref()
                             .filter(|_| sender.capacity() == 0)
@@ -655,8 +650,6 @@ impl Connection {
                     .transpose()?;
                 return Ok((None, bytes));
             }
-            // Hold the Runtime lane through the fresh PTY open and geometry boundary.
-            // The old PTY can still contain unread, partial output.
             let redraw = fence
                 .as_ref()
                 .map_or(WifiPublication::Output, WifiPublication::Redraw);
@@ -743,8 +736,6 @@ fn status(scope: Option<ObserverScope>, status: ObserverStatus) -> ObserverMessa
     ObserverMessage::Status { scope, status }
 }
 
-// The channel owns framing and encryption. An admission probe can look ahead
-// one byte, preserving that byte (or read failure) for the channel.
 pub(super) struct PeerTransport<S>(Arc<Mutex<TransportRead<S>>>);
 
 pub(super) trait PeerStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {
@@ -755,8 +746,6 @@ pub(super) trait PeerStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {
 impl PeerStream for tokio::net::TcpStream {
     fn probe_read(&mut self, _: &mut TaskContext<'_>) -> Poll<io::Result<Option<u8>>> {
         let mut byte = [0];
-        // The socket is nonblocking. Ask the kernel directly so an EOF that
-        // has yet to reach Tokio's readiness cache still blocks admission.
         match nix::unistd::read(&*self, &mut byte) {
             Ok(count) => Poll::Ready(Ok((count != 0).then_some(byte[0]))),
             Err(nix::errno::Errno::EAGAIN) => Poll::Pending,
@@ -770,7 +759,6 @@ impl PeerStream for tokio::io::DuplexStream {
     fn probe_read(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<Option<u8>>> {
         let mut byte = [0];
         let mut buf = ReadBuf::new(&mut byte);
-        // A cooperative yield must never be mistaken for an idle stream.
         let read = std::pin::pin!(tokio::task::coop::unconstrained(std::future::poll_fn(
             |cx| Poll::Ready(Pin::new(&mut *self).poll_read(cx, &mut buf))
         )));
@@ -983,9 +971,6 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                         | ObserverMessage::RenewControl { .. }
                         | ObserverMessage::TerminalInput { .. }
                 ) {
-                    // Keep decoding the channel while the Engine waits for admission.
-                    // Dropping the channel closes the permit. An admitted Engine
-                    // call still runs to its bounded disposition.
                     let authority = Arc::clone(authority);
                     let mut writer = tokio::spawn(async move {
                         let reply = connection
@@ -998,8 +983,6 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                     loop {
                         let ready = async {
                             if fence.is_some() {
-                                // If the read hit Tokio's cooperative budget, yield
-                                // so the transport is polled again before approval.
                                 tokio::task::consume_budget().await;
                                 return WriterEvent::Fenced;
                             }
@@ -1010,8 +993,6 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                         };
                         match channel.next_observer_event(ready).await? {
                             ObserverEvent::Ready(WriterEvent::Fence(request)) => {
-                                // The preceding read could predate this request.
-                                // Poll the read side again with the fence pending.
                                 fence = Some(request);
                             }
                             ObserverEvent::Ready(WriterEvent::Fenced) => {
@@ -1023,7 +1004,6 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                                 connection = current;
                                 break (retired?, Some(reply?));
                             }
-                            // The phone may detach while its one control request is in flight.
                             ObserverEvent::Message(message) if queued.is_none() => {
                                 queued = Some(message);
                             }
@@ -1690,13 +1670,25 @@ pub(super) mod tests {
         capacity: usize,
         generation: Arc<ListenerControl>,
     ) -> (Channel<DuplexStream>, JoinHandle<Result<(), WireError>>) {
+        let (phone_stream, task) =
+            start_in_generation(pairing, host_identity, authority, capacity, generation);
+        (fixture_phone(phone_stream, pin).await, task)
+    }
+
+    fn start_in_generation(
+        pairing: &Arc<Pairing>,
+        host_identity: &Arc<StaticIdentity>,
+        authority: Option<Fixture>,
+        capacity: usize,
+        generation: Arc<ListenerControl>,
+    ) -> (DuplexStream, JoinHandle<Result<(), WireError>>) {
         let (phone_stream, host_stream) = duplex(capacity);
         let host_identity = host_identity.clone();
         let pairing = pairing.clone();
         let task = tokio::spawn(async move {
             respond_observer(host_stream, &host_identity, pairing, generation, authority).await
         });
-        (fixture_phone(phone_stream, pin).await, task)
+        (phone_stream, task)
     }
 
     #[cfg(target_os = "macos")]
@@ -1708,13 +1700,18 @@ pub(super) mod tests {
         phone_stream: DuplexStream,
         pin: PinStatus,
     ) -> Channel<DuplexStream> {
+        let mut phone = send_fixture_hello(phone_stream, pin).await;
+        assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
+        phone
+    }
+
+    async fn send_fixture_hello(phone_stream: DuplexStream, pin: PinStatus) -> Channel<DuplexStream> {
         let keys = Identity(Slot::PhoneStatic, 2);
         let phone_identity = load_or_create_identity(&keys, Slot::PhoneStatic).unwrap();
         let mut phone = Channel::handshake(phone_stream, Role::Phone, &phone_identity)
             .await
             .unwrap();
         phone.send(Message::PhoneHello(pin)).await.unwrap();
-        assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
         phone
     }
 
@@ -3030,8 +3027,6 @@ pub(super) mod tests {
             at_binding.await.unwrap();
             pause_reader.send(()).unwrap();
             paused.await.unwrap();
-            // The fence has already cleared. Make EOF readable while the
-            // post-fence proof runs, with the channel reader still paused.
             drop(phone);
             resume_binding.send(()).unwrap();
             done.await.unwrap();
@@ -3169,8 +3164,6 @@ pub(super) mod tests {
                 panic!("phone writer grant missing");
             };
             let producer = fixture.clone();
-            // The producer can block a runtime worker on the submission fence.
-            // Coordinate its release without relying on Tokio timers on that worker.
             let race = tokio::task::spawn_blocking(move || {
                 submitted.recv_timeout(Duration::from_secs(2)).unwrap();
                 for _ in 0..=MAX_VIEW_OUTPUT_CHUNKS {
@@ -3594,8 +3587,6 @@ pub(super) mod tests {
             phone.send_observer(input.clone()).await.unwrap();
             wait_until(|| effects.load(Ordering::SeqCst) == 1).await;
             drop(phone);
-            // The close can surface as EOF while observing the peer or as a
-            // failed write while returning the settled disposition.
             assert!(matches!(
                 disconnected.await.unwrap(),
                 Err(WireError::Closed | WireError::Io)
@@ -3771,6 +3762,74 @@ pub(super) mod tests {
         })
         .await
         .expect("encrypted Runtime review hold fixture timed out");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn w4_observer_peer_eof() {
+        use crate::wifi_pairing::tests::CatalogFixture;
+
+        timeout(Duration::from_secs(8), async {
+            let catalog = CatalogFixture::new().await;
+            let pairing = &catalog.pairing;
+            let host = fixture_host_identity();
+            let (mut original, served) = connect(pairing, &host, None, PinStatus::NeedsHostPin).await;
+            approve_fixture_phone(&mut original, pairing).await;
+            let paired = pairing.paired_phone().await.unwrap().unwrap();
+            drop(original);
+            assert_eq!(served.await.unwrap(), Err(WireError::Closed));
+
+            let fixture = Fixture::new();
+            let gate = fixture_gate();
+            activate(&gate, Uuid::new_v4(), Instant::now());
+            let generation = Arc::new(ListenerControl::new(Some(gate)));
+            assert!(generation.runtime_live());
+            let start = || {
+                start_in_generation(pairing, &host, Some(fixture.clone()), 256, generation.clone())
+            };
+
+            let (blocked, release) = pairing.block_lookup_fixture();
+            let (stream, abandoned) = start();
+            let phone = send_fixture_hello(stream, PinStatus::PinnedMatch).await;
+            blocked.await.unwrap();
+            let abandoned_id = pairing.checking_peer_fixture().unwrap();
+            drop(phone);
+            let closed = timeout(Duration::from_secs(1), abandoned)
+                .await
+                .expect("EOF must retire the peer before the catalog deadline");
+            assert_eq!(closed.unwrap(), Err(WireError::Closed));
+
+            let (stream, successor) = start();
+            let mut phone = send_fixture_hello(stream, PinStatus::NeedsHostPin).await;
+            wait_until(|| pairing.checking_peer_fixture().is_some()).await;
+            let successor_id = pairing.checking_peer_fixture().unwrap();
+            assert_ne!(successor_id, abandoned_id);
+
+            let (stream, contender) = start();
+            let mut other = send_fixture_hello(stream, PinStatus::PinnedMatch).await;
+            assert_eq!(other.next_pairing_message().await, Err(WireError::Closed));
+            assert_eq!(contender.await.unwrap(), Err(WireError::Closed));
+            assert_eq!(pairing.checking_peer_fixture(), Some(successor_id));
+
+            release.send(()).unwrap();
+            assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
+            assert_eq!(phone.next_pairing_message().await, Ok(Message::PairingPending));
+            let status = pairing.status();
+            assert_eq!(status.handle, Some(successor_id));
+            assert_eq!(status.fingerprint, Some(phone.fingerprint()));
+            assert!(!status.phone_confirmed);
+            assert_eq!(pairing.paired_phone().await.unwrap(), Some(paired));
+
+            phone
+                .send_observer(ObserverMessage::ListManagedSessions { cursor: None })
+                .await
+                .unwrap();
+            assert_eq!(phone.next_observer_message().await, Err(WireError::Closed));
+            assert_eq!(successor.await.unwrap(), Err(WireError::Message));
+            assert_eq!(fixture.0.inventory_calls.load(Ordering::SeqCst), 0);
+        })
+        .await
+        .expect("stalled lookup held the peer slot after EOF");
     }
 
     #[tokio::test]
