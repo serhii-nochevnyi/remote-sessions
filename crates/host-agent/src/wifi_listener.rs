@@ -55,7 +55,7 @@ impl WifiOwnerGeneration {
     fn new(instance: Uuid, disable_revision: u64, guard_retirements: u64) -> Self {
         Self {
             instance,
-            // Both events advance the revision used by the owner before it sends Enable.
+            // @contract: Both Disable and guard retirement advance the owner revision.
             revision: disable_revision + guard_retirements,
         }
     }
@@ -1086,18 +1086,22 @@ mod macos {
             request: OwnerRequestEnvelope,
             disable_revision: u64,
         ) -> Result<Vec<u8>> {
-            let guard_retirements = self.review.as_deref().map_or(0, Gate::retirements);
-            if matches!(request.wifi_owner, WifiOwnerRequest::Enable { .. }) {
-                anyhow::ensure!(
-                    disable_revision == self.disable_revision()
-                        && request.owner_generation == Some(WifiOwnerGeneration::new(
-                            self.instance,
-                            disable_revision,
-                            guard_retirements,
-                        )),
-                    "Wi-Fi owner action was interrupted"
-                );
-            }
+            let guard_retirements = if matches!(request.wifi_owner, WifiOwnerRequest::Enable { .. })
+            {
+                let current_retirements = self.review.as_deref().map_or(0, Gate::retirements);
+                // @invariant: Carry the retirement count from the owner token through to bind.
+                request
+                    .owner_generation
+                    .filter(|generation| generation.instance == self.instance)
+                    .and_then(|generation| generation.revision.checked_sub(disable_revision))
+                    .filter(|&retirements| {
+                        disable_revision == self.disable_revision()
+                            && retirements == current_retirements
+                    })
+                    .context("Wi-Fi owner action was interrupted")?
+            } else {
+                0
+            };
             let result = self
                 .submit_at_revision(request.wifi_owner, disable_revision, guard_retirements)
                 .await
@@ -2370,10 +2374,13 @@ pub(crate) mod tests {
 
             let (requests, receiver) = owner_channel(1, &supervisor);
             let queued_enable = requests.submit(enable()).await.unwrap();
-            let delayed_enable = OwnerRequestEnvelope {
+            let delayed_enable = serde_json::to_vec(&OwnerRequestEnvelope {
                 wifi_owner: enable(),
                 owner_generation: Some(initial.owner_generation),
-            };
+            })
+            .unwrap();
+            let pause_identity_load =
+                Cell::<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>::new(None);
             // @invariant: Activate and retire the first guard without sampling it.
             let first = Uuid::new_v4();
             activate(&gate, first, Instant::now());
@@ -2390,7 +2397,10 @@ pub(crate) mod tests {
                 assert_eq!(rejected.issue, Some(WifiListenerIssue::PairingUnavailable));
 
                 let delayed = requests
-                    .call(delayed_enable, requests.disable_revision())
+                    .call(
+                        serde_json::from_slice(&delayed_enable).unwrap(),
+                        requests.disable_revision(),
+                    )
                     .await
                     .unwrap_err();
                 assert_eq!(delayed.to_string(), "Wi-Fi owner action was interrupted");
@@ -2435,6 +2445,8 @@ pub(crate) mod tests {
                 assert_eq!(enabled.issue, None);
                 assert_eq!(enabled.owner_generation, retired.owner_generation);
                 assert_eq!(observations.borrow().binds.len(), 2);
+                assert!(enable_at(initial.owner_generation).await.is_err());
+                assert_eq!(observations.borrow().binds.len(), 2);
 
                 gate.close(first);
                 assert_eq!(gate.snapshot(Instant::now()).active, Some(replacement));
@@ -2457,17 +2469,52 @@ pub(crate) mod tests {
                 assert!(enable_at(enabled.owner_generation).await.is_err());
                 assert_eq!(observations.borrow().binds.len(), 2);
                 assert_eq!(observations.borrow().closes, ["listener", "listener"]);
-                let reopened = enable_at(disabled.owner_generation).await.unwrap();
+                let (started, wait_for_start) = oneshot::channel();
+                let (resume, wait_for_resume) = oneshot::channel();
+                pause_identity_load.set(Some((started, wait_for_resume)));
+                let (interrupted, ()) = tokio::join!(
+                    enable_at(disabled.owner_generation),
+                    async {
+                        wait_for_start.await.unwrap();
+                        gate.close(replacement);
+                        activate(&gate, Uuid::new_v4(), Instant::now());
+                        resume.send(()).unwrap();
+                    }
+                );
+                let interrupted = interrupted.unwrap();
+                assert_eq!(interrupted.endpoint, None);
+                assert_eq!(interrupted.issue, Some(WifiListenerIssue::PairingUnavailable));
+                assert_eq!(
+                    interrupted.owner_generation,
+                    WifiOwnerGeneration {
+                        revision: disabled.owner_generation.revision + 1,
+                        ..disabled.owner_generation
+                    }
+                );
+                assert_eq!(observations.borrow().binds.len(), 2);
+
+                let current = request(WifiOwnerRequest::Status {}).await;
+                assert_eq!(current.owner_generation, interrupted.owner_generation);
+                assert_eq!(current.endpoint, None);
+                let reopened = enable_at(current.owner_generation).await.unwrap();
                 assert_eq!(reopened.endpoint, enabled.endpoint);
                 assert_eq!(reopened.issue, None);
-                assert_eq!(reopened.owner_generation, disabled.owner_generation);
+                assert_eq!(reopened.owner_generation, current.owner_generation);
                 assert_eq!(observations.borrow().binds.len(), 3);
                 drop(requests);
             };
             tokio::join!(
-                supervise(supervisor, receiver, || std::future::ready(Some(
-                    host.clone()
-                ))),
+                supervise(supervisor, receiver, || {
+                    let pause = pause_identity_load.take();
+                    let host = host.clone();
+                    async move {
+                        if let Some((started, resume)) = pause {
+                            started.send(()).unwrap();
+                            resume.await.unwrap();
+                        }
+                        Some(host)
+                    }
+                }),
                 operation
             );
         })
