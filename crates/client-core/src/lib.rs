@@ -47,6 +47,7 @@ pub mod wifi {
     struct RendererLifetime(watch::Sender<Option<Instant>>);
 
     impl RendererLifetime {
+        #[cfg(any(target_os = "ios", test))]
         fn new() -> Self {
             Self(watch::channel(Some(Instant::now() + RENDERER_TIMEOUT)).0)
         }
