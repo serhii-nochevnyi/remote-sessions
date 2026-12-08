@@ -256,18 +256,20 @@ xcrun devicectl device install app --device "$DEVICE" "$PHONE_APP"
 
 ## Observe the installed service and signed guard
 
-Use these shell functions with the original retained manifest digest. Each capture writes a fresh `mac-<stage>.json` in the same private evidence directory. Keep the listener off and the signed helper stopped for `before_restart`.
+Use the administrator-installed release kit collector and the original retained manifest digest. Each Mac capture writes a fresh `mac-<stage>.json` in the same private evidence directory. Keep the listener off and the signed helper stopped for `before_restart`.
 
 ~~~sh
 w4() {
-  python3 scripts/w4_wifi_trial.py "$@" \
+  "$W4_RELEASE_PYTHON" -I -S "$W4_RELEASE_KIT/scripts/w4_wifi_trial.py" "$@" \
     --candidate-manifest "$CANDIDATE/candidate.json" \
     --mac-candidate "$CANDIDATE/mac.zip" \
     --expected-candidate-manifest-sha256 "$CANDIDATE_MANIFEST_SHA256"
 }
 capture_mac() {
-  w4 --capture-mac "$1" --installed-mac "$MAC_APP" \
-    --observation-output "$W4_EVIDENCE/mac-$1.json"
+  local capture_stage="$1"
+  shift
+  w4 --capture-mac "$capture_stage" --installed-mac "$MAC_APP" \
+    --observation-output "$W4_EVIDENCE/mac-$capture_stage.json" "$@"
 }
 capture_attachment() {
   w4 --capture-attachment "$1" \
@@ -332,7 +334,7 @@ Start a new signed helper for the Keychain-denial check after capturing `helper_
 
 ## Independently observe the signed iPhone app
 
-Use the CoreDevice UUID shown by `xcrun devicectl list devices` as `DEVICE` for the same paired physical iPhone throughout the trial. Run the collector in each of the following windows, in order. The collector runs the installed-app inventory, app launch and running-process commands directly. It records their invocation intervals, checks their results against the selected device and staged app, and binds the receipt to the preceding Mac capture and the current boot.
+Use the CoreDevice UUID shown by `xcrun devicectl list devices` as `DEVICE` for the same paired physical iPhone throughout the trial. Run the collector in each of the following windows, in order. The collector runs the installed-app inventory, app launch and running-process commands directly. It records their wall-clock and monotonic invocation intervals, checks their results against the selected device and staged app, and binds the receipt to the preceding Mac capture and the current boot. The following Mac capture authenticates that receipt and issues its own live running-process query on the same device to confirm the launch PID and installed executable path before sampling the Mac listener.
 
 | Phone stage | After Mac capture | Before Mac capture |
 | --- | --- | --- |
@@ -340,7 +342,7 @@ Use the CoreDevice UUID shown by `xcrun devicectl list devices` as `DEVICE` for 
 | `after_relaunch` | `after_restart` | `claude_resumed` |
 | `codex` | `codex_before` | `codex_enabled` |
 
-After each successful stage, record the receipt SHA-256 printed by the collector in a private run log held separately under the release authority's custody. Associate each digest with this trial and its stage. Take `W4_PHONE_CLAUDE_SHA256`, `W4_PHONE_RELAUNCH_SHA256`, and `W4_PHONE_CODEX_SHA256` from that independent log. Use the preceding stage's digest for the next collection, the corresponding stage's digest for an attachment, and the final Codex digest for grading. A missing independent record yields HOLD.
+After each successful stage, record the receipt SHA-256 printed by the collector in a private run log held separately under the release authority's custody. Associate each digest with this trial and its stage. Take `W4_PHONE_CLAUDE_SHA256`, `W4_PHONE_RELAUNCH_SHA256`, and `W4_PHONE_CODEX_SHA256` from that independent log. Supply the current stage's digest for the following Mac capture and any attachment, the preceding stage's digest for the next phone collection, and the final Codex digest for grading. A missing independent record yields HOLD.
 
 ~~~sh
 umask 077
@@ -415,7 +417,7 @@ def capture(debugger, stage, capture_id, launch_json, prefix):
 
 The collector verifies the LLDB executable against the staged IPA and its arm64 signature. The LLDB receipt binds the export to the live capture ID, stage, device, PID, executable path and launch digest and records successful detachment. Identical signed executable bytes across stages are valid with separate LLDB exports and fresh device observations. Both signature branches match the launch and running paths to the main executable named in the signed manifest. Each stage must match the staged bundle ID, build, team and 20-byte arm64 CDHash before the next Runtime operation.
 
-Use the original release-account-owned directory with mode `0700` for all three stages. Keep each collector receipt `phone-<stage>.json` and the exact `phone-<stage>-apps.json`, `phone-<stage>-launch.json` and `phone-<stage>-processes.json` at their original paths with mode `0600`. Also retain `phone-<stage>-lldb.json` and `phone-<stage>-lldb.arm64` for each LLDB export, along with the signed IPA. These private files contain device identifiers, executable paths, Xcode diagnostics and, for the LLDB branch, executable bytes. Keep them out of source control and published evidence. Use the redacted report for publication. The release account, selected Xcode tools, live LLDB operator and independently held digest record form the custody boundary. Missing, linked, altered, reused or crossed observations and failed signature or relaunch checks yield HOLD. Preserve failed observations privately and follow [Cleanup and retry](#cleanup-and-retry).
+Use the original release-account-owned directory with mode `0700` for all three stages. Keep each collector receipt `phone-<stage>.json` and the exact `phone-<stage>-apps.json`, `phone-<stage>-launch.json` and `phone-<stage>-processes.json` at their original paths with mode `0600`. Keep the separate `mac-<stage>-phone-processes.json` query output for each following Mac capture, with the same permissions. Also retain `phone-<stage>-lldb.json` and `phone-<stage>-lldb.arm64` for each LLDB export, along with the signed IPA. These files contain device identifiers, executable paths, Xcode diagnostics and, for the LLDB branch, executable bytes. Keep them and the independent digest log out of source control and published evidence. Use the redacted report for publication. The administrator-installed collector, release account, selected Xcode tools, live LLDB operator and separately held digest log form the custody boundary. Retain the digests at collection time and use those original pins when grading. Missing, linked, altered, reused or crossed observations and failed signature or relaunch checks yield HOLD. Preserve failed observations privately and follow [Cleanup and retry](#cleanup-and-retry).
 
 ## Perform both owner journeys
 
@@ -431,7 +433,7 @@ For each phone View, open **View identifiers** (`Ідентифікатори п
 
    Record the emitting PID and process start and run `capture_mac keychain_denied` while that same agent is still running. Verify that no listener is bound. Retain the redacted observation as described below, then restore normal login Keychain access while leaving the helper running. Keep that same helper and guard through `keychain_denied`, `claude_before`, and `claude_enabled`.
 
-2. **Claude Code.** Use a disposable Runtime already created on Mac. Set `PHONE_STAGE=claude`, run `capture_phone`, and retain the printed digest. With the listener still off after Keychain recovery, run `capture_mac claude_before`. Explicitly enable the selected private Wi-Fi address, run `capture_mac claude_enabled`, and make a fresh connection from the foreground iPhone to the displayed endpoint. Record local-network permission, reachability and no inventory before approval. Compare both live fingerprints. Confirm on iPhone, then use Mac's exact pending connection approval. Open a read-only View of that existing Runtime, observe redraw, and run `capture_attachment claude_initial "$W4_PHONE_CLAUDE_SHA256"`. Deliberately acquire control. On an empty disposable line type one x without Enter and observe it once as delivery evidence.
+2. **Claude Code.** Use a disposable Runtime already created on Mac. Set `PHONE_STAGE=claude`, run `capture_phone`, and retain the printed digest. With the listener still off after Keychain recovery, run `capture_mac claude_before --expected-phone-receipt-sha256 "$W4_PHONE_CLAUDE_SHA256"`. Explicitly enable the selected private Wi-Fi address, run `capture_mac claude_enabled`, and make a fresh connection from the foreground iPhone to the displayed endpoint. Record local-network permission, reachability and no inventory before approval. Compare both live fingerprints. Confirm on iPhone, then use Mac's exact pending connection approval. Open a read-only View of that existing Runtime, observe redraw, and run `capture_attachment claude_initial "$W4_PHONE_CLAUDE_SHA256"`. Deliberately acquire control. On an empty disposable line type one x without Enter and observe it once as delivery evidence.
 3. **Disconnect and reconnect.** Confirm the Mac View and managed tmux Runtime survive. Edit the unsent line locally without submitting. Reconnect from iPhone to the same Session and Runtime on the original listener. Verify a fresh View and epoch, redraw, no second Runtime, no replay, and control still unclaimed. Run `capture_attachment claude_reconnected "$W4_PHONE_CLAUDE_SHA256"` before restarting the Mac agent.
 4. **Restart and recover the same trust.** Keep both native Keychain states and the Mac's approved phone record intact. Record the original redacted approved phone identity and the persisted host pin match. Keep the Claude listener enabled until the installed agent restarts. Leave the Claude helper running when you issue the restart.
 
@@ -441,11 +443,11 @@ For each phone View, open **View identifiers** (`Ідентифікатори п
 
    After the agent restarts, wait for the old helper to exit. If it is still running, end it with Ctrl-C before the capture. Capture `after_restart` with the listener off and no active guard, then start the replacement Claude helper. Before using the installed launcher for that start, confirm the capture shows a new PID and process start for the same staged agent and verify that the existing tmux Runtime survived. Keep that replacement guard through `claude_resumed` and `claude_disabled`.
 
-   Fully terminate the iPhone app. Set `PHONE_STAGE=after_relaunch` and run `capture_phone --expected-phone-receipt-sha256 "$W4_PHONE_CLAUDE_SHA256"` to relaunch it. Confirm the foreground app on the phone and retain the printed digest. Explicitly enable Wi-Fi and enter the newly displayed endpoint on iPhone. Use **Connect** and open the existing Claude Code Runtime from the inventory. Verify the same Mac-approved phone identity and acceptance of the original persisted host pin with no new pairing prompt or approval. Record the redacted before/after identities and pin status. While the relaunched phone's View is open and control is unclaimed, run `capture_mac claude_resumed`, then `capture_attachment claude_resumed "$W4_PHONE_RELAUNCH_SHA256"`. The Session and Runtime must match the original. The View and epoch must each differ from both earlier attachments. Disable Wi-Fi and run `capture_mac claude_disabled` with the replacement helper still running.
+   Fully terminate the iPhone app. Set `PHONE_STAGE=after_relaunch` and run `capture_phone --expected-phone-receipt-sha256 "$W4_PHONE_CLAUDE_SHA256"` to relaunch it. Confirm the foreground app on the phone and retain the printed digest. Explicitly enable Wi-Fi and enter the newly displayed endpoint on iPhone. Use **Connect** and open the existing Claude Code Runtime from the inventory. Verify the same Mac-approved phone identity and acceptance of the original persisted host pin with no new pairing prompt or approval. Record the redacted before/after identities and pin status. While the relaunched phone's View is open and control is unclaimed, run `capture_mac claude_resumed --expected-phone-receipt-sha256 "$W4_PHONE_RELAUNCH_SHA256"`, then `capture_attachment claude_resumed "$W4_PHONE_RELAUNCH_SHA256"`. The Session and Runtime must match the original. The View and epoch must each differ from both earlier attachments. Disable Wi-Fi and run `capture_mac claude_disabled` with the replacement helper still running.
 
 5. **Codex.** Use the second disposable Mac-created Runtime. After `claude_disabled`, stop the resumed Claude helper and start a distinct Codex helper and guard before `codex_before`. Wait for the stopped helper to exit, then use the installed launcher for the Codex helper. With the listener still off, run `capture_mac codex_before`. Set `PHONE_STAGE=codex`, run `capture_phone --expected-phone-receipt-sha256 "$W4_PHONE_RELAUNCH_SHA256"`, and retain the printed digest. The collector runs fresh commands even when the same iPhone process continues from `after_relaunch`. Keep the Codex guard through `codex_enabled` and `codex_disabled`.
 
-   Explicitly enable Wi-Fi, run `capture_mac codex_enabled`, and enter the newly displayed endpoint on iPhone. If iPhone is still connected, deliberately disconnect it. With the phone disconnected, tap **Re-pair** (`Створити пару заново`) for the same Mac. This clears the iPhone's host pin and retains its own Keychain identity. Compare the new live fingerprint on both devices, confirm it on iPhone, and approve that exact pending connection on Mac. Verify that inventory remains closed until approval. Repeat the read-only, deliberate-control, non-submitting marker, disconnect and pinned reconnect observations, then proceed to cleanup.
+   Explicitly enable Wi-Fi, run `capture_mac codex_enabled --expected-phone-receipt-sha256 "$W4_PHONE_CODEX_SHA256"`, and enter the newly displayed endpoint on iPhone. If iPhone is still connected, deliberately disconnect it. With the phone disconnected, tap **Re-pair** (`Створити пару заново`) for the same Mac. This clears the iPhone's host pin and retains its own Keychain identity. Compare the new live fingerprint on both devices, confirm it on iPhone, and approve that exact pending connection on Mac. Verify that inventory remains closed until approval. Repeat the read-only, deliberate-control, non-submitting marker, disconnect and pinned reconnect observations, then proceed to cleanup.
 
 Hold on a missing prerequisite, unsigned or changed artifact, stale review, unexpected address, permission failure, fingerprint mismatch, unclear Keychain denial or recovery, restart evidence mismatch, or uncertain input. Stop the listener and discontinue phone input while investigating.
 
@@ -474,7 +476,7 @@ Keep the listener off and withhold phone input on HOLD. Missing provisioning, un
 
 ## Assemble and grade the evidence
 
-Combine exactly `phone-claude.json`, `phone-after_relaunch.json`, and `phone-codex.json` into `device-observations.json` as one array. Keep all original per-stage files in place. The validator authenticates the final collector receipt with the separately recorded Codex digest and follows its predecessor links back to Claude. It compares the assembled observations to the authenticated receipts, checks the retained tool outputs and rederives the signed identity, launch PID and running executable. The collector's invocation intervals and associated Mac captures establish freshness and stage order. Each stage has its own collector launch identity, and `after_relaunch` must observe a different PID from Claude.
+Combine exactly `phone-claude.json`, `phone-after_relaunch.json`, and `phone-codex.json` into `device-observations.json` as one array. Keep all original per-stage files in place. The validator authenticates the final collector receipt with the separately recorded Codex digest and follows its predecessor links back to Claude. It compares the assembled observations to the authenticated receipts, checks the retained tool outputs and rederives the signed identity, launch PID and running executable. The same-boot collector invocation intervals and the Mac capture on each side establish freshness and stage order. Each following Mac record includes a `phone_check` linking the exact phone receipt to an independently collected process sample within that Mac capture. Preserve these records and samples for regrading. Each stage has its own collector launch identity, and `after_relaunch` must observe a different PID from Claude. Runs collected before these checks were present require fresh live evidence.
 
 Keep the original `mac-<stage>.json` files in place in the same release-account-owned evidence directory with mode `0700`. Keep each file owned by that account with mode `0600` and preserve its original bytes. Use the **Capture / Guard** table from top to bottom to assemble `mac-service-observations.json` as an object with two arrays.
 
@@ -519,16 +521,13 @@ For each provider record selected_private_wifi, reachable, fingerprints_matched,
 For Claude, use the initial and reconnect receipts to populate the corresponding Session, Runtime, View and epoch fields in `providers`. Copy `session_id`, `runtime_id`, `view_id`, `attachment_epoch`, `phone_launch_identity`, `mac_pid`, `mac_process_start` and `endpoint` from the resumed receipt into `keychain_recovery.post_restart_attachment`. The validator compares the report to all three retained attachment receipts and verifies the receipts against the collected iPhone launches and Mac listener generations.
 
 ~~~sh
-python3 scripts/w4_wifi_trial.py --validate-evidence "$W4_EVIDENCE/report.json" \
-  --candidate-manifest "$CANDIDATE/candidate.json" \
+w4 --validate-evidence "$W4_EVIDENCE/report.json" \
   --device-observations "$W4_EVIDENCE/device-observations.json" \
   --phone-capture-dir "$W4_EVIDENCE" \
   --expected-phone-receipt-sha256 "$W4_PHONE_CODEX_SHA256" \
   --phone-candidate "$CANDIDATE/phone.ipa" \
   --mac-service-observations "$W4_EVIDENCE/mac-service-observations.json" \
-  --keychain-denial-observation "$W4_EVIDENCE/keychain-denial.json" \
-  --mac-candidate "$CANDIDATE/mac.zip" \
-  --expected-candidate-manifest-sha256 "$CANDIDATE_MANIFEST_SHA256"
+  --keychain-denial-observation "$W4_EVIDENCE/keychain-denial.json"
 ~~~
 
 Record whether the validator returned PASS or HOLD in the usual evidence publication step. Retain the source lifecycle report, the installed Mac custody and service observations, and the signed physical iPhone observations as separate evidence. Passing source checks or the Mac custody preflight leaves physical acceptance on HOLD until the signed device run is complete and the full evidence validator returns PASS.
