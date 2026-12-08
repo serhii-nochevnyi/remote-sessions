@@ -2355,6 +2355,18 @@ def collect_phone_trust(directory, phone, attachment, lower):
                                  pid, executable, lower)
 
 
+def attachment_phone_capture(directory, stage, expected_digest, signed_phone, captures):
+    phone, digest = load_phone_receipt(directory, stage, expected_digest)
+    validate_app(phone, signed_phone)
+    provenance = field(phone, "provenance")
+    exact(provenance, "phone_artifact_sha256", signed_phone["artifact_sha256"])
+    before, after = PHONE_MAC_WINDOWS[stage]
+    predecessor, successor = (captures[MAC_CAPTURE_ORDER.index(name)] for name in (before, after))
+    validate_phone_event(phone, predecessor, successor[0])
+    validate_mac_phone_check(directory, successor[0], phone, digest)
+    return phone, digest, provenance["completed_unix_us"]
+
+
 def collect_attachment(args, manifest):
     stage = args.capture_attachment
     phone_stage, bind_stage = ATTACHMENT_STAGES[stage]
@@ -2366,15 +2378,9 @@ def collect_attachment(args, manifest):
     require(captures and captures[-1][0]["stage"] == bind_stage,
             f"Collect {stage} while the {bind_stage} listener generation is active")
     bind, _ = captures[-1]
-    phone, phone_digest = load_phone_receipt(directory, phone_stage, args.expected_phone_receipt_sha256)
-    validate_app(phone, manifest["phone"])
-    exact(phone["provenance"], "phone_artifact_sha256", manifest["phone"]["artifact_sha256"])
-    before, after = PHONE_MAC_WINDOWS[phone_stage]
-    predecessor, successor = (captures[MAC_CAPTURE_ORDER.index(name)] for name in (before, after))
-    validate_phone_event(phone, predecessor, successor[0])
-    validate_mac_phone_check(directory, successor[0], phone, phone_digest)
-    phone_time = phone["provenance"]["completed_unix_us"]
-    phone_capture = (phone, phone_digest, phone_time)
+    phone_capture = attachment_phone_capture(directory, phone_stage, args.expected_phone_receipt_sha256,
+                                             manifest["phone"], captures)
+    phone, _, phone_time = phone_capture
     earlier = []
     ends_before = time.time_ns() // 1000
     original_phone = phone_capture
@@ -2382,9 +2388,14 @@ def collect_attachment(args, manifest):
         restart = captures[MAC_CAPTURE_ORDER.index("after_restart")][0]
         ends_before = restart["process_start"]
         claude_before = captures[MAC_CAPTURE_ORDER.index("claude_before")][0]
-        claude_phone, claude_digest = load_phone_receipt(directory, "claude",
-                                                        claude_before["phone_check"]["receipt_sha256"])
-        original_phone = (claude_phone, claude_digest, claude_phone["provenance"]["completed_unix_us"])
+        original_phone = attachment_phone_capture(directory, "claude", claude_before["phone_check"]["receipt_sha256"],
+                                                  manifest["phone"], captures)
+        claude_phone, claude_digest, _ = original_phone
+        exact(phone["provenance"], "previous_receipt_sha256", claude_digest)
+        exact(phone, "device", claude_phone["device"])
+        require(phone["launch_pid"] != claude_phone["launch_pid"]
+                and phone["launch_identity"] != claude_phone["launch_identity"],
+                "Phone app relaunch was not independently observed")
     earlier_digests = {}
     for earlier_stage, (_, earlier_bind) in ATTACHMENT_STAGES.items():
         if earlier_stage == stage:
@@ -3424,6 +3435,14 @@ class TrialTests(unittest.TestCase):
             args = argparse.Namespace(capture_attachment="claude_resumed", observation_output=resumed,
                                       expected_phone_receipt_sha256=digests["after_relaunch"])
             capture_prefix = [macs[stage] for stage in MAC_CAPTURE_ORDER[:MAC_CAPTURE_ORDER.index("claude_disabled")]]
+            original_processes = mac_phone_check_path(directory, macs["claude_before"][0])
+            with (replace_fixture_evidence(original_processes, None),
+                  replace_fixture_evidence(resumed, None),
+                  patch(f"{__name__}.retained_mac_prefix", return_value=capture_prefix),
+                  patch("builtins.input", side_effect=AssertionError("Unexpected live View prompt"))):
+                with self.assertRaisesRegex(Hold, "Missing or non-private retained iPhone file"):
+                    collect_attachment(args, manifest)
+                self.assertFalse(resumed.exists())
             initial = load(attachment_path(directory, "claude_initial"))
             reused_view = deepcopy(before)
             reused_view["view_id"] = initial["view_id"]
