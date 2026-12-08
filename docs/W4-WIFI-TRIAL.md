@@ -98,7 +98,7 @@ Keep the fresh source lifecycle report in the scratch tree or copy it to the pri
 
 ### Verify administrator custody before launch
 
-Have an administrator unpack the verified staged Mac ZIP with `ditto -x -k` in private administrator-controlled scratch and install the exact app at `/Applications/Remote Sessions.app`. Start with a clear destination so the copy cannot merge with an older bundle. Preserve the staged bytes and executable bits, set owner UID `0` throughout the installed copy, clear group and other write bits, and remove extended ACLs from the installed copy. A release-account-owned installation is HOLD, even if it is signed and the helper has mode `0555`.
+Have an administrator unpack the verified staged Mac ZIP with `ditto -x -k` in private administrator-controlled scratch and install the exact app at `/Applications/Remote Sessions.app`. Start with a clear destination so the copy cannot merge with an older bundle. The reviewed builder sets directories and executables to `0755` and data files to `0644` in the packaged app. Preserve those modes and the staged bytes, set owner UID `0` throughout the installed copy, clear group and other write bits, and remove extended ACLs from the installed copy. A release-account-owned installation is HOLD, even if it is signed and the helper has mode `0555`.
 
 `/` and `/Applications` must be real, root-owned directories with no extended ACLs. `/` must also have no group or other write bit. If `/Applications` is group- or other-writable, the administrator must protect the installed bundle directory itself with `sudo /usr/bin/chflags schg '/Applications/Remote Sessions.app'`. Verify that the bundle listing shows the system immutable flag `schg`. A listing with only the user immutable flag `uchg` is HOLD in a writable `/Applications`.
 
@@ -119,7 +119,7 @@ MAC_APP='/Applications/Remote Sessions.app'
 
 Keep the listener disabled on HOLD. If custody fails during a guard refresh, disable the listener and stop phone input. The launcher checks installed custody before executing the signed helper. Before activating or refreshing the guard, the helper confirms installed custody, checks custody throughout the retained tool tree, and verifies its sealed digests. If an inspection fails or tooling reports HOLD, retain the exact diagnostic and exit status, the custody listings with the affected paths, the independently retained candidate manifest digest when available, and any failed Mac capture JSON in private evidence storage. Have the administrator correct the installation and repeat the checks before starting a fresh run.
 
-### Verify signatures and launch
+### Verify signatures
 
 Unpack the IPA with `ditto -x -k` and select its sole signed Payload app. Set `PHONE_APP` to that path and `DEVICE` to the selected Xcode device identifier.
 
@@ -138,6 +138,65 @@ Compare the helper identifier, team and arm64 CDHash to the manifest. Verify the
 ~~~text
 anchor apple generic and identifier "dev.remotesessions.w4-review-helper" and certificate leaf[subject.OU] = "<TEAM>" and cdhash H"<CDHash>"
 ~~~
+
+### Check access from the release account and launch
+
+After custody and signature checks pass, run this preflight in the logged-in release account without `sudo`. Use the same hash-verified Mac ZIP to identify every packaged path and its intended executable mode, including any additional retained programs. The preflight checks the helper's executable access without running it. Only the retained Node and GitHub CLI binaries run, using their local version commands.
+
+~~~sh
+W4_ACCESS_STATUS=0
+(
+  python3 - "$MAC_APP" "$CANDIDATE/mac.zip" <<'PY' || exit $?
+import os
+from pathlib import Path, PurePosixPath
+import stat
+import sys
+from zipfile import BadZipFile, ZipFile
+
+app = Path(sys.argv[1])
+if os.geteuid() == 0 or not app.is_absolute():
+    sys.exit("HOLD: use the unprivileged release account and an absolute installed app path")
+
+def check(path, kind, access, description):
+    if not kind(path.lstat().st_mode) or not os.access(path, access):
+        sys.exit(f"HOLD: {description} required at {path}")
+
+try:
+    for path in reversed((app, *app.parents)):
+        check(path, stat.S_ISDIR, os.X_OK, "directory traversal")
+    for name in ("Helpers/w4-review-helper", "Resources/host-agent",
+                 "Resources/W4Verifier/bin/node", "Resources/W4Verifier/bin/gh"):
+        check(app / "Contents" / name, stat.S_ISREG, os.R_OK | os.X_OK, "read and execute access")
+    with ZipFile(sys.argv[2]) as archive:
+        archive.getinfo(f"{app.name}/")
+        for entry in archive.infolist():
+            parts = PurePosixPath(entry.filename).parts
+            if not parts or parts[0] != app.name or parts[-1].startswith("._"):
+                continue  # ditto may store AppleDouble metadata alongside payload entries.
+            if ".." in parts:
+                sys.exit(f"HOLD: invalid staged path {entry.filename}")
+            path = app.joinpath(*parts[1:])
+            mode = entry.external_attr >> 16
+            if stat.S_ISDIR(mode):
+                check(path, stat.S_ISDIR, os.R_OK | os.X_OK, "directory listing and traversal")
+            elif stat.S_ISREG(mode) and mode & 0o111:
+                check(path, stat.S_ISREG, os.R_OK | os.X_OK, "read and execute access")
+            elif stat.S_ISREG(mode):
+                check(path, stat.S_ISREG, os.R_OK, "read access")
+            else:
+                sys.exit(f"HOLD: unexpected staged entry type at {path}")
+except (OSError, BadZipFile, KeyError) as error:
+    sys.exit(f"HOLD: {error}")
+PY
+  W4_TOOLS="$MAC_APP/Contents/Resources/W4Verifier/bin"
+  /usr/bin/env -i PATH=/usr/bin:/bin HOME="$HOME" "$W4_TOOLS/node" --version &&
+  /usr/bin/env -i PATH=/usr/bin:/bin HOME="$HOME" "$W4_TOOLS/gh" --version &&
+  echo 'PASS: installed Mac access from the release account'
+) > "$W4_EVIDENCE/installed-mac-access.txt" 2>&1 || W4_ACCESS_STATUS=$?
+printf 'exit status: %s\n' "$W4_ACCESS_STATUS" >> "$W4_EVIDENCE/installed-mac-access.txt"
+~~~
+
+Retain the access log with the custody and signature evidence. An inaccessible or missing entry or a failed version command is HOLD. Keep the listener disabled and have the administrator correct the installation, then repeat custody, signature and release-account access checks.
 
 After the Mac checks pass, open the app from Finder and complete normal service Setup in the logged-in release account. Use a disposable release account without a pre-existing service registration for a different build. Setup reuses an existing registration, so replacing the bundle alone can leave an older agent running. Sample and match the actual live agent before continuing. The W3 PASS report comes from the earlier installed baseline run.
 
