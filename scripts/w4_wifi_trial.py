@@ -2278,7 +2278,6 @@ class TrialTests(unittest.TestCase):
                     self.assertEqual(main(), 2)
                 launch.assert_not_called()
 
-                # Although the manifest pins these bytes, Swift cannot admit a record this large.
                 binding_path.write_bytes(binding_bytes + b" " * (32 * 1024))
                 oversized_manifest = root / "oversized-candidate.json"
                 oversized_mac = {**mac, "candidate_binding_sha256": sha256(binding_path)}
