@@ -1831,9 +1831,10 @@ pub(crate) mod tests {
                 engine.clone(),
                 catalog.lane.clone(),
             ));
+            let generation = supervisor.owner_generation;
             let enable = OwnerRequestEnvelope {
                 wifi_owner: WifiOwnerRequest::Enable { selection },
-                owner_generation: Some(supervisor.owner_generation),
+                owner_generation: Some(generation),
             };
             let enable_frame = serde_json::to_vec(&enable).unwrap();
             assert!(
@@ -1896,6 +1897,9 @@ pub(crate) mod tests {
                 yield_now().await;
             }
 
+            let mut overflow = connect_agent(&directory).await.unwrap();
+            overflow.write_all(br#"{"op":"health"}"#).await.unwrap();
+            // The later rejection witnesses that the earlier connection reached overflow ingress.
             for frame in [
                 enable_frame.as_slice(),
                 br#"{"wifi_owner":{"op":"disable","extra":true}}"#,
@@ -1904,12 +1908,23 @@ pub(crate) mod tests {
                 assert_eq!(rejected.read(&mut [0]).await.unwrap(), 0);
                 assert!(control.runtime_live());
             }
+            assert_eq!(
+                overflow.try_read(&mut [0]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
 
             let disabled = wifi_owner_request(&directory, WifiOwnerRequest::Disable {}, None)
                 .await
                 .unwrap();
             assert_eq!(disabled.endpoint, None);
             assert_eq!(disabled.issue, None);
+            assert_eq!(
+                disabled.owner_generation,
+                WifiOwnerGeneration {
+                    revision: generation.revision + 1,
+                    ..generation
+                }
+            );
             assert_eq!(observations.borrow().closes, ["listener"]);
             assert!(!control.runtime_live());
             assert!(authority.control().is_none());
@@ -1920,7 +1935,13 @@ pub(crate) mod tests {
                 product.try_read(&mut [0]).unwrap_err().kind(),
                 io::ErrorKind::WouldBlock
             );
+            assert_eq!(
+                overflow.try_read(&mut [0]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
 
+            overflow.write_all(b"\n").await.unwrap();
+            assert_eq!(overflow.read(&mut [0]).await.unwrap(), 0);
             partial_enable.write_all(b"\n").await.unwrap();
             queued.push(partial_enable);
             for mut stream in queued {
