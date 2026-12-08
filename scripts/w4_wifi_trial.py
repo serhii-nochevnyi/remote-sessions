@@ -447,7 +447,6 @@ def candidate_binding_payload(review, mac):
 
 @contextmanager
 def candidate_signer(executable):
-    # The child creates a disposable key and signs one payload before exiting.
     with subprocess.Popen([executable], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           env={"PATH": "/usr/bin:/bin"}) as child:
         try:

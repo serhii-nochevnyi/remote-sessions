@@ -250,8 +250,6 @@ private struct CandidatePayload: Decodable {
     let review: Review
     let outer: OuterAppIdentity
 
-    // The signed bytes contain a version and fixed-order arrays of typed fields.
-    // Arrays avoid duplicate keys and each version fixes the order and arity.
     init(from decoder: Decoder) throws {
         var fields = try decoder.unkeyedContainer()
         try require(try fields.decode(String.self) == candidateBindingSchema, "Unknown candidate binding version")
@@ -317,7 +315,6 @@ private struct InstalledCandidate {
             "Installed Mac app identity differs from the staged candidate")
         let review = try liveReview()
         try require(review == candidate.review, "Live review does not name this signed candidate")
-        // The live review may take time. Require the same retained record at admission.
         let _ = try readRecord()
         return review
     }
