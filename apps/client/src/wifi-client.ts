@@ -1,7 +1,8 @@
 export type WifiInvoke = (command: string, args?: Record<string, unknown>) => Promise<unknown>;
 
+let tauriInvoke: WifiInvoke | undefined;
 const invokeNative: WifiInvoke = async (command, args) => {
-  const { invoke } = await import("@tauri-apps/api/core");
+  const invoke = tauriInvoke ??= (await import("@tauri-apps/api/core")).invoke;
   return invoke(command, args);
 };
 
@@ -257,8 +258,13 @@ function parseWifiOutput(value: unknown) {
 
 export function createWifiPhoneClient(call: WifiInvoke = invokeNative) {
   return {
-    async reserve() {
-      const id = await call("wifi_phone_reserve");
+    async beginRenderer() {
+      const rendererEpoch = await call("wifi_phone_begin_renderer");
+      if (!boundedInt(rendererEpoch, 1, 0xffff_ffff)) throw new Error("Invalid Wi-Fi renderer epoch");
+      return rendererEpoch;
+    },
+    async reserve(rendererEpoch: number) {
+      const id = await call("wifi_phone_reserve", { rendererEpoch });
       if (!matches(id, attempt)) throw new Error("Invalid Wi-Fi connection ID");
       return id;
     },
@@ -287,12 +293,12 @@ export function createWifiPhoneClient(call: WifiInvoke = invokeNative) {
         return null;
       }
     },
-    connect: async (endpoint: string, connectionId: string) =>
-      parseWifiPhoneStatus(await call("wifi_phone_connect", { request: { endpoint }, connectionId })),
-    repair: async (endpoint: string, connectionId: string) =>
-      parseWifiPhoneStatus(await call("wifi_phone_repair", { request: { endpoint }, connectionId })),
-    async disconnect(connectionId: string) {
-      await call("wifi_phone_disconnect", { connectionId });
+    connect: async (endpoint: string, connectionId: string, rendererEpoch: number) =>
+      parseWifiPhoneStatus(await call("wifi_phone_connect", { request: { endpoint }, connectionId, rendererEpoch })),
+    repair: async (endpoint: string, connectionId: string, rendererEpoch: number) =>
+      parseWifiPhoneStatus(await call("wifi_phone_repair", { request: { endpoint }, connectionId, rendererEpoch })),
+    async disconnect(rendererEpoch: number) {
+      await call("wifi_phone_disconnect", { rendererEpoch });
     },
     confirm: async (attemptId: string) => parseWifiPhoneStatus(await call("wifi_phone_confirm_fingerprint", { attemptId })),
     async inventory(connectionId: string, cursor?: string) {
@@ -322,8 +328,8 @@ export function createWifiPhoneClient(call: WifiInvoke = invokeNative) {
       if (receipt === "accepted" || receipt === "rejected" || receipt === "unknown" || receipt === "busy") return receipt;
       throw new Error("Invalid Wi-Fi input receipt");
     },
-    async reconnect(endpoint: string, target: WifiTarget, connectionId: string) {
-      const response = record(await call("wifi_phone_reconnect", { request: { endpoint }, target, connectionId }));
+    async reconnect(endpoint: string, target: WifiTarget, connectionId: string, rendererEpoch: number) {
+      const response = record(await call("wifi_phone_reconnect", { request: { endpoint }, target, connectionId, rendererEpoch }));
       if (response.connectionId !== connectionId) throw new Error("Invalid Wi-Fi connection ID");
       const { attachment } = response;
       return { connectionId, attachment: parseWifiAttachment(attachment) };
@@ -384,12 +390,14 @@ function statusEpoch(status: PhoneViewStatus) {
   return null;
 }
 
-export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: WifiPhoneView) => void, client = wifiPhoneClient) {
+export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: WifiPhoneView) => void,
+  client = wifiPhoneClient, initialRendererEpoch: number | null = null) {
   let view: WifiPhoneView = {
     status: initial, action: null, observer: emptyObserver, control: readOnlyControl, inputReceipt: null, canReconnect: false,
   };
   let remembered: WifiTarget | null = null;
   let epoch = statusEpoch(initial);
+  let rendererEpoch = initialRendererEpoch;
   let rendererActive = true;
   let refreshing: { readonly id: string } | null = null;
   let stream: { readonly terminal: WifiTerminal; sequence: number; reading: boolean } | null = null;
@@ -398,7 +406,8 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
   let latestInput = 0;
 
   const connection = () => rendererActive && view.status.state === "connected" ? epoch : null;
-  const isCurrentAction = (started: WifiPhoneView) => view.status === started.status && view.action === started.action;
+  const isCurrentAction = (started: WifiPhoneView) =>
+    rendererActive && view.status === started.status && view.action === started.action;
 
   function update(status: PhoneViewStatus, action: PhoneAction = null, observer: Partial<ObserverView> = {}) {
     const next = status.state === "connected" ? status.connectionId : null;
@@ -500,20 +509,22 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
   }
 
   async function retire(status: PhoneViewStatus, observer: Partial<ObserverView> = {}) {
-    const id = epoch;
+    const retiredRenderer = rendererEpoch;
+    rendererEpoch = null;
     epoch = null;
+    const retirement = retiredRenderer === null ? undefined : client.disconnect(retiredRenderer).catch(() => {});
     update(status, null, observer);
-    if (id) await client.disconnect(id).catch(() => {});
+    await retirement;
   }
 
   async function reserve(started: WifiPhoneView) {
-    const id = await client.reserve();
-    if (!isCurrentAction(started)) {
-      void client.disconnect(id).catch(() => {});
-      return;
-    }
+    const currentRenderer = await client.beginRenderer();
+    if (!isCurrentAction(started)) return;
+    rendererEpoch = currentRenderer;
+    const id = await client.reserve(currentRenderer);
+    if (!isCurrentAction(started)) return;
     epoch = id;
-    return id;
+    return { id, rendererEpoch: currentRenderer };
   }
 
   function applyStatus(id: string, status: WifiPhoneStatus) {
@@ -539,9 +550,10 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
     view = { ...view, observer: emptyObserver };
     const started = update({ state: "connecting" }, "connect");
     try {
-      const id = await reserve(started);
-      if (!id || !isCurrentAction(started)) return;
-      const status = await start(endpoint, id);
+      const reserved = await reserve(started);
+      if (!reserved || !isCurrentAction(started)) return;
+      const { id, rendererEpoch } = reserved;
+      const status = await start(endpoint, id, rendererEpoch);
       if (isCurrentAction(started)) await applyStatus(id, status);
     } catch (error) {
       if (isCurrentAction(started)) await retire({ state: error === "invalid_endpoint" ? "invalid_endpoint" : "status_unavailable" });
@@ -702,9 +714,9 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
       view = { ...view, observer: emptyObserver };
       const started = update({ state: "connecting" }, "reconnect");
       try {
-        const id = await reserve(started);
-        if (!id || !isCurrentAction(started)) return;
-        const { connectionId, attachment } = await client.reconnect(endpoint, target, id);
+        const reserved = await reserve(started);
+        if (!reserved || !isCurrentAction(started)) return;
+        const { connectionId, attachment } = await client.reconnect(endpoint, target, reserved.id, reserved.rendererEpoch);
         if (!isCurrentAction(started)) return;
         const status = { state: "connected", connectionId } as const;
         if (!sameTarget(target, attachment.target)) {
@@ -751,8 +763,6 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
             for (const { sequence, bytes, geometry } of batch.chunks) {
               if (stream !== binding) return;
               if (geometry) {
-                // CAN ends any partial escape from the retired grid. RIS
-                // resets the existing terminal before the fresh PTY redraw.
                 await terminal.write(Uint8Array.of(0x18, 0x1b, 0x63));
                 if (stream !== binding) return;
                 terminal.resize(geometry.cols, geometry.rows);

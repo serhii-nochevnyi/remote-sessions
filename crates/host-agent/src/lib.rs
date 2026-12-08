@@ -15,7 +15,10 @@ mod wifi_pairing;
 mod w4_review_gate {
     use serde::{Deserialize, Serialize};
     use std::{
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicU64, Ordering},
+        },
         time::Duration,
     };
     use tokio::{sync::Notify, time::Instant};
@@ -65,7 +68,6 @@ mod w4_review_gate {
     #[derive(Default)]
     struct GuardState {
         connection: Option<Connection>,
-        retirements: u64,
     }
 
     pub(super) struct GuardSnapshot {
@@ -76,6 +78,7 @@ mod w4_review_gate {
     pub(super) struct Gate {
         review: Option<Review>,
         state: Mutex<GuardState>,
+        retirements: AtomicU64,
         retired: Notify,
         clock: fn(Instant) -> Instant,
     }
@@ -85,6 +88,7 @@ mod w4_review_gate {
             Self {
                 review,
                 state: Mutex::new(GuardState::default()),
+                retirements: AtomicU64::new(0),
                 retired: Notify::new(),
                 clock: |_| Instant::now(),
             }
@@ -138,7 +142,7 @@ mod w4_review_gate {
                 .is_some_and(|connection| connection.active.is_some())
             {
                 // @invariant: Record verified guard loss before a successor can activate.
-                state.retirements += 1;
+                self.retirements.fetch_add(1, Ordering::Release);
                 self.retired.notify_one();
             }
         }
@@ -184,6 +188,10 @@ mod w4_review_gate {
             self.review.is_some()
         }
 
+        pub(super) fn retirements(&self) -> u64 {
+            self.retirements.load(Ordering::Acquire)
+        }
+
         pub(super) fn snapshot(&self, now: Instant) -> GuardSnapshot {
             let mut state = self.state.lock().unwrap();
             self.snapshot_locked(&mut state, now)
@@ -197,7 +205,7 @@ mod w4_review_gate {
                 .flatten();
             GuardSnapshot {
                 active,
-                retirements: state.retirements,
+                retirements: self.retirements(),
             }
         }
 
@@ -2378,8 +2386,6 @@ mod w1_create_tests {
         };
         assert_eq!(saved.disposition, disposition);
         if !refuse {
-            // Hold the final exact-absence transition after the guarded reply
-            // is durable. Refresh must settle from that witness without a new Stop.
             reader.execute_batch("BEGIN DEFERRED").unwrap();
             assert_eq!(armed(), "witnessed");
             let (entered, commit) = lane.pause_stop_commit_fixture().await;
@@ -2580,8 +2586,6 @@ mod w1_create_tests {
         } else {
             None
         };
-        // Keep the worker parked until the caller's arm deadline actually
-        // expires, so the test stays ordered regardless of launch timing.
         assert_eq!(
             submit.await,
             DesktopSessionResponse::Blocked {
@@ -4247,8 +4251,6 @@ mod w1_create_tests {
         let write_provision = |id| {
             let path = catalog_path.clone();
             async move {
-                // A separate process tests the actual VFS locks. A second
-                // SQLite connection in this process can see cached lock state.
                 tokio::time::timeout(
                     IO_TIMEOUT,
                     tokio::process::Command::new("/usr/bin/sqlite3")
@@ -5028,6 +5030,8 @@ const REQUEST_LIMIT: usize = 65_536;
 const RESPONSE_LIMIT: usize = 1_048_576;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCAL_REQUEST_SLOTS: usize = 16;
+#[cfg(target_os = "macos")]
+const LOCAL_OVERFLOW_READ_SLOTS: usize = 2;
 
 pub fn validate_directory(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path).context("create a private state directory first")?;
@@ -6137,7 +6141,6 @@ pub mod w1_history {
             engine.generation().await? == generation,
             "Original W1 tmux generation changed"
         );
-        // Check the bounded batch together within the retention deadline.
         let engine = Arc::new(engine);
         let mut probes = JoinSet::new();
         for (operation, runtime, original) in targets {
@@ -6310,7 +6313,6 @@ pub mod w1_history {
                         accepted = tmux_listener.accept() => {
                             let (mut peer, _) = accepted.unwrap();
                             connections.spawn(async move {
-                                // Keep peer credentials available until the client drops its proof.
                                 let _ = peer.read(&mut [0]).await;
                             });
                         }
@@ -6879,6 +6881,8 @@ async fn serve_local_with_check_in(
     let creations = Arc::new(Mutex::new(()));
     let permits = Arc::new(Semaphore::new(LOCAL_REQUEST_SLOTS));
     #[cfg(target_os = "macos")]
+    let overflow_reads = Arc::new(Semaphore::new(LOCAL_OVERFLOW_READ_SLOTS));
+    #[cfg(target_os = "macos")]
     let disable_slot = Arc::new(Semaphore::new(1));
     let mut jobs = JoinSet::new();
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -6905,19 +6909,23 @@ async fn serve_local_with_check_in(
                     #[cfg(target_os = "macos")]
                     if !_registration_socket
                         && let Some(wifi_owner) = wifi_owner.clone()
-                        && let Ok(permit) = disable_slot.clone().try_acquire_owned()
+                        && let Ok(read_permit) = overflow_reads.clone().try_acquire_owned()
                     {
+                        let disable_slot = disable_slot.clone();
                         jobs.spawn(async move {
-                            let _permit = permit;
-                            if let Ok(bytes) = read_frame(&mut stream, REQUEST_LIMIT).await
-                                && let Ok(request @ wifi_listener::OwnerRequestEnvelope {
-                                    wifi_owner: WifiOwnerRequest::Disable {},
-                                    ..
-                                }) = serde_json::from_slice(&bytes)
-                            {
-                                let result = wifi_owner.call(request, wifi_owner.revision()).await;
-                                write_local_reply(&mut stream, result).await;
-                            }
+                            // @invariant: One incomplete overflow read leaves capacity to classify Disable.
+                            let request = read_frame(&mut stream, REQUEST_LIMIT)
+                                .await
+                                .ok()
+                                .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+                            drop(read_permit);
+                            let Some(request @ wifi_listener::OwnerRequestEnvelope {
+                                wifi_owner: WifiOwnerRequest::Disable {},
+                                ..
+                            }) = request else { return };
+                            let Ok(_disable_permit) = disable_slot.try_acquire_owned() else { return };
+                            let result = wifi_owner.call(request, wifi_owner.disable_revision()).await;
+                            write_local_reply(&mut stream, result).await;
                         });
                     }
                     continue;
@@ -6930,7 +6938,7 @@ async fn serve_local_with_check_in(
                 #[cfg(target_os = "macos")]
                 let shutdown = shutdown.clone();
                 #[cfg(target_os = "macos")]
-                let wifi_owner = wifi_owner.as_ref().map(|owner| (owner.clone(), owner.revision()));
+                let wifi_owner = wifi_owner.as_ref().map(|owner| (owner.clone(), owner.disable_revision()));
                 #[cfg(target_os = "macos")]
                 let review_gate = review_gate.clone();
                 jobs.spawn(async move {
@@ -6954,10 +6962,10 @@ async fn serve_local_with_check_in(
                         }
                         #[cfg(target_os = "macos")]
                         if !_registration_socket
-                            && let Some((wifi_owner, revision)) = wifi_owner
+                            && let Some((wifi_owner, disable_revision)) = wifi_owner
                             && let Ok(request) = serde_json::from_slice::<wifi_listener::OwnerRequestEnvelope>(&bytes)
                         {
-                            return wifi_owner.call(request, revision).await;
+                            return wifi_owner.call(request, disable_revision).await;
                         }
                         dispatch(&bytes, &engine, &creations, catalog.as_ref()).await
                     }.await;
@@ -6972,7 +6980,7 @@ async fn serve_local_with_check_in(
     }
     jobs.abort_all();
     while jobs.join_next().await.is_some() {}
-    // Deliberately no tmux/session stop: the separate service owns all runtimes.
+    // @invariant: Agent shutdown leaves runtimes owned by the separate tmux service.
     drop(listener);
     drop(catalog);
     drop(guard);
