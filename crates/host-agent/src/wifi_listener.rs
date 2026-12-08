@@ -151,15 +151,27 @@ pub(crate) struct OwnerHandle {
 }
 
 impl OwnerHandle {
+    pub(super) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     async fn submit(
         &self,
         request: WifiOwnerRequest,
+    ) -> Option<oneshot::Receiver<OwnerEnvelope<WifiOwnerReply>>> {
+        self.submit_at_revision(request, self.revision()).await
+    }
+
+    async fn submit_at_revision(
+        &self,
+        request: WifiOwnerRequest,
+        revision: u64,
     ) -> Option<oneshot::Receiver<OwnerEnvelope<WifiOwnerReply>>> {
         let (reply, result) = oneshot::channel();
         if matches!(request, WifiOwnerRequest::Disable {}) {
             self.disable.send(reply).await.ok()?;
         } else {
-            let revision = self.revision.load(Ordering::Acquire);
             self.ordinary
                 .send(OwnerCall {
                     request,
@@ -454,8 +466,8 @@ async fn supervise<
             biased;
             reply = requests.disable.recv() => {
                 let Some(reply) = reply else { break };
-                requests.revision.fetch_add(1, Ordering::AcqRel);
                 let disabled = supervisor.disable();
+                requests.revision.fetch_add(1, Ordering::AcqRel);
                 in_flight = None;
                 let _ = reply.send(disabled);
             }
@@ -928,9 +940,10 @@ mod macos {
         pub(crate) async fn call(
             &self,
             request: OwnerEnvelope<WifiOwnerRequest>,
+            revision: u64,
         ) -> Result<Vec<u8>> {
             let result = self
-                .submit(request.wifi_owner)
+                .submit_at_revision(request.wifi_owner, revision)
                 .await
                 .context("Wi-Fi listener supervisor is unavailable")?;
             Ok(serde_json::to_vec(
@@ -1423,11 +1436,13 @@ pub(crate) mod tests {
             while !catalog.lane.fixture_queue_full() {
                 yield_now().await;
             }
+            let mut partial_enable = connect_agent(&directory).await.unwrap();
+            partial_enable.write_all(&enable_frame).await.unwrap();
             let mut queued = vec![status];
-            for _ in 0..LOCAL_REQUEST_SLOTS - 2 {
+            for _ in 0..LOCAL_REQUEST_SLOTS - 3 {
                 queued.push(send(&directory, &enable_frame).await);
             }
-            while ordinary.capacity() != 2 {
+            while ordinary.capacity() != 3 {
                 yield_now().await;
             }
 
@@ -1456,6 +1471,8 @@ pub(crate) mod tests {
                 io::ErrorKind::WouldBlock
             );
 
+            partial_enable.write_all(b"\n").await.unwrap();
+            queued.push(partial_enable);
             for mut stream in queued {
                 let reply = read_frame(&mut stream, RESPONSE_LIMIT).await.unwrap();
                 assert!(matches!(

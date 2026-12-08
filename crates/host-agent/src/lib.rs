@@ -6838,7 +6838,7 @@ async fn serve_local_with_check_in(
                                     wifi_owner: WifiOwnerRequest::Disable {},
                                 }) = serde_json::from_slice(&bytes)
                             {
-                                let result = wifi_owner.call(request).await;
+                                let result = wifi_owner.call(request, wifi_owner.revision()).await;
                                 write_local_reply(&mut stream, result).await;
                             }
                         });
@@ -6853,7 +6853,7 @@ async fn serve_local_with_check_in(
                 #[cfg(target_os = "macos")]
                 let shutdown = shutdown.clone();
                 #[cfg(target_os = "macos")]
-                let wifi_owner = wifi_owner.clone();
+                let wifi_owner = wifi_owner.as_ref().map(|owner| (owner.clone(), owner.revision()));
                 #[cfg(target_os = "macos")]
                 let review_gate = review_gate.clone();
                 jobs.spawn(async move {
@@ -6877,10 +6877,10 @@ async fn serve_local_with_check_in(
                         }
                         #[cfg(target_os = "macos")]
                         if !_registration_socket
-                            && let Some(wifi_owner) = wifi_owner
+                            && let Some((wifi_owner, revision)) = wifi_owner
                             && let Ok(request) = serde_json::from_slice::<wifi_listener::OwnerEnvelope<WifiOwnerRequest>>(&bytes)
                         {
-                            return wifi_owner.call(request).await;
+                            return wifi_owner.call(request, revision).await;
                         }
                         dispatch(&bytes, &engine, &creations, catalog.as_ref()).await
                     }.await;
