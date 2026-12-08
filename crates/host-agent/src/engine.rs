@@ -224,8 +224,6 @@ async fn with_wifi_submission<'a, Prepared, Submitted>(
     };
     loop {
         let admission = check(kind).await?;
-        // Compare the validated View with this lane's readback under the
-        // submission fence. A retry must obtain fresh attachment evidence.
         if let Some(observer) = admission.observer
             && (observer.target != &read.target
                 || observer.server != read.server

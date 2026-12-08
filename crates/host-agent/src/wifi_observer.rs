@@ -269,8 +269,6 @@ impl ObserverAuthority for InstalledObserver {
         client: &ObserverClient,
         proof: &ProvenObserver,
     ) -> Result<()> {
-        // The catalog proof can predate a client move. Sample the live
-        // attachment and committed grid together for lease publication.
         ensure!(
             self.engine
                 .sample_wifi_client(client, &proof.terminal, proof.server, Some(proof.committed))
@@ -2241,8 +2239,6 @@ mod tests {
                 assert!(engine.wifi_writer_fixture_unowned(runtime_id));
             }
             if retry {
-                // The first sample still sees the original attachment. It
-                // must be sampled again after pending peer data is drained.
                 read_pending.store(true, Ordering::SeqCst);
             } else {
                 let mut current = sample_drift.lock().unwrap();
