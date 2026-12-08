@@ -1286,6 +1286,21 @@ def attachment_binding(phone_capture, mac_capture):
             "listener_generation": listener["generation"], "endpoint": listener["endpoint"]}
 
 
+def validate_attachment_continuity(record, earlier):
+    for previous, written in earlier:
+        require(written < record["observed_unix_us"], "Claude attachment observations are out of order")
+        for key in ("session_id", "runtime_id"):
+            exact(record, key, observer_id(previous, key))
+        for key in ("view_id", "attachment_epoch"):
+            require(record[key] != observer_id(previous, key), f"Claude attachment reused {key}")
+
+
+def validate_resumed_phone_order(phone, phone_time, restart, bind):
+    inventory_time = positive(field(field(phone, "capture_times_unix_us"), "apps.json"), "phone inventory time")
+    require(restart["capture_end_unix_us"] < inventory_time <= phone_time < bind["capture_begin_unix_us"],
+            "Phone relaunch is out of order with the Mac restart and resumed bind")
+
+
 def validate_post_restart_attachment(attachment, claude, phones, macs, directory):
     observations = {}
     for seal_stage, stages in ATTACHMENT_SEALS.items():
@@ -1306,22 +1321,20 @@ def validate_post_restart_attachment(attachment, claude, phones, macs, directory
             ends_before = seal["process_start"] if seal_stage == "after_restart" else seal["capture_begin_unix_us"]
             require(starts_after < observed <= written < ends_before,
                     f"Attachment observation for {stage} is out of order")
+            validate_attachment_continuity(record, observations.values())
             observations[stage] = (record, written)
         exact(seal, "attachment_sha256", digests)
 
-    initial, initial_written = observations["claude_initial"]
+    initial, _ = observations["claude_initial"]
     reconnected, _ = observations["claude_reconnected"]
     resumed, resumed_written = observations["claude_resumed"]
-    require(initial_written < reconnected["observed_unix_us"]
-            and macs["after_restart"][0]["capture_end_unix_us"]
-            < phones["after_relaunch"][0]["capture_times_unix_us"]["apps.json"]
-            and resumed_written < phones["codex"][0]["capture_times_unix_us"]["apps.json"],
-            "Claude attachment observations and phone relaunch are out of order")
+    relaunched_phone, _, phone_time = phones["after_relaunch"]
+    validate_resumed_phone_order(relaunched_phone, phone_time, macs["after_restart"][0], macs["claude_resumed"][0])
+    require(resumed_written < phones["codex"][0]["capture_times_unix_us"]["apps.json"],
+            "Claude attachment and Codex inventory are out of order")
     for key, suffix in (("view_id", "view"), ("attachment_epoch", "epoch")):
         exact(claude, f"initial_{suffix}", initial[key])
         exact(claude, f"reconnected_{suffix}", reconnected[key])
-        require(len({initial[key], reconnected[key], resumed[key]}) == 3,
-                f"Claude attachment reused {key}")
     report_keys = (*ATTACHMENT_IDS, "phone_launch_identity", "mac_pid", "mac_process_start", "endpoint")
     require(type(attachment) is dict and set(attachment) == set(report_keys),
             "Unexpected or missing post-restart report fields")
@@ -1874,14 +1887,24 @@ def collect_attachment(args, manifest):
     require(captures and captures[-1][0]["stage"] == bind_stage,
             f"Collect {stage} while the {bind_stage} listener generation is active")
     bind, _ = captures[-1]
-    if stage == "claude_reconnected":
-        retained_attachment(directory, "claude_initial")
+    earlier = []
+    earlier_digests = {}
+    for earlier_stage in ATTACHMENT_STAGES:
+        if earlier_stage == stage:
+            break
+        previous, earlier_digests[earlier_stage], written = retained_attachment(directory, earlier_stage)
+        exact(previous, "stage", earlier_stage)
+        earlier.append((previous, written))
     phone_path = retained_phone_path(directory / f"phone-{phone_stage}.json")
     phone_data = read_evidence(phone_path)
     phone = decode(phone_data)
     exact(phone, "stage", phone_stage)
     validate_app(phone, manifest["phone"])
     phone_time = phone_evidence_time(phone_path)
+    if stage == "claude_resumed":
+        restart = captures[MAC_CAPTURE_ORDER.index("after_restart")][0]
+        exact(restart, "attachment_sha256", earlier_digests)
+        validate_resumed_phone_order(phone, phone_time, restart, bind)
     binding = attachment_binding((phone, hashlib.sha256(phone_data).hexdigest(), phone_time), captures[-1])
 
     try:
@@ -1892,6 +1915,8 @@ def collect_attachment(args, manifest):
     exact(binding, "endpoint", connected_endpoint)
     observed = time.time_ns() // 1000
     require(max(phone_time, bind["capture_end_unix_us"]) < observed, "Attachment capture precedes its bind or launch")
+    observation = {"stage": stage, "observed_unix_us": observed, **ids, **binding}
+    validate_attachment_continuity(observation, earlier)
 
     process = process_identity(launchd_pid())
     pid, start, _, cdhash = process
@@ -1904,7 +1929,7 @@ def collect_attachment(args, manifest):
     observe_attachment_phone(directory, phone_stage, phone)
     require(listeners_from_capture(collect_sockets((pid,), "-iTCP", "-sTCP:LISTEN"), pid) == [listener]
             and process_identity(launchd_pid()) == process, "Installed listener or agent changed during attachment capture")
-    write_private(path, {"stage": stage, "observed_unix_us": observed, "mac_target": target, **ids, **binding})
+    write_private(path, {**observation, "mac_target": target})
 
 
 def start_installed(args, manifest):
@@ -2706,10 +2731,30 @@ class TrialTests(unittest.TestCase):
 
             validated_phones = validate_phone_samples(phones, manifest["phone"], report, directory, None)
             macs = validate_mac_samples(mac_samples, manifest["mac"], report, directory)
+            relaunch = directory / "phone-after_relaunch.json"
+            bind_begin = macs["claude_resumed"][0]["capture_begin_unix_us"]
+            with (replace_fixture_evidence(relaunch, relaunch.read_bytes(), mtime_ns=bind_begin * 1000),
+                  self.assertRaisesRegex(Hold, "Phone relaunch is out of order")):
+                validate()
+
             resumed = attachment_path(directory, "claude_resumed")
             initial = load(attachment_path(directory, "claude_initial"))
             recovery = report["keychain_recovery"]["post_restart_attachment"]
             original = load(resumed)
+            args = argparse.Namespace(capture_attachment="claude_resumed", observation_output=resumed)
+            prefix = [macs[stage] for stage in MAC_CAPTURE_ORDER[:MAC_CAPTURE_ORDER.index("claude_disabled")]]
+            for key, value in (("runtime_id", "f" * 32), ("view_id", initial["view_id"]),
+                               ("attachment_epoch", initial["attachment_epoch"])):
+                entered = {**original, key: value}
+                with (self.subTest(collector_conflict=key), replace_fixture_evidence(resumed, None),
+                      patch(f"{__name__}.retained_mac_prefix", return_value=prefix),
+                      patch(f"{__name__}.launchd_pid", side_effect=AssertionError("Unexpected live process lookup")),
+                      patch("builtins.input", side_effect=[*(entered[k] for k in ATTACHMENT_IDS), entered["endpoint"]]),
+                      patch.object(time, "time_ns", return_value=original["observed_unix_us"] * 1000)):
+                    with self.assertRaisesRegex(Hold, key):
+                        collect_attachment(args, manifest)
+                    self.assertFalse(resumed.exists())
+
             changes = {
                 "stage": initial["stage"],
                 "phone_launch_identity": initial["phone_launch_identity"],
