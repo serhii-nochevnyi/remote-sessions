@@ -2503,8 +2503,6 @@ class TrialTests(unittest.TestCase):
                           self.assertRaisesRegex(Hold, "different iPhone stage or trial")):
                         validate(observations=changed)
 
-            # Codex may observe the same live app as after_relaunch. Even with the
-            # same PID and path, its device commands must have run independently.
             for suffix, (_, key) in PHONE_OBSERVATIONS.items():
                 previous = phone_capture_path(directory, "after_relaunch", suffix)
                 target = phone_capture_path(directory, "codex", suffix)
