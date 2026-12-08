@@ -1295,6 +1295,56 @@ test("W4 a renderer lost during reservation cannot start after its successor", a
   ]);
 });
 
+test("W4 a failed status poll retires the epoch while a bridge action is pending", async t => {
+  for (const action of ["connect", "confirm"] as const) {
+    await t.test(action, async () => {
+      const started = deferred();
+      const reply = deferred();
+      const retired: unknown[] = [];
+      let reservations = 0;
+      const client = createWifiPhoneClient(async (command, args) => {
+        switch (command) {
+          case "wifi_phone_reserve": return String(++reservations);
+          case "wifi_phone_connect":
+            if (args?.connectionId === "2") return attemptB;
+            if (action === "confirm") return attemptA;
+            started.resolve(undefined);
+            return reply.promise;
+          case "wifi_phone_confirm_fingerprint":
+            started.resolve(undefined);
+            return reply.promise;
+          case "wifi_phone_status":
+            assert.deepEqual(args, { connectionId: "1" });
+            throw new Error("bridge closed");
+          case "wifi_phone_disconnect":
+            retired.push(args);
+            return closed;
+          default: assert.fail(command);
+        }
+      });
+      const flow = createWifiPhoneFlow(closed, () => {}, client);
+      const connecting = flow.connect(addressA, trustedSubmit, trustedConnectClick, "visible");
+      if (action === "confirm") await connecting;
+      const pending = action === "connect" ? connecting :
+        flow.confirmationHandler(attemptA.attempt_id, fingerprintA)(trustedGesture, "visible");
+      await started.promise;
+      assert.equal(flow.view.action, action);
+
+      await flow.refresh();
+      assert.deepEqual(flow.view.status, { state: "status_unavailable" });
+      assert.equal(flow.view.action, null);
+      assert.deepEqual(retired, [{ connectionId: "1" }]);
+
+      await flow.connect(addressB, trustedSubmit, trustedConnectClick, "visible");
+      reply.resolve(action === "connect" ? { state: "connected", connectionId: "1" } :
+        { state: "awaiting_mac_approval", fingerprint: fingerprintA });
+      await pending;
+      assert.deepEqual(flow.view.status, attemptB);
+      assert.deepEqual(retired, [{ connectionId: "1" }]);
+    });
+  }
+});
+
 test("W4 owner commands carry the live peer handle, fingerprint and paired device", async () => {
   const handle = "073d81f7-5658-45e8-a3f1-065f8be389da";
   const device = "c6096398-53b5-48a5-b1cd-c99b993d3f72";

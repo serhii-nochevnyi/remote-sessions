@@ -109,6 +109,19 @@ pub mod wifi {
         Disconnected,
     }
 
+    impl ConnectionState {
+        fn is_active(&self) -> bool {
+            matches!(
+                self,
+                Self::Connecting
+                    | Self::PairingPending { .. }
+                    | Self::AwaitingMacApproval { .. }
+                    | Self::SavingHostPin
+                    | Self::Connected
+            )
+        }
+    }
+
     #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
     #[serde(rename_all = "snake_case")]
     pub enum PhoneCommandError {
@@ -355,13 +368,15 @@ pub mod wifi {
     struct PhoneTransport<S> {
         stream: S,
         writes: Arc<Mutex<WriteProgress>>,
+        renderer: Option<RendererLifetime>,
     }
 
     impl<S> PhoneTransport<S> {
-        fn new(stream: S) -> Self {
+        fn new(stream: S, renderer: Option<RendererLifetime>) -> Self {
             Self {
                 stream,
                 writes: Arc::new(Mutex::new(WriteProgress::NotStarted)),
+                renderer,
             }
         }
     }
@@ -378,13 +393,24 @@ pub mod wifi {
 
     impl<S: AsyncWrite + Unpin> AsyncWrite for PhoneTransport<S> {
         fn poll_write(
-            mut self: Pin<&mut Self>,
+            self: Pin<&mut Self>,
             cx: &mut Context<'_>,
             bytes: &[u8],
         ) -> Poll<io::Result<usize>> {
-            let result = Pin::new(&mut self.stream).poll_write(cx, bytes);
+            let transport = self.get_mut();
+            let deadline = transport
+                .renderer
+                .as_ref()
+                .map(|renderer| renderer.0.borrow());
+            if deadline
+                .as_ref()
+                .is_some_and(|deadline| deadline.is_none_or(|until| Instant::now() >= until))
+            {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            let result = Pin::new(&mut transport.stream).poll_write(cx, bytes);
             if matches!(result, Poll::Ready(Ok(count)) if count > 0) {
-                *self.writes.lock().unwrap() = WriteProgress::Written;
+                *transport.writes.lock().unwrap() = WriteProgress::Written;
             }
             result
         }
@@ -570,6 +596,7 @@ pub mod wifi {
         updates: watch::Sender<ConnectionState>,
         confirm: mpsc::Receiver<Confirmation>,
         observer: mpsc::Receiver<ObserverRequest>,
+        renderer: Option<RendererLifetime>,
     }
 
     struct ConnectionTaskStatus(watch::Sender<ConnectionState>);
@@ -583,14 +610,7 @@ pub mod wifi {
     impl Drop for ConnectionTaskStatus {
         fn drop(&mut self) {
             self.0.send_if_modified(|state| {
-                if matches!(
-                    state,
-                    ConnectionState::Connecting
-                        | ConnectionState::PairingPending { .. }
-                        | ConnectionState::AwaitingMacApproval { .. }
-                        | ConnectionState::SavingHostPin
-                        | ConnectionState::Connected
-                ) {
+                if state.is_active() {
                     *state = ConnectionState::Disconnected;
                     return true;
                 }
@@ -686,21 +706,23 @@ pub mod wifi {
                 updates: updates.clone(),
                 confirm: requests,
                 observer: observer_requests,
+                renderer: renderer.clone(),
             });
             let lifetime = renderer.clone();
             let task = tokio::spawn(async move {
-                let result = if let Some(renderer) = lifetime {
-                    let result = tokio::select! {
+                let result = if let Some(renderer) = &lifetime {
+                    tokio::select! {
                         biased;
                         () = renderer.lost() => ConnectionState::Reconnect,
                         result = operation => result,
-                    };
-                    renderer.0.send_replace(None);
-                    result
+                    }
                 } else {
                     operation.await
                 };
                 task_status.finish(result);
+                if let Some(renderer) = lifetime {
+                    renderer.0.send_replace(None);
+                }
             });
             Self {
                 attempt_id,
@@ -737,6 +759,11 @@ pub mod wifi {
 
         pub fn bridge_status(&self) -> PhoneStatus {
             let state = self.status();
+            let state = if state.is_active() && !self.renderer_is_live() {
+                ConnectionState::Reconnect
+            } else {
+                state
+            };
             let connection_id =
                 (state == ConnectionState::Connected).then(|| self.attempt_id.clone());
             PhoneStatus {
@@ -942,7 +969,7 @@ pub mod wifi {
         F: Future<Output = Result<PinStatus, KeyStoreError>>,
         W: Future<Output = Result<(), KeyStoreError>>,
     {
-        let transport = PhoneTransport::new(stream);
+        let transport = PhoneTransport::new(stream, task.renderer.clone());
         let writes = Arc::clone(&transport.writes);
         let mut channel = match Channel::handshake(transport, Role::Phone, &identity).await {
             Ok(channel) => channel,
@@ -968,6 +995,7 @@ pub mod wifi {
             updates,
             confirm,
             observer,
+            ..
         } = task;
         let pairing = async {
             channel.send(Message::PhoneHello(pin)).await?;
@@ -1773,7 +1801,10 @@ pub mod wifi {
                         .unwrap();
                     }
                     typed.send(()).unwrap();
-                    assert_eq!(host.next_observer_message().await, Err(WireError::Closed));
+                    assert!(matches!(
+                        host.next_observer_message().await,
+                        Err(WireError::Closed | WireError::Io)
+                    ));
                     retired.send(()).unwrap();
 
                     let mut host = host_channel(successor_host).await;
@@ -1806,10 +1837,21 @@ pub mod wifi {
 
                 if disposition.is_some() {
                     phone.read(old.scope.into()).await.unwrap();
+                }
+                if disposition == Some(InputDisposition::Rejected) {
                     phone.disconnect().await;
                 } else {
-                    tokio::time::advance(Duration::from_secs(2)).await;
+                    if disposition == Some(InputDisposition::Accepted) {
+                        for _ in 0..2 {
+                            tokio::time::advance(Duration::from_secs(1)).await;
+                            assert!(phone.renderer_pulse(phone.id()));
+                        }
+                        tokio::time::advance(RENDERER_TIMEOUT).await;
+                    } else {
+                        tokio::time::advance(Duration::from_secs(2)).await;
+                    }
                     assert!(!phone.renderer_pulse(phone.id()));
+                    assert_eq!(phone.bridge_status().state, ConnectionState::Reconnect);
                     phone
                         .subscribe()
                         .wait_for(|state| *state == ConnectionState::Reconnect)
@@ -1835,6 +1877,10 @@ pub mod wifi {
                 assert!(next.renderer_pulse(next.id()));
                 let attached = next.attach(phone_target.clone()).await.unwrap();
                 assert_eq!(attached.scope.decode().unwrap(), successor.scope);
+                assert_eq!(
+                    next.detach(old.scope.into()).await,
+                    Err(PhoneCommandError::Unavailable)
+                );
                 assert!(next.request_control(successor.scope.into()).await.unwrap());
                 let output = next.read(successor.scope.into()).await.unwrap();
                 assert!(matches!(
@@ -2279,10 +2325,13 @@ pub mod wifi {
             ] {
                 let (phone_stream, host_stream) = duplex(8192);
                 let gate = Arc::new(Mutex::new(WriteGate::Open));
-                let transport = PhoneTransport::new(GatedWriter {
-                    stream: phone_stream,
-                    gate: Arc::clone(&gate),
-                });
+                let transport = PhoneTransport::new(
+                    GatedWriter {
+                        stream: phone_stream,
+                        gate: Arc::clone(&gate),
+                    },
+                    None,
+                );
                 let writes = Arc::clone(&transport.writes);
                 let (phone, host) = tokio::join!(
                     Channel::handshake(transport, Role::Phone, &phone_identity),
@@ -2393,7 +2442,7 @@ pub mod wifi {
                 ),
             ] {
                 let (phone_stream, host_stream) = duplex(8192);
-                let transport = PhoneTransport::new(phone_stream);
+                let transport = PhoneTransport::new(phone_stream, None);
                 let writes = Arc::clone(&transport.writes);
                 let (phone, host) = tokio::join!(
                     Channel::handshake(transport, Role::Phone, &phone_identity),
@@ -2527,7 +2576,7 @@ pub mod wifi {
             });
             let phone =
                 PhoneConnection::start(AttemptId::reserve(), None, move |task| async move {
-                    let transport = PhoneTransport::new(phone_stream);
+                    let transport = PhoneTransport::new(phone_stream, None);
                     let writes = Arc::clone(&transport.writes);
                     let mut channel = Channel::handshake(transport, Role::Phone, &phone_identity)
                         .await

@@ -36,6 +36,15 @@ impl PhoneConnections {
             .as_ref()
             .filter(|phone| phone.id() == connection_id)
     }
+
+    async fn retire(&mut self, connection_id: &AttemptId) {
+        if self.reserved.as_ref() == Some(connection_id) {
+            self.reserved = None;
+        }
+        if let Some(mut phone) = self.active.take_if(|phone| phone.id() == connection_id) {
+            phone.disconnect().await;
+        }
+    }
 }
 
 #[tauri::command]
@@ -83,12 +92,14 @@ async fn wifi_phone_status(
     let Some(connection_id) = connection_id else {
         return Ok(ConnectionState::Disconnected.into());
     };
-    let connections = owner.0.lock().await;
+    let mut connections = owner.0.lock().await;
     if let Some(phone) = connections.get(&connection_id) {
-        if !phone.renderer_pulse(&connection_id) && phone.status() == ConnectionState::Connected {
-            return Ok(ConnectionState::Reconnect.into());
+        let pulsed = phone.renderer_pulse(&connection_id);
+        let status = phone.bridge_status();
+        if !pulsed {
+            connections.retire(&connection_id).await;
         }
-        return Ok(phone.bridge_status());
+        return Ok(status);
     }
     if connections.reserved.as_ref() == Some(&connection_id) {
         return Ok(ConnectionState::Connecting.into());
@@ -101,16 +112,7 @@ async fn wifi_phone_disconnect(
     connection_id: AttemptId,
     owner: State<'_, PhoneOwner>,
 ) -> Result<PhoneStatus, PhoneCommandError> {
-    let mut connections = owner.0.lock().await;
-    if connections.reserved.as_ref() == Some(&connection_id) {
-        connections.reserved = None;
-    }
-    if let Some(mut phone) = connections
-        .active
-        .take_if(|phone| phone.id() == &connection_id)
-    {
-        phone.disconnect().await;
-    }
+    owner.0.lock().await.retire(&connection_id).await;
     Ok(ConnectionState::Disconnected.into())
 }
 

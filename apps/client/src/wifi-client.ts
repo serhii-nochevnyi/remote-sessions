@@ -255,7 +255,10 @@ export function createWifiPhoneClient(call: WifiInvoke = invokeNative) {
             timer = setTimeout(() => reject(new Error("Wi-Fi phone status timed out")), 2250);
           }),
         ]);
-        return parseWifiPhoneStatus(status);
+        const parsed = parseWifiPhoneStatus(status);
+        const reported = statusEpoch(parsed);
+        if (reported && reported !== connectionId) throw new Error("Invalid Wi-Fi connection ID");
+        return parsed;
       } finally {
         clearTimeout(timer);
       }
@@ -378,7 +381,7 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
   const pendingInputs = new Set<WifiAttachment>();
   let latestInput = 0;
 
-  const connection = () => view.status.state === "connected" ? epoch : null;
+  const connection = () => rendererActive && view.status.state === "connected" ? epoch : null;
   const isCurrentAction = (started: WifiPhoneView) => view.status === started.status && view.action === started.action;
 
   function update(status: PhoneViewStatus, action: PhoneAction = null, observer: Partial<ObserverView> = {}) {
@@ -602,16 +605,16 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
       if (!rendererActive || !id || refreshing?.id === id || !phoneActive(observed.status)) return;
       const request = { id };
       refreshing = request;
-      const current = () => epoch === id && isCurrentAction(observed);
       try {
         const status = await client.status(id);
-        if (!current() || observed.action) return;
-        const wasPairing = observed.status.state === "pairing_pending" ||
-          observed.status.state === "awaiting_mac_approval" || observed.status.state === "saving_host_pin";
+        if (epoch !== id) return;
+        if (phoneActive(status) && (!isCurrentAction(observed) || observed.action)) return;
+        const state = view.status.state;
+        const wasPairing = state === "pairing_pending" || state === "awaiting_mac_approval" || state === "saving_host_pin";
         if (status.state === "reconnect" && wasPairing) await retire({ state: "pairing_ended" });
         else await applyStatus(id, status);
       } catch {
-        if (current() && !observed.action) await retire({ state: "status_unavailable" });
+        if (epoch === id) await retire({ state: "status_unavailable" });
       } finally {
         if (refreshing === request) refreshing = null;
       }
@@ -620,7 +623,7 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
     confirmationHandler(attemptId: string, displayedFingerprint: string) {
       return async (gesture: WifiTrustedGesture, visibility: DocumentVisibilityState) => {
         const { status, action } = view;
-        if (!isForegroundGesture(gesture, visibility) || action || status.state !== "pairing_pending" ||
+        if (!rendererActive || !isForegroundGesture(gesture, visibility) || action || status.state !== "pairing_pending" ||
           status.attempt_id !== attemptId || status.fingerprint !== displayedFingerprint) return;
         const confirming = update(status, "confirm");
         try {

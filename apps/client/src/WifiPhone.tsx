@@ -206,23 +206,32 @@ export function WifiPhone({ initialStatus }: { readonly initialStatus: WifiPhone
   }, [flow, presentation.pollStatus]);
 
   useLayoutEffect(() => {
+    let pageAvailable = true;
     const retire = () => {
       connectActivation.current = null;
       void flow.setRendererActive(false);
     };
     const visibilityChanged = () => {
-      if (document.visibilityState === "visible") flow.setRendererActive(true);
+      if (pageAvailable && document.visibilityState === "visible") flow.setRendererActive(true);
       else retire();
     };
+    const pageHidden = () => {
+      pageAvailable = false;
+      retire();
+    };
+    const pageShown = () => {
+      pageAvailable = true;
+      visibilityChanged();
+    };
     document.addEventListener("visibilitychange", visibilityChanged);
-    window.addEventListener("pagehide", retire);
-    window.addEventListener("pageshow", visibilityChanged);
+    window.addEventListener("pagehide", pageHidden);
+    window.addEventListener("pageshow", pageShown);
     visibilityChanged();
     return () => {
       retire();
       document.removeEventListener("visibilitychange", visibilityChanged);
-      window.removeEventListener("pagehide", retire);
-      window.removeEventListener("pageshow", visibilityChanged);
+      window.removeEventListener("pagehide", pageHidden);
+      window.removeEventListener("pageshow", pageShown);
     };
   }, [flow]);
 
