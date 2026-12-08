@@ -1490,8 +1490,9 @@ def validate_post_restart_attachment(attachment, claude, phones, macs, directory
 
 
 def validate_evidence(report, manifest, device_observations, mac_observations, keychain_observation,
-                      mac_capture_directory, phone_capture_directory, phone_candidate=None, *, phone_receipt_digest,
+                      mac_capture_directory, phone_capture_directory, phone_candidate, *, phone_receipt_digest,
                       final_mac_capture_digest):
+    verify_phone_candidate(phone_candidate, manifest["phone"])
     exact(report, "schema", 1)
     exact(report, "review", manifest["review"])
     exact(report, "w3", manifest["w3"])
@@ -1958,9 +1959,13 @@ def phone_file_url(value):
     return path
 
 
-def verify_phone_executable(executable, executable_digest, device_path, phone, candidate):
-    require(candidate is not None, "LLDB verification requires the retained signed iPhone IPA")
+def verify_phone_candidate(candidate, phone):
+    require(candidate is not None and candidate.is_file(), "Missing retained signed iPhone IPA")
     match_hash(sha256(candidate), phone["artifact_sha256"], 32, "staged iPhone artifact SHA-256")
+
+
+def verify_phone_executable(executable, executable_digest, device_path, phone, candidate):
+    verify_phone_candidate(candidate, phone)
     with tempfile.TemporaryDirectory(prefix="w4-phone-signature-", dir=executable.parent) as scratch:
         payload = Path(scratch) / "payload"
         run("/usr/bin/ditto", "-x", "-k", candidate, payload)
@@ -2563,7 +2568,7 @@ def assert_holds(operation):
     raise AssertionError("Invalid trial input was accepted")
 
 
-def evidence_fixture(artifact):
+def evidence_fixture(artifact, *, phone_candidate=None):
     _, review = staging_fixture()
     team = "TEAMID0001"
     w3 = {"revision": "1" * 40, "tree": "2" * 40, "integration_commit": "3" * 40,
@@ -2577,6 +2582,9 @@ def evidence_fixture(artifact):
     phone = {"bundle_id": BUNDLE, "bundle_version": "1000.0.1", "executable": "RemoteSessions",
              "team": team, "identifier": BUNDLE,
              "cdhash": "9a" * 20, "artifact_sha256": "b" * 64}
+    if phone_candidate is not None:
+        phone_candidate.write_bytes(b"fixture iPhone candidate")
+        phone["artifact_sha256"] = sha256(phone_candidate)
     manifest = {"schema": 1, "review": review, "w3": w3, "mac": mac, "phone": phone}
     binds = dict.fromkeys(ENABLED, "192.168.42.8:49152")
     def mac_sample(name, pid):
@@ -2943,7 +2951,8 @@ def self_test_evidence():
         root = Path(scratch)
         artifact = root / "mac.zip"
         artifact.write_bytes(b"fixture signed Mac artifact")
-        manifest, report, mac_samples = evidence_fixture(artifact)
+        phone_candidate = root / "phone.ipa"
+        manifest, report, mac_samples = evidence_fixture(artifact, phone_candidate=phone_candidate)
         path = root / "candidate.json"
         path.write_text(json.dumps(manifest), encoding="utf-8")
         digest = sha256(path)
@@ -2961,7 +2970,8 @@ def self_test_evidence():
 
         def validate(owner_report, candidate, phone, mac, observation=observation_path, directory=captures):
             validate_evidence(owner_report, candidate, phone, mac, observation, directory, phone_captures,
-                              phone_receipt_digest=phone_digests["codex"], final_mac_capture_digest=final_mac_digest)
+                              phone_candidate, phone_receipt_digest=phone_digests["codex"],
+                              final_mac_capture_digest=final_mac_digest)
 
         validate(report, retained, devices, mac_samples)
         assert_holds(lambda: validate(report, retained, devices, mac_samples, directory=root))
@@ -3276,12 +3286,67 @@ def self_test_evidence():
 
 
 class TrialTests(unittest.TestCase):
+    def test_physical_grading_requires_retained_ipa(self):
+        branches = (((), "devicectl device info apps arm64"),
+                    (PHONE_STAGES, "LLDB SBProcess.ReadMemory + codesign arm64"))
+        for lldb_stages, method in branches:
+            with self.subTest(method=method), tempfile.TemporaryDirectory(prefix="w4-retained-ipa-") as scratch:
+                root = Path(scratch).resolve()
+                mac = root / "mac.zip"
+                mac.write_bytes(b"fixture Mac candidate")
+                candidate = root / "phone.ipa"
+                manifest, report, mac_samples = evidence_fixture(mac, phone_candidate=candidate)
+                manifest_path = root / "candidate.json"
+                manifest_digest = write_private(manifest_path, manifest)
+                directory = root / "captures"
+                phone = manifest["phone"]
+                signature = {key: phone[key] for key in ("identifier", "team", "cdhash")}
+                with patch(f"{__name__}.verify_phone_executable", return_value=signature) as verify:
+                    phones, digests, final_mac_digest = retain_fixture_attachment_trial(
+                        directory, manifest, report, mac_samples, lldb_stages=lldb_stages, candidate=candidate)
+                    self.assertEqual([capture["signature_method"] for capture in phones],
+                                     [method] * len(PHONE_STAGES))
+                    report_path = root / "report.json"
+                    phones_path = root / "phones.json"
+                    macs_path = root / "macs.json"
+                    write_private(report_path, report)
+                    write_private(phones_path, phones)
+                    write_private(macs_path, mac_samples)
+                    argv = ["w4_wifi_trial.py", "--validate-evidence", str(report_path),
+                            "--candidate-manifest", str(manifest_path), "--mac-candidate", str(mac),
+                            "--expected-candidate-manifest-sha256", manifest_digest,
+                            "--device-observations", str(phones_path), "--phone-capture-dir", str(directory),
+                            "--expected-phone-receipt-sha256", digests["codex"],
+                            "--mac-service-observations", str(macs_path), "--mac-capture-dir", str(directory),
+                            "--expected-final-mac-capture-sha256", final_mac_digest,
+                            "--keychain-denial-observation", str(directory / KEYCHAIN_OBSERVATION_FILE)]
+
+                    def grade(*ipa_args):
+                        with patch.object(sys, "argv", [*argv, *ipa_args]), patch("builtins.print") as message:
+                            result = main()
+                        return result, message.call_args.args[0]
+
+                    ipa_args = ("--phone-candidate", str(candidate))
+                    verify.reset_mock()
+                    self.assertEqual(grade(*ipa_args), (0, "W4 Wi-Fi trial evidence: PASS"))
+                    self.assertEqual(verify.call_count, len(lldb_stages))
+                    verify.reset_mock()
+                    missing = (2, "W4 Wi-Fi trial HOLD (Missing retained signed iPhone IPA)")
+                    self.assertEqual(grade(), missing)
+                    with replace_fixture_evidence(candidate, None):
+                        self.assertEqual(grade(*ipa_args), missing)
+                    with replace_fixture_evidence(candidate, b"different iPhone candidate"):
+                        self.assertEqual(grade(*ipa_args),
+                                         (2, "W4 Wi-Fi trial HOLD (staged iPhone artifact SHA-256 mismatch)"))
+                    verify.assert_not_called()
+
     def test_final_mac_capture_requires_independent_anchor(self):
         with tempfile.TemporaryDirectory(prefix="w4-final-mac-capture-") as scratch:
             root = Path(scratch).resolve()
             artifact = root / "mac.zip"
             artifact.write_bytes(b"fixture Mac candidate")
-            manifest, report, mac_samples = evidence_fixture(artifact)
+            phone_candidate = root / "phone.ipa"
+            manifest, report, mac_samples = evidence_fixture(artifact, phone_candidate=phone_candidate)
             directory = root / "captures"
             phones, phone_digests, final_mac_digest = retain_fixture_attachment_trial(
                 directory, manifest, report, mac_samples)
@@ -3290,7 +3355,8 @@ class TrialTests(unittest.TestCase):
 
             def grade(samples=mac_samples, expected=final_mac_digest):
                 validate_evidence(report, manifest, phones, samples, denial, directory, directory,
-                                  phone_receipt_digest=phone_digests["codex"], final_mac_capture_digest=expected)
+                                  phone_candidate, phone_receipt_digest=phone_digests["codex"],
+                                  final_mac_capture_digest=expected)
 
             grade()
             digest_label = "Independently retained final Mac capture SHA-256"
@@ -3330,7 +3396,8 @@ class TrialTests(unittest.TestCase):
             root = Path(scratch).resolve()
             artifact = root / "mac.zip"
             artifact.write_bytes(b"fixture Mac candidate")
-            manifest, report, mac_samples = evidence_fixture(artifact)
+            phone_candidate = root / "phone.ipa"
+            manifest, report, mac_samples = evidence_fixture(artifact, phone_candidate=phone_candidate)
             sample = mac_samples["binds"][2]
             executable = root / "installed-agent"
             pid, start = process_key(sample)
@@ -3449,7 +3516,8 @@ class TrialTests(unittest.TestCase):
 
             def grade():
                 validate_evidence(report, manifest, devices, mac_samples, path, trial, trial,
-                                  phone_receipt_digest=phone_digests["codex"], final_mac_capture_digest=final_mac_digest)
+                                  phone_candidate, phone_receipt_digest=phone_digests["codex"],
+                                  final_mac_capture_digest=final_mac_digest)
 
             grade()
             with (replace_fixture_evidence(path, None),
@@ -3464,11 +3532,12 @@ class TrialTests(unittest.TestCase):
             root = Path(scratch).resolve()
             artifact = root / "mac.zip"
             artifact.write_bytes(b"fixture Mac candidate")
-            manifest, report, mac_samples = evidence_fixture(artifact)
+            phone_candidate = root / "phone.ipa"
+            manifest, report, mac_samples = evidence_fixture(artifact, phone_candidate=phone_candidate)
             directory = root / "captures"
             phones, digests, final_mac_digest = retain_fixture_attachment_trial(directory, manifest, report, mac_samples)
             validate_evidence(report, manifest, phones, mac_samples, directory / KEYCHAIN_OBSERVATION_FILE,
-                              directory, directory, phone_receipt_digest=digests["codex"],
+                              directory, directory, phone_candidate, phone_receipt_digest=digests["codex"],
                               final_mac_capture_digest=final_mac_digest)
 
             macs = validate_mac_samples(mac_samples, manifest["mac"], report, directory,
@@ -3606,7 +3675,8 @@ class TrialTests(unittest.TestCase):
             root = Path(scratch).resolve()
             artifact = root / "mac.zip"
             artifact.write_bytes(b"fixture Mac candidate")
-            manifest, report, mac_samples = evidence_fixture(artifact)
+            phone_candidate = root / "phone.ipa"
+            manifest, report, mac_samples = evidence_fixture(artifact, phone_candidate=phone_candidate)
             directory = root / "captures"
             phones, phone_digests, final_mac_digest = retain_fixture_attachment_trial(
                 directory, manifest, report, mac_samples)
@@ -3614,7 +3684,8 @@ class TrialTests(unittest.TestCase):
 
             def validate(owner_report=report):
                 validate_evidence(owner_report, manifest, phones, mac_samples, denial, directory, directory,
-                                  phone_receipt_digest=phone_digests["codex"], final_mac_capture_digest=final_mac_digest)
+                                  phone_candidate, phone_receipt_digest=phone_digests["codex"],
+                                  final_mac_capture_digest=final_mac_digest)
 
             validate()
             for stage in ATTACHMENT_STAGES:
@@ -3959,11 +4030,9 @@ class TrialTests(unittest.TestCase):
             root = Path(scratch).resolve()
             mac = root / "mac.zip"
             mac.write_bytes(b"fixture Mac candidate")
-            manifest, report, mac_samples = evidence_fixture(mac)
-            phone = manifest["phone"]
             candidate = root / "phone.ipa"
-            candidate.write_bytes(b"fixture iPhone candidate")
-            phone["artifact_sha256"] = sha256(candidate)
+            manifest, report, mac_samples = evidence_fixture(mac, phone_candidate=candidate)
+            phone = manifest["phone"]
             directory = root / "captures"
             exported = b"fixture signed iPhone executable"
             signature = {"identifier": BUNDLE, "team": phone["team"], "cdhash": phone["cdhash"]}
@@ -4042,14 +4111,11 @@ class TrialTests(unittest.TestCase):
             root = Path(scratch).resolve()
             mac = root / "mac.zip"
             mac.write_bytes(b"fixture Mac candidate")
-            manifest, report, mac_samples = evidence_fixture(mac)
+            candidate = root / "phone.ipa"
+            manifest, report, mac_samples = evidence_fixture(mac, phone_candidate=candidate)
             directory = root / "captures"
             denial = directory / KEYCHAIN_OBSERVATION_FILE
             phone = manifest["phone"]
-            candidate = root / "phone.ipa"
-            candidate.write_bytes(b"fixture iPhone candidate")
-            phone["artifact_sha256"] = sha256(candidate)
-            report["artifacts"]["phone"] = phone["artifact_sha256"]
             signature = {key: phone[key] for key in ("identifier", "team", "cdhash")}
             with patch(f"{__name__}.verify_phone_executable", return_value=signature) as verify:
                 devices, digests, final_mac_digest = retain_fixture_attachment_trial(
@@ -4663,7 +4729,8 @@ def main():
     parser.add_argument("--candidate-manifest", type=Path)
     parser.add_argument("--expected-candidate-manifest-sha256")
     parser.add_argument("--mac-candidate", type=Path)
-    parser.add_argument("--phone-candidate", type=Path, help="retained signed iPhone IPA for LLDB verification")
+    parser.add_argument("--phone-candidate", type=Path,
+                        help="retained signed iPhone IPA required for physical grading and LLDB verification")
     parser.add_argument("--mac-service-observations", type=Path)
     parser.add_argument("--mac-capture-dir", type=Path,
                         help="private directory containing original mac-<stage>.json collector outputs")
