@@ -1,11 +1,11 @@
 use super::{Connection, ObserverAuthority, ReadFence, ReadState, View};
 use crate::{
-    catalog::{CatalogLane, ServerGeneration},
+    catalog::CatalogLane,
     engine::{
         Engine, InputOutcome, WifiWriterAttachment, WriterAdmission, WriterCheckFuture,
-        WriterSubmissionProbe,
+        WriterCheckKind, WriterSubmissionProbe,
     },
-    model::{CommittedGeometry, Response, TerminalTarget},
+    model::Response,
     wifi_listener::ListenerControl,
 };
 use anyhow::{Result, ensure};
@@ -196,6 +196,11 @@ impl Grant {
             .wifi_writer_deadline(self.runtime(), self.token)
             .map(Instant::from_std)
     }
+
+    #[cfg(test)]
+    pub(super) fn token(&self) -> Uuid {
+        self.token
+    }
 }
 
 impl Drop for Grant {
@@ -254,13 +259,9 @@ impl View {
         authority: &'a impl ObserverAuthority,
         admission: &'a PeerAdmission<'_>,
         scope_matches: impl FnOnce() -> bool + Copy + Send + Sync + 'a,
-    ) -> impl Fn(&TerminalTarget, ServerGeneration, CommittedGeometry) -> WriterCheckFuture<'a> + Sync + 'a
-    {
+    ) -> impl Fn(WriterCheckKind) -> WriterCheckFuture<'a> + Sync + 'a {
         let queue_generation = self.grid.generation;
-        move |terminal, server, committed| {
-            let exact = terminal == &self.proof.terminal
-                && server == self.proof.server
-                && committed == self.proof.committed;
+        move |kind| {
             Box::pin(async move {
                 admission.fence_read().await.inspect_err(|_| {
                     self.attachment_lost.store(true, Ordering::Release);
@@ -272,29 +273,39 @@ impl View {
                         anyhow::bail!("Wi-Fi peer admission ended");
                     }
                     verified = async {
-                        exact && authority
+                        if authority
                             .verify_writer_binding(
                                 self.target, &self.client, &self.proof, admission.deadline,
                             )
                             .await
-                            .is_ok()
+                            .is_err()
+                        {
+                            return false;
+                        }
+                        match kind {
+                            WriterCheckKind::GuardedSubmission => true,
+                            WriterCheckKind::PublishLease => authority
+                                .verify_writer_publication(&self.client, &self.proof)
+                                .await
+                                .is_ok(),
+                        }
                     } => verified,
                 };
-                let submission = control
-                    .listener
-                    .submission
-                    .try_lock()
-                    .map_err(|_| anyhow::anyhow!("Wi-Fi submission unavailable"))?;
+                let submission = control.listener.submission.try_lock();
                 self.require_attachment(verified && queue_generation == self.grid.generation)?;
+                let submission =
+                    submission.map_err(|_| anyhow::anyhow!("Wi-Fi submission unavailable"))?;
                 ensure!(scope_matches(), "Wi-Fi writer scope changed");
                 Ok(WriterAdmission {
                     submission,
-                    observer: Some(WifiWriterAttachment {
+                    observer: WifiWriterAttachment {
                         pid: self.client.pid,
                         tty: &self.client.tty,
-                        committed,
+                        target: &self.proof.terminal,
+                        server: self.proof.server,
+                        committed: self.proof.committed,
                         lost: &self.attachment_lost,
-                    }),
+                    },
                     revalidate_attachment: Box::new(move || {
                         authority.revalidate_writer_binding(&self.client, &self.proof)?;
                         ensure!(self.attachment_live(), "Wi-Fi writer attachment changed");
@@ -548,7 +559,8 @@ fn terminal_bytes(action: TerminalAction, scalar: &mut [u8; 4]) -> Result<&[u8]>
 mod tests {
     use super::*;
     use crate::{
-        model::TerminalSize,
+        catalog::ServerGeneration,
+        model::{CommittedGeometry, TerminalSize, TerminalTarget},
         terminal_attachment::pty_size,
         wifi_observer::{
             InventoryPage, ObserverClient, OpenObserver, PeerTransport, ProvenObserver, attach,
@@ -636,6 +648,14 @@ mod tests {
             _: Instant,
         ) -> Result<()> {
             client.verify_pty(proof.committed.size)
+        }
+
+        async fn verify_writer_publication(
+            &self,
+            _: &ObserverClient,
+            _: &ProvenObserver,
+        ) -> Result<()> {
+            Ok(())
         }
 
         fn revalidate_writer_binding(

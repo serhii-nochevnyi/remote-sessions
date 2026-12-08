@@ -116,7 +116,7 @@ impl InputOutcome {
 
 pub(crate) struct WriterAdmission<'a> {
     pub submission: MutexGuard<'a, ()>,
-    pub observer: Option<WifiWriterAttachment<'a>>,
+    pub observer: WifiWriterAttachment<'a>,
     pub revalidate_attachment: Box<dyn FnOnce() -> Result<()> + Send + 'a>,
     pub probe_submission: Box<dyn FnOnce() -> Result<WriterSubmissionProbe> + Send + 'a>,
 }
@@ -140,9 +140,7 @@ impl<'a> WriterAdmission<'a> {
             Ok(WriterSubmissionProbe::Ready) => Ok(Some(submission)),
             Ok(WriterSubmissionProbe::FenceRead) => Ok(None),
             Err(error) => {
-                if let Some(observer) = observer {
-                    observer.retire();
-                }
+                observer.retire();
                 Err(error)
             }
         }
@@ -153,11 +151,24 @@ impl<'a> WriterAdmission<'a> {
 pub(crate) struct WifiWriterAttachment<'a> {
     pub pid: u32,
     pub tty: &'a Path,
+    pub target: &'a TerminalTarget,
+    pub server: ServerGeneration,
     pub committed: CommittedGeometry,
     pub lost: &'a AtomicBool,
 }
 
 impl WifiWriterAttachment<'_> {
+    fn require_readback(self, read: &GeometryReadback) -> Result<()> {
+        if self.target != &read.target
+            || self.server != read.server
+            || self.committed != read.committed
+        {
+            self.retire();
+            bail!("Wi-Fi writer attachment changed");
+        }
+        Ok(())
+    }
+
     fn tmux_guard(self, name: &str) -> String {
         // The pane guard proves this session has exactly one window and pane.
         // Inside L:, client_session refers to each client's actual session.
@@ -202,13 +213,18 @@ enum InputSubmission<'a> {
 pub(crate) type WriterCheckFuture<'a> =
     Pin<Box<dyn Future<Output = Result<WriterAdmission<'a>>> + Send + 'a>>;
 
-pub(crate) type WriterCheck<'a> = dyn Fn(&TerminalTarget, ServerGeneration, CommittedGeometry) -> WriterCheckFuture<'a>
-    + Sync
-    + 'a;
+#[derive(Clone, Copy)]
+pub(crate) enum WriterCheckKind {
+    GuardedSubmission,
+    PublishLease,
+}
+
+pub(crate) type WriterCheck<'a> = dyn Fn(WriterCheckKind) -> WriterCheckFuture<'a> + Sync + 'a;
 
 async fn with_wifi_submission<'a, Prepared, Submitted>(
     check: Option<&WriterCheck<'a>>,
     read: &GeometryReadback,
+    kind: WriterCheckKind,
     mut prepare: impl FnMut(Option<WifiWriterAttachment<'a>>) -> Prepared,
     submit: impl FnOnce(Prepared) -> Result<Submitted>,
 ) -> Result<Submitted> {
@@ -216,8 +232,10 @@ async fn with_wifi_submission<'a, Prepared, Submitted>(
         return submit(prepare(None));
     };
     loop {
-        let admission = check(&read.target, read.server, read.committed).await?;
-        let prepared = prepare(admission.observer);
+        let admission = check(kind).await?;
+        let observer = admission.observer;
+        observer.require_readback(read)?;
+        let prepared = prepare(Some(observer));
         let Some(submission) = admission.into_submission_guard()? else {
             continue;
         };
@@ -231,11 +249,25 @@ async fn with_wifi_submission<'a, Prepared, Submitted>(
 type FixtureInputEffect = dyn Fn(&[&str]) -> Result<String> + Send + Sync;
 
 #[cfg(test)]
+type FixtureGrantGeometrySample =
+    dyn Fn(&mut CommittedGeometry, &mut ServerGeneration) + Send + Sync;
+
+#[cfg(test)]
 struct WifiWriterFixture {
     read: Mutex<GeometryReadback>,
     send: Box<FixtureInputEffect>,
     before_epoch_submission: Option<Box<dyn Fn() + Send + Sync>>,
+    client_sample: Option<Box<FixtureClientSample>>,
+    grant_geometry_sample: Option<Box<FixtureGrantGeometrySample>>,
 }
+
+#[cfg(test)]
+pub(crate) type FixtureClientSample = dyn Fn(
+        &crate::wifi_observer::ObserverClient,
+        &[&str],
+    ) -> Pin<Box<dyn Future<Output = Result<String>> + Send>>
+    + Send
+    + Sync;
 
 pub(crate) const HISTORY_PAGE_BUDGET: Duration = Duration::from_millis(2400);
 const HISTORY_DISCOVERY_BUDGET: Duration = Duration::from_millis(450);
@@ -1362,8 +1394,17 @@ pub(super) fn verify_wifi_client_sample(
     client: &crate::wifi_observer::ObserverClient,
     target: &TerminalTarget,
     server: ServerGeneration,
+    committed: Option<CommittedGeometry>,
 ) -> Result<bool> {
     let pid = client.pid.to_string();
+    let grid = committed.map(|committed| {
+        format!(
+            "|{}|{}|{}",
+            intent_text(committed),
+            committed.size.cols,
+            committed.size.rows
+        )
+    });
     let mut matched = false;
     for line in sample.lines() {
         let mut fields = line.splitn(7, '|');
@@ -1382,7 +1423,14 @@ pub(super) fn verify_wifi_client_sample(
                 && fields
                     .next()
                     .is_some_and(|flags| flags.split(',').any(|flag| flag == "ignore-size"))
-                && fields.next().and_then(generation) == Some(server),
+                && fields
+                    .next()
+                    .and_then(|sample| match &grid {
+                        Some(expected) => sample.strip_suffix(expected.as_str()),
+                        None => Some(sample),
+                    })
+                    .and_then(generation)
+                    == Some(server),
             "Observer tmux client attachment changed"
         );
         matched = true;
@@ -1916,12 +1964,47 @@ impl Engine {
             read: Mutex::new(read),
             send: Box::new(send),
             before_epoch_submission: None,
+            client_sample: None,
+            grant_geometry_sample: None,
         });
         self.paste_test.provider_sample = Some(ProviderSample {
             size: proof.committed.size,
             sampled_at_us: 1,
         });
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_wifi_client_sample(mut self, sample: Box<FixtureClientSample>) -> Self {
+        self.wifi_writer_fixture
+            .as_mut()
+            .expect("Wi-Fi writer fixture")
+            .client_sample = Some(sample);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_wifi_grant_geometry_sample(
+        mut self,
+        sample: impl Fn(&mut CommittedGeometry, &mut ServerGeneration) + Send + Sync + 'static,
+    ) -> Self {
+        self.wifi_writer_fixture
+            .as_mut()
+            .expect("Wi-Fi writer fixture")
+            .grant_geometry_sample = Some(Box::new(sample));
+        self
+    }
+
+    #[cfg(test)]
+    fn sample_wifi_fixture_grant_geometry(&self, mut read: GeometryReadback) -> GeometryReadback {
+        if let Some(sample) = self
+            .wifi_writer_fixture
+            .as_ref()
+            .and_then(|fixture| fixture.grant_geometry_sample.as_deref())
+        {
+            sample(&mut read.committed, &mut read.server);
+        }
+        read
     }
 
     #[cfg(test)]
@@ -1933,6 +2016,23 @@ impl Engine {
             .lock()
             .unwrap()
             .epoch
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_wifi_writer_fixture_revision(&self) {
+        self.wifi_writer_fixture
+            .as_ref()
+            .expect("Wi-Fi writer fixture")
+            .read
+            .lock()
+            .unwrap()
+            .committed
+            .revision += 1;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wifi_writer_fixture_unowned(&self, runtime_id: Uuid) -> bool {
+        self.owners().unowned(runtime_id, self.now()).is_ok()
     }
 
     #[cfg(any(target_os = "macos", test))]
@@ -3798,7 +3898,7 @@ impl Engine {
             let read = self.wifi_history_geometry(&record).await?;
             if let Some(client) = client {
                 ensure!(
-                    self.sample_wifi_client(client, &read.target, read.server)
+                    self.sample_wifi_client(client, &read.target, read.server, None)
                         .await?,
                     "Observer client is no longer attached"
                 );
@@ -3837,7 +3937,7 @@ impl Engine {
         let deadline = AsyncInstant::now() + Duration::from_millis(500);
         timeout_at(deadline, async {
             while !self
-                .sample_wifi_client(&client, &checked.target, checked.server)
+                .sample_wifi_client(&client, &checked.target, checked.server, None)
                 .await?
             {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -3856,17 +3956,37 @@ impl Engine {
     }
 
     #[cfg(any(target_os = "macos", test))]
-    async fn sample_wifi_client(
+    pub(super) async fn sample_wifi_client(
         &self,
         client: &crate::wifi_observer::ObserverClient,
         target: &TerminalTarget,
         server: ServerGeneration,
+        committed: Option<CommittedGeometry>,
     ) -> Result<bool> {
         const CLIENT_FORMAT: &str = "#{client_pid}|#{client_tty}|#{session_id}|#{window_id}|#{pane_id}|#{client_flags}|#{pid}|#{start_time}|#{@rs_create_generation}";
+        let format = committed.map(|_| {
+            format!("{CLIENT_FORMAT}|#{{{INTENT_OPTION}}}|#{{window_width}}|#{{window_height}}")
+        });
+        let args = [
+            "list-clients",
+            "-F",
+            format.as_deref().unwrap_or(CLIENT_FORMAT),
+        ];
         client.verify_process()?;
-        let output = self.command(&["list-clients", "-F", CLIENT_FORMAT]).await?;
+        #[cfg(test)]
+        let fixture_sample = self
+            .wifi_writer_fixture
+            .as_ref()
+            .and_then(|fixture| fixture.client_sample.as_deref());
+        #[cfg(not(test))]
+        let output = self.command(&args).await?;
+        #[cfg(test)]
+        let output = match fixture_sample {
+            Some(sample) => sample(client, &args).await?,
+            None => self.command(&args).await?,
+        };
         client.verify_process()?;
-        verify_wifi_client_sample(&output, client, target, server)
+        verify_wifi_client_sample(&output, client, target, server, committed)
     }
 
     async fn retain_managed_history_exit(
@@ -5231,12 +5351,25 @@ impl Engine {
         Ok(sample)
     }
 
-    async fn sample_provider(&self, before: &GeometryReadback) -> Result<ProviderSample> {
-        let (sample, device) = self.measure_provider(before)?;
-        let after = self
+    async fn sample_provider(
+        &self,
+        before: &GeometryReadback,
+    ) -> (Option<GeometryReadback>, Result<ProviderSample>) {
+        let (sample, device) = match self.measure_provider(before) {
+            Ok(measurement) => measurement,
+            Err(error) => return (None, Err(error)),
+        };
+        let after = match self
             .geometry(before.target.runtime_id, &before.target.pane)
-            .await?;
-        Self::verify_provider_sample(before, &after, sample, device)
+            .await
+        {
+            Ok(after) => after,
+            Err(error) => return (None, Err(error)),
+        };
+        #[cfg(test)]
+        let after = self.sample_wifi_fixture_grant_geometry(after);
+        let sample = Self::verify_provider_sample(before, &after, sample, device);
+        (Some(after), sample)
     }
 
     async fn observe_terminal_scope(
@@ -6762,6 +6895,7 @@ impl Engine {
         let (child, observer) = with_wifi_submission(
             check,
             from,
+            WriterCheckKind::GuardedSubmission,
             |observer| {
                 let guard = match observer {
                     Some(observer) => format_all([guard.clone(), observer.tmux_guard(&from.name)]),
@@ -6793,10 +6927,23 @@ impl Engine {
         }
         let after = self
             .geometry(from.target.runtime_id, &from.target.pane)
-            .await?;
+            .await
+            .and_then(|after| {
+                #[cfg(test)]
+                let after = self.sample_wifi_fixture_grant_geometry(after);
+                ensure!(
+                    after.same_pane(from),
+                    "Engine epoch transition is unconfirmed"
+                );
+                Ok(after)
+            })
+            .inspect_err(|_| {
+                if let Some(observer) = observer {
+                    observer.retire();
+                }
+            })?;
         ensure!(
-            after.same_pane(from)
-                && after.epoch == Some(successor)
+            after.epoch == Some(successor)
                 && after.paste_marker == ready
                 && after.paste_ready()
                 && after.sender_supported,
@@ -6837,7 +6984,7 @@ impl Engine {
             Err(_) if lane.has_paste_hold() => return Ok(control_hold()),
             Err(error) => return Err(error),
         };
-        with_wifi_submission(check, &read, |_| (), Ok).await?;
+        with_wifi_submission(check, &read, WriterCheckKind::GuardedSubmission, |_| (), Ok).await?;
         if let Err(error) = self.authorize_terminal_writer(&read, catalog).await {
             return read.writer_refusal(error);
         }
@@ -6915,13 +7062,20 @@ impl Engine {
             owner: Uuid::new_v4(),
         };
         let after = self.rotate_epoch_checked(&read, epoch, check).await?;
-        self.sample_provider(&after).await?;
+        let (provider_read, provider) = self.sample_provider(&after).await;
         let native = terminal.is_some();
         let token = with_wifi_submission(
             check,
-            &after,
-            |_| self.owners(),
-            |mut owners| owners.grant(runtime_id, terminal, Some(epoch), self.now()),
+            provider_read.as_ref().unwrap_or(&after),
+            WriterCheckKind::PublishLease,
+            |observer| (observer, self.owners()),
+            |(observer, mut owners)| {
+                if let Some(observer) = observer {
+                    observer.require_readback(&after)?;
+                }
+                provider?;
+                owners.grant(runtime_id, terminal, Some(epoch), self.now())
+            },
         )
         .await?;
         self.expire_writer(runtime_id, token, &lock);
@@ -7112,16 +7266,15 @@ impl Engine {
         with_wifi_submission(
             check,
             &read,
+            WriterCheckKind::PublishLease,
             |_| self.owners(),
             |mut owners| {
-                if let Err(error) = owners.renew(runtime_id, token, self.now()) {
-                    owners.release(runtime_id, token);
-                    return Err(error);
-                }
+                owners.renew(runtime_id, token, self.now())?;
                 Ok(Response::Accepted {})
             },
         )
         .await
+        .inspect_err(|_| self.owners().release(runtime_id, token))
     }
 
     pub(crate) async fn ordinary_input(
@@ -7168,6 +7321,7 @@ impl Engine {
             let submission = with_wifi_submission(
                 check,
                 &read,
+                WriterCheckKind::GuardedSubmission,
                 |observer| {
                     let (guard, rejection) = if let Some(observer) = observer {
                         let attachment = observer.tmux_guard(&read.name);
@@ -8318,10 +8472,10 @@ impl Engine {
                     agent_epoch: self.agent_epoch,
                     view_id,
                 };
-                let sample = self.sample_provider(&read).await.ok();
+                let (_, sample) = self.sample_provider(&read).await;
                 self.remember_historical_view(&terminal, proof.as_ref());
                 Ok(Response::TerminalOpened {
-                    status: read.status(terminal, sample),
+                    status: read.status(terminal, sample.ok()),
                 })
             }
             Request::AcquireTerminal { terminal } => {
@@ -8559,18 +8713,29 @@ mod tests {
         let terminal = engine.wifi_terminal_view(&proof.terminal, Uuid::new_v4());
         let checks = AtomicUsize::new(0);
         let retirement = Mutex::new(Some(retirement));
-        let admission = |target: &TerminalTarget, server, committed| -> WriterCheckFuture<'_> {
-            assert_eq!(target, &proof.terminal);
-            assert_eq!(server, proof.server);
-            assert_eq!(committed, proof.committed);
-            Box::pin(async {
-                if checks.fetch_add(1, Ordering::SeqCst) == 2 {
+        let attachment_lost = AtomicBool::new(false);
+        let observer = WifiWriterAttachment {
+            pid: 24,
+            tty: Path::new("/fixture/observer"),
+            target: &proof.terminal,
+            server: proof.server,
+            committed: proof.committed,
+            lost: &attachment_lost,
+        };
+        let admission = |kind| -> WriterCheckFuture<'_> {
+            let checks = &checks;
+            let retirement = &retirement;
+            let listener = &listener;
+            Box::pin(async move {
+                let publishing = checks.fetch_add(1, Ordering::SeqCst) == 2;
+                assert_eq!(matches!(kind, WriterCheckKind::PublishLease), publishing);
+                if publishing {
                     let retired = retirement.lock().unwrap().take().unwrap();
                     tokio::time::timeout(Duration::from_secs(1), retired).await??;
                 }
                 Ok(WriterAdmission {
                     submission: listener.submission.try_lock().unwrap(),
-                    observer: None,
+                    observer,
                     revalidate_attachment: Box::new(|| Ok(())),
                     probe_submission: Box::new(|| {
                         ensure!(
@@ -8588,6 +8753,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.to_string(), "listener retired");
         assert_eq!(checks.load(Ordering::SeqCst), 3);
+        assert!(attachment_lost.load(Ordering::Acquire));
         close.await.unwrap();
         let after = engine
             .geometry(runtime_id, &proof.terminal.pane)
