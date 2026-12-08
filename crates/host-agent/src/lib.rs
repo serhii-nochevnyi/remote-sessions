@@ -4958,6 +4958,7 @@ pub fn decode_local_fixture<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 const REQUEST_LIMIT: usize = 65_536;
 const RESPONSE_LIMIT: usize = 1_048_576;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCAL_REQUEST_SLOTS: usize = 16;
 
 pub fn validate_directory(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path).context("create a private state directory first")?;
@@ -5040,6 +5041,23 @@ async fn read_frame_within<R: AsyncRead + Unpin>(
         "IPC frame is incomplete or exceeds limit"
     );
     Ok(frame)
+}
+
+async fn write_local_reply(stream: &mut UnixStream, result: Result<Vec<u8>>) {
+    if result.as_ref().is_ok_and(Vec::is_empty) {
+        return;
+    }
+    let response = result.or_else(|error| {
+        serde_json::to_vec(&Response::Error {
+            message: error.to_string(),
+        })
+    });
+    if let Ok(mut bytes) = response
+        && bytes.len() < RESPONSE_LIMIT
+    {
+        bytes.push(b'\n');
+        let _ = tokio::time::timeout(IO_TIMEOUT, stream.write_all(&bytes)).await;
+    }
 }
 
 pub async fn request(directory: &Path, request: &Request) -> Result<Response> {
@@ -6783,7 +6801,9 @@ async fn serve_local_with_check_in(
     fs::set_permissions(&guard.socket, fs::Permissions::from_mode(0o600))?;
     let engine = engine.into();
     let creations = Arc::new(Mutex::new(()));
-    let permits = Arc::new(Semaphore::new(16));
+    let permits = Arc::new(Semaphore::new(LOCAL_REQUEST_SLOTS));
+    #[cfg(target_os = "macos")]
+    let disable_slot = Arc::new(Semaphore::new(1));
     let mut jobs = JoinSet::new();
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let shutdown = Arc::new(tokio::sync::Notify::new());
@@ -6805,7 +6825,27 @@ async fn serve_local_with_check_in(
             ) => {
                 let (mut stream, _registration_socket) = accepted?;
                 if !stream.peer_cred().is_ok_and(|peer| peer.uid() == geteuid().as_raw()) { continue; }
-                let Ok(permit) = permits.clone().try_acquire_owned() else { continue; };
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    #[cfg(target_os = "macos")]
+                    if !_registration_socket
+                        && let Some(wifi_owner) = wifi_owner.clone()
+                        && let Ok(permit) = disable_slot.clone().try_acquire_owned()
+                    {
+                        jobs.spawn(async move {
+                            let _permit = permit;
+                            // Only the strict Disable envelope can use the reserved slot.
+                            if let Ok(bytes) = read_frame(&mut stream, REQUEST_LIMIT).await
+                                && let Ok(request @ wifi_listener::OwnerEnvelope {
+                                    wifi_owner: WifiOwnerRequest::Disable {},
+                                }) = serde_json::from_slice(&bytes)
+                            {
+                                let result = wifi_owner.call(request).await;
+                                write_local_reply(&mut stream, result).await;
+                            }
+                        });
+                    }
+                    continue;
+                };
                 let engine = engine.clone();
                 let creations = creations.clone();
                 let catalog = catalog.clone();
@@ -6845,14 +6885,7 @@ async fn serve_local_with_check_in(
                         }
                         dispatch(&bytes, &engine, &creations, catalog.as_ref()).await
                     }.await;
-                    if result.as_ref().is_ok_and(Vec::is_empty) {
-                        return;
-                    }
-                    let response = result.or_else(|error| serde_json::to_vec(&Response::Error { message: error.to_string() }));
-                    if let Ok(mut bytes) = response && bytes.len() < RESPONSE_LIMIT {
-                        bytes.push(b'\n');
-                        let _ = tokio::time::timeout(IO_TIMEOUT, stream.write_all(&bytes)).await;
-                    }
+                    write_local_reply(&mut stream, result).await;
                 });
             }
         }
