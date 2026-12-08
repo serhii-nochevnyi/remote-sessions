@@ -33,7 +33,7 @@ import uuid
 if __package__:
     from .build_installed_mac import APP, bundle_executable, private_path, sha256, write_private
 else:
-    # Isolated Python omits the script directory. The release kit owns this sibling.
+# @contract: isolated Python omits the script directory; the release kit owns this sibling.
     if sys.flags.isolated:
         sys.path.append(str(Path(__file__).absolute().parent))
     from build_installed_mac import APP, bundle_executable, private_path, sha256, write_private
@@ -2487,7 +2487,7 @@ class TrialTests(unittest.TestCase):
         attempt(authorization, candidate_review=changed_review,
                 hold="Candidate preflight disagrees", expected=preflight)
 
-        # A self-verifier can return a perfect review, but it never runs without external authority.
+# @security: a self-verifier cannot substitute for external authority.
         for missing in (None, {}, review):
             attempt(missing, hold="Missing external live review authorization", expected=external)
         attempt(status=2, hold="External live review authority rejected staging", expected=external)
