@@ -119,9 +119,10 @@ trait Platform {
 struct Generation<L> {
     interface: InterfaceAddress,
     endpoint: SocketAddrV4,
+    // Drop admission and cancel peers before dropping the listening socket.
+    connections: Connections,
     listener: L,
     revalidate_at: Instant,
-    connections: Connections,
 }
 
 struct Supervisor<P: Platform> {
@@ -227,9 +228,9 @@ impl<P: Platform> Supervisor<P> {
                         self.active = Some(Generation {
                             interface: interface.clone(),
                             endpoint,
+                            connections: Connections::new(self.pairing.clone(), control, observer),
                             listener,
                             revalidate_at: now + REVALIDATE_INTERVAL,
-                            connections: Connections::new(self.pairing.clone(), control, observer),
                         });
                         self.issue = None;
                         self.refresh(now);

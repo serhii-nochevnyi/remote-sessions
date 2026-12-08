@@ -91,9 +91,12 @@ impl Pairing {
         }
     }
 
-    fn retire(&self, id: Uuid) {
+    fn retire(&self, id: Uuid, generation: &Arc<ListenerControl>) {
         let mut live = self.live.lock().unwrap();
-        if live.as_ref().is_some_and(|peer| peer.id == id) {
+        if live
+            .as_ref()
+            .is_some_and(|peer| peer.id == id && Arc::ptr_eq(&peer.generation, generation))
+        {
             live.take();
         }
     }
@@ -246,7 +249,7 @@ impl Pairing {
                         ReadState::Data => return Ok(Some(Activation::ReadPending)),
                         ReadState::Idle => {}
                     }
-                    if cancelled() {
+                    if cancelled() || Instant::now() >= peer.expires {
                         return Ok(None);
                     }
                     peer.stage = Stage::Activating;
@@ -272,7 +275,7 @@ impl Pairing {
             }
             _ => {}
         }
-        self.retire(id);
+        self.retire(id, generation);
         Err(WireError::Closed)
     }
 
@@ -355,11 +358,11 @@ fn current(live: &mut Option<LivePeer>, id: Uuid, stage: Stage) -> Option<&mut L
         .filter(|peer| peer.id == id && peer.stage == stage && Instant::now() < peer.expires)
 }
 
-struct Retire(Arc<Pairing>, Uuid);
+struct Retire<'a>(&'a Pairing, Uuid, &'a Arc<ListenerControl>);
 
-impl Drop for Retire {
+impl Drop for Retire<'_> {
     fn drop(&mut self) {
-        self.0.retire(self.1);
+        self.0.retire(self.1, self.2);
     }
 }
 
@@ -398,7 +401,7 @@ pub(super) async fn respond_observer<S: PeerStream>(
             _cancel_on_remove: cancel,
         });
     }
-    let _retire = Retire(Arc::clone(&pairing), id);
+    let _retire = Retire(&pairing, id, &generation);
     tokio::select! {
         biased;
         _ = &mut retired => return Err(WireError::Closed),
@@ -676,7 +679,7 @@ pub(super) mod tests {
                 blocked.await.unwrap();
 
                 match case {
-                    BeforeAdmission::StaleHandle => pairing.retire(id),
+                    BeforeAdmission::StaleHandle => pairing.retire(id, &generation),
                     BeforeAdmission::RetiredGeneration => {
                         drop(Connections::<InstalledObserver>::new(
                             pairing.clone(), generation.clone(), None,
@@ -707,7 +710,7 @@ pub(super) mod tests {
                 );
             }
 
-            for fail_commit in [false, true] {
+            for (retire_listener, fail_commit) in [(true, false), (true, true), (false, true)] {
                 let fixture = CatalogFixture::new().await;
                 let pairing = &fixture.pairing;
                 if fail_commit {
@@ -736,23 +739,43 @@ pub(super) mod tests {
                 blocked.await.unwrap();
                 fixture.assert_retirement_locks_free(&generation);
                 assert_eq!(pairing.peer_key(id, Stage::Activating), Some(NEW_KEY));
-                drop(Connections::<InstalledObserver>::new(pairing.clone(), generation, None));
-                assert_eq!(retired.try_recv(), Err(oneshot::error::TryRecvError::Closed));
 
-                let successor_generation = Arc::new(ListenerControl::new(None));
-                let (successor, mut successor_retired) =
-                    pending_peer(pairing, &successor_generation, SUCCESSOR_KEY, deadline());
+                let successor = if retire_listener {
+                    drop(Connections::<InstalledObserver>::new(
+                        pairing.clone(),
+                        generation.clone(),
+                        None,
+                    ));
+                    assert_eq!(retired.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+                    let successor_generation = Arc::new(ListenerControl::new(None));
+                    Some(pending_peer(
+                        pairing,
+                        &successor_generation,
+                        SUCCESSOR_KEY,
+                        deadline(),
+                    ))
+                } else {
+                    assert_eq!(retired.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+                    None
+                };
+
                 release.send(()).unwrap();
                 assert_eq!(settling.await.unwrap(), Err(WireError::Closed));
                 assert!(pairing.peer_key(id, Stage::Authorized).is_none());
-                assert_eq!(
-                    pairing.peer_key(successor, Stage::AwaitingPin),
-                    Some(SUCCESSOR_KEY)
-                );
-                assert_eq!(
-                    successor_retired.try_recv(),
-                    Err(oneshot::error::TryRecvError::Empty)
-                );
+                if let Some((successor, mut successor_retired)) = successor {
+                    assert_eq!(
+                        pairing.peer_key(successor, Stage::AwaitingPin),
+                        Some(SUCCESSOR_KEY)
+                    );
+                    assert_eq!(
+                        successor_retired.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    );
+                } else {
+                    assert!(generation.admission() == RuntimeAdmission::ReviewHold);
+                    assert_eq!(retired.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+                    assert!(pairing.live.lock().unwrap().is_none());
+                }
 
                 let db = rusqlite::Connection::open_with_flags(
                     &fixture.db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,

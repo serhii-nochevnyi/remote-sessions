@@ -1779,13 +1779,17 @@ pub(super) mod tests {
                 if retire_listener {
                     drop(Connections::<InstalledObserver>::new(
                         pairing.clone(),
-                        generation,
+                        generation.clone(),
                         None,
                     ));
                 } else {
                     drop(phone);
                 }
                 assert_eq!(served.await.unwrap(), Err(WireError::Closed));
+                assert_eq!(
+                    generation.admission() == RuntimeAdmission::Closed,
+                    retire_listener
+                );
                 assert!(pairing.status().handle.is_none());
                 assert!(matches!(
                     pairing.decide(handle, &fingerprint, true),
