@@ -488,7 +488,6 @@ async fn supervise<
         Box::pin(async move { pairing.paired_phone().await })
     };
     let mut pairing_read = None;
-    // The catalog snapshot is advisory. Listener replies use the current generation.
     let mut paired_phone = Ok(None);
     loop {
         let active = supervisor.active.as_ref();
@@ -540,7 +539,6 @@ async fn supervise<
                         pairing_read.get_or_insert_with(&read_paired_phone);
                     }
                     OwnerProgress::Settled(outcome, phone) => {
-                        // This read followed the mutation. Discard any older lookup.
                         pairing_read = None;
                         paired_phone = phone;
                         let _ = reply.send(supervisor.finish_owner(outcome, paired_phone, Instant::now()));
@@ -1241,7 +1239,6 @@ pub(crate) mod tests {
         })
         .unwrap();
         let request: OwnerEnvelope<_> = serde_json::from_slice(&frame).unwrap();
-        // Direct fixtures read the catalog when asserting durable pairing state.
         let (outcome, paired_phone) = match request.wifi_owner {
             WifiOwnerRequest::Disable {} => return supervisor.disable().wifi_owner,
             WifiOwnerRequest::Status {} => (
@@ -1284,7 +1281,6 @@ pub(crate) mod tests {
                 &mut self,
                 interface: &InterfaceAddress,
             ) -> io::Result<(TcpListener, SocketAddrV4)> {
-                // Map the fixture Wi-Fi address to loopback and use the real kernel-assigned port.
                 let socket = TcpSocket::new_v4()?;
                 socket.bind((Ipv4Addr::LOCALHOST, 0).into())?;
                 let listener = socket.listen(8)?;
