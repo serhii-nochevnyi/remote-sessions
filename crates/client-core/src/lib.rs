@@ -1001,7 +1001,7 @@ pub mod wifi {
         let pairing = async {
             channel.send(Message::PhoneHello(pin)).await?;
             expect(&mut channel, Message::HostHello).await?;
-            match channel.next_pairing_message().await? {
+            let fresh_pairing = match channel.next_pairing_message().await? {
                 Message::PairingPending if !pinned_only => {
                     compare_fingerprint(&mut channel, attempt_id, &updates, confirm, pin).await?;
                     updates.send_replace(ConnectionState::SavingHostPin);
@@ -1012,18 +1012,78 @@ pub mod wifi {
                     }
                     channel.send(Message::PinStored).await?;
                     expect(&mut channel, Message::HostHello).await?;
+                    true
                 }
-                Message::HostHello if pin == PinStatus::PinnedMatch => {}
+                Message::HostHello if pin == PinStatus::PinnedMatch => false,
                 _ => return Err(WireError::Message),
-            }
+            };
+            let connection = channel.connection_epoch();
             updates.send_replace(ConnectionState::Connected);
-            run_observer(&mut channel, &writes, observer).await?;
+            run_observer(&mut channel, &writes, observer, |target, scope| {
+                observe_phone_trust(connection, host, pin, fresh_pairing, target, scope);
+            })
+            .await?;
             Ok(ConnectionState::Reconnect)
         };
         match pairing.await {
             Ok(state) => state,
             Err(error) => transport_state(error),
         }
+    }
+
+    fn observe_phone_trust(
+        connection: [u8; 32],
+        host: [u8; 32],
+        pin: PinStatus,
+        fresh_pairing: bool,
+        target: ManagedTarget,
+        scope: ObserverScope,
+    ) {
+        #[cfg(target_os = "ios")]
+        {
+            use std::ffi::{CString, c_char, c_int};
+
+            unsafe extern "C" {
+                fn CC_SHA256(data: *const u8, len: u32, digest: *mut u8) -> *mut u8;
+                fn syslog(priority: c_int, format: *const c_char, ...);
+            }
+
+            // Hash only the authenticated public static key. A pinned_match comes from
+            // the Keychain comparison in drive, before any approval or pin write.
+            let mut digest = [0; 32];
+            unsafe { CC_SHA256(host.as_ptr(), host.len() as u32, digest.as_mut_ptr()) };
+            let pin_status = match pin {
+                PinStatus::PinnedMatch => "pinned_match",
+                PinStatus::NeedsHostPin => "needs_host_pin",
+            };
+            let decision = if fresh_pairing {
+                "fresh_pairing"
+            } else {
+                "existing_pin"
+            };
+            let message = CString::new(format!(
+                concat!(
+                    "Wi-Fi trial native phone trust ",
+                    "{{\"connection_id\":\"{}\",\"host_pin_sha256\":\"{}\",",
+                    "\"pin_status\":\"{}\",\"decision\":\"{}\",",
+                    "\"session_id\":\"{}\",\"runtime_id\":\"{}\",",
+                    "\"view_id\":\"{}\",\"attachment_epoch\":\"{}\"}}"
+                ),
+                encode_hex(connection),
+                encode_hex(digest),
+                pin_status,
+                decision,
+                encode_hex(target.session_id),
+                encode_hex(target.runtime_id),
+                encode_hex(scope.view_id),
+                encode_hex(scope.epoch),
+            ))
+            .expect("native trust evidence contains only fixed fields");
+            const LOG_NOTICE: c_int = 5;
+            unsafe { syslog(LOG_NOTICE, c"%s".as_ptr(), message.as_ptr()) };
+        }
+        #[cfg(not(target_os = "ios"))]
+        let _ = (connection, host, pin, fresh_pairing, target, scope);
     }
 
     async fn expect<S: AsyncRead + AsyncWrite + Unpin>(
@@ -1039,6 +1099,7 @@ pub mod wifi {
         channel: &mut Channel<S>,
         writes: &Arc<Mutex<WriteProgress>>,
         mut requests: mpsc::Receiver<ObserverRequest>,
+        observe_attachment: impl Fn(ManagedTarget, ObserverScope),
     ) -> Result<(), WireError> {
         let mut pending = None;
         let mut pending_control: Option<PendingControl> = None;
@@ -1083,7 +1144,7 @@ pub mod wifi {
                     continue;
                 }
                 ObserverEvent::Message(message) => {
-                    receive_observer(message, &mut pending, &mut view)?;
+                    receive_observer(message, &mut pending, &mut view, &observe_attachment)?;
                     continue;
                 }
             };
@@ -1341,6 +1402,7 @@ pub mod wifi {
         message: ObserverMessage,
         pending: &mut Option<PendingRequest>,
         view: &mut Option<CurrentView>,
+        observe_attachment: &impl Fn(ManagedTarget, ObserverScope),
     ) -> Result<(), WireError> {
         match message {
             ObserverMessage::SessionInventory { rows, next_cursor } => {
@@ -1372,6 +1434,7 @@ pub mod wifi {
                     chunks: Vec::new(),
                     writer: None,
                 });
+                observe_attachment(target, scope);
                 reply
                     .send(Ok(PhoneAttachment {
                         target: PhoneTarget {
@@ -2575,6 +2638,7 @@ pub mod wifi {
                     }
                 }
             });
+            let (attached, mut observations) = mpsc::unbounded_channel();
             let phone =
                 PhoneConnection::start(AttemptId::reserve(), None, move |task| async move {
                     let transport = PhoneTransport::new(phone_stream, None);
@@ -2583,9 +2647,11 @@ pub mod wifi {
                         .await
                         .unwrap();
                     task.updates.send_replace(ConnectionState::Connected);
-                    run_observer(&mut channel, &writes, task.observer)
-                        .await
-                        .unwrap_err();
+                    run_observer(&mut channel, &writes, task.observer, |target, scope| {
+                        attached.send((target, scope)).unwrap();
+                    })
+                    .await
+                    .unwrap_err();
                     ConnectionState::Reconnect
                 });
             phone
@@ -2602,6 +2668,7 @@ pub mod wifi {
                     })
                     .await
                     .unwrap();
+                assert_eq!(observations.try_recv(), Ok((target, scope)));
                 assert!(phone.request_control(scope.into()).await.unwrap());
                 let input = phone.type_action(scope.into(), PhoneTypedAction::Scalar('x'));
                 assert_eq!(wait_for_input.recv().await, Some(()));
