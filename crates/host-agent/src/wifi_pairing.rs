@@ -231,7 +231,6 @@ impl Pairing {
                 #[cfg(all(test, target_os = "macos"))]
                 pairing.pause_activation(ActivationPoint::BeforeAdmission);
                 {
-                    // This fence orders activation admission against listener retirement.
                     let _submission = pending_generation.submission.lock().unwrap();
                     let mut live = pairing.live.lock().unwrap();
                     if pending_generation.admission() == RuntimeAdmission::Closed {
@@ -244,7 +243,6 @@ impl Pairing {
                     };
                     match probe() {
                         ReadState::Closed => return Ok(None),
-                        // A frame can precede EOF. Let the channel decode it before activation.
                         ReadState::Data => return Ok(Some(Activation::ReadPending)),
                         ReadState::Idle => {}
                     }
@@ -253,7 +251,6 @@ impl Pairing {
                     }
                     peer.stage = Stage::Activating;
                 }
-                // The admitted transaction settles even if its peer is retired.
                 #[cfg(all(test, target_os = "macos"))]
                 pairing.pause_activation(ActivationPoint::AfterAdmission);
                 wifi_peers::commit(proposal)?;
@@ -275,7 +272,6 @@ impl Pairing {
             }
             _ => {}
         }
-        // @invariant: A denied activation retires only its exact handle.
         self.retire(id);
         Err(WireError::Closed)
     }
