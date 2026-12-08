@@ -23,9 +23,16 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
+function fixturePhoneClient(call: WifiInvoke) {
+  // Epoch 1 is reserved for fixtures that start with an existing connection.
+  let rendererEpoch = 1;
+  return createWifiPhoneClient(async (command, args) =>
+    command === "wifi_phone_begin_renderer" ? ++rendererEpoch : call(command, args));
+}
+
 test("W4 Connect requires a trusted foreground form activation", async () => {
   const calls: { command: string; args: Record<string, unknown> | undefined }[] = [];
-  const client = createWifiPhoneClient(async (command, args) => {
+  const client = fixturePhoneClient(async (command, args) => {
     calls.push({ command, args });
     if (command === "wifi_phone_reserve") return attemptA.attempt_id;
     return attemptA;
@@ -46,8 +53,8 @@ test("W4 Connect requires a trusted foreground form activation", async () => {
   await flow.connect(addressA, trustedSubmit, trustedConnectClick, "visible");
   await connecting;
   assert.deepEqual(calls, [
-    { command: "wifi_phone_reserve", args: undefined },
-    { command: "wifi_phone_connect", args: { request: { endpoint: addressA }, connectionId: "1" } },
+    { command: "wifi_phone_reserve", args: { rendererEpoch: 2 } },
+    { command: "wifi_phone_connect", args: { request: { endpoint: addressA }, connectionId: "1", rendererEpoch: 2 } },
   ]);
   assert.deepEqual(flow.view.status, attemptA);
 });
@@ -70,15 +77,15 @@ test("W4 pairing keeps attempts and approval scoped", async () => {
       default: throw new Error(command);
     }
   };
-  const flow = createWifiPhoneFlow(closed, () => {}, createWifiPhoneClient(native));
+  const flow = createWifiPhoneFlow(closed, () => {}, fixturePhoneClient(native));
   const confirmations = () => calls.filter(({ command }) => command === "wifi_phone_confirm_fingerprint");
 
   await flow.connect(addressA, trustedSubmit, trustedConnectClick, "visible");
   const confirmA = flow.confirmationHandler(attemptA.attempt_id, attemptA.fingerprint);
   const refreshA = flow.refresh();
   assert.deepEqual(calls, [
-    { command: "wifi_phone_reserve", args: undefined },
-    { command: "wifi_phone_connect", args: { request: { endpoint: addressA }, connectionId: "1" } },
+    { command: "wifi_phone_reserve", args: { rendererEpoch: 2 } },
+    { command: "wifi_phone_connect", args: { request: { endpoint: addressA }, connectionId: "1", rendererEpoch: 2 } },
     { command: "wifi_phone_status", args: { connectionId: "1" } },
   ]);
   assert.equal(confirmations().length, 0);
@@ -128,7 +135,7 @@ test("W4 pairing renders approval, ended attempts, permission advice and pin-mis
   const calls: { command: string; args: Record<string, unknown> | undefined }[] = [];
   let status: unknown = closed;
   const reservations = ["2", "3", "4", "5"];
-  const client = createWifiPhoneClient(async (command, args) => {
+  const client = fixturePhoneClient(async (command, args) => {
     calls.push({ command, args });
     if (command === "wifi_phone_reserve") return reservations.shift();
     return status;
@@ -136,9 +143,9 @@ test("W4 pairing renders approval, ended attempts, permission advice and pin-mis
   const initial = await client.probe();
   assert.deepEqual(initial, closed);
   assert.deepEqual(calls, [{ command: "wifi_phone_status", args: undefined }]);
-  assert.equal(await createWifiPhoneClient(async () => { throw "Command wifi_phone_status not found"; }).probe(), null);
-  assert.equal(await createWifiPhoneClient(async () => ({ state: "pairing_pending", fingerprint: fingerprintB })).probe(), null);
-  assert.equal(await createWifiPhoneClient(async () => ({ state: "connected", connectionId: "2" })).probe(), null);
+  assert.equal(await fixturePhoneClient(async () => { throw "Command wifi_phone_status not found"; }).probe(), null);
+  assert.equal(await fixturePhoneClient(async () => ({ state: "pairing_pending", fingerprint: fingerprintB })).probe(), null);
+  assert.equal(await fixturePhoneClient(async () => ({ state: "connected", connectionId: "2" })).probe(), null);
 
   const flow = createWifiPhoneFlow(initial, () => {}, client);
   status = attemptB;
@@ -176,10 +183,10 @@ test("W4 pairing renders approval, ended attempts, permission advice and pin-mis
   await flow.disconnect();
   assert.deepEqual(flow.view.status, closed);
   assert.deepEqual(calls.filter(({ command }) => command === "wifi_phone_connect" || command === "wifi_phone_repair"), [
-    { command: "wifi_phone_connect", args: { request: { endpoint: addressB }, connectionId: "2" } },
-    { command: "wifi_phone_connect", args: { request: { endpoint: addressA }, connectionId: "3" } },
-    { command: "wifi_phone_connect", args: { request: { endpoint: addressB }, connectionId: "4" } },
-    { command: "wifi_phone_repair", args: { request: { endpoint: addressB }, connectionId: "5" } },
+    { command: "wifi_phone_connect", args: { request: { endpoint: addressB }, connectionId: "2", rendererEpoch: 2 } },
+    { command: "wifi_phone_connect", args: { request: { endpoint: addressA }, connectionId: "3", rendererEpoch: 3 } },
+    { command: "wifi_phone_connect", args: { request: { endpoint: addressB }, connectionId: "4", rendererEpoch: 4 } },
+    { command: "wifi_phone_repair", args: { request: { endpoint: addressB }, connectionId: "5", rendererEpoch: 5 } },
   ]);
 });
 
@@ -189,13 +196,16 @@ test("W4 deliberate same-Mac re-pair forces a fresh fingerprint after disconnect
   const startingRepair = deferred();
   const reservations = ["1", "2"];
   let observed: unknown = waitingB;
-  const client = createWifiPhoneClient(async (command, args) => {
+  const client = fixturePhoneClient(async (command, args) => {
     calls.push(command);
     switch (command) {
       case "wifi_phone_reserve": return reservations.shift();
       case "wifi_phone_connect":
       case "wifi_phone_repair":
-        assert.deepEqual(args, { request: { endpoint: addressA }, connectionId: command === "wifi_phone_connect" ? "1" : "2" });
+        assert.deepEqual(args, {
+          request: { endpoint: addressA }, connectionId: command === "wifi_phone_connect" ? "1" : "2",
+          rendererEpoch: command === "wifi_phone_connect" ? 2 : 3,
+        });
         return command === "wifi_phone_connect" ? connected : startingRepair.promise;
       case "wifi_phone_disconnect": return closed;
       case "wifi_phone_status": return observed;
@@ -205,7 +215,7 @@ test("W4 deliberate same-Mac re-pair forces a fresh fingerprint after disconnect
       default: throw new Error(command);
     }
   });
-  const flow = createWifiPhoneFlow({ state: "connected", connectionId: "0" }, () => {}, client);
+  const flow = createWifiPhoneFlow({ state: "connected", connectionId: "0" }, () => {}, client, 1);
   const gesture = { isTrusted: true };
   assert.equal(wifiPhonePresentation(flow.view).canRepair, false);
   await flow.repair(addressA, gesture);
@@ -248,12 +258,12 @@ test("W4 post-restart matching pin attaches to the same Session and Runtime with
   const originalScope = { viewId: "c".repeat(32), epoch: "d".repeat(32) };
   const freshScope = { viewId: "e".repeat(32), epoch: "f".repeat(32) };
   const calls: string[] = [];
-  const client = createWifiPhoneClient(async (command, args) => {
+  const client = fixturePhoneClient(async (command, args) => {
     calls.push(command);
     switch (command) {
       case "wifi_phone_reserve": return "2";
       case "wifi_phone_connect":
-        assert.deepEqual(args, { request: { endpoint: addressB }, connectionId: "2" });
+        assert.deepEqual(args, { request: { endpoint: addressB }, connectionId: "2", rendererEpoch: 2 });
         return { state: "connected", connectionId: "2" };
       case "wifi_phone_inventory": return { rows: [row] };
       case "wifi_phone_attach":
@@ -285,7 +295,7 @@ test("W4 pairing drops a late confirmation reply while a newer confirmation is p
       const responseB = deferred();
       const confirmations: unknown[] = [];
       let nextAttempt: typeof attemptA | typeof attemptB = attemptA;
-      const client = createWifiPhoneClient(async (command, args) => {
+      const client = fixturePhoneClient(async (command, args) => {
         switch (command) {
           case "wifi_phone_reserve": return nextAttempt.attempt_id;
           case "wifi_phone_connect": return nextAttempt;
@@ -324,11 +334,11 @@ test("W4 pairing drops a late confirmation reply while a newer confirmation is p
 
 test("W4 pairing rejects confirmation for a superseded fingerprint", async () => {
   const calls: string[] = [];
-  const client = createWifiPhoneClient(async command => {
+  const client = fixturePhoneClient(async command => {
     calls.push(command);
     return { ...attemptB, fingerprint: fingerprintA };
   });
-  const flow = createWifiPhoneFlow(attemptB, () => {}, client);
+  const flow = createWifiPhoneFlow(attemptB, () => {}, client, 1);
   const confirmDisplayed = flow.confirmationHandler(attemptB.attempt_id, attemptB.fingerprint);
 
   await flow.refresh();
@@ -341,11 +351,11 @@ test("W4 pairing rejects confirmation for a superseded fingerprint", async () =>
 
 test("W4 fingerprint confirmation cannot promote the phone directly to connected", async () => {
   const calls: string[] = [];
-  const client = createWifiPhoneClient(async command => {
+  const client = fixturePhoneClient(async command => {
     calls.push(command);
     return { state: "connected", connectionId: "2" };
   });
-  const flow = createWifiPhoneFlow(attemptB, () => {}, client);
+  const flow = createWifiPhoneFlow(attemptB, () => {}, client, 1);
   const confirm = flow.confirmationHandler(attemptB.attempt_id, attemptB.fingerprint);
 
   await confirm(trustedGesture, "visible");
@@ -357,7 +367,7 @@ test("W4 fingerprint confirmation cannot promote the phone directly to connected
 
 test("W4 pairing validates the private Mac endpoint before connecting", async () => {
   const endpoints: unknown[] = [];
-  const client = createWifiPhoneClient(async (command, args) => {
+  const client = fixturePhoneClient(async (command, args) => {
     if (command === "wifi_phone_reserve") return String(endpoints.length + 1);
     if (command === "wifi_phone_disconnect") return closed;
     assert.equal(command, "wifi_phone_connect");
@@ -383,14 +393,14 @@ test("W4 inventory review hold keeps the same phone connection available", async
   const connected = { state: "connected", connectionId: "20" } as const;
   const approvedInventory = deferred();
   const inventoryCalls: unknown[] = [];
-  const client = createWifiPhoneClient(async (command, args) => {
+  const client = fixturePhoneClient(async (command, args) => {
     if (command === "wifi_phone_status") return connected;
     assert.equal(command, "wifi_phone_inventory");
     inventoryCalls.push(args);
     if (inventoryCalls.length === 1) throw "pending_review";
     return approvedInventory.promise;
   });
-  const flow = createWifiPhoneFlow(connected, () => {}, client);
+  const flow = createWifiPhoneFlow(connected, () => {}, client, 1);
 
   await flow.loadInitialPage(connected.connectionId);
   const held = flow.view;
@@ -478,7 +488,7 @@ test("W4 observer reset discards stale View output", async () => {
       default: throw new Error(command);
     }
   };
-  const bridge = createWifiPhoneClient(native);
+  const bridge = fixturePhoneClient(native);
   const updates: WifiPhoneView[] = [];
   const flow = createWifiPhoneFlow(closed, value => updates.push(value), bridge);
   const view = () => flow.view;
@@ -550,7 +560,7 @@ test("W4 observer reset discards stale View output", async () => {
   await flow.reconnect(addressA, trustedGesture, "visible");
   await reconnecting;
   assert.deepEqual(reconnectCalls(), [
-    { command: "wifi_phone_reconnect", args: { request: { endpoint: addressA }, target, connectionId: freshId } },
+    { command: "wifi_phone_reconnect", args: { request: { endpoint: addressA }, target, connectionId: freshId, rendererEpoch: 3 } },
   ]);
   assert.deepEqual(updates.slice(reconnectStart).map(({ status, observer }) => [status.state, observer.attachment]), [
     ["connecting", null],
@@ -681,7 +691,7 @@ test("W4 deliberate input rejects stale or untrusted actions", async () => {
   let controlGranted = false;
   let outputRead = false;
   let pendingRead: ReturnType<typeof deferred> | undefined;
-  const client = createWifiPhoneClient(async (command, args) => {
+  const client = fixturePhoneClient(async (command, args) => {
     calls.push({ command, args });
     switch (command) {
       case "wifi_phone_reserve": return "2";
@@ -706,7 +716,7 @@ test("W4 deliberate input rejects stale or untrusted actions", async () => {
       default: throw new Error(command);
     }
   });
-  const flow = createWifiPhoneFlow({ state: "connected", connectionId: "1" }, () => {}, client);
+  const flow = createWifiPhoneFlow({ state: "connected", connectionId: "1" }, () => {}, client, 1);
   const view = () => flow.view;
   const trusted = { isTrusted: true };
   const text = (data: string, inputType = "insertText") => ({ ...trusted, data, inputType, isComposing: false });
@@ -877,7 +887,7 @@ test("W4 input receipt survives detach and disconnect, and idle grant loss stays
   });
   let inputResponse: unknown = "accepted";
   const sends: unknown[] = [];
-  const client = createWifiPhoneClient(async (command, args) => {
+  const client = fixturePhoneClient(async (command, args) => {
     switch (command) {
       case "wifi_phone_reserve": return String(nextConnectionId++);
       case "wifi_phone_inventory": return { rows: [{ ...target, provider: "codex", state: "running" }] };
@@ -893,7 +903,7 @@ test("W4 input receipt survives detach and disconnect, and idle grant loss stays
       default: throw new Error(command);
     }
   });
-  const flow = createWifiPhoneFlow({ state: "connected", connectionId: "1" }, () => {}, client);
+  const flow = createWifiPhoneFlow({ state: "connected", connectionId: "1" }, () => {}, client, 1);
   const view = () => flow.view;
   const trusted = { isTrusted: true };
   const inputMessage = () => wifiPhonePresentation(view()).inputMessage;
@@ -992,7 +1002,7 @@ test("W4 reconnect settles two input attempts independently while the current re
   const oldReceipt = deferred();
   const currentReceipt = deferred();
   const sends: (Record<string, unknown> | undefined)[] = [];
-  const client = createWifiPhoneClient(async (command, args) => {
+  const client = fixturePhoneClient(async (command, args) => {
     switch (command) {
       case "wifi_phone_reserve": return "2";
       case "wifi_phone_inventory": return { rows: [{ ...target, provider: "codex", state: "running" }] };
@@ -1007,7 +1017,7 @@ test("W4 reconnect settles two input attempts independently while the current re
     }
   });
   const trusted = { isTrusted: true };
-  const flow = createWifiPhoneFlow({ state: "connected", connectionId: "1" }, () => {}, client);
+  const flow = createWifiPhoneFlow({ state: "connected", connectionId: "1" }, () => {}, client, 1);
   await flow.firstPage();
   const row = flow.view.observer.page?.rows[0];
   assert.ok(row);
@@ -1047,7 +1057,7 @@ test("W4 observer grid is applied in order without replacing the View or invokin
       { sequence: 3, bytes: [66] },
     ],
   };
-  const client = createWifiPhoneClient(async command => {
+  const client = fixturePhoneClient(async command => {
     calls.push(command);
     switch (command) {
       case "wifi_phone_inventory": return { rows: [{ ...target, provider: "codex", state: "running" }] };
@@ -1057,7 +1067,7 @@ test("W4 observer grid is applied in order without replacing the View or invokin
       default: throw new Error(command);
     }
   });
-  const flow = createWifiPhoneFlow({ state: "connected", connectionId: "1" }, () => {}, client);
+  const flow = createWifiPhoneFlow({ state: "connected", connectionId: "1" }, () => {}, client, 1);
   await flow.firstPage();
   const row = flow.view.observer.page?.rows[0];
   assert.ok(row);
@@ -1116,7 +1126,7 @@ test("W4 late input receipt resolves after detach without restoring control or r
   const sends: unknown[] = [];
   let nextView = 3;
   let pending = deferred();
-  const client = createWifiPhoneClient(async (command, args) => {
+  const client = fixturePhoneClient(async (command, args) => {
     switch (command) {
       case "wifi_phone_inventory": return { rows: [{ ...target, provider: "codex", state: "running" }] };
       case "wifi_phone_attach": return {
@@ -1131,7 +1141,7 @@ test("W4 late input receipt resolves after detach without restoring control or r
       default: throw new Error(command);
     }
   });
-  const flow = createWifiPhoneFlow({ state: "connected", connectionId: "1" }, () => {}, client);
+  const flow = createWifiPhoneFlow({ state: "connected", connectionId: "1" }, () => {}, client, 1);
   const trusted = { isTrusted: true };
   await flow.firstPage();
   const row = flow.view.observer.page?.rows[0];
@@ -1163,11 +1173,12 @@ test("W4 renderer loss retires only its connection and preserves its input recei
   for (const loss of ["hidden", "bridge failure", "invalid status", "different epoch"] as const) {
     await t.test(loss, async () => {
       const oldStatus = deferred();
-      const inputResult = deferred();
+      const oldReceipt = deferred();
+      const freshReceipt = deferred();
       const retirement = deferred();
       const calls: [string, unknown][] = [];
       let nativeId: string | null = "1";
-      const client = createWifiPhoneClient(async (command, args) => {
+      const client = fixturePhoneClient(async (command, args) => {
         calls.push([command, args]);
         const id = args?.connectionId;
         switch (command) {
@@ -1181,9 +1192,9 @@ test("W4 renderer loss retires only its connection and preserves its input recei
             nativeId = "2";
             return { state: "connected", connectionId: id };
           case "wifi_phone_disconnect":
-            assert.equal(id, "1");
+            assert.deepEqual(args, { rendererEpoch: 1 });
             await retirement.promise;
-            if (nativeId === id) nativeId = null;
+            if (nativeId === "1") nativeId = null;
             return closed;
           case "wifi_phone_inventory":
             assert.equal(id, nativeId);
@@ -1192,16 +1203,18 @@ test("W4 renderer loss retires only its connection and preserves its input recei
             assert.equal(id, nativeId);
             assert.ok(typeof id === "string");
             return attachment(id);
+          case "wifi_phone_read":
+            assert.deepEqual(args, { connectionId: "2", scope: attachment("2").scope });
+            return { scope: args?.scope, controlGranted: false, chunks: [{ sequence: 1, bytes: [27, 91, 72, 65] }] };
           case "wifi_phone_request_control":
             assert.equal(id, nativeId);
             return true;
           case "wifi_phone_type":
-            assert.equal(id, "1");
-            return inputResult.promise;
+            return id === "1" ? oldReceipt.promise : freshReceipt.promise;
           default: assert.fail(command);
         }
       });
-      const old = createWifiPhoneFlow({ state: "connected", connectionId: "1" }, () => {}, client);
+      const old = createWifiPhoneFlow({ state: "connected", connectionId: "1" }, () => {}, client, 1);
       async function select(flow: typeof old) {
         await flow.firstPage();
         const row = flow.view.observer.page?.rows[0];
@@ -1236,63 +1249,150 @@ test("W4 renderer loss retires only its connection and preserves its input recei
       assert.deepEqual(successorStatus, closed);
       assert.ok(successorStatus);
       const successor = createWifiPhoneFlow(successorStatus, () => {}, client);
+      const successorView = () => successor.view;
       await successor.connect(addressA, trustedSubmit, trustedConnectClick, "visible");
       const fresh = await select(successor);
       assert.deepEqual(fresh.target, original.target);
       assert.notDeepEqual(fresh.scope, original.scope);
+      const rendered: unknown[] = [];
+      const terminal = successor.bindTerminal(fresh, {
+        reset(view) { rendered.push(view); },
+        resize() { assert.fail("Unexpected resize"); },
+        async write(bytes) { rendered.push([...bytes]); },
+        dispose() { assert.fail("Unexpected disposal"); },
+      });
+      assert.ok(terminal);
+      await terminal.pull();
+      assert.deepEqual(rendered, [fresh, [27, 91, 72, 65]]);
       await successor.requestControl(fresh, trustedGesture);
-      assert.equal(successor.view.control.phase, "held");
+      assert.equal(successorView().control.phase, "held");
+      const freshInput = successor.typeKey(fresh, "ArrowRight", trustedGesture);
 
       if (loss === "hidden") oldStatus.resolve({ state: "connected", connectionId: "2" });
       retirement.resolve(undefined);
       await Promise.all([hiding, polling]);
-      inputResult.resolve("accepted");
+      oldReceipt.resolve("accepted");
       assert.equal(await input, "accepted");
       assert.equal(old.view.inputReceipt, "accepted");
       assert.equal(old.view.control.phase, "read_only");
       assert.equal(old.view.status.state, loss === "hidden" ? "disconnected" : "status_unavailable");
+      assert.equal(successorView().inputReceipt, null);
+      assert.equal(successorView().control.phase, "sending");
+      freshReceipt.resolve("rejected");
+      assert.equal(await freshInput, "rejected");
       await successor.refresh();
       assert.equal(nativeId, "2");
-      assert.equal(successor.view.observer.attachment, fresh);
-      assert.equal(successor.view.control.phase, "held");
+      assert.equal(successorView().observer.attachment, fresh);
+      assert.equal(successorView().inputReceipt, "rejected");
+      assert.equal(successorView().control.phase, "read_only");
       assert.deepEqual(calls.filter(([command]) => command === "wifi_phone_type"), [
         ["wifi_phone_type", { connectionId: "1", scope: original.scope, action: { kind: "key", value: "Enter" } }],
+        ["wifi_phone_type", { connectionId: "2", scope: fresh.scope, action: { kind: "key", value: "ArrowRight" } }],
       ]);
       assert.deepEqual(calls.filter(([command]) => command === "wifi_phone_disconnect"), [
-        ["wifi_phone_disconnect", { connectionId: "1" }],
+        ["wifi_phone_disconnect", { rendererEpoch: 1 }],
       ]);
     });
   }
 });
 
-test("W4 a renderer lost during reservation cannot start after its successor", async () => {
-  const reservation = deferred();
-  const commands: [string, unknown][] = [];
-  let reservations = 0;
-  const client = createWifiPhoneClient(async (command, args) => {
-    commands.push([command, args]);
-    switch (command) {
-      case "wifi_phone_reserve": return ++reservations === 1 ? reservation.promise : "2";
-      case "wifi_phone_connect": return { state: "connected", connectionId: "2" };
-      case "wifi_phone_disconnect": return closed;
-      default: assert.fail(command);
-    }
+test("W4 renderer loss fences a delayed reservation before successor Start", async t => {
+  for (const delayed of ["admission", "reply"] as const) {
+    await t.test(delayed, async () => {
+      const oldReserve = deferred();
+      const resumeOld = deferred();
+      const successorReserved = deferred();
+      const successorReply = deferred();
+      const retirement = deferred();
+      const commands: [string, unknown][] = [];
+      let issued = 0;
+      let latest = 0;
+      let reserved = 0;
+      let oldAdmitted = false;
+      const client = createWifiPhoneClient(async (command, args) => {
+        commands.push([command, args]);
+        if (command === "wifi_phone_begin_renderer") return ++issued;
+        const renderer = args?.rendererEpoch;
+        assert.ok(typeof renderer === "number");
+        switch (command) {
+          case "wifi_phone_reserve":
+            if (renderer === 1 && delayed === "admission") {
+              oldReserve.resolve(undefined);
+              await resumeOld.promise;
+            }
+            if (renderer <= latest) throw "stale_attempt";
+            latest = reserved = renderer;
+            if (renderer === 1) {
+              oldAdmitted = true;
+              oldReserve.resolve(undefined);
+              await resumeOld.promise;
+            } else {
+              successorReserved.resolve(undefined);
+              await successorReply.promise;
+            }
+            return String(renderer);
+          case "wifi_phone_connect":
+            assert.equal(renderer, reserved);
+            assert.equal(args?.connectionId, String(reserved));
+            reserved = 0;
+            return { state: "connected", connectionId: args?.connectionId };
+          case "wifi_phone_disconnect":
+            await retirement.promise;
+            latest = Math.max(latest, renderer);
+            if (reserved === renderer) reserved = 0;
+            return closed;
+          default: assert.fail(command);
+        }
+      });
+
+      const old = createWifiPhoneFlow(closed, () => {}, client);
+      const starting = old.connect(addressA, trustedSubmit, trustedConnectClick, "visible");
+      await oldReserve.promise;
+      const hiding = old.setRendererActive(false);
+      assert.deepEqual(commands[commands.length - 1], ["wifi_phone_disconnect", { rendererEpoch: 1 }]);
+      assert.deepEqual(old.view.status, closed);
+
+      const successor = createWifiPhoneFlow(closed, () => {}, client);
+      const next = successor.connect(addressB, trustedSubmit, trustedConnectClick, "visible");
+      await successorReserved.promise;
+      resumeOld.resolve(undefined);
+      await starting;
+      assert.equal(oldAdmitted, delayed === "reply");
+      assert.deepEqual(old.view.status, closed);
+      assert.equal(reserved, 2);
+      retirement.resolve(undefined);
+      await hiding;
+      assert.equal(reserved, 2);
+      successorReply.resolve(undefined);
+      await next;
+
+      assert.deepEqual(successor.view.status, { state: "connected", connectionId: "2" });
+      assert.deepEqual(commands, [
+        ["wifi_phone_begin_renderer", undefined],
+        ["wifi_phone_reserve", { rendererEpoch: 1 }],
+        ["wifi_phone_disconnect", { rendererEpoch: 1 }],
+        ["wifi_phone_begin_renderer", undefined],
+        ["wifi_phone_reserve", { rendererEpoch: 2 }],
+        ["wifi_phone_connect", { connectionId: "2", rendererEpoch: 2, request: { endpoint: addressB } }],
+      ]);
+    });
+  }
+});
+
+test("W4 renderer loss before epoch issuance cannot send Reserve after the reply", async () => {
+  const issued = deferred();
+  const calls: string[] = [];
+  const client = createWifiPhoneClient(async command => {
+    calls.push(command);
+    return issued.promise;
   });
-  const old = createWifiPhoneFlow(closed, () => {}, client);
-  const starting = old.connect(addressA, trustedSubmit, trustedConnectClick, "visible");
-  await old.setRendererActive(false);
-  const successor = createWifiPhoneFlow(closed, () => {}, client);
-  await successor.connect(addressB, trustedSubmit, trustedConnectClick, "visible");
-  reservation.resolve("1");
-  await starting;
-  assert.deepEqual(old.view.status, closed);
-  assert.deepEqual(successor.view.status, { state: "connected", connectionId: "2" });
-  assert.deepEqual(commands, [
-    ["wifi_phone_reserve", undefined],
-    ["wifi_phone_reserve", undefined],
-    ["wifi_phone_connect", { connectionId: "2", request: { endpoint: addressB } }],
-    ["wifi_phone_disconnect", { connectionId: "1" }],
-  ]);
+  const flow = createWifiPhoneFlow(closed, () => {}, client);
+  const connecting = flow.connect(addressA, trustedSubmit, trustedConnectClick, "visible");
+  await flow.setRendererActive(false);
+  issued.resolve(1);
+  await connecting;
+  assert.deepEqual(flow.view.status, closed);
+  assert.deepEqual(calls, ["wifi_phone_begin_renderer"]);
 });
 
 test("W4 a failed status poll retires the epoch while a bridge action is pending", async t => {
@@ -1302,7 +1402,7 @@ test("W4 a failed status poll retires the epoch while a bridge action is pending
       const reply = deferred();
       const retired: unknown[] = [];
       let reservations = 0;
-      const client = createWifiPhoneClient(async (command, args) => {
+      const client = fixturePhoneClient(async (command, args) => {
         switch (command) {
           case "wifi_phone_reserve": return String(++reservations);
           case "wifi_phone_connect":
@@ -1333,14 +1433,14 @@ test("W4 a failed status poll retires the epoch while a bridge action is pending
       await flow.refresh();
       assert.deepEqual(flow.view.status, { state: "status_unavailable" });
       assert.equal(flow.view.action, null);
-      assert.deepEqual(retired, [{ connectionId: "1" }]);
+      assert.deepEqual(retired, [{ rendererEpoch: 2 }]);
 
       await flow.connect(addressB, trustedSubmit, trustedConnectClick, "visible");
       reply.resolve(action === "connect" ? { state: "connected", connectionId: "1" } :
         { state: "awaiting_mac_approval", fingerprint: fingerprintA });
       await pending;
       assert.deepEqual(flow.view.status, attemptB);
-      assert.deepEqual(retired, [{ connectionId: "1" }]);
+      assert.deepEqual(retired, [{ rendererEpoch: 2 }]);
     });
   }
 });
