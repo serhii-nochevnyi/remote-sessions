@@ -308,11 +308,11 @@ impl<P: Platform> Supervisor<P> {
             } else if was_active {
                 request_issue = Some(WifiListenerIssue::InterfaceLost);
             } else if let Some(interface) = selected_interface(&eligible, selection) {
+                let control = Arc::new(ListenerControl::new(self.review.clone()));
                 match self.platform.bind(interface) {
                     Ok((listener, endpoint))
                         if *endpoint.ip() == selection.address && endpoint.port() != 0 =>
                     {
-                        let control = Arc::new(ListenerControl::new(self.review.clone()));
                         let observer = self
                             .observer
                             .clone()
@@ -573,12 +573,13 @@ pub(super) struct ListenerControl {
 
 impl ListenerControl {
     pub(super) fn new(gate: Option<Arc<Gate>>) -> Self {
-        let gate = gate.filter(|gate| gate.reviewed_build());
-        let review = Mutex::new(gate.as_ref().and_then(|gate| gate.current(Instant::now())));
+        let review = gate.filter(|gate| gate.reviewed_build()).map(|gate| {
+            let retirements = gate.snapshot(Instant::now()).retirements;
+            (gate, retirements)
+        });
         Self {
             listening: ListenerAdmission {
                 enabled: AtomicBool::new(true),
-                gate,
                 review,
             },
             revocation: tokio::sync::RwLock::new(()),
@@ -604,8 +605,7 @@ pub(super) enum RuntimeAdmission {
 
 pub(super) struct ListenerAdmission {
     enabled: AtomicBool,
-    gate: Option<Arc<Gate>>,
-    review: Mutex<Option<Uuid>>,
+    review: Option<(Arc<Gate>, u64)>,
 }
 
 impl ListenerAdmission {
@@ -617,20 +617,17 @@ impl ListenerAdmission {
         if !self.enabled.load(ordering) {
             return RuntimeAdmission::Closed;
         }
-        let Some(gate) = &self.gate else {
+        let Some((gate, retirements)) = &self.review else {
             return RuntimeAdmission::ReviewHold;
         };
-        let mut review = self.review.lock().unwrap();
-        let current = gate.current(Instant::now());
-        // @invariant: A listener can adopt its first verified guard. Losing it requires a fresh owner enable.
-        match (*review, current) {
-            (None, None) => RuntimeAdmission::ReviewHold,
-            (None, Some(id)) => {
-                *review = Some(id);
-                RuntimeAdmission::Approved
-            }
-            (Some(id), Some(current)) if id == current => RuntimeAdmission::Approved,
-            _ => RuntimeAdmission::Closed,
+        let snapshot = gate.snapshot(Instant::now());
+        // @invariant: A verified guard lost since Enable closes this generation even if it was never sampled.
+        if snapshot.retirements != *retirements {
+            RuntimeAdmission::Closed
+        } else if snapshot.active.is_some() {
+            RuntimeAdmission::Approved
+        } else {
+            RuntimeAdmission::ReviewHold
         }
     }
 }
@@ -1821,6 +1818,92 @@ pub(crate) mod tests {
         })
         .await
         .expect("interface expiry fixture timed out");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn w4_listener_retires_guard_before_admission() {
+        use crate::{
+            w4_review_gate::tests::{activate, fixture_gate},
+            wifi_observer::tests::{fixture_host_identity, fixture_phone},
+        };
+        use remote_sessions_protocol::wifi_wire::{Message, PinStatus, WireError};
+        use tokio::{io::duplex, time::timeout};
+
+        timeout(Duration::from_secs(5), async {
+            let (mut supervisor, selection) = fixture();
+            let gate = fixture_gate();
+            supervisor.review = Some(gate.clone());
+            let enable = || WifiOwnerRequest::Enable {
+                selection: selection.clone(),
+            };
+            let initial = owner(&mut supervisor, enable(), Instant::now()).await;
+            assert!(initial.endpoint.is_some());
+            let observations = supervisor.platform.observations.clone();
+            let connections = &mut supervisor.active.as_mut().unwrap().connections;
+            let control = connections.control.clone();
+            assert!(control.admission() == RuntimeAdmission::ReviewHold);
+            let host = fixture_host_identity();
+            let (phone_stream, host_stream) = duplex(256);
+            connections.start(host_stream, host.clone());
+            let mut phone = fixture_phone(phone_stream, PinStatus::NeedsHostPin).await;
+            assert_eq!(
+                phone.next_pairing_message().await,
+                Ok(Message::PairingPending)
+            );
+
+            // Both guard transitions happen before any admission or supervisor sample.
+            let first = Uuid::new_v4();
+            activate(&gate, first, Instant::now());
+            gate.close(first);
+            let replacement = Uuid::new_v4();
+            activate(&gate, replacement, Instant::now());
+
+            let (requests, receiver) = owner_channel(1);
+            let operation = async {
+                assert_eq!(phone.next_pairing_message().await, Err(WireError::Closed));
+                assert_eq!(observations.borrow().closes, ["listener"]);
+                assert!(!control.runtime_live());
+
+                let request = async |request| {
+                    requests
+                        .submit(request)
+                        .await
+                        .unwrap()
+                        .await
+                        .unwrap()
+                        .wifi_owner
+                };
+                let retired = request(WifiOwnerRequest::Status {}).await;
+                assert_eq!(retired.endpoint, None);
+                assert_eq!(retired.issue, Some(WifiListenerIssue::PairingUnavailable));
+                assert!(retired.pairing_handle.is_none());
+                assert_eq!(observations.borrow().binds.len(), 1);
+
+                let enabled = request(enable()).await;
+                assert_eq!(enabled.endpoint, initial.endpoint);
+                assert_eq!(enabled.issue, None);
+                assert_eq!(observations.borrow().binds.len(), 2);
+
+                gate.close(first);
+                assert_eq!(gate.snapshot(Instant::now()).active, Some(replacement));
+                assert_eq!(
+                    request(WifiOwnerRequest::Status {}).await.endpoint,
+                    enabled.endpoint
+                );
+                assert!(!control.runtime_live());
+                assert_eq!(observations.borrow().closes, ["listener"]);
+                drop(requests);
+            };
+            tokio::join!(
+                supervise(supervisor, receiver, || std::future::ready(Some(
+                    host.clone()
+                ))),
+                operation
+            );
+        })
+        .await
+        .expect("pre-admission guard retirement fixture timed out");
     }
 
     pub(crate) async fn review_loss_only_retires_trial() {
