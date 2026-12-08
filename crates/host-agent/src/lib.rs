@@ -62,9 +62,20 @@ mod w4_review_gate {
         active: Option<(Instant, Instant)>, // @contract: expiry, latest start of the next refresh
     }
 
+    #[derive(Default)]
+    struct GuardState {
+        connection: Option<Connection>,
+        retirements: u64,
+    }
+
+    pub(super) struct GuardSnapshot {
+        pub(super) active: Option<Uuid>,
+        pub(super) retirements: u64,
+    }
+
     pub(super) struct Gate {
         review: Option<Review>,
-        connection: Mutex<Option<Connection>>,
+        state: Mutex<GuardState>,
         retired: Notify,
         clock: fn(Instant) -> Instant,
     }
@@ -73,7 +84,7 @@ mod w4_review_gate {
         fn new(review: Option<Review>) -> Self {
             Self {
                 review,
-                connection: Mutex::new(None),
+                state: Mutex::new(GuardState::default()),
                 retired: Notify::new(),
                 clock: |_| Instant::now(),
             }
@@ -81,12 +92,12 @@ mod w4_review_gate {
 
         fn connect(&self, id: Uuid, verify: Verify) -> Option<()> {
             self.review.as_ref()?;
-            let mut slot = self.connection.lock().unwrap();
-            if slot.is_some() {
+            let mut state = self.state.lock().unwrap();
+            if state.connection.is_some() {
                 return None;
             }
             let guest = verify()?;
-            *slot = Some(Connection {
+            state.connection = Some(Connection {
                 id,
                 guest,
                 verify,
@@ -98,12 +109,13 @@ mod w4_review_gate {
 
         fn update<T>(
             &self,
+            state: &mut GuardState,
             expected_id: Option<Uuid>,
             sample: Instant,
             operation: impl FnOnce(&mut Connection, Instant) -> Option<T>,
         ) -> Option<T> {
-            let mut slot = self.connection.lock().unwrap();
-            let connection = slot
+            let connection = state
+                .connection
                 .as_mut()
                 .filter(|connection| expected_id.is_none_or(|id| connection.id == id))?;
             let same_guest = (connection.verify)() == Some(connection.guest);
@@ -115,9 +127,20 @@ mod w4_review_gate {
             {
                 return Some(result);
             }
-            *slot = None;
-            self.retired.notify_one();
+            self.retire(state);
             None
+        }
+
+        fn retire(&self, state: &mut GuardState) {
+            if state
+                .connection
+                .take()
+                .is_some_and(|connection| connection.active.is_some())
+            {
+                // @invariant: Record verified guard loss before a successor can activate.
+                state.retirements += 1;
+                self.retired.notify_one();
+            }
         }
 
         fn challenge(
@@ -126,7 +149,8 @@ mod w4_review_gate {
             now: Instant,
             random: impl FnOnce() -> [u8; 32],
         ) -> Option<Challenge> {
-            self.update(Some(id), now, |connection, now| {
+            let mut state = self.state.lock().unwrap();
+            self.update(&mut state, Some(id), now, |connection, now| {
                 if connection.pending.is_some()
                     || connection.active.is_some_and(|(_, latest)| now >= latest)
                 {
@@ -145,7 +169,8 @@ mod w4_review_gate {
         }
 
         fn admit(&self, id: Uuid, now: Instant, response: Challenge) -> Option<()> {
-            self.update(Some(id), now, |connection, now| {
+            let mut state = self.state.lock().unwrap();
+            self.update(&mut state, Some(id), now, |connection, now| {
                 let pending = connection.pending.take()?;
                 if now >= pending.deadline || response != pending.challenge {
                     return None;
@@ -159,11 +184,37 @@ mod w4_review_gate {
             self.review.is_some()
         }
 
-        pub(super) fn current(&self, now: Instant) -> Option<Uuid> {
-            self.update(None, now, |connection, _| {
-                Some(connection.active.map(|_| connection.id))
-            })
-            .flatten()
+        pub(super) fn snapshot(&self, now: Instant) -> GuardSnapshot {
+            let mut state = self.state.lock().unwrap();
+            self.snapshot_locked(&mut state, now)
+        }
+
+        fn snapshot_locked(&self, state: &mut GuardState, now: Instant) -> GuardSnapshot {
+            let active = self
+                .update(state, None, now, |connection, _| {
+                    Some(connection.active.map(|_| connection.id))
+                })
+                .flatten();
+            GuardSnapshot {
+                active,
+                retirements: state.retirements,
+            }
+        }
+
+        pub(super) fn bind_if_current<T>(
+            &self,
+            retirements: u64,
+            now: Instant,
+            bind: impl FnOnce() -> T,
+        ) -> Option<T> {
+            let mut state = self.state.lock().unwrap();
+            // @invariant: Serialize bind with guard activation and retirement.
+            (self.snapshot_locked(&mut state, now).retirements == retirements).then(bind)
+        }
+
+        #[cfg(test)]
+        fn current(&self, now: Instant) -> Option<Uuid> {
+            self.snapshot(now).active
         }
 
         #[cfg(target_os = "macos")]
@@ -172,10 +223,13 @@ mod w4_review_gate {
         }
 
         pub(super) fn close(&self, id: Uuid) {
-            let mut slot = self.connection.lock().unwrap();
-            if slot.as_ref().is_some_and(|connection| connection.id == id) {
-                *slot = None;
-                self.retired.notify_one();
+            let mut state = self.state.lock().unwrap();
+            if state
+                .connection
+                .as_ref()
+                .is_some_and(|connection| connection.id == id)
+            {
+                self.retire(&mut state);
             }
         }
     }
@@ -250,26 +304,33 @@ mod w4_review_gate {
             }
 
             thread::scope(|scope| {
-                let mut slot = gate.connection.lock().unwrap();
+                let mut state = gate.state.lock().unwrap();
                 let (started, waiting) = mpsc::channel();
                 let lookup_gate = gate.as_ref();
                 let lookup = scope.spawn(move || {
                     let requested_at = Instant::now();
-                    assert!(lookup_gate.connection.try_lock().is_err());
+                    assert!(lookup_gate.state.try_lock().is_err());
                     started.send(requested_at).unwrap();
                     lookup_gate.current(requested_at)
                 });
                 let requested_at = waiting.recv_timeout(Duration::from_secs(5)).unwrap();
                 let deadline = requested_at + Duration::from_millis(100);
-                slot.as_mut().unwrap().active.as_mut().unwrap().0 = deadline;
+                state
+                    .connection
+                    .as_mut()
+                    .unwrap()
+                    .active
+                    .as_mut()
+                    .unwrap()
+                    .0 = deadline;
                 while Instant::now() < deadline {
                     thread::sleep(deadline.saturating_duration_since(Instant::now()));
                 }
-                drop(slot);
+                drop(state);
                 assert_eq!(lookup.join().unwrap(), None, "expired guard admitted");
             });
 
-            assert!(gate.connection.lock().unwrap().is_none());
+            assert!(gate.state.lock().unwrap().connection.is_none());
             assert!(!listener.listening.load(Ordering::Acquire));
             #[cfg(target_os = "macos")]
             {
@@ -312,11 +373,17 @@ mod w4_review_gate {
 
             let requested_at = Instant::now();
             let deadline = requested_at + Duration::from_millis(100);
-            gate.connection.lock().unwrap().as_mut().unwrap().active = Some((deadline, deadline));
+            gate.state
+                .lock()
+                .unwrap()
+                .connection
+                .as_mut()
+                .unwrap()
+                .active = Some((deadline, deadline));
             expiry.set(deadline).unwrap();
 
             assert_eq!(gate.current(requested_at), None, "expired guard admitted");
-            assert!(gate.connection.lock().unwrap().is_none());
+            assert!(gate.state.lock().unwrap().connection.is_none());
         }
 
         #[tokio::test]
