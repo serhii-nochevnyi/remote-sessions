@@ -72,7 +72,7 @@ ATTACHMENT_SEALS = {
 ATTACHMENT_IDS = ("session_id", "runtime_id", "view_id", "attachment_epoch")
 ATTACHMENT_EVENT_PREFIX = "Wi-Fi trial native View "
 ATTACHMENT_NATIVE_FIELDS = {*ATTACHMENT_IDS, "connection_id", "native_listener_generation",
-                            "endpoint", "socket_descriptor", "peer_port"}
+                            "endpoint", "socket_descriptor", "peer_port", "socket_generation"}
 PHONE_OBSERVATIONS = {"apps.json": ("info.apps", "inventory_sha256"),
                       "launch.json": ("process.launch", "launch_sha256"),
                       "processes.json": ("info.processes", "processes_sha256")}
@@ -1371,6 +1371,7 @@ def validate_native_attachment(record, bind, lower, earlier):
     exact(native, "pid", bind["pid"])
     exact(native, "boot_session", bind["boot_session"])
     socket_generation = string(field(connection, "socket_generation"), "TCP connection generation", r"[0-9a-f]{16}")
+    exact(native, "socket_generation", socket_generation)
     pid = bind["pid"]
     bind_samples = (sockets_from_capture(bind[key], (pid,), tcp_state=True).get(pid, {})
                     for key in ("tcp_output", "tcp_recheck"))
@@ -2689,7 +2690,8 @@ def retain_fixture_attachment_trial(directory, manifest, report, mac_samples, *,
         native = {key: ids[key] for key in ATTACHMENT_IDS}
         native.update(connection_id=f"{connection:064x}",
                       native_listener_generation=f"{(1 if connection < 3 else 2):032x}",
-                      endpoint=bind["listeners"][0], socket_descriptor=12, peer_port=49153)
+                      endpoint=bind["listeners"][0], socket_descriptor=12, peer_port=49153,
+                      socket_generation=f"{0x80 + connection:016x}")
         event = {"eventType": "logEvent", "processID": bind["pid"], "processImagePath": str(process[2]),
                  "bootUUID": str(uuid.UUID(bind["boot_session"])),
                  "timestamp": f"1970-01-01 00:00:00.{observed - 1:06d}+0000",
@@ -3244,6 +3246,8 @@ class TrialTests(unittest.TestCase):
                                                "phone_launch_identity", "phone_launch_pid", "phone_receipt_sha256",
                                                "mac_capture_sha256", "mac_pid", "mac_process_start",
                                                "listener_generation", "endpoint"})
+                self.assertEqual(record["native_attachment"]["socket_generation"],
+                                 record["tcp_connection"]["socket_generation"])
 
             for key in ATTACHMENT_IDS:
                 changed = deepcopy(report)
@@ -3317,6 +3321,16 @@ class TrialTests(unittest.TestCase):
             with (replace_fixture_evidence(resumed, json.dumps(without_native).encode()),
                   self.assertRaisesRegex(Hold, "Unexpected fields in attachment observation")):
                 validate_post_restart_attachment(recovery, report["providers"][0], validated_phones, macs, directory)
+            crossed = deepcopy(original)
+            crossed["tcp_connection"]["socket_generation"] = initial["tcp_connection"]["socket_generation"]
+            replacement = json.dumps(crossed).encode()
+            changed = deepcopy(macs)
+            changed["claude_disabled"][0]["attachment_sha256"]["claude_resumed"] = hashlib.sha256(
+                replacement).hexdigest()
+            with (replace_fixture_evidence(resumed, replacement),
+                  self.assertRaisesRegex(Hold, "socket_generation mismatch")):
+                validate_post_restart_attachment(recovery, report["providers"][0], validated_phones,
+                                                 changed, directory)
             validate()
 
     def test_post_restart_attachment_missing_or_conflicting_holds(self):
@@ -3336,6 +3350,11 @@ class TrialTests(unittest.TestCase):
                       "attachment_epoch mismatch"),
             "connection": (lambda event, native: [native_event(event, native, socket_descriptor=13)],
                            "socket_descriptor mismatch"),
+            "crossed_socket": (lambda event, native: [native_event(event, native, socket_generation=f"{0x82:016x}")],
+                               "socket_generation mismatch"),
+            "missing_socket": (lambda event, native: [
+                native_event(event, {key: value for key, value in native.items() if key != "socket_generation"}),
+            ], "Invalid native View event"),
             "reused_connection": (lambda event, native: [native_event(event, native, connection_id=f"{2:064x}")],
                                   "reused the native connection"),
             "wrong_generation": (lambda event, native: [

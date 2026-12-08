@@ -356,11 +356,57 @@ pub(super) struct AttachmentSocket {
     descriptor: i32,
     endpoint: SocketAddr,
     peer_port: u16,
+    generation: u64,
+}
+
+#[cfg(target_os = "macos")]
+fn attachment_socket_generation(descriptor: i32) -> Option<u64> {
+    use nix::libc;
+
+    // @contract: Darwin sys/proc_info.h socket_fdinfo layout on 64-bit macOS.
+    // @contract: lsof's TCP device identity is tcpsi_tp, with soi_pcb as its fallback.
+    #[repr(C)]
+    struct SocketFdInfo {
+        _before_soi_pcb: [u8; 168],
+        soi_pcb: u64,
+        _before_soi_kind: [u8; 80],
+        soi_kind: i32,
+        _before_tcpsi_tp: [u8; 116],
+        tcpsi_tp: u64,
+        _reserved: [u8; 408],
+    }
+
+    const PROC_PIDFDSOCKETINFO: i32 = 3;
+    const SOCKINFO_TCP: i32 = 2;
+    let mut info = std::mem::MaybeUninit::<SocketFdInfo>::uninit();
+    let size = std::mem::size_of::<SocketFdInfo>() as i32;
+    let read = unsafe {
+        libc::proc_pidfdinfo(
+            libc::getpid(),
+            descriptor,
+            PROC_PIDFDSOCKETINFO,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if read != size {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    if info.soi_kind != SOCKINFO_TCP {
+        return None;
+    }
+    let generation = if info.tcpsi_tp != 0 {
+        info.tcpsi_tp
+    } else {
+        info.soi_pcb
+    };
+    (generation != 0).then_some(generation)
 }
 
 #[cfg(target_os = "macos")]
 tokio::task_local! {
-    // Sample the socket that actually publishes ViewAttached through the encrypted channel.
+    // @invariant: Sample the socket that publishes ViewAttached through the encrypted channel.
     static ATTACHMENT_SOCKET: Cell<Option<AttachmentSocket>>;
 }
 
@@ -370,7 +416,7 @@ struct NativeAttachment(serde_json::Value);
 #[cfg(target_os = "macos")]
 impl NativeAttachment {
     fn published(view: &View, connection: [u8; 32], listener: Uuid, socket: AttachmentSocket) -> Self {
-        // The channel epoch is the Noise transcript hash. Log no peer key or payload bytes.
+        // @security: The connection ID is the Noise transcript hash. Exclude peer keys and payloads.
         let connection_id = format!(
             "{}{}",
             Uuid::from_slice(&connection[..16]).unwrap().simple(),
@@ -386,6 +432,7 @@ impl NativeAttachment {
             "endpoint": socket.endpoint.to_string(),
             "socket_descriptor": socket.descriptor,
             "peer_port": socket.peer_port,
+            "socket_generation": format!("{:016x}", socket.generation),
         }));
         attachment.log("attached");
         attachment
@@ -840,10 +887,12 @@ impl PeerStream for tokio::net::TcpStream {
     }
 
     fn attachment_socket(&self) -> Option<AttachmentSocket> {
+        let descriptor = self.as_raw_fd();
         Some(AttachmentSocket {
-            descriptor: self.as_raw_fd(),
+            descriptor,
             endpoint: self.local_addr().ok()?,
             peer_port: self.peer_addr().ok()?.port(),
+            generation: attachment_socket_generation(descriptor)?,
         })
     }
 }
