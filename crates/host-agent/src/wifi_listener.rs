@@ -1047,9 +1047,6 @@ mod macos {
             request: OwnerRequestEnvelope,
             revision: u64,
         ) -> Result<Vec<u8>> {
-            // An Enable may reach the socket after Disable has finished. Its generation
-            // must match the one at accept time, and the supervisor also checks that
-            // the accepted revision is still current when it processes the request.
             if matches!(request.wifi_owner, WifiOwnerRequest::Enable { .. }) {
                 anyhow::ensure!(
                     request.owner_generation == Some(WifiOwnerGeneration {
@@ -1689,7 +1686,6 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(before.endpoint, None);
 
-            // Construct the earlier Enable without polling it, before it connects to IPC.
             let delayed_request = OwnerRequestEnvelope {
                 wifi_owner: enable(),
                 owner_generation: Some(before.owner_generation),
@@ -1701,7 +1697,6 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(opened.endpoint, endpoint);
 
-            // Leave a successful status reply unread until Disable settles.
             let mut late_reply = connect_agent(&directory).await.unwrap();
             late_reply
                 .write_all(b"{\"wifi_owner\":{\"op\":\"status\"}}\n")

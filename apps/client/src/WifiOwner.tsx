@@ -41,7 +41,6 @@ export function WifiOwner() {
         (request.op === "approve" && !pending.phoneConfirmed)) return;
     }
     if (request.op === "revoke" && latest.current?.pairedPhone !== request.device_id) return;
-    // Capture the generation from the owner status before the native invocation can yield.
     const generation = request.op === "enable" ? latest.current?.generation : undefined;
     if (request.op === "enable" && !generation) return;
     const current = ++revision.current;
