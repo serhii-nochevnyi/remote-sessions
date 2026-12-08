@@ -1235,8 +1235,13 @@ def validate_keychain_observation(observation, bind, previous):
     event_time = positive(field(observation, "event_unix_us"), "native Keychain event time")
     require(lower < event_time < upper, "Native Keychain event is outside the denial transition")
     observed = positive(field(observation, "observed_ns"), "native Keychain observation time")
-    require(bind["owner_status_recheck"]["observed_ns"] < observed < bind["capture_end_ns"],
-            "Native Keychain event was not collected during the installed Mac capture")
+    require(bind["collector_output"]["observed_ns"] < observed < bind["collector_recheck"]["observed_ns"],
+            "Native Keychain event was not collected between the installed Mac listener samples")
+
+
+def keychain_receipt_identity(path):
+    metadata = path.lstat()
+    return {"inode": metadata.st_ino, "mtime_ns": metadata.st_mtime_ns}
 
 
 def validate_keychain_denial(denial, observation_path, macs, capture_directory):
@@ -1256,8 +1261,11 @@ def validate_keychain_denial(denial, observation_path, macs, capture_directory):
         require(path == capture_directory.resolve(strict=True) / KEYCHAIN_OBSERVATION_FILE,
                 "Use the original Keychain observation in the Mac capture directory")
         observation = load_retained(path, digest, "redacted native Keychain observation SHA-256")
+        file_identity = keychain_receipt_identity(path)
     except (OSError, ValueError) as error:
         raise Hold("Missing or invalid retained native Keychain observation") from error
+    require(field(bind, "keychain_observation_file") == file_identity,
+            "Retained native Keychain observation file was replaced or modified")
     require(process_key(denial) == process_key(bind), "Keychain denial report belongs to a different installed process")
     validate_keychain_observation(observation, bind, macs["helper_terminated"][0])
 
@@ -1702,12 +1710,12 @@ def collect_mac(args, manifest):
         sample["guard_output"] = collect_sockets(guard_pids, "-U")
         sample["tcp_output"] = collect_sockets((pid,), "-iTCP", tcp_state=True)
         sample["collector_output"] = collect_sockets((pid,), "-iTCP", "-sTCP:LISTEN")
+        if stage == "keychain_denied":
+            observation = collect_keychain_observation(sample, previous, executable)
         sample["collector_recheck"] = collect_sockets((pid,), "-iTCP", "-sTCP:LISTEN")
         sample["tcp_recheck"] = collect_sockets((pid,), "-iTCP", tcp_state=True)
         sample["guard_recheck"] = collect_sockets(guard_pids, "-U")
         sample["owner_status_recheck"] = collect_owner_status(pid)
-        if stage == "keychain_denied":
-            observation = collect_keychain_observation(sample, previous, executable)
         sample["helper_recheck"] = collect_helper_process(app)
         require(process_identity(launchd_pid()) == process,
                 "Installed agent changed during identity or bind capture")
@@ -1724,8 +1732,9 @@ def collect_mac(args, manifest):
         if stage == "keychain_denied":
             validate_keychain_observation(observation, sample, previous)
             require(sample["event_anchor"]["event"] == "keychain_denial", "Missing installed Keychain denial transition")
-            sample["keychain_observation_sha256"] = write_private(
-                capture_path.parent / KEYCHAIN_OBSERVATION_FILE, observation)
+            receipt = capture_path.parent / KEYCHAIN_OBSERVATION_FILE
+            sample["keychain_observation_sha256"] = write_private(receipt, observation)
+            sample["keychain_observation_file"] = keychain_receipt_identity(receipt)
         if stage in ATTACHMENT_SEALS:
             sample["attachment_sha256"] = seal_attachment_observations(capture_path.parent, sample)
         validate_mac_capture_chain([*captures, (sample, None)], mac)
@@ -2521,9 +2530,11 @@ def retain_fixture_attachment_trial(directory, manifest, report, mac_samples, *,
             observation = {"source": KEYCHAIN_SOURCE, "native_error": "AccessDenied", "event_message": KEYCHAIN_EVENT,
                            "pid": mac["pid"], "process_start": mac["process_start"], "boot_session": mac["boot_session"],
                            "capture_id": mac["capture_id"], "event_unix_us": 2008,
-                           "observed_ns": mac["owner_status_recheck"]["observed_ns"] + 1}
-            digest = write_private(directory / KEYCHAIN_OBSERVATION_FILE, observation)
+                           "observed_ns": mac["collector_output"]["observed_ns"] + 1}
+            receipt = directory / KEYCHAIN_OBSERVATION_FILE
+            digest = write_private(receipt, observation)
             mac["keychain_observation_sha256"] = report["keychain_denial"]["log_sha256"] = digest
+            mac["keychain_observation_file"] = keychain_receipt_identity(receipt)
         if mac["stage"] not in MAC_PHONE_CHECKS:
             return
         stage, before = MAC_PHONE_CHECKS[mac["stage"]]
@@ -2955,7 +2966,7 @@ class TrialTests(unittest.TestCase):
             executable = root / "installed-agent"
             pid, start = process_key(sample)
             process = (pid, start, executable, sample["kernel_cdhash"])
-            observed = sample["owner_status_recheck"]["observed_ns"] + 1
+            observed = sample["collector_output"]["observed_ns"] + 1
             native = {"eventType": "logEvent", "eventMessage": KEYCHAIN_EVENT, "processID": pid,
                       "processImagePath": str(executable), "bootUUID": str(uuid.UUID(sample["boot_session"])),
                       "timestamp": "1970-01-01 02:00:00.002008+0200", "formatString": "private fixture data"}
@@ -2965,10 +2976,19 @@ class TrialTests(unittest.TestCase):
                 args = argparse.Namespace(capture_mac="keychain_denied", installed_mac=root / "fixture.app",
                                           mac_candidate=artifact,
                                           observation_output=mac_capture_path(directory, "keychain_denied"))
+                statuses = iter(sample[key] for key in ("owner_status", "owner_status_recheck"))
+                sockets = iter(MAC_SAMPLE_ORDER[1:-1])
+                socket_samples = []
+
+                def collect_fixture_sockets(*_args, **_kwargs):
+                    key = next(sockets)
+                    socket_samples.append(key)
+                    return sample[key]
 
                 def tool(*argv):
                     if argv[0] == "/usr/sbin/sysctl":
                         return native["bootUUID"].encode()
+                    self.assertEqual(socket_samples, list(MAC_SAMPLE_ORDER[1:4]))
                     self.assertEqual(argv, (
                         "/usr/bin/log", "show", "--style", "json", "--no-pager", "--process", str(pid),
                         "--start", "1970-01-01 00:00:00+0000", "--end", "1970-01-01 00:00:01+0000",
@@ -2980,14 +3000,12 @@ class TrialTests(unittest.TestCase):
                             "process_start", "kernel_cdhash", "service_label", "architecture",
                             "executable_locator", "provenance", "executable_sha256", "packaged_executable_sha256",
                             "mac_artifact_sha256", "bundle_signature_verified", "agent_signature_verified")}
-                statuses = iter(sample[key] for key in ("owner_status", "owner_status_recheck"))
-                sockets = iter(sample[key] for key in MAC_SAMPLE_ORDER[1:-1])
                 with (patch.multiple(sys.modules[__name__], output=tool, installed_app=lambda path: path,
                                      launchd_pid=lambda: pid, process_identity=lambda _: process,
                                      installed_mac_identity=lambda *_: identity,
                                      collect_helper_process=lambda _: sample["helper_process"],
                                      collect_owner_status=lambda _: next(statuses),
-                                     collect_sockets=lambda *_args, **_kwargs: next(sockets)),
+                                     collect_sockets=collect_fixture_sockets),
                       patch.object(time, "monotonic_ns", side_effect=(sample["capture_begin_ns"], observed,
                                                                     sample["capture_end_ns"])),
                       patch.object(time, "time_ns", side_effect=(sample["capture_begin_unix_us"] * 1000,
@@ -3027,15 +3045,20 @@ class TrialTests(unittest.TestCase):
 
             with self.assertRaises(Hold):
                 validate_keychain_denial(denial, None, macs, directory)
-            unsealed = deepcopy(macs)
-            del unsealed["keychain_denied"][0]["keychain_observation_sha256"]
-            with self.assertRaisesRegex(Hold, "Missing keychain_observation_sha256"):
-                validate_keychain_denial(denial, path, unsealed, directory)
+            for key in ("keychain_observation_sha256", "keychain_observation_file"):
+                unsealed = deepcopy(macs)
+                del unsealed["keychain_denied"][0][key]
+                with self.assertRaisesRegex(Hold, f"Missing {key}"):
+                    validate_keychain_denial(denial, path, unsealed, directory)
             for replacement in (None, path.with_name(path.name + ".original"), path.read_bytes() + b"\n"):
                 with replace_fixture_evidence(path, replacement), self.assertRaises(Hold):
                     validate_keychain_denial(denial, path, macs, directory)
+            with (replace_fixture_evidence(path, path.read_bytes()),
+                  self.assertRaisesRegex(Hold, "file was replaced or modified")):
+                validate_keychain_denial(denial, path, macs, directory)
 
             for update in ({"event_unix_us": 2007}, {"event_unix_us": 2009}, {"observed_ns": observed - 1},
+                           {"observed_ns": sample["collector_recheck"]["observed_ns"]},
                            {"event_message": "key_store_unavailable"}, {"process_start": start + 1},
                            {"pid": pid + 1}, {"capture_id": "a" * 32}, {"boot_session": "a" * 32},
                            {"unrelated_data": "private fixture data"}):
@@ -3046,6 +3069,7 @@ class TrialTests(unittest.TestCase):
                         validate_keychain_denial({**denial, "log_sha256": digest}, path, macs, directory)
                     changed_macs = deepcopy(macs)
                     changed_macs["keychain_denied"][0]["keychain_observation_sha256"] = digest
+                    changed_macs["keychain_denied"][0]["keychain_observation_file"] = keychain_receipt_identity(path)
                     with self.assertRaises(Hold):
                         validate_keychain_denial({**denial, "log_sha256": digest}, path, changed_macs, directory)
 
@@ -3060,6 +3084,9 @@ class TrialTests(unittest.TestCase):
             grade()
             with (replace_fixture_evidence(path, None),
                   self.assertRaisesRegex(Hold, "retained native Keychain observation")):
+                grade()
+            with (replace_fixture_evidence(path, path.read_bytes()),
+                  self.assertRaisesRegex(Hold, "file was replaced or modified")):
                 grade()
 
     def test_post_restart_attachment_observation(self):
