@@ -323,10 +323,9 @@ private struct InstalledCandidate {
             && candidate.outer.team == team, "Staged candidate differs from the signed review settings")
         try require(try installedIdentity(candidate.outer) == candidate.outer,
             "Installed Mac app identity differs from the staged candidate")
-        let review = try liveReview()
-        try require(review == candidate.review, "Live review does not name this signed candidate")
+        try require(try liveReview() == candidate.review, "Live review does not name this signed candidate")
         let _ = try readRecord()
-        return review
+        return candidate.review
     }
 
     func verifyRefresh(_ challenge: Challenge, installedIdentity: (OuterAppIdentity) throws -> OuterAppIdentity,

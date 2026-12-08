@@ -124,16 +124,16 @@ def load(path):
     return decode(read_evidence(path))
 
 
-def read_evidence(path, *, limit=EVIDENCE_LIMIT):
+def read_evidence(path):
     require(path.is_file(), "Evidence file unavailable")
     with path.open("rb") as stream:
-        data = stream.read(limit + 1)
-    require(len(data) <= limit, "Evidence file exceeds its limit")
+        data = stream.read(EVIDENCE_LIMIT + 1)
+    require(len(data) <= EVIDENCE_LIMIT, "Evidence file exceeds its limit")
     return data
 
 
-def load_retained(path, expected, label, *, limit=EVIDENCE_LIMIT):
-    data = read_evidence(path, limit=limit)
+def load_retained(path, expected, label):
+    data = read_evidence(path)
     match_hash(hashlib.sha256(data).hexdigest(), expected, 32, label)
     return decode(data)
 
@@ -451,6 +451,24 @@ def validate_candidate_binding(record, payload):
     exact(record, "payload", base64.b64encode(payload).decode("ascii"))
     string(field(record, "signature"), "candidate binding signature", r"[A-Za-z0-9+/]{86}==")
     require(record.keys() == {"payload", "signature"}, "Unexpected candidate binding fields")
+
+
+def load_candidate_binding(path, digest):
+    # Match the helper's bounded, no-follow read before handing it the sidecar path.
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        raise Hold("Retained candidate binding file unavailable") from error
+    try:
+        info = os.fstat(descriptor)
+        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= CANDIDATE_BINDING_LIMIT,
+                "Invalid retained candidate binding file")
+        data = os.read(descriptor, CANDIDATE_BINDING_LIMIT + 1)
+    finally:
+        os.close(descriptor)
+    require(len(data) == info.st_size, "Retained candidate binding file size changed")
+    match_hash(hashlib.sha256(data).hexdigest(), digest, 32, "retained candidate binding SHA-256")
+    return decode(data)
 
 
 @contextmanager
@@ -1493,8 +1511,7 @@ def start_installed(args, manifest):
     mac = manifest["mac"]
     binding_path = args.candidate_manifest.absolute().with_name(CANDIDATE_BINDING_FILE)
     binding_digest = hexadecimal(field(mac, "candidate_binding_sha256"), 32, "candidate binding SHA-256").hex()
-    binding = load_retained(binding_path, binding_digest, "retained candidate binding SHA-256",
-                            limit=CANDIDATE_BINDING_LIMIT)
+    binding = load_candidate_binding(binding_path, binding_digest)
     validate_candidate_binding(binding, candidate_binding_payload(manifest["review"], mac))
     helper = mac["review_helper"]
     app = installed_app(args.installed_mac)
@@ -2268,6 +2285,14 @@ class TrialTests(unittest.TestCase):
                 self.assertEqual(main(), 2)
                 launch.assert_not_called()
 
+                binding_copy = root / "binding-copy.json"
+                binding_copy.write_bytes(binding_bytes)
+                binding_path.unlink()
+                binding_path.symlink_to(binding_copy)
+                self.assertEqual(main(), 2)
+                launch.assert_not_called()
+                binding_path.unlink()
+
                 other_manifest = root / "other-candidate.json"
                 other_archive = root / "other-mac.zip"
                 other_archive.write_bytes(b"different staged Mac artifact")
@@ -2326,6 +2351,7 @@ class TrialTests(unittest.TestCase):
                 ("valid", refresh, None),
                 ("missing", refresh, "Verifier input unavailable"),
                 ("altered", refresh, "Retained candidate binding digest changed"),
+                ("symlink", refresh, "Verifier input unavailable"),
                 ("identity drift", {**refresh, "installed": changed_identity},
                  "Installed Mac app identity differs from the staged candidate"),
                 ("stale review", {**refresh, "live": stale_review}, "Live review does not name this signed candidate"),
@@ -2333,6 +2359,7 @@ class TrialTests(unittest.TestCase):
                  "Host challenge does not name this signed candidate"),
             ):
                 with self.subTest(refresh=kind):
+                    binding_path.unlink(missing_ok=True)
                     binding_path.write_bytes(binding_bytes)
                     with subprocess.Popen([probe], env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                           stderr=subprocess.PIPE) as child:
@@ -2345,6 +2372,9 @@ class TrialTests(unittest.TestCase):
                                 binding_path.unlink()
                             elif kind == "altered":
                                 binding_path.write_bytes(binding_bytes + b"\n")
+                            elif kind == "symlink":
+                                binding_path.unlink()
+                                binding_path.symlink_to(binding_copy)
                             response, stderr = child.communicate(input=(json.dumps(observation) + "\n").encode(),
                                                                  timeout=30)
                             self.assertEqual(child.returncode, 0 if kind == "valid" else 2, stderr.decode())
