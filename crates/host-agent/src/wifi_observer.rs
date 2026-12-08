@@ -2208,8 +2208,6 @@ mod tests {
                 denied,
             );
             if matches!(drift, PublicationDrift::ReadbackRevision) {
-                // Keep the installed client sample stable and exercise the Engine's
-                // comparison with its independent Runtime readback.
                 engine.advance_wifi_writer_fixture_revision();
             }
             (
