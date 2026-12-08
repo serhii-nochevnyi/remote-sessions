@@ -1362,7 +1362,10 @@ pub(crate) mod tests {
                     opened.endpoint,
                     Some(SocketAddrV4::new(selection.address, PORT))
                 );
-                assert_eq!(opened.candidates, [selection.clone()]);
+                assert_eq!(
+                    opened.candidates.as_slice(),
+                    std::slice::from_ref(&selection)
+                );
                 supervisor.platform.interfaces.push(InterfaceAddress {
                     selection: successor.clone(),
                     netmask: Ipv4Addr::new(255, 255, 255, 0),
