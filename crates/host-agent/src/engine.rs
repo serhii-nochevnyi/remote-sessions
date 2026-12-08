@@ -7225,7 +7225,6 @@ impl Engine {
                     .is_some_and(|active| active.identity().0 == runtime_id)
             })
         {
-            // Only Mac-local acquisition may reconcile paste custody.
             if !local {
                 return Ok(control_hold());
             }
@@ -9750,7 +9749,6 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn w4_phone_acquisition_holds_paste_custody() {
-        // A restart drops the lane's quarantine but preserves tmux custody.
         for restart in [false, true] {
             let f = Fixture::paste();
             let binding = writer(&f).await;
