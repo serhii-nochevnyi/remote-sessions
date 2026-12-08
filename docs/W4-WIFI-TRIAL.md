@@ -425,13 +425,13 @@ After each successful provider listener enable, read the current IPv4 address an
 
 For each phone View, open **View identifiers** (`Ідентифікатори перегляду`) below the terminal after observing its redraw. For the three Claude Views, run the corresponding `capture_attachment` command with the View still open. At the prompts, transcribe the Session, Runtime, View and attachment epoch directly from the live iPhone View, then enter the endpoint used for that connection. Enter IDs as 32 lowercase hexadecimal characters, omitting UUID hyphens where applicable. The collector independently reads the target from the installed Mac's managed Runtime inventory, verifies the same signed iPhone launch is still running, and rechecks the Mac listener generation against the stage's bind capture. Keep the original receipts in the same private directory as the Mac and iPhone captures. Transcribe the Codex View identifiers directly into the Codex journey record.
 
-1. **Keychain denial before trust.** With the listener off after `helper_terminated`, use the installed launcher once to start the Claude helper. With its guard active, lock the login Keychain before a fresh enable attempt to force a cold read. Confirm the enable fails. Attempt to connect from the signed iPhone and verify that it cannot connect or obtain Session/Runtime metadata, Views or grants. Confirm the installed agent emitted “Wi-Fi trial host-static native Keychain read: AccessDenied”.
+1. **Keychain denial before trust.** With the listener off after `helper_terminated`, use the installed launcher once to start the Claude helper. With its guard active, lock the login Keychain to force a cold read and attempt to enable Wi-Fi once. Confirm the enable fails. Attempt to connect from the signed iPhone and verify that it cannot connect or obtain Session/Runtime metadata, Views or grants. With the Keychain still locked and the same agent and guard running, collect the denial.
 
    ~~~sh
-   /usr/bin/log show --last 5m --predicate "processIdentifier == $AGENT_PID AND eventMessage CONTAINS 'host-static native Keychain read: AccessDenied'"
+   capture_mac keychain_denied
    ~~~
 
-   Record the emitting PID and process start and run `capture_mac keychain_denied` while that same agent is still running. Verify that no listener is bound. Retain the redacted observation as described below, then restore normal login Keychain access while leaving the helper running. Keep that same helper and guard through `keychain_denied`, `claude_before`, and `claude_enabled`.
+   Verify that no listener is bound. The collector queries the local macOS unified log for the installed agent's exact native `AccessDenied` event and writes `keychain-denial.json` beside `mac-keychain_denied.json`. Record the printed receipt SHA-256 at collection. After a successful capture, restore normal login Keychain access while leaving the helper running. Keep that same helper and guard through `keychain_denied`, `claude_before`, and `claude_enabled`.
 
 2. **Claude Code.** Use a disposable Runtime already created on Mac. Set `PHONE_STAGE=claude`, run `capture_phone`, and retain the printed digest. With the listener still off after Keychain recovery, run `capture_mac claude_before --expected-phone-receipt-sha256 "$W4_PHONE_CLAUDE_SHA256"`. Explicitly enable the selected private Wi-Fi address, run `capture_mac claude_enabled`, and make a fresh connection from the foreground iPhone to the displayed endpoint. Record local-network permission, reachability and no inventory before approval. Compare both live fingerprints. Confirm on iPhone, then use Mac's exact pending connection approval. Open a read-only View of that existing Runtime, observe redraw, and run `capture_attachment claude_initial "$W4_PHONE_CLAUDE_SHA256"`. Deliberately acquire control. On an empty disposable line type one x without Enter and observe it once as delivery evidence.
 3. **Disconnect and reconnect.** Confirm the Mac View and managed tmux Runtime survive. Edit the unsent line locally without submitting. Reconnect from iPhone to the same Session and Runtime on the original listener. Verify a fresh View and epoch, redraw, no second Runtime, no replay, and control still unclaimed. Run `capture_attachment claude_reconnected "$W4_PHONE_CLAUDE_SHA256"` before restarting the Mac agent.
@@ -489,16 +489,11 @@ Retain `attachment-claude_initial.json`, `attachment-claude_reconnected.json`, a
 
 The attachment receipts contain only the observed identifiers, matched Mac target, timestamps, endpoint and collector references. Keep terminal content, screenshots, keystrokes, credentials and keys out of the receipts. The collector checks that each Claude attachment keeps the same Session and Runtime and that each View and epoch is fresh before writing its receipt. Missing, linked, altered, crossed or late receipts, a listener or launch mismatch, or an identifier conflict yields HOLD. Follow [Cleanup and retry](#cleanup-and-retry) if the original receipts are unavailable.
 
-Save `keychain-denial.json` in the private evidence directory with exactly these five fields.
+Keep the collector's original `keychain-denial.json` in the private Mac capture directory with mode `0600`. Copy the SHA-256 printed at collection into `keychain_denial.log_sha256`. The retained `mac-keychain_denied.json` seals those bytes with `keychain_observation_sha256`. The first iPhone receipt also links to that Mac capture, and the final pinned iPhone receipt links back to the first.
 
-| Field | Observed value |
-| --- | --- |
-| `source` | `installed_mac_native_host_static` |
-| `native_error` | `AccessDenied` |
-| `event_message` | `Wi-Fi trial host-static native Keychain read: AccessDenied` |
-| `pid`, `process_start` | Integer PID and start time for the installed agent that emitted the denial. Both must match the independent `keychain_denied` Mac bind capture. |
+The redacted receipt records the fixed event and error, PID and process start, boot and capture identifiers, native event time and the collector's monotonic observation time. The event must follow both `helper_terminated` and the Claude helper's start and precede the start of `keychain_denied`. The query must occur inside that Mac capture, and the emitting executable must match the installed agent checked by the collector. Keep raw unified logs, executable paths, unrelated messages, credentials, Keychain material and terminal payloads out of the receipt and published evidence.
 
-Retain a digest of the final observation file bytes and record it in `keychain_denial.log_sha256`. The validator checks those bytes and requires the same PID and process start in the observation, report and Mac bind capture.
+Missing, unreadable, linked, altered, stale, generic-only, ambiguous or mismatched evidence yields HOLD. If the collector cannot obtain the event or the original receipt is unavailable, follow [Cleanup and retry](#cleanup-and-retry) for a fresh run.
 
 Write a redacted report with schema set to 1 and the fields below. Set a boolean only after witnessing the corresponding outcome. Record opaque identifiers and connection states, with no terminal content or key material.
 

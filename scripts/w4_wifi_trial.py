@@ -6,6 +6,7 @@ import base64
 from contextlib import contextmanager, ExitStack
 from copy import deepcopy
 import ctypes
+from datetime import datetime, timedelta, timezone
 import errno
 import fcntl
 import hashlib
@@ -973,6 +974,9 @@ TCP_STATES = frozenset(("CLOSED", "LISTEN", "SYN_SENT", "SYN_RCVD", "ESTABLISHED
 OWNER_SOCKET_SUFFIX = f"/Library/Application Support/{BUNDLE}/run/agent.sock"
 MAC_SAMPLE_ORDER = ("owner_status", "guard_output", "tcp_output", "collector_output",
                     "collector_recheck", "tcp_recheck", "guard_recheck", "owner_status_recheck")
+KEYCHAIN_OBSERVATION_FILE = "keychain-denial.json"
+KEYCHAIN_SOURCE = "installed_mac_native_host_static"
+KEYCHAIN_EVENT = "Wi-Fi trial host-static native Keychain read: AccessDenied"
 
 
 def endpoint(value):
@@ -1205,8 +1209,38 @@ def validate_mac_samples(observations, mac, report, capture_directory):
     return dict(zip(MAC_CAPTURE_ORDER, captures))
 
 
-def validate_keychain_denial(denial, observation_path, bind):
-    exact(denial, "source", "installed_mac_native_host_static")
+def keychain_event_window(bind, previous):
+    exact(previous, "stage", "helper_terminated")
+    exact(previous, "boot_session", bind["boot_session"])
+    require(process_key(previous) == process_key(bind), "Installed process changed before Keychain denial")
+    lower = max(previous["capture_end_unix_us"], process_key(bind["helper_process"])[1])
+    upper = bind["capture_begin_unix_us"]
+    require(lower < upper, "Missing native Keychain denial transition window")
+    return lower, upper
+
+
+def validate_keychain_observation(observation, bind, previous):
+    require(type(observation) is dict and set(observation) == {
+        "source", "native_error", "event_message", "pid", "process_start", "boot_session", "capture_id",
+        "event_unix_us", "observed_ns",
+    }, "Invalid redacted native Keychain observation")
+    exact(observation, "source", KEYCHAIN_SOURCE)
+    exact(observation, "native_error", "AccessDenied")
+    exact(observation, "event_message", KEYCHAIN_EVENT)
+    exact(observation, "boot_session", bind["boot_session"])
+    exact(observation, "capture_id", bind["capture_id"])
+    require(process_key(observation) == process_key(bind),
+            "Native Keychain observation belongs to a different installed process")
+    lower, upper = keychain_event_window(bind, previous)
+    event_time = positive(field(observation, "event_unix_us"), "native Keychain event time")
+    require(lower < event_time < upper, "Native Keychain event is outside the denial transition")
+    observed = positive(field(observation, "observed_ns"), "native Keychain observation time")
+    require(bind["owner_status_recheck"]["observed_ns"] < observed < bind["capture_end_ns"],
+            "Native Keychain event was not collected during the installed Mac capture")
+
+
+def validate_keychain_denial(denial, observation_path, macs, capture_directory):
+    exact(denial, "source", KEYCHAIN_SOURCE)
     exact(denial, "native_error", "AccessDenied")
     exact(denial, "before_trusted_approval", True)
     exact(denial, "metadata_rows", 0)
@@ -1214,16 +1248,18 @@ def validate_keychain_denial(denial, observation_path, bind):
     exact(denial, "grants", 0)
     exact(denial, "listener_bound", False)
     require(observation_path is not None, "Missing retained native Keychain observation")
-    observation = load_retained(observation_path, field(denial, "log_sha256"),
-                                "redacted native Keychain observation digest")
-    require(type(observation) is dict and set(observation) == {
-        "source", "native_error", "event_message", "pid", "process_start",
-    }, "Invalid redacted native Keychain observation")
-    exact(observation, "source", denial["source"])
-    exact(observation, "native_error", denial["native_error"])
-    exact(observation, "event_message", "Wi-Fi trial host-static native Keychain read: AccessDenied")
-    require(process_key(observation) == process_key(denial) == process_key(bind),
-            "Native Keychain observation belongs to a different installed process")
+    bind, _ = macs["keychain_denied"]
+    digest = field(bind, "keychain_observation_sha256")
+    match_hash(field(denial, "log_sha256"), digest, 32, "Mac-bound Keychain observation SHA-256")
+    try:
+        path = private_path(observation_path.absolute(), existing=True)
+        require(path == capture_directory.resolve(strict=True) / KEYCHAIN_OBSERVATION_FILE,
+                "Use the original Keychain observation in the Mac capture directory")
+        observation = load_retained(path, digest, "redacted native Keychain observation SHA-256")
+    except (OSError, ValueError) as error:
+        raise Hold("Missing or invalid retained native Keychain observation") from error
+    require(process_key(denial) == process_key(bind), "Keychain denial report belongs to a different installed process")
+    validate_keychain_observation(observation, bind, macs["helper_terminated"][0])
 
 
 def validate_phone_samples(observations, phone, report, capture_directory, macs, expected_digest, phone_candidate,
@@ -1399,10 +1435,10 @@ def validate_evidence(report, manifest, device_observations, mac_observations, k
         if provider == "codex":
             passed(journey, "explicit_phone_repair")
     macs = validate_mac_samples(mac_observations, manifest["mac"], report, mac_capture_directory)
+    validate_keychain_denial(field(report, "keychain_denial"), keychain_observation, macs, mac_capture_directory)
     phones = validate_phone_samples(device_observations, manifest["phone"], report,
                                     phone_capture_directory, macs, phone_receipt_digest, phone_candidate,
                                     mac_capture_directory=mac_capture_directory)
-    validate_keychain_denial(field(report, "keychain_denial"), keychain_observation, macs["keychain_denied"][0])
     validate_post_restart_attachment(field(recovery, "post_restart_attachment"), journeys["claude"], phones,
                                      macs, mac_capture_directory)
 
@@ -1606,6 +1642,35 @@ def installed_mac_identity(app, mac, process, artifact):
             "bundle_signature_verified": True, "agent_signature_verified": True}
 
 
+def collect_keychain_observation(bind, previous, executable):
+    lower, upper = keychain_event_window(bind, previous)
+    # log show accepts whole seconds. Apply the exact window to the native event below.
+    start, end = (datetime.fromtimestamp(second, timezone.utc).strftime("%Y-%m-%d %H:%M:%S%z")
+                  for second in (lower // 1_000_000, upper // 1_000_000 + 1))
+    predicate = f'eventType == "logEvent" AND eventMessage == "{KEYCHAIN_EVENT}"'
+    data = output("/usr/bin/log", "show", "--style", "json", "--no-pager", "--process", str(bind["pid"]),
+                  "--start", start, "--end", end, "--predicate", predicate)
+    observed_ns = time.monotonic_ns()
+    events = decode(data)
+    require(type(events) is list, "Invalid native Keychain log output")
+    times = []
+    for event in events:
+        exact(event, "eventType", "logEvent")
+        exact(event, "eventMessage", KEYCHAIN_EVENT)
+        exact(event, "processID", bind["pid"])
+        exact(event, "processImagePath", str(executable))
+        require(uuid.UUID(field(event, "bootUUID")).hex == bind["boot_session"],
+                "Native Keychain event belongs to a different Mac boot")
+        timestamp = datetime.strptime(field(event, "timestamp"), "%Y-%m-%d %H:%M:%S.%f%z")
+        event_us = (timestamp - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1)
+        if lower < event_us < upper:
+            times.append(event_us)
+    require(len(times) == 1, "Missing or ambiguous native Keychain AccessDenied event in the denial transition")
+    return {"source": KEYCHAIN_SOURCE, "native_error": "AccessDenied", "event_message": KEYCHAIN_EVENT,
+            "pid": bind["pid"], "process_start": bind["process_start"], "boot_session": bind["boot_session"],
+            "capture_id": bind["capture_id"], "event_unix_us": times[0], "observed_ns": observed_ns}
+
+
 def collect_mac(args, manifest):
     mac = manifest["mac"]
     stage = args.capture_mac
@@ -1630,7 +1695,7 @@ def collect_mac(args, manifest):
                 args.expected_phone_receipt_sha256)
         app = installed_app(args.installed_mac)
         process = process_identity(launchd_pid())
-        pid, start, _, kernel = process
+        pid, start, executable, kernel = process
         sample.update(installed_mac_identity(app, mac, process, args.mac_candidate))
         sample["helper_process"] = collect_helper_process(app)
         guard_pids = (pid, sample["helper_process"]["pid"]) if sample["helper_process"] else (pid,)
@@ -1642,6 +1707,8 @@ def collect_mac(args, manifest):
         sample["tcp_recheck"] = collect_sockets((pid,), "-iTCP", tcp_state=True)
         sample["guard_recheck"] = collect_sockets(guard_pids, "-U")
         sample["owner_status_recheck"] = collect_owner_status(pid)
+        if stage == "keychain_denied":
+            observation = collect_keychain_observation(sample, previous, executable)
         sample["helper_recheck"] = collect_helper_process(app)
         require(process_identity(launchd_pid()) == process,
                 "Installed agent changed during identity or bind capture")
@@ -1655,6 +1722,11 @@ def collect_mac(args, manifest):
         sample["capture_end_ns"] = time.monotonic_ns()
         sample["capture_end_unix_us"] = time.time_ns() // 1000
         sample["event_anchor"] = mac_event_anchor(sample, previous, digest, mac)
+        if stage == "keychain_denied":
+            validate_keychain_observation(observation, sample, previous)
+            require(sample["event_anchor"]["event"] == "keychain_denial", "Missing installed Keychain denial transition")
+            sample["keychain_observation_sha256"] = write_private(
+                capture_path.parent / KEYCHAIN_OBSERVATION_FILE, observation)
         if stage in ATTACHMENT_SEALS:
             sample["attachment_sha256"] = seal_attachment_observations(capture_path.parent, sample)
         validate_mac_capture_chain([*captures, (sample, None)], mac)
@@ -1667,6 +1739,7 @@ def collect_mac(args, manifest):
         write_private(capture_path, sample)
         raise
     write_private(capture_path, sample)
+    return sample.get("keychain_observation_sha256")
 
 
 def phone_capture_path(directory, stage, suffix):
@@ -2238,6 +2311,8 @@ def evidence_fixture(artifact):
         sequence = MAC_CAPTURE_ORDER.index(name) + 1
         begin = pid * 100 + sequence * 2
         wall_begin = (begin + (20 if sequence >= 5 else 0)) if pid == 20 else 2100 + sequence * 20
+        if name == "keychain_denied":
+            wall_begin += 1
         wall_end = wall_begin + (1 if pid == 20 else 10)
         collector = {"stderr": "", "exit": 1, "stdout": ""}
         if name in ENABLED:
@@ -2328,7 +2403,7 @@ def evidence_fixture(artifact):
         "signed_helper": {**mac["review_helper"], **dict.fromkeys(
             ("same_uid_non_helper_denied", "fresh_activation", "refreshed", "termination_retired_guard",
              "termination_closed_listener", "termination_preserved_mac_view"), True)},
-        "keychain_denial": {"source": "installed_mac_native_host_static", "native_error": "AccessDenied",
+        "keychain_denial": {"source": KEYCHAIN_SOURCE, "native_error": "AccessDenied",
                             "before_trusted_approval": True, "metadata_rows": 0, "views": 0, "grants": 0,
                             "listener_bound": False, "pid": 20, "process_start": 2000},
         "keychain_recovery": {"host_identity_before": "host", "host_identity_after": "host",
@@ -2443,6 +2518,13 @@ def retain_fixture_attachment_trial(directory, manifest, report, mac_samples, *,
             phones.append(phone)
 
     def collect_mac_phone(mac):
+        if mac["stage"] == "keychain_denied":
+            observation = {"source": KEYCHAIN_SOURCE, "native_error": "AccessDenied", "event_message": KEYCHAIN_EVENT,
+                           "pid": mac["pid"], "process_start": mac["process_start"], "boot_session": mac["boot_session"],
+                           "capture_id": mac["capture_id"], "event_unix_us": 2008,
+                           "observed_ns": mac["owner_status_recheck"]["observed_ns"] + 1}
+            digest = write_private(directory / KEYCHAIN_OBSERVATION_FILE, observation)
+            mac["keychain_observation_sha256"] = report["keychain_denial"]["log_sha256"] = digest
         if mac["stage"] not in MAC_PHONE_CHECKS:
             return
         stage, before = MAC_PHONE_CHECKS[mac["stage"]]
@@ -2542,15 +2624,8 @@ def self_test_evidence():
             changed = deepcopy(manifest)
             changed["mac"]["outer_app"].pop(key)
             assert_holds(lambda: validate_manifest(changed))
-        observation_path = root / "keychain-denial.json"
-        native_denial = {
-            "source": "installed_mac_native_host_static", "native_error": "AccessDenied",
-            "event_message": "Wi-Fi trial host-static native Keychain read: AccessDenied",
-            "pid": 20, "process_start": 2000,
-        }
-        observation_path.write_text(json.dumps(native_denial), encoding="utf-8")
-        report["keychain_denial"]["log_sha256"] = sha256(observation_path)
         captures = root / "captures"
+        observation_path = captures / KEYCHAIN_OBSERVATION_FILE
         phone_captures = captures
         devices, phone_digests = retain_fixture_attachment_trial(captures, manifest, report, mac_samples)
 
@@ -2773,23 +2848,8 @@ def self_test_evidence():
         directory = root / "crossed-generation"
         retain_fixture_mac_captures(directory, crossed)
         assert_holds(lambda: validate(report, retained, devices, crossed, directory=directory))
-        for missing in (None, root / "absent-keychain.json"):
-            assert_holds(lambda: validate(report, retained, devices, mac_samples, missing))
-        bad_path = root / "mismatched-keychain.json"
-        bad_path.write_text(json.dumps(native_denial, indent=2), encoding="utf-8")
-        assert_holds(lambda: validate(report, retained, devices, mac_samples, bad_path))
-        for key, wrong in (("source", "generic_client_error"), ("native_error", "Unavailable"),
-                           ("event_message", "Generic connection error"), ("pid", 21), ("process_start", 2100)):
-            for bad_native in ({name: value for name, value in native_denial.items() if name != key},
-                               {**native_denial, key: wrong}):
-                bad_path.write_text(json.dumps(bad_native), encoding="utf-8")
-                changed_report = deepcopy(report)
-                changed_report["keychain_denial"]["log_sha256"] = sha256(bad_path)
-                assert_holds(lambda: validate(changed_report, retained, devices, mac_samples, bad_path))
-        bad_path.write_text(json.dumps({**native_denial, "process_start": 2100}), encoding="utf-8")
-        changed_report = deepcopy(report)
-        changed_report["keychain_denial"].update(process_start=2100, log_sha256=sha256(bad_path))
-        assert_holds(lambda: validate(changed_report, retained, devices, mac_samples, bad_path))
+        with replace_fixture_evidence(observation_path, None):
+            assert_holds(lambda: validate(report, retained, devices, mac_samples))
 
         alternate = root / "alternate.zip"
         alternate.write_bytes(b"another fixture signed Mac artifact")
@@ -2886,6 +2946,123 @@ def self_test_evidence():
 
 
 class TrialTests(unittest.TestCase):
+    def test_keychain_denial_requires_native_observation(self):
+        with tempfile.TemporaryDirectory(prefix="w4-native-keychain-") as scratch:
+            root = Path(scratch).resolve()
+            artifact = root / "mac.zip"
+            artifact.write_bytes(b"fixture Mac candidate")
+            manifest, report, mac_samples = evidence_fixture(artifact)
+            sample = mac_samples["binds"][2]
+            executable = root / "installed-agent"
+            pid, start = process_key(sample)
+            process = (pid, start, executable, sample["kernel_cdhash"])
+            observed = sample["owner_status_recheck"]["observed_ns"] + 1
+            native = {"eventType": "logEvent", "eventMessage": KEYCHAIN_EVENT, "processID": pid,
+                      "processImagePath": str(executable), "bootUUID": str(uuid.UUID(sample["boot_session"])),
+                      "timestamp": "1970-01-01 02:00:00.002008+0200", "formatString": "private fixture data"}
+
+            def capture(directory, events):
+                retain_fixture_mac_captures(directory, mac_samples, MAC_CAPTURE_ORDER[:3])
+                args = argparse.Namespace(capture_mac="keychain_denied", installed_mac=root / "fixture.app",
+                                          mac_candidate=artifact,
+                                          observation_output=mac_capture_path(directory, "keychain_denied"))
+
+                def tool(*argv):
+                    if argv[0] == "/usr/sbin/sysctl":
+                        return native["bootUUID"].encode()
+                    self.assertEqual(argv, (
+                        "/usr/bin/log", "show", "--style", "json", "--no-pager", "--process", str(pid),
+                        "--start", "1970-01-01 00:00:00+0000", "--end", "1970-01-01 00:00:01+0000",
+                        "--predicate", f'eventType == "logEvent" AND eventMessage == "{KEYCHAIN_EVENT}"',
+                    ))
+                    return json.dumps(events).encode()
+
+                identity = {key: sample[key] for key in (*APP_FIELDS, "outer_app", "identifier", "pid",
+                            "process_start", "kernel_cdhash", "service_label", "architecture",
+                            "executable_locator", "provenance", "executable_sha256", "packaged_executable_sha256",
+                            "mac_artifact_sha256", "bundle_signature_verified", "agent_signature_verified")}
+                statuses = iter(sample[key] for key in ("owner_status", "owner_status_recheck"))
+                sockets = iter(sample[key] for key in MAC_SAMPLE_ORDER[1:-1])
+                with (patch.multiple(sys.modules[__name__], output=tool, installed_app=lambda path: path,
+                                     launchd_pid=lambda: pid, process_identity=lambda _: process,
+                                     installed_mac_identity=lambda *_: identity,
+                                     collect_helper_process=lambda _: sample["helper_process"],
+                                     collect_owner_status=lambda _: next(statuses),
+                                     collect_sockets=lambda *_args, **_kwargs: next(sockets)),
+                      patch.object(time, "monotonic_ns", side_effect=(sample["capture_begin_ns"], observed,
+                                                                    sample["capture_end_ns"])),
+                      patch.object(time, "time_ns", side_effect=(sample["capture_begin_unix_us"] * 1000,
+                                                               sample["capture_end_unix_us"] * 1000))):
+                    return collect_mac(args, manifest)
+
+            directory = root / "valid"
+            denial = {**report["keychain_denial"], "log_sha256": capture(directory, [native])}
+            captures = retained_mac_prefix(directory)
+            validate_mac_capture_chain(captures, manifest["mac"])
+            macs = dict(zip(MAC_CAPTURE_ORDER, captures))
+            path = directory / KEYCHAIN_OBSERVATION_FILE
+            validate_keychain_denial(denial, path, macs, directory)
+            receipt = load(path)
+            self.assertEqual(receipt, {
+                "source": KEYCHAIN_SOURCE, "native_error": "AccessDenied", "event_message": KEYCHAIN_EVENT,
+                "pid": pid, "process_start": start, "boot_session": sample["boot_session"],
+                "capture_id": macs["keychain_denied"][0]["capture_id"], "event_unix_us": 2008, "observed_ns": observed,
+            })
+
+            for name, events in (
+                ("absent", []),
+                ("stale", [{**native, "timestamp": "1970-01-01 02:00:00.002007+0200"}]),
+                ("generic", [{**native, "eventMessage": "key_store_unavailable"}]),
+                ("wrong-pid", [{**native, "processID": pid + 1}]),
+                ("wrong-image", [{**native, "processImagePath": "/other/agent"}]),
+                ("wrong-boot", [{**native, "bootUUID": str(uuid.UUID(hex="a" * 32))}]),
+                ("ambiguous", [native, native]),
+            ):
+                failed = root / name
+                with self.subTest(collector=name):
+                    with self.assertRaises(Hold):
+                        capture(failed, events)
+                    self.assertFalse((failed / KEYCHAIN_OBSERVATION_FILE).exists())
+                    with self.assertRaisesRegex(Hold, "retained a failed transition observation"):
+                        validate_mac_capture_chain(retained_mac_prefix(failed), manifest["mac"])
+
+            with self.assertRaises(Hold):
+                validate_keychain_denial(denial, None, macs, directory)
+            unsealed = deepcopy(macs)
+            del unsealed["keychain_denied"][0]["keychain_observation_sha256"]
+            with self.assertRaisesRegex(Hold, "Missing keychain_observation_sha256"):
+                validate_keychain_denial(denial, path, unsealed, directory)
+            for replacement in (None, path.with_name(path.name + ".original"), path.read_bytes() + b"\n"):
+                with replace_fixture_evidence(path, replacement), self.assertRaises(Hold):
+                    validate_keychain_denial(denial, path, macs, directory)
+
+            for update in ({"event_unix_us": 2007}, {"event_unix_us": 2009}, {"observed_ns": observed - 1},
+                           {"event_message": "key_store_unavailable"}, {"process_start": start + 1},
+                           {"pid": pid + 1}, {"capture_id": "a" * 32}, {"boot_session": "a" * 32},
+                           {"unrelated_data": "private fixture data"}):
+                replacement = json.dumps({**receipt, **update}).encode()
+                with self.subTest(receipt=update), replace_fixture_evidence(path, replacement):
+                    digest = sha256(path)
+                    with self.assertRaisesRegex(Hold, "Mac-bound Keychain observation"):
+                        validate_keychain_denial({**denial, "log_sha256": digest}, path, macs, directory)
+                    changed_macs = deepcopy(macs)
+                    changed_macs["keychain_denied"][0]["keychain_observation_sha256"] = digest
+                    with self.assertRaises(Hold):
+                        validate_keychain_denial({**denial, "log_sha256": digest}, path, changed_macs, directory)
+
+            trial = root / "trial"
+            devices, phone_digests = retain_fixture_attachment_trial(trial, manifest, report, mac_samples)
+            path = trial / KEYCHAIN_OBSERVATION_FILE
+
+            def grade():
+                validate_evidence(report, manifest, devices, mac_samples, path, trial, trial,
+                                  phone_receipt_digest=phone_digests["codex"])
+
+            grade()
+            with (replace_fixture_evidence(path, None),
+                  self.assertRaisesRegex(Hold, "retained native Keychain observation")):
+                grade()
+
     def test_post_restart_attachment_observation(self):
         with tempfile.TemporaryDirectory(prefix="w4-attachments-") as scratch:
             root = Path(scratch).resolve()
@@ -2894,12 +3071,7 @@ class TrialTests(unittest.TestCase):
             manifest, report, mac_samples = evidence_fixture(artifact)
             directory = root / "captures"
             phones, phone_digests = retain_fixture_attachment_trial(directory, manifest, report, mac_samples)
-            denial = root / "keychain-denial.json"
-            report["keychain_denial"]["log_sha256"] = write_private(denial, {
-                "source": "installed_mac_native_host_static", "native_error": "AccessDenied",
-                "event_message": "Wi-Fi trial host-static native Keychain read: AccessDenied",
-                "pid": 20, "process_start": 2000,
-            })
+            denial = directory / KEYCHAIN_OBSERVATION_FILE
 
             def validate(owner_report=report):
                 validate_evidence(owner_report, manifest, phones, mac_samples, denial, directory, directory,
@@ -3263,12 +3435,7 @@ class TrialTests(unittest.TestCase):
             mac.write_bytes(b"fixture Mac candidate")
             manifest, report, mac_samples = evidence_fixture(mac)
             directory = root / "captures"
-            denial = root / "keychain-denial.json"
-            report["keychain_denial"]["log_sha256"] = write_private(denial, {
-                "source": "installed_mac_native_host_static", "native_error": "AccessDenied",
-                "event_message": "Wi-Fi trial host-static native Keychain read: AccessDenied",
-                "pid": 20, "process_start": 2000,
-            })
+            denial = directory / KEYCHAIN_OBSERVATION_FILE
             phone = manifest["phone"]
             candidate = root / "phone.ipa"
             candidate.write_bytes(b"fixture iPhone candidate")
@@ -3926,7 +4093,9 @@ def main():
                 print("W4 Wi-Fi trial evidence: PASS")
             elif args.capture_mac:
                 require(args.installed_mac and args.observation_output, "Missing installed Mac or capture path")
-                collect_mac(args, manifest)
+                digest = collect_mac(args, manifest)
+                if digest is not None:
+                    print(f"Retain this native Keychain observation SHA-256: {digest}")
             elif args.capture_phone:
                 require(args.device and args.observation_output, "Missing CoreDevice UUID or capture path")
                 digest = collect_phone(args, manifest)
