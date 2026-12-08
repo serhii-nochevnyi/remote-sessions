@@ -333,7 +333,6 @@ pub mod wifi {
             bytes: &[u8],
         ) -> Poll<io::Result<usize>> {
             let result = Pin::new(&mut self.stream).poll_write(cx, bytes);
-            // Only accepted bytes count, and later polls cannot erase that progress.
             if matches!(result, Poll::Ready(Ok(count)) if count > 0) {
                 *self.writes.lock().unwrap() = WriteProgress::Written;
             }
