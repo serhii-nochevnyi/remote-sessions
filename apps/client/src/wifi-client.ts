@@ -10,6 +10,7 @@ export type WifiOwnerRequest = { readonly op: "status" | "disable" }
   | { readonly op: "enable"; readonly selection: WifiAddress }
   | { readonly op: "approve" | "deny"; readonly handle: string; readonly fingerprint: string }
   | { readonly op: "revoke"; readonly device_id: string };
+type WifiOwnerGeneration = { readonly instance: string; readonly revision: number };
 
 const wifiOwnerIssues = [
   "address_unavailable", "already_enabled", "bind_failed", "interface_lost", "listener_failed",
@@ -23,6 +24,7 @@ export type WifiOwnerStatus = {
   readonly issue: WifiOwnerIssue | null;
   readonly pending: { readonly handle: string; readonly fingerprint: string; readonly phoneConfirmed: boolean } | null;
   readonly pairedPhone: string | null;
+  readonly generation?: WifiOwnerGeneration;
 };
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -56,7 +58,7 @@ function isOwnerIssue(value: unknown): value is WifiOwnerIssue {
 
 function parseWifiOwnerStatus(value: unknown): WifiOwnerStatus {
   const {
-    candidates, endpoint, issue, pairing_handle: handle, pairing_fingerprint: code,
+    candidates, endpoint, issue, owner_generation: ownerGeneration, pairing_handle: handle, pairing_fingerprint: code,
     pairing_phone_confirmed: phoneConfirmed, paired_phone: pairedPhone,
   } = record(value);
   let pending: WifiOwnerStatus["pending"] = null;
@@ -78,12 +80,18 @@ function parseWifiOwnerStatus(value: unknown): WifiOwnerStatus {
     }
     return { interface: name, index, address };
   });
-  return { candidates: addresses, endpoint, issue, pending, pairedPhone: pairedPhone ?? null };
+  const status = { candidates: addresses, endpoint, issue, pending, pairedPhone: pairedPhone ?? null };
+  if (ownerGeneration === undefined) return status;
+  const { instance, revision } = record(ownerGeneration);
+  if (!matches(instance, uuid) || !boundedInt(revision, 0, Number.MAX_SAFE_INTEGER)) {
+    throw new Error("Invalid Wi-Fi owner status");
+  }
+  return { ...status, generation: { instance, revision } };
 }
 
 export function createWifiOwnerClient(call: WifiInvoke = invokeNative) {
-  return async (request: WifiOwnerRequest): Promise<WifiOwnerStatus> =>
-    parseWifiOwnerStatus(await call("wifi_owner_listener", { request }));
+  return async (request: WifiOwnerRequest, ownerGeneration?: WifiOwnerGeneration): Promise<WifiOwnerStatus> =>
+    parseWifiOwnerStatus(await call("wifi_owner_listener", ownerGeneration ? { request, ownerGeneration } : { request }));
 }
 
 export const wifiOwnerClient = createWifiOwnerClient();

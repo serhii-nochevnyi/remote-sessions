@@ -45,6 +45,13 @@ pub enum WifiOwnerRequest {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WifiOwnerGeneration {
+    instance: Uuid,
+    revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WifiListenerIssue {
     AddressUnavailable,
@@ -64,6 +71,7 @@ pub struct WifiOwnerReply {
     pub candidates: Vec<WifiAddress>,
     pub endpoint: Option<SocketAddrV4>,
     pub issue: Option<WifiListenerIssue>,
+    pub owner_generation: WifiOwnerGeneration,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,6 +86,15 @@ pub struct WifiOwnerReply {
 #[serde(deny_unknown_fields)]
 pub(super) struct OwnerEnvelope<T> {
     pub wifi_owner: T,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct OwnerRequestEnvelope {
+    pub wifi_owner: WifiOwnerRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_generation: Option<WifiOwnerGeneration>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -133,6 +150,7 @@ struct Supervisor<P: Platform> {
     last_candidates: Vec<WifiAddress>,
     issue: Option<WifiListenerIssue>,
     review: Option<Arc<Gate>>,
+    owner_generation: WifiOwnerGeneration,
 }
 
 type OwnerReply = oneshot::Sender<OwnerEnvelope<WifiOwnerReply>>;
@@ -151,6 +169,8 @@ pub(crate) struct OwnerHandle {
     disable: mpsc::Sender<OwnerReply>,
     revision: Arc<AtomicU64>,
     review: Option<Arc<Gate>>,
+    #[cfg(target_os = "macos")]
+    instance: Uuid,
 }
 
 impl OwnerHandle {
@@ -204,18 +224,23 @@ struct OwnerRequests {
     revision: Arc<AtomicU64>,
 }
 
-fn owner_channel(capacity: usize, review: Option<Arc<Gate>>) -> (OwnerHandle, OwnerRequests) {
+fn owner_channel<P: Platform>(
+    capacity: usize,
+    supervisor: &Supervisor<P>,
+) -> (OwnerHandle, OwnerRequests) {
     let (ordinary, ordinary_requests) = mpsc::channel(capacity);
     let (status, status_requests) = mpsc::channel(capacity);
     let (disable, disable_requests) = mpsc::channel(1);
-    let revision = Arc::new(AtomicU64::new(0));
+    let revision = Arc::new(AtomicU64::new(supervisor.owner_generation.revision));
     (
         OwnerHandle {
             ordinary,
             status,
             disable,
             revision: revision.clone(),
-            review,
+            review: supervisor.review.clone(),
+            #[cfg(target_os = "macos")]
+            instance: supervisor.owner_generation.instance,
         },
         OwnerRequests {
             ordinary: ordinary_requests,
@@ -245,6 +270,10 @@ impl<P: Platform> Supervisor<P> {
             last_candidates: Vec::new(),
             issue: None,
             review: None,
+            owner_generation: WifiOwnerGeneration {
+                instance: Uuid::new_v4(),
+                revision: 0,
+            },
         }
     }
 
@@ -294,11 +323,13 @@ impl<P: Platform> Supervisor<P> {
     fn disable(&mut self) -> OwnerEnvelope<WifiOwnerReply> {
         self.active = None;
         self.issue = None;
+        self.owner_generation.revision += 1;
         OwnerEnvelope {
             wifi_owner: WifiOwnerReply {
                 candidates: self.last_candidates.clone(),
                 endpoint: None,
                 issue: None,
+                owner_generation: self.owner_generation,
                 pairing_fingerprint: None,
                 pairing_handle: None,
                 pairing_phone_confirmed: false,
@@ -428,6 +459,7 @@ impl<P: Platform> Supervisor<P> {
                 candidates: self.last_candidates.clone(),
                 endpoint: self.active.as_ref().map(|active| active.endpoint),
                 issue,
+                owner_generation: self.owner_generation,
                 pairing_fingerprint: pairing.fingerprint,
                 pairing_handle: pairing.handle,
                 pairing_phone_confirmed: pairing.phone_confirmed,
@@ -496,7 +528,10 @@ async fn supervise<
             reply = requests.disable.recv() => {
                 let Some(reply) = reply else { break };
                 let disabled = supervisor.disable();
-                requests.revision.fetch_add(1, Ordering::AcqRel);
+                requests.revision.store(
+                    disabled.wifi_owner.owner_generation.revision,
+                    Ordering::Release,
+                );
                 in_flight = None;
                 pairing_read = None;
                 paired_phone = Ok(None);
@@ -1009,9 +1044,21 @@ mod macos {
     impl OwnerHandle {
         pub(crate) async fn call(
             &self,
-            request: OwnerEnvelope<WifiOwnerRequest>,
+            request: OwnerRequestEnvelope,
             revision: u64,
         ) -> Result<Vec<u8>> {
+            // An Enable may reach the socket after Disable has finished. Its generation
+            // must match the one at accept time, and the supervisor also checks that
+            // the accepted revision is still current when it processes the request.
+            if matches!(request.wifi_owner, WifiOwnerRequest::Enable { .. }) {
+                anyhow::ensure!(
+                    request.owner_generation == Some(WifiOwnerGeneration {
+                        instance: self.instance,
+                        revision,
+                    }),
+                    "Wi-Fi owner action was interrupted"
+                );
+            }
             let result = self
                 .submit_at_revision(request.wifi_owner, revision)
                 .await
@@ -1048,7 +1095,6 @@ mod macos {
         ) -> Self {
             let observer = InstalledObserver::for_listener(engine, catalog.clone());
             let review = crate::w4_review_gate::mac::gate();
-            let (sender, receiver) = owner_channel(16, Some(review.clone()));
             let mut supervisor = Supervisor::new(
                 MacWifi,
                 Arc::new(Pairing::new(crate::catalog::WifiPeerStore::Installed(
@@ -1057,6 +1103,7 @@ mod macos {
             );
             supervisor.observer = Some(observer);
             supervisor.review = Some(review.clone());
+            let (sender, receiver) = owner_channel(16, &supervisor);
             Self {
                 sender,
                 task: tokio::spawn(supervise(supervisor, receiver, load_identity)),
@@ -1315,7 +1362,7 @@ pub(crate) mod tests {
                 bound_endpoint: bound_endpoint.clone(),
             };
             let supervisor = Supervisor::new(platform, catalog.pairing.clone());
-            let (requests, receiver) = owner_channel(1, None);
+            let (requests, receiver) = owner_channel(1, &supervisor);
             let host = fixture_host_identity();
             let exercise = async {
                 let release = catalog.lane.hold_stop_worker_fixture(2).await;
@@ -1437,7 +1484,7 @@ pub(crate) mod tests {
         });
         let interface_lost = supervisor.platform.interface_lost.clone();
         let observations = supervisor.platform.observations.clone();
-        let (requests, receiver) = owner_channel(1, supervisor.review.clone());
+        let (requests, receiver) = owner_channel(1, &supervisor);
         let operation = async {
             let permit = control.revocation.read().await;
             let mut result = requests
@@ -1537,7 +1584,7 @@ pub(crate) mod tests {
             pending::<()>().await;
         });
         let interface_lost = supervisor.platform.interface_lost.clone();
-        let (requests, receiver) = owner_channel(1, supervisor.review.clone());
+        let (requests, receiver) = owner_channel(1, &supervisor);
         let operation = async {
             let mut result = requests
                 .submit(WifiOwnerRequest::Revoke { device_id })
@@ -1577,6 +1624,157 @@ pub(crate) mod tests {
             operation
         );
         assert_eq!(wifi_peers::active(&reader).unwrap(), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn w4_enable_order_fenced_across_disable() {
+        use crate::{
+            AgentLock, RESPONSE_LIMIT, catalog::WifiPeerStore, connect_agent, engine::Engine,
+            model::Response, read_frame, serve_local_with_check_in,
+            w4_review_gate::tests::fixture_gate, wifi_observer::tests::fixture_host_identity,
+            wifi_owner_request, wifi_pairing::tests::CatalogFixture,
+        };
+        use std::{fs, os::unix::fs::PermissionsExt};
+        use tokio::{io::AsyncWriteExt, task::LocalSet, time::timeout};
+
+        let exercise = async {
+            let catalog = CatalogFixture::new().await;
+            let store = WifiPeerStore::Installed(catalog.lane.clone());
+            store
+                .run(|db, _| {
+                    db.execute_batch(
+                        "INSERT INTO workspaces (id, locator, canonical, device, inode)
+                         VALUES ('workspace', '/workspace', '/workspace', zeroblob(8), zeroblob(8));
+                         INSERT INTO sessions (id, workspace_id) VALUES ('session', 'workspace');
+                         INSERT INTO runtime_attempts (id, session_id, target, nonce, generation, policy)
+                         VALUES ('runtime', 'session', 'target', 'nonce', '{}', '{}');",
+                    )
+                    .unwrap();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+
+            let run = tempfile::tempdir_in("/tmp").unwrap();
+            let directory = run.path().canonicalize().unwrap();
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+            let guard = Arc::new(AgentLock::acquire(&directory).unwrap());
+            let engine = Engine::new("unused-tmux".into(), directory.join("tmux.sock"));
+            let (mut supervisor, selection) = fixture();
+            let observations = supervisor.platform.observations.clone();
+            supervisor.pairing = catalog.pairing.clone();
+            let (sender, receiver) = owner_channel(4, &supervisor);
+            let host = fixture_host_identity();
+            let task = tokio::task::spawn_local(supervise(supervisor, receiver, move || {
+                std::future::ready(Some(host.clone()))
+            }));
+            let wifi = OwnerListener::for_fixture(sender, task, fixture_gate());
+            let server = tokio::spawn(serve_local_with_check_in(
+                engine,
+                guard,
+                Some(catalog.lane.clone()),
+                None,
+                Some(wifi),
+            ));
+            while !directory.join("agent.sock").exists() {
+                tokio::task::yield_now().await;
+            }
+
+            let enable = || WifiOwnerRequest::Enable {
+                selection: selection.clone(),
+            };
+            let before = wifi_owner_request(&directory, WifiOwnerRequest::Status {}, None)
+                .await
+                .unwrap();
+            assert_eq!(before.endpoint, None);
+
+            // Construct the earlier Enable without polling it, before it connects to IPC.
+            let delayed_request = OwnerRequestEnvelope {
+                wifi_owner: enable(),
+                owner_generation: Some(before.owner_generation),
+            };
+            let delayed = crate::exchange::<_, Response>(&directory, &delayed_request);
+            let endpoint = Some(SocketAddrV4::new(selection.address, PORT));
+            let opened = wifi_owner_request(&directory, enable(), Some(before.owner_generation))
+                .await
+                .unwrap();
+            assert_eq!(opened.endpoint, endpoint);
+
+            // Leave a successful status reply unread until Disable settles.
+            let mut late_reply = connect_agent(&directory).await.unwrap();
+            late_reply
+                .write_all(b"{\"wifi_owner\":{\"op\":\"status\"}}\n")
+                .await
+                .unwrap();
+            late_reply.readable().await.unwrap();
+            let disabled = wifi_owner_request(&directory, WifiOwnerRequest::Disable {}, None)
+                .await
+                .unwrap();
+            assert_eq!(disabled.endpoint, None);
+            assert_eq!(disabled.issue, None);
+            assert_ne!(disabled.owner_generation, before.owner_generation);
+            assert_eq!(observations.borrow().closes, ["listener"]);
+
+            let old = read_frame(&mut late_reply, RESPONSE_LIMIT).await.unwrap();
+            let old: OwnerEnvelope<WifiOwnerReply> = serde_json::from_slice(&old).unwrap();
+            assert_eq!(old.wifi_owner.endpoint, endpoint);
+            assert_eq!(old.wifi_owner.owner_generation, before.owner_generation);
+            assert!(matches!(
+                delayed.await.unwrap(),
+                Response::Error { message } if message == "Wi-Fi owner action was interrupted"
+            ));
+            let closed = wifi_owner_request(&directory, WifiOwnerRequest::Status {}, None)
+                .await
+                .unwrap();
+            assert_eq!(closed.endpoint, None);
+            assert_eq!(closed.owner_generation, disabled.owner_generation);
+            assert_eq!(observations.borrow().binds.len(), 1);
+
+            let fresh = wifi_owner_request(&directory, enable(), Some(disabled.owner_generation))
+                .await
+                .unwrap();
+            assert_eq!(fresh.endpoint, endpoint);
+            assert_eq!(fresh.issue, None);
+            assert_eq!(fresh.owner_generation, disabled.owner_generation);
+            assert_eq!(observations.borrow().binds.len(), 2);
+            let current = wifi_owner_request(&directory, WifiOwnerRequest::Status {}, None)
+                .await
+                .unwrap();
+            assert_eq!(current.endpoint, fresh.endpoint);
+            assert_eq!(current.issue, None);
+            assert_eq!(current.owner_generation, fresh.owner_generation);
+            store
+                .run(|db, _| {
+                    let state = db
+                        .query_row(
+                            "SELECT s.id, r.id, r.target, r.confirmed_exit
+                             FROM sessions s JOIN runtime_attempts r ON r.session_id = s.id",
+                            [],
+                            |row| {
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, String>(1)?,
+                                    row.get::<_, String>(2)?,
+                                    row.get::<_, Option<String>>(3)?,
+                                ))
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        state,
+                        ("session".to_owned(), "runtime".to_owned(), "target".to_owned(), None)
+                    );
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+        };
+        timeout(Duration::from_secs(8), LocalSet::new().run_until(exercise))
+            .await
+            .expect("delayed Wi-Fi owner IPC fixture timed out");
     }
 
     #[cfg(target_os = "macos")]
@@ -1627,8 +1825,9 @@ pub(crate) mod tests {
                 engine.clone(),
                 catalog.lane.clone(),
             ));
-            let enable = OwnerEnvelope {
+            let enable = OwnerRequestEnvelope {
                 wifi_owner: WifiOwnerRequest::Enable { selection },
+                owner_generation: Some(supervisor.owner_generation),
             };
             let enable_frame = serde_json::to_vec(&enable).unwrap();
             assert!(
@@ -1652,7 +1851,7 @@ pub(crate) mod tests {
             assert!(authority.control().is_some());
             assert!(catalog.pairing.status().handle.is_some());
 
-            let (sender, receiver) = owner_channel(LOCAL_REQUEST_SLOTS, supervisor.review.clone());
+            let (sender, receiver) = owner_channel(LOCAL_REQUEST_SLOTS, &supervisor);
             let ordinary = sender.ordinary.clone();
             let task = spawn_local(supervise(supervisor, receiver, move || {
                 std::future::ready(Some(host.clone()))
@@ -1700,7 +1899,7 @@ pub(crate) mod tests {
                 assert!(control.runtime_live());
             }
 
-            let disabled = wifi_owner_request(&directory, &WifiOwnerRequest::Disable {})
+            let disabled = wifi_owner_request(&directory, WifiOwnerRequest::Disable {}, None)
                 .await
                 .unwrap();
             assert_eq!(disabled.endpoint, None);
@@ -1733,7 +1932,7 @@ pub(crate) mod tests {
                     .product,
                 ProductResponse::Ready {}
             );
-            let status = wifi_owner_request(&directory, &WifiOwnerRequest::Status {})
+            let status = wifi_owner_request(&directory, WifiOwnerRequest::Status {}, None)
                 .await
                 .unwrap();
             assert_eq!(status.endpoint, None);
@@ -1826,7 +2025,7 @@ pub(crate) mod tests {
                 };
 
                 let observations = supervisor.platform.observations.clone();
-                let (requests, receiver) = owner_channel(3, supervisor.review.clone());
+                let (requests, receiver) = owner_channel(3, &supervisor);
                 let operation = async {
                     let release = catalog.lane.hold_stop_worker_fixture(1).await;
                     let mut blocked = requests
@@ -2101,7 +2300,7 @@ pub(crate) mod tests {
                 Ok(Message::PairingPending)
             );
 
-            let (requests, receiver) = owner_channel(1, Some(gate.clone()));
+            let (requests, receiver) = owner_channel(1, &supervisor);
             let queued_enable = requests.submit(enable()).await.unwrap();
             // @invariant: Activate and retire the first guard without sampling it.
             let first = Uuid::new_v4();

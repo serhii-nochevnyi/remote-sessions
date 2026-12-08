@@ -211,7 +211,9 @@ pub use remote_sessions_host::model::{
     ResizeEpoch, ResizeResult, TerminalSize, TerminalStatus, TerminalView,
 };
 #[cfg(target_os = "macos")]
-pub use remote_sessions_host::{WifiAddress, WifiListenerIssue, WifiOwnerReply, WifiOwnerRequest};
+pub use remote_sessions_host::{
+    WifiAddress, WifiListenerIssue, WifiOwnerGeneration, WifiOwnerReply, WifiOwnerRequest,
+};
 use remote_sessions_host::{
     model::{
         CommittedGeometry, INPUT_CHUNK_LIMIT, INPUT_LEASE_TTL, PasteAdmission, PasteBinding,
@@ -3668,12 +3670,17 @@ impl DesktopBridge {
     }
 
     #[cfg(target_os = "macos")]
-    pub async fn wifi_owner_listener(&self, request: WifiOwnerRequest) -> Result<WifiOwnerReply> {
+    pub async fn wifi_owner_listener(
+        &self,
+        request: WifiOwnerRequest,
+        owner_generation: Option<WifiOwnerGeneration>,
+    ) -> Result<WifiOwnerReply> {
         let installed = self
             .installed
             .as_ref()
             .context("Installed Mac agent required")?;
-        remote_sessions_host::wifi_owner_request(&installed.paths()?.run, &request).await
+        remote_sessions_host::wifi_owner_request(&installed.paths()?.run, request, owner_generation)
+            .await
     }
 
     #[cfg(target_os = "macos")]

@@ -41,6 +41,9 @@ export function WifiOwner() {
         (request.op === "approve" && !pending.phoneConfirmed)) return;
     }
     if (request.op === "revoke" && latest.current?.pairedPhone !== request.device_id) return;
+    // Capture the generation from the owner status before the native invocation can yield.
+    const generation = request.op === "enable" ? latest.current?.generation : undefined;
+    if (request.op === "enable" && !generation) return;
     const current = ++revision.current;
     if (disabling) {
       disableInFlight.current = true;
@@ -53,7 +56,7 @@ export function WifiOwner() {
       if (changing) setBusy(true);
     }
     try {
-      const reply = await wifiOwnerClient(request);
+      const reply = await wifiOwnerClient(request, generation);
       if (current !== revision.current) return;
       latest.current = reply;
       setStatus(reply);
@@ -115,7 +118,7 @@ export function WifiOwner() {
     <small role="status">{message}</small>
     {!unavailable && status?.issue && <small role="status">{wifiIssues[status.issue]}</small>}
     <div className="terminal-controls">
-      <button type="button" disabled={busy || disabling || unavailable || !!endpoint || !selected}
+      <button type="button" disabled={busy || disabling || unavailable || !!endpoint || !selected || !status?.generation}
         onClick={() => selected && void exchange({ op: "enable", selection: selected })}>Увімкнути</button>
       <button type="button" disabled={disabling}
         onClick={() => void exchange({ op: "disable" })}>Вимкнути</button>
