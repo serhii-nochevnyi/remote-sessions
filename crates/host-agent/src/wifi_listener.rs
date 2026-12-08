@@ -1495,6 +1495,13 @@ pub(crate) mod tests {
                     assert_eq!(observations.borrow().binds.len(), 2);
                     assert!(!control.runtime_live());
                     assert!(authority.control().is_none());
+
+                    let stale = requests.submit(approval()).await.unwrap();
+                    let stale = stale.await.unwrap().wifi_owner;
+                    assert_eq!(stale.issue, Some(WifiListenerIssue::PairingNotPending));
+                    assert_eq!(stale.endpoint, enabled.endpoint);
+                    assert_eq!(stale.pairing_handle, None);
+                    assert_eq!(stale.paired_phone, Some(catalog.previous));
                     drop(requests);
                 };
                 tokio::join!(
