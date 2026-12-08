@@ -1997,8 +1997,10 @@ mod tests {
         ServerGeneration,
         Revision,
         EpochReadbackRevision,
+        EpochReadbackServer,
         ReadbackRevision,
         AfterReadFence,
+        LeaseExpired,
     }
 
     impl PublicationDrift {
@@ -2034,7 +2036,10 @@ mod tests {
             Ordering::SeqCst,
         );
         let grant_readback_drift = match (renew, drift) {
-            (false, PublicationDrift::EpochReadbackRevision) => Some(0),
+            (
+                false,
+                PublicationDrift::EpochReadbackRevision | PublicationDrift::EpochReadbackServer,
+            ) => Some(0),
             (false, PublicationDrift::ReadbackRevision) => Some(1),
             _ => None,
         };
@@ -2117,11 +2122,14 @@ mod tests {
                         ))
                     })
                 }))
-                .with_wifi_grant_geometry_sample(move |mut sampled| {
+                .with_wifi_grant_geometry_sample(move |committed, server| {
                     if Some(grant_samples.fetch_add(1, Ordering::SeqCst)) == grant_readback_drift {
-                        sampled.revision += 1;
+                        if matches!(drift, PublicationDrift::EpochReadbackServer) {
+                            server.start += 1;
+                        } else {
+                            committed.revision += 1;
+                        }
                     }
-                    sampled
                 }),
         );
         state.writer_publication = Some(InstalledObserver {
@@ -2222,13 +2230,19 @@ mod tests {
             (request.clone(), None, None)
         };
 
-        let (entered, at_sample) = oneshot::channel();
-        let (resume, resumed) = oneshot::channel();
-        *paused_sample.lock().unwrap() = Some(Box::pin(async move {
-            entered.send(()).unwrap();
-            resumed.await.unwrap();
-        }));
-        let reply = {
+        let epoch_server_drift = matches!(drift, PublicationDrift::EpochReadbackServer);
+        let reply = if epoch_server_drift {
+            let reply = connection.dispatch(&fixture, message, deadline).await;
+            assert!(engine.wifi_writer_fixture_epoch().is_some());
+            assert_eq!(grant_reads.load(Ordering::SeqCst), 1);
+            reply
+        } else {
+            let (entered, at_sample) = oneshot::channel();
+            let (resume, resumed) = oneshot::channel();
+            *paused_sample.lock().unwrap() = Some(Box::pin(async move {
+                entered.send(()).unwrap();
+                resumed.await.unwrap();
+            }));
             let dispatch = connection.dispatch(&fixture, message, deadline);
             tokio::pin!(dispatch);
             tokio::select! {
@@ -2249,6 +2263,8 @@ mod tests {
                 read_pending.store(true, Ordering::SeqCst);
             } else if grant_readback_drift.is_some() {
                 assert_eq!(grant_reads.load(Ordering::SeqCst), 2);
+            } else if matches!(drift, PublicationDrift::LeaseExpired) {
+                *clock.lock().unwrap() = Some(started + INPUT_LEASE_TTL);
             } else {
                 *sample_drift.lock().unwrap() = drift;
             }
@@ -2257,7 +2273,7 @@ mod tests {
         };
         assert_eq!(
             samples.load(Ordering::SeqCst),
-            1 + usize::from(renew) + usize::from(retry),
+            usize::from(!epoch_server_drift) + usize::from(renew) + usize::from(retry),
         );
 
         let mac_terminal = engine.wifi_terminal_view(&fixture.0.proof.terminal, Uuid::new_v4());
@@ -2294,6 +2310,11 @@ mod tests {
             );
             assert_eq!(samples.load(Ordering::SeqCst), 1 + usize::from(renew));
             assert!(engine.handle(mac_acquire, None).await.is_err());
+        } else if matches!(drift, PublicationDrift::LeaseExpired) {
+            assert_eq!(reply.unwrap(), denied);
+            assert!(connection.view.as_ref().unwrap().grant.is_none());
+            assert!(engine.wifi_writer_fixture_unowned(runtime_id));
+            assert_eq!(connection.retire_lost_attachment().unwrap(), None);
         } else {
             assert_eq!(reply.unwrap(), denied);
             let view = connection.view.as_ref().unwrap();
@@ -2342,10 +2363,10 @@ mod tests {
     #[tokio::test]
     async fn w4_writer_current_attachment_grant() {
         timeout(Duration::from_secs(8), async {
-            for drift in PublicationDrift::CASES
-                .into_iter()
-                .chain([PublicationDrift::EpochReadbackRevision])
-            {
+            for drift in PublicationDrift::CASES.into_iter().chain([
+                PublicationDrift::EpochReadbackRevision,
+                PublicationDrift::EpochReadbackServer,
+            ]) {
                 writer_current_attachment_case(false, drift).await;
             }
         })
@@ -2356,7 +2377,10 @@ mod tests {
     #[tokio::test]
     async fn w4_writer_current_attachment_renew() {
         timeout(Duration::from_secs(8), async {
-            for drift in PublicationDrift::CASES {
+            for drift in PublicationDrift::CASES
+                .into_iter()
+                .chain([PublicationDrift::LeaseExpired])
+            {
                 writer_current_attachment_case(true, drift).await;
             }
         })

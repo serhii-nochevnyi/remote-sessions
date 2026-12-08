@@ -249,7 +249,8 @@ async fn with_wifi_submission<'a, Prepared, Submitted>(
 type FixtureInputEffect = dyn Fn(&[&str]) -> Result<String> + Send + Sync;
 
 #[cfg(test)]
-type FixtureGrantGeometrySample = dyn Fn(CommittedGeometry) -> CommittedGeometry + Send + Sync;
+type FixtureGrantGeometrySample =
+    dyn Fn(&mut CommittedGeometry, &mut ServerGeneration) + Send + Sync;
 
 #[cfg(test)]
 struct WifiWriterFixture {
@@ -1985,7 +1986,7 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn with_wifi_grant_geometry_sample(
         mut self,
-        sample: impl Fn(CommittedGeometry) -> CommittedGeometry + Send + Sync + 'static,
+        sample: impl Fn(&mut CommittedGeometry, &mut ServerGeneration) + Send + Sync + 'static,
     ) -> Self {
         self.wifi_writer_fixture
             .as_mut()
@@ -2001,7 +2002,7 @@ impl Engine {
             .as_ref()
             .and_then(|fixture| fixture.grant_geometry_sample.as_deref())
         {
-            read.committed = sample(read.committed);
+            sample(&mut read.committed, &mut read.server);
         }
         read
     }
@@ -6926,12 +6927,23 @@ impl Engine {
         }
         let after = self
             .geometry(from.target.runtime_id, &from.target.pane)
-            .await?;
-        #[cfg(test)]
-        let after = self.sample_wifi_fixture_grant_geometry(after);
+            .await
+            .and_then(|after| {
+                #[cfg(test)]
+                let after = self.sample_wifi_fixture_grant_geometry(after);
+                ensure!(
+                    after.same_pane(from),
+                    "Engine epoch transition is unconfirmed"
+                );
+                Ok(after)
+            })
+            .inspect_err(|_| {
+                if let Some(observer) = observer {
+                    observer.retire();
+                }
+            })?;
         ensure!(
-            after.same_pane(from)
-                && after.epoch == Some(successor)
+            after.epoch == Some(successor)
                 && after.paste_marker == ready
                 && after.paste_ready()
                 && after.sender_supported,
