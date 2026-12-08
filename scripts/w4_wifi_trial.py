@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+from contextlib import contextmanager
 from copy import deepcopy
 import ctypes
 import errno
@@ -15,6 +16,7 @@ from pathlib import Path
 import plistlib
 import pwd
 import re
+import select
 import shutil
 import socket
 import stat
@@ -48,6 +50,11 @@ PHONE_STAGES = (*PROVIDERS, "after_relaunch")
 MAC_STAGES = ("before_restart", "after_restart")
 SOURCE_KEYS = ("repository", "pr", "base_ref", "base", "head_ref", "head", "tree", "archive_sha256")
 REVIEW_KEYS = (*SOURCE_KEYS, "artifact_ref", "artifact_sha256")
+CANDIDATE_BINDING_FILE = "candidate-binding.json"
+CANDIDATE_BINDING_SCHEMA = "remote-sessions.w4-candidate-binding.v1"
+CANDIDATE_PAYLOAD_LIMIT = 16 * 1024
+CANDIDATE_BINDING_LIMIT = 32 * 1024
+EVIDENCE_LIMIT = 16 * 1024 * 1024
 APP_FIELDS = ("bundle_id", "bundle_version", "team", "cdhash")
 GIT = "/usr/bin/git"
 
@@ -118,11 +125,10 @@ def load(path):
 
 
 def read_evidence(path):
-    limit = 16 * 1024 * 1024
     require(path.is_file(), "Evidence file unavailable")
     with path.open("rb") as stream:
-        data = stream.read(limit + 1)
-    require(len(data) <= limit, "Evidence file exceeds its limit")
+        data = stream.read(EVIDENCE_LIMIT + 1)
+    require(len(data) <= EVIDENCE_LIMIT, "Evidence file exceeds its limit")
     return data
 
 
@@ -416,18 +422,76 @@ def reserve_build_number(ledger):
     return f"{1000 + number // 10000}.{number // 100 % 100}.{number % 100}"
 
 
-def build_swift(source, scratch, name, settings, *, preflight=False):
+def build_swift(source, scratch, name, settings=None, *, mode=None):
     compiled = scratch / name
-    config = scratch / "Settings.swift"
-    encoded = base64.b64encode(json.dumps(settings, sort_keys=True).encode()).decode("ascii")
-    config.write_text(f'let reviewSettingsBase64 = "{encoded}"\n', encoding="utf-8")
-    flags = ["-D", "W4_RELEASE_SETTINGS"]
-    if preflight:
-        flags.extend(("-D", "W4_PREFLIGHT"))
+    sources = [source / "scripts/w4_review_helper.swift"]
+    flags = ["-D", mode] if mode else []
+    if settings is not None:
+        config = scratch / "Settings.swift"
+        encoded = base64.b64encode(json.dumps(settings, sort_keys=True).encode()).decode("ascii")
+        config.write_text(f'let reviewSettingsBase64 = "{encoded}"\n', encoding="utf-8")
+        flags.extend(("-D", "W4_RELEASE_SETTINGS"))
+        sources.append(config)
     run("/usr/bin/xcrun", "swiftc", "-parse-as-library", "-O", "-target", "arm64-apple-macos13.0",
-        "-module-cache-path", scratch / "swift-cache", *flags,
-        source / "scripts/w4_review_helper.swift", config, "-o", compiled)
+        "-module-cache-path", scratch / "swift-cache", *flags, *sources, "-o", compiled)
     return compiled
+
+
+def candidate_binding_payload(review, mac):
+    outer = mac["outer_app"]
+    # Keep the versioned arrays in the order decoded by Swift's CandidatePayload.
+    return json.dumps([
+        CANDIDATE_BINDING_SCHEMA, [review[key] for key in REVIEW_KEYS],
+        [outer["identifier"], outer["team"], outer["cdhash"].lower(), outer["executable_sha256"].lower()],
+        mac["artifact_sha256"].lower(),
+    ], separators=(",", ":")).encode()
+
+
+def validate_candidate_binding(record, payload):
+    exact(record, "payload", base64.b64encode(payload).decode("ascii"))
+    string(field(record, "signature"), "candidate binding signature", r"[A-Za-z0-9+/]{86}==")
+    require(record.keys() == {"payload", "signature"}, "Unexpected candidate binding fields")
+
+
+def load_candidate_binding(path, digest):
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        raise Hold("Retained candidate binding file unavailable") from error
+    try:
+        info = os.fstat(descriptor)
+        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= CANDIDATE_BINDING_LIMIT,
+                "Invalid retained candidate binding file")
+        data = os.read(descriptor, CANDIDATE_BINDING_LIMIT + 1)
+    finally:
+        os.close(descriptor)
+    require(len(data) == info.st_size, "Retained candidate binding file size changed")
+    match_hash(hashlib.sha256(data).hexdigest(), digest, 32, "retained candidate binding SHA-256")
+    return decode(data)
+
+
+@contextmanager
+def candidate_signer(executable):
+    with subprocess.Popen([executable], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          env={"PATH": "/usr/bin:/bin"}) as child:
+        try:
+            require(select.select([child.stdout], [], [], 30)[0], "Candidate signing public key timed out")
+            public_key = child.stdout.readline(64).decode("ascii")
+            require(re.fullmatch(r"[A-Za-z0-9+/]{43}=\n", public_key) is not None,
+                    "Candidate signing public key unavailable")
+
+            def sign(payload):
+                require(0 < len(payload) <= CANDIDATE_PAYLOAD_LIMIT, "Invalid candidate signing input")
+                record, _ = child.communicate(input=payload, timeout=30)
+                require(child.returncode == 0, "Candidate binding signing failed")
+                signed = decode(record)
+                validate_candidate_binding(signed, payload)
+                return signed
+
+            yield public_key.rstrip("\n"), sign
+        finally:
+            if child.poll() is None:
+                child.kill()
 
 
 def bundle_identity(app, *, phone=False):
@@ -548,7 +612,8 @@ def stage_release(args):
         settings = {"source": source, "review": None, "team": team, "reviewer_id": args.reviewer_id,
                     "worktree": str(worktree), "graph": str(graph), "tools": tool_digests,
                     "expected_verifier_install_sha256": verifier_install_sha256}
-        preflight = build_swift(extracted, scratch, "preflight", settings, preflight=True)
+        preflight = build_swift(extracted, scratch, "preflight", settings, mode="W4_PREFLIGHT")
+        signer = build_swift(extracted, scratch, "candidate-signer", mode="W4_BINDING_SIGNER")
 
         def snapshot():
             actual, actual_graph, _, actual_w3 = live_source(worktree, tools)
@@ -563,41 +628,45 @@ def stage_release(args):
 
         def candidates(review):
             match_hash(sha256(archive_path), review["archive_sha256"], 32, "immutable build source")
-            helper = build_swift(extracted, scratch, "w4-review-helper", {**settings, "review": review})
-            run("/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp",
-                "--identifier", HELPER, "--sign", args.mac_signing_identity, helper)
-            helper_signature = sign_info(helper)
-            exact(helper_signature, "team", team)
-            exact(helper_signature, "identifier", HELPER)
-            requirement = apple_requirement(HELPER, team, helper_signature["cdhash"])
-            verify_code(helper, requirement=requirement)
+            with candidate_signer(signer) as (public_key, sign):
+                helper = build_swift(extracted, scratch, "w4-review-helper", {
+                    **settings, "review": review, "candidate_binding_public_key": public_key,
+                })
+                run("/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp",
+                    "--identifier", HELPER, "--sign", args.mac_signing_identity, helper)
+                helper_signature = sign_info(helper)
+                exact(helper_signature, "team", team)
+                exact(helper_signature, "identifier", HELPER)
+                requirement = apple_requirement(HELPER, team, helper_signature["cdhash"])
+                verify_code(helper, requirement=requirement)
 
-            run("npm", "ci", cwd=extracted)
-            spec = importlib.util.spec_from_file_location("w4_archive_mac_builder",
-                                                         extracted / "scripts/build_installed_mac.py")
-            builder = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(builder)
-            app = builder.build(reviewed={"review": review, "helper": helper, "verifier": tools,
-                                          "requirement": requirement,
-                                          "signing_identity": args.mac_signing_identity})
-            mac_archive = scratch / "mac.zip"
-            staged_app, mac_identity = archive_mac_app(app, mac_archive, team)
-            host = staged_app / "Contents/Resources/host-agent"
-            verify_code(host, requirement=apple_requirement(AGENT, team))
-            verify_code(staged_app / "Contents/Helpers/w4-review-helper", requirement=requirement)
-            host_identity = {**sign_info(host), "executable_sha256": sha256(host)}
-            exact(host_identity, "team", team)
-            exact(host_identity, "identifier", AGENT)
+                run("npm", "ci", cwd=extracted)
+                spec = importlib.util.spec_from_file_location("w4_archive_mac_builder",
+                                                             extracted / "scripts/build_installed_mac.py")
+                builder = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(builder)
+                app = builder.build(reviewed={"review": review, "helper": helper, "verifier": tools,
+                                              "requirement": requirement,
+                                              "signing_identity": args.mac_signing_identity})
+                mac_archive = scratch / "mac.zip"
+                staged_app, mac_identity = archive_mac_app(app, mac_archive, team)
+                host = staged_app / "Contents/Resources/host-agent"
+                verify_code(host, requirement=apple_requirement(AGENT, team))
+                verify_code(staged_app / "Contents/Helpers/w4-review-helper", requirement=requirement)
+                host_identity = {**sign_info(host), "executable_sha256": sha256(host)}
+                exact(host_identity, "team", team)
+                exact(host_identity, "identifier", AGENT)
+                binding = sign(candidate_binding_payload(review, mac_identity))
             build = reserve_build_number(ledger)
             ipa, phone_identity = build_phone(extracted, build, team)
             phone_archive = scratch / "phone.ipa"
             shutil.copyfile(ipa, phone_archive)
-            return {"schema": 1, "review": review, "w3": {**w3, "integration_commit": w3_commit},
-                    "mac": {**mac_identity,
-                            "host_agent": host_identity, "review_helper": helper_signature},
-                    "phone": {**phone_identity, "artifact_sha256": sha256(phone_archive)}}
+            manifest = {"schema": 1, "review": review, "w3": {**w3, "integration_commit": w3_commit},
+                        "mac": {**mac_identity, "host_agent": host_identity, "review_helper": helper_signature},
+                        "phone": {**phone_identity, "artifact_sha256": sha256(phone_archive)}}
+            return manifest, binding
 
-        manifest = reviewed_stage(snapshot, helper_review, candidates)
+        manifest, binding = reviewed_stage(snapshot, helper_review, candidates)
         validate_manifest(manifest)
         destination = staging / ("candidate-" + manifest["phone"]["bundle_version"])
         destination.mkdir(mode=0o700)
@@ -607,10 +676,12 @@ def stage_release(args):
                 (destination / filename).chmod(0o600)
             mac = manifest["mac"]
             match_hash(sha256(destination / "mac.zip"), mac["artifact_sha256"], 32, "staged Mac artifact")
+            mac["candidate_binding_sha256"] = write_private(destination / CANDIDATE_BINDING_FILE, binding)
             digest = write_private(destination / "candidate.json", manifest)
             write_private(destination / "release-record.json", {
                 "candidate_manifest_sha256": digest, "mac_artifact_sha256": mac["artifact_sha256"],
                 "outer_app": mac["outer_app"],
+                "candidate_binding_sha256": mac["candidate_binding_sha256"],
                 "verifier_install_sha256": verifier_install_sha256,
             })
         except Exception:
@@ -1437,18 +1508,20 @@ def collect_phone(args, manifest):
 
 def start_installed(args, manifest):
     mac = manifest["mac"]
+    binding_path = args.candidate_manifest.absolute().with_name(CANDIDATE_BINDING_FILE)
+    binding_digest = hexadecimal(field(mac, "candidate_binding_sha256"), 32, "candidate binding SHA-256").hex()
+    binding = load_candidate_binding(binding_path, binding_digest)
+    validate_candidate_binding(binding, candidate_binding_payload(manifest["review"], mac))
     helper = mac["review_helper"]
     app = installed_app(args.installed_mac)
     executable = retained_helper(app)
     verified_mac_app(app, mac)
-    identity = mac["outer_app"]
     host = app / "Contents/Resources/host-agent"
     match_hash(sha256(host), mac["host_agent"]["executable_sha256"], 32, "installed packaged host agent")
     verify_code(executable, requirement=apple_requirement(HELPER, helper["team"], helper["cdhash"]))
     os.execve(executable, [str(executable)], {
         "PATH": "/usr/bin:/bin", "HOME": str(home_directory()),
-        "W4_STAGED_MAC_CDHASH": identity["cdhash"].lower(),
-        "W4_STAGED_MAC_EXECUTABLE_SHA256": identity["executable_sha256"].lower(),
+        "W4_CANDIDATE_BINDING": str(binding_path), "W4_CANDIDATE_BINDING_SHA256": binding_digest,
     })
 
 
@@ -2080,6 +2153,248 @@ class TrialTests(unittest.TestCase):
     def test_retained_evidence(self):
         self_test_evidence()
 
+    def candidate_probe(self, root, manifest, public_key, name):
+        review = manifest["review"]
+        return build_swift(ROOT, root, name, {
+            "review": review, "source": {key: review[key] for key in SOURCE_KEYS},
+            "team": manifest["mac"]["outer_app"]["team"], "candidate_binding_public_key": public_key,
+            "reviewer_id": 1, "worktree": str(root), "graph": str(root), "tools": {},
+            "expected_verifier_install_sha256": "0" * 64,
+        }, mode="W4_BINDING_TEST")
+
+    def test_authenticated_candidate_binding(self):
+        with tempfile.TemporaryDirectory(prefix="w4-binding-") as directory:
+            root = Path(directory).resolve()
+            archive = root / "mac.zip"
+            archive.write_bytes(b"fixture signed Mac artifact")
+            manifest, _, _, _ = evidence_fixture(archive)
+            review, mac = manifest["review"], manifest["mac"]
+            review["artifact_ref"] = "/sealed/r\u00e9view.json"
+            payload = candidate_binding_payload(review, mac)
+            signer = build_swift(ROOT, root, "candidate-signer", mode="W4_BINDING_SIGNER")
+            binding_path = root / CANDIDATE_BINDING_FILE
+            observation = {"installed": mac["outer_app"], "live": review}
+
+            def retain(record):
+                binding_path.unlink(missing_ok=True)
+                return {"W4_CANDIDATE_BINDING": str(binding_path),
+                        "W4_CANDIDATE_BINDING_SHA256": write_private(binding_path, record)}
+
+            def check(probe, env, *, observed=observation, passes=False, reason=None):
+                result = subprocess.run([probe], env=env, input=(json.dumps(observed) + "\n").encode(),
+                                        capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0 if passes else 2, result.stderr.decode())
+                self.assertEqual(result.stdout, b"PASS\n" if passes else b"")
+                if reason:
+                    self.assertIn(reason, result.stderr.decode())
+
+            with candidate_signer(signer) as (key, sign):
+                exact_binding = sign(payload)
+            probe = self.candidate_probe(root, manifest, key, "binding-probe")
+            environment = retain(exact_binding)
+            check(probe, environment, passes=True)
+            drifted_executable = {**observation["installed"], "executable_sha256": "0" * 64}
+            check(probe, environment, observed={**observation, "installed": drifted_executable,
+                                                "installed_after_review": observation["installed"]},
+                  reason="Installed Mac app identity differs from the staged candidate")
+            check(probe, environment, observed={**observation, "installed_after_review": drifted_executable},
+                  reason="Installed Mac app identity differs from the staged candidate")
+            different_path = {**review, "artifact_ref": "/sealed/re\u0301view.json"}
+            check(probe, environment, observed={**observation, "live": different_path},
+                  reason="Live review does not name this signed candidate")
+            binding_path.unlink()
+            check(probe, environment, reason="Verifier input unavailable")
+            signature = bytearray(base64.b64decode(exact_binding["signature"]))
+            signature[0] ^= 1
+            tampered = {**exact_binding, "signature": base64.b64encode(signature).decode()}
+            check(probe, retain(tampered), reason="Staged candidate signature invalid")
+            with candidate_signer(signer) as (_, sign):
+                wrong_key = sign(payload)
+            check(probe, retain(wrong_key), reason="Staged candidate signature invalid")
+
+            malformed = decode(payload)
+            malformed[1].append("unexpected review field")
+            with candidate_signer(signer) as (key, sign):
+                malformed_binding = sign(json.dumps(malformed).encode())
+            malformed_probe = self.candidate_probe(root, manifest, key, "malformed-probe")
+            check(malformed_probe, retain(malformed_binding), reason="Invalid staged candidate payload")
+
+            changed_review = {**review, "artifact_sha256": "f" * 64}
+            with candidate_signer(signer) as (key, sign):
+                changed_tuple = sign(candidate_binding_payload(changed_review, mac))
+            changed_tuple_probe = self.candidate_probe(root, manifest, key, "changed-tuple-probe")
+            check(changed_tuple_probe, retain(changed_tuple), reason="Staged candidate differs from the signed review")
+
+            environment = retain(exact_binding)
+            for field_name, replacement in (("identifier", "dev.other.app"), ("team", "OTHERTEAM1"),
+                                            ("cdhash", "0" * 40), ("executable_sha256", "0" * 64)):
+                with self.subTest(field=field_name):
+                    installed = {**observation["installed"], field_name: replacement}
+                    check(probe, environment, observed={**observation, "installed": installed},
+                          reason="Installed Mac app identity differs from the staged candidate")
+
+    def test_authenticated_candidate_guard_refresh(self):
+        with tempfile.TemporaryDirectory(prefix="w4-binding-refresh-") as directory:
+            root = Path(directory).resolve()
+            archive = root / "mac.zip"
+            archive.write_bytes(b"fixture signed Mac artifact")
+            manifest, _, _, _ = evidence_fixture(archive)
+            review, mac = manifest["review"], manifest["mac"]
+            app = root / APP
+            helper = app / "Contents/Helpers/w4-review-helper"
+            main_executable = app / "Contents/MacOS/client"
+            main_executable.parent.mkdir(parents=True)
+            main_executable.write_bytes(b"fixture signed Mac executable")
+            (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
+                "CFBundleIdentifier": BUNDLE, "CFBundleVersion": mac["bundle_version"],
+                "CFBundleExecutable": main_executable.name,
+            }))
+            mac["outer_app"]["executable_sha256"] = sha256(main_executable)
+            signature = {key: mac["outer_app"][key] for key in ("identifier", "team", "cdhash")}
+            host = app / "Contents/Resources/host-agent"
+            host.parent.mkdir(parents=True)
+            host.write_bytes(b"signed host agent")
+            mac["host_agent"]["executable_sha256"] = sha256(host)
+            signer = build_swift(ROOT, root, "candidate-signer", mode="W4_BINDING_SIGNER")
+            with candidate_signer(signer) as (key, sign):
+                binding = sign(candidate_binding_payload(review, mac))
+            binding_path = root / CANDIDATE_BINDING_FILE
+            mac["candidate_binding_sha256"] = write_private(binding_path, binding)
+            binding_bytes = binding_path.read_bytes()
+            manifest_path = root / "candidate.json"
+            digest = write_private(manifest_path, manifest)
+
+            def cli(candidate_manifest, artifact, expected_digest):
+                return ["w4_wifi_trial.py", "--start-installed", "--installed-mac", str(app),
+                        "--candidate-manifest", str(candidate_manifest), "--mac-candidate", str(artifact),
+                        "--expected-candidate-manifest-sha256", expected_digest]
+
+            with (patch.object(sys, "argv", cli(manifest_path, archive, digest)),
+                  patch.multiple(sys.modules[__name__], installed_app=lambda path: path,
+                                 retained_helper=lambda _: helper, sign_info=lambda _: signature,
+                                 home_directory=lambda: root),
+                  patch(f"{__name__}.verify_code") as verify,
+                  patch.object(os, "execve") as launch):
+                self.assertEqual(main(), 0)
+                executable, argv, environment = launch.call_args.args
+                self.assertEqual((executable, argv), (helper, [str(helper)]))
+                verify.assert_any_call(app, deep=True, requirement=apple_requirement(BUNDLE, signature["team"]))
+                verify.assert_any_call(helper, requirement=apple_requirement(
+                    HELPER, mac["review_helper"]["team"], mac["review_helper"]["cdhash"]))
+                self.assertEqual(environment["W4_CANDIDATE_BINDING"], str(binding_path))
+                self.assertEqual(environment["W4_CANDIDATE_BINDING_SHA256"], mac["candidate_binding_sha256"])
+                launch.reset_mock()
+                binding_path.unlink()
+                self.assertEqual(main(), 2)
+                binding_path.write_bytes(binding_bytes + b"\n")
+                self.assertEqual(main(), 2)
+                launch.assert_not_called()
+
+                binding_copy = root / "binding-copy.json"
+                binding_copy.write_bytes(binding_bytes)
+                binding_path.unlink()
+                binding_path.symlink_to(binding_copy)
+                self.assertEqual(main(), 2)
+                launch.assert_not_called()
+                binding_path.unlink()
+
+                other_manifest = root / "other-candidate.json"
+                other_archive = root / "other-mac.zip"
+                other_archive.write_bytes(b"different staged Mac artifact")
+                binding_path.write_bytes(binding_bytes)
+                other_mac = {**mac, "artifact_sha256": sha256(other_archive)}
+                other_digest = write_private(other_manifest, {**manifest, "mac": other_mac})
+                with patch.object(sys, "argv", cli(other_manifest, other_archive, other_digest)):
+                    self.assertEqual(main(), 2)
+                launch.assert_not_called()
+
+                binding_path.write_bytes(binding_bytes + b" " * (32 * 1024))
+                oversized_manifest = root / "oversized-candidate.json"
+                oversized_mac = {**mac, "candidate_binding_sha256": sha256(binding_path)}
+                oversized_digest = write_private(oversized_manifest, {**manifest, "mac": oversized_mac})
+                with patch.object(sys, "argv", cli(oversized_manifest, archive, oversized_digest)):
+                    self.assertEqual(main(), 2)
+                launch.assert_not_called()
+
+            probe = self.candidate_probe(root, manifest, key, "refresh-probe")
+            startup = {"installed": mac["outer_app"], "live": review}
+            challenge = {"op": "challenge", "nonce": list(range(32)), "review": review}
+            refresh = {**startup, "challenge": challenge}
+            startup_line = (json.dumps(startup) + "\n").encode()
+            raw_identity_env = {key: environment[key] for key in ("HOME", "PATH")}
+            raw_identity_env.update(W4_STAGED_MAC_CDHASH=mac["outer_app"]["cdhash"],
+                                    W4_STAGED_MAC_EXECUTABLE_SHA256=mac["outer_app"]["executable_sha256"])
+            binding_path.unlink()
+            changed_payload = decode(base64.b64decode(binding["payload"]))
+            changed_payload[-1] = "0" * 64
+            changed_payload_bytes = json.dumps(changed_payload, separators=(",", ":")).encode()
+            altered_binding = {**binding, "payload": base64.b64encode(changed_payload_bytes).decode("ascii")}
+            for kind, env, reason in (
+                ("missing", environment, "Verifier input unavailable"),
+                ("altered", environment, "Retained candidate binding digest changed"),
+                ("raw identity", raw_identity_env, "retained signed candidate binding"),
+                ("repinned archive digest", environment, "Staged candidate signature invalid"),
+                ("oversized", environment, "Invalid verifier input file"),
+            ):
+                with self.subTest(startup=kind):
+                    if kind == "altered":
+                        binding_path.write_bytes(binding_bytes + b"\n")
+                    elif kind == "repinned archive digest":
+                        binding_path.unlink()
+                        env = {**env, "W4_CANDIDATE_BINDING_SHA256": write_private(binding_path, altered_binding)}
+                    elif kind == "oversized":
+                        binding_path.write_bytes(binding_bytes + b" " * (32 * 1024))
+                        env = {**env, "W4_CANDIDATE_BINDING_SHA256": sha256(binding_path)}
+                    result = subprocess.run([probe], env=env, input=startup_line, capture_output=True, timeout=30)
+                    self.assertEqual(result.returncode, 2, result.stderr.decode())
+                    self.assertEqual(result.stdout, b"")
+                    self.assertIn(reason, result.stderr.decode())
+
+            changed_identity = {**mac["outer_app"], "cdhash": "1" * 40}
+            stale_review = {**review, "artifact_sha256": "1" * 64}
+            for kind, observation, reason in (
+                ("valid", refresh, None),
+                ("missing", refresh, "Verifier input unavailable"),
+                ("altered", refresh, "Retained candidate binding digest changed"),
+                ("symlink", refresh, "Verifier input unavailable"),
+                ("identity drift", {**refresh, "installed": changed_identity},
+                 "Installed Mac app identity differs from the staged candidate"),
+                ("identity restored during review", {**refresh, "installed": changed_identity,
+                                                     "installed_after_review": mac["outer_app"]},
+                 "Installed Mac app identity differs from the staged candidate"),
+                ("identity drift during review", {**refresh, "installed_after_review": changed_identity},
+                 "Installed Mac app identity differs from the staged candidate"),
+                ("stale review", {**refresh, "live": stale_review}, "Live review does not name this signed candidate"),
+                ("wrong challenge", {**refresh, "challenge": {**challenge, "nonce": []}},
+                 "Host challenge does not name this signed candidate"),
+            ):
+                with self.subTest(refresh=kind):
+                    binding_path.unlink(missing_ok=True)
+                    binding_path.write_bytes(binding_bytes)
+                    with subprocess.Popen([probe], env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE) as child:
+                        try:
+                            child.stdin.write(startup_line)
+                            child.stdin.flush()
+                            self.assertTrue(select.select([child.stdout], [], [], 30)[0])
+                            self.assertEqual(child.stdout.readline(), b"PASS\n")
+                            if kind == "missing":
+                                binding_path.unlink()
+                            elif kind == "altered":
+                                binding_path.write_bytes(binding_bytes + b"\n")
+                            elif kind == "symlink":
+                                binding_path.unlink()
+                                binding_path.symlink_to(binding_copy)
+                            response, stderr = child.communicate(input=(json.dumps(observation) + "\n").encode(),
+                                                                 timeout=30)
+                            self.assertEqual(child.returncode, 0 if kind == "valid" else 2, stderr.decode())
+                            self.assertEqual(response, b"PASS\n" if kind == "valid" else b"")
+                            if reason:
+                                self.assertIn(reason, stderr.decode())
+                        finally:
+                            if child.poll() is None:
+                                child.kill()
+
     def test_exact_outer_app_identity(self):
         with tempfile.TemporaryDirectory(prefix="w4-outer-app-") as directory:
             root = Path(directory).resolve()
@@ -2106,7 +2421,7 @@ class TrialTests(unittest.TestCase):
             shutil.copyfile(agent, live)
             live.chmod(0o500)
             process = (20, 2000, live, mac["host_agent"]["cdhash"])
-            args = argparse.Namespace(installed_mac=app)
+            args = argparse.Namespace(installed_mac=app, candidate_manifest=root / "candidate.json")
 
             def sign(path):
                 return signature if path.is_dir() else mac["host_agent"]
@@ -2116,10 +2431,22 @@ class TrialTests(unittest.TestCase):
                   patch(f"{__name__}.verify_code") as verify,
                   patch.object(os, "execve") as launch):
                 mac.update(signed_mac_app(app, signature["team"]))
+                binding_path = root / CANDIDATE_BINDING_FILE
+                binding = {
+                    "payload": base64.b64encode(candidate_binding_payload(manifest["review"], mac)).decode(),
+                }
+                mac["candidate_binding_sha256"] = write_private(binding_path, binding)
+                with self.assertRaisesRegex(Hold, "Missing signature"):
+                    start_installed(args, manifest)
+                launch.assert_not_called()
+                binding_path.unlink()
+                binding["signature"] = base64.b64encode(bytes(64)).decode("ascii")
+                mac["candidate_binding_sha256"] = write_private(binding_path, binding)
                 start_installed(args, manifest)
-                self.assertEqual(launch.call_args.args[2]["W4_STAGED_MAC_CDHASH"], mac["outer_app"]["cdhash"])
-                self.assertEqual(launch.call_args.args[2]["W4_STAGED_MAC_EXECUTABLE_SHA256"],
-                                 mac["outer_app"]["executable_sha256"])
+                self.assertEqual(launch.call_args.args[2], {
+                    "PATH": "/usr/bin:/bin", "HOME": str(root), "W4_CANDIDATE_BINDING": str(binding_path),
+                    "W4_CANDIDATE_BINDING_SHA256": mac["candidate_binding_sha256"],
+                })
                 self.assertEqual(installed_mac_identity(app, mac, process, archive)["outer_app"], mac["outer_app"])
                 verify.assert_any_call(app, deep=True, requirement=apple_requirement(BUNDLE, signature["team"]))
                 launch.reset_mock()
