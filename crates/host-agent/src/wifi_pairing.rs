@@ -643,7 +643,10 @@ pub(super) mod tests {
             Instant::now() + Duration::from_secs(30),
         );
         pairing.live.lock().unwrap().as_mut().unwrap().stage = Stage::Checking;
-        let (stage, observed) = pairing.lookup_stage(id, PinStatus::PinnedMatch).await.unwrap();
+        let (stage, observed) = pairing
+            .lookup_stage(id, PinStatus::PinnedMatch)
+            .await
+            .unwrap();
         assert!(stage == Stage::Authorized);
         assert_eq!(observed, Some(previous));
     }

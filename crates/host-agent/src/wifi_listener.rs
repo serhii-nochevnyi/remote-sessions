@@ -1996,7 +1996,12 @@ pub(crate) mod tests {
                         .unwrap();
                     assert_eq!(
                         state,
-                        ("session".to_owned(), "runtime".to_owned(), "target".to_owned(), None)
+                        (
+                            "session".to_owned(),
+                            "runtime".to_owned(),
+                            "target".to_owned(),
+                            None
+                        )
                     );
                     Ok(())
                 })
@@ -2671,18 +2676,18 @@ pub(crate) mod tests {
                 let (started, wait_for_start) = oneshot::channel();
                 let (resume, wait_for_resume) = oneshot::channel();
                 pause_identity_load.set(Some((started, wait_for_resume)));
-                let (interrupted, ()) = tokio::join!(
-                    enable_at(disabled.owner_generation),
-                    async {
-                        wait_for_start.await.unwrap();
-                        gate.close(replacement);
-                        activate(&gate, Uuid::new_v4(), Instant::now());
-                        resume.send(()).unwrap();
-                    }
-                );
+                let (interrupted, ()) = tokio::join!(enable_at(disabled.owner_generation), async {
+                    wait_for_start.await.unwrap();
+                    gate.close(replacement);
+                    activate(&gate, Uuid::new_v4(), Instant::now());
+                    resume.send(()).unwrap();
+                });
                 let interrupted = interrupted.unwrap();
                 assert_eq!(interrupted.endpoint, None);
-                assert_eq!(interrupted.issue, Some(WifiListenerIssue::PairingUnavailable));
+                assert_eq!(
+                    interrupted.issue,
+                    Some(WifiListenerIssue::PairingUnavailable)
+                );
                 assert_eq!(
                     interrupted.owner_generation,
                     WifiOwnerGeneration {
