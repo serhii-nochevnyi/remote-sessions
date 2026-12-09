@@ -3,21 +3,81 @@ use remote_sessions_core::wifi::{
     PhoneConnection, PhoneInputReceipt, PhoneInventory, PhoneOutput, PhoneReattachment,
     PhoneStatus, PhoneTarget, PhoneTypedAction, PhoneViewScope, PrivateEndpoint,
 };
-use tauri::{Builder, Runtime, State, async_runtime::Mutex};
+use std::sync::{Mutex, MutexGuard};
+use tauri::{
+    Builder, Manager, Runtime, State, WindowEvent, async_runtime::Mutex as AsyncMutex,
+    webview::PageLoadEvent,
+};
+
+const PHONE_WEBVIEW: &str = "main";
 
 #[derive(Default)]
-struct PhoneOwner(Mutex<PhoneConnections>);
+struct PhoneOwner {
+    connections: Mutex<PhoneConnections>,
+    starts: AsyncMutex<()>,
+}
+
+impl PhoneOwner {
+    fn lock(&self) -> MutexGuard<'_, PhoneConnections> {
+        self.connections.lock().unwrap()
+    }
+
+    async fn start<T>(
+        &self,
+        renderer_epoch: u32,
+        connection_id: AttemptId,
+        endpoint: PrivateEndpoint,
+        connect: fn(PrivateEndpoint, AttemptId) -> PhoneConnection,
+        read: impl FnOnce(&PhoneConnection) -> T,
+    ) -> Result<T, PhoneCommandError> {
+        let _start = self.starts.lock().await;
+        let retired = {
+            let mut connections = self.lock();
+            connections.check_reservation(renderer_epoch, &connection_id)?;
+            connections.retire_active();
+            connections.retired.take()
+        };
+        if let Some(mut phone) = retired {
+            phone.disconnect().await;
+        }
+
+        let mut connections = self.lock();
+        // @invariant: Native lifecycle loss can invalidate the reservation during teardown.
+        connections.take_reservation(renderer_epoch, &connection_id)?;
+        let (_, phone) = connections
+            .active
+            .insert((renderer_epoch, connect(endpoint, connection_id)));
+        Ok(read(phone))
+    }
+}
 
 #[derive(Default)]
 struct PhoneConnections {
+    page_live: bool,
     issued_epoch: u32,
     admission_epoch: u32,
     reserved: Option<(u32, AttemptId)>,
     active: Option<(u32, PhoneConnection)>,
+    retired: Option<PhoneConnection>,
 }
 
 impl PhoneConnections {
+    fn page_started(&mut self) {
+        self.renderer_lost();
+        self.page_live = true;
+    }
+
+    fn renderer_lost(&mut self) {
+        self.page_live = false;
+        self.admission_epoch = self.issued_epoch;
+        self.reserved = None;
+        self.retire_active();
+    }
+
     fn begin_renderer(&mut self) -> Result<u32, PhoneCommandError> {
+        if !self.page_live {
+            return Err(PhoneCommandError::StaleAttempt);
+        }
         self.issued_epoch = self
             .issued_epoch
             .checked_add(1)
@@ -35,30 +95,26 @@ impl PhoneConnections {
         Ok(connection_id)
     }
 
+    fn check_reservation(
+        &self,
+        renderer_epoch: u32,
+        connection_id: &AttemptId,
+    ) -> Result<(), PhoneCommandError> {
+        self.reserved
+            .as_ref()
+            .filter(|(epoch, id)| *epoch == renderer_epoch && id == connection_id)
+            .map(|_| ())
+            .ok_or(PhoneCommandError::StaleAttempt)
+    }
+
     fn take_reservation(
         &mut self,
         renderer_epoch: u32,
         connection_id: &AttemptId,
     ) -> Result<(), PhoneCommandError> {
-        self.reserved
-            .take_if(|(epoch, id)| *epoch == renderer_epoch && &*id == connection_id)
-            .map(|_| ())
-            .ok_or(PhoneCommandError::StaleAttempt)
-    }
-
-    async fn start(
-        &mut self,
-        renderer_epoch: u32,
-        connection_id: AttemptId,
-        endpoint: PrivateEndpoint,
-        connect: fn(PrivateEndpoint, AttemptId) -> PhoneConnection,
-    ) -> Result<&PhoneConnection, PhoneCommandError> {
-        self.take_reservation(renderer_epoch, &connection_id)?;
-        self.disconnect_active().await;
-        let (_, phone) = self
-            .active
-            .insert((renderer_epoch, connect(endpoint, connection_id)));
-        Ok(phone)
+        self.check_reservation(renderer_epoch, connection_id)?;
+        self.reserved = None;
+        Ok(())
     }
 
     fn get(&self, connection_id: &AttemptId) -> Option<&PhoneConnection> {
@@ -68,13 +124,14 @@ impl PhoneConnections {
             .filter(|phone| phone.id() == connection_id)
     }
 
-    async fn disconnect_active(&mut self) {
-        if let Some((_, mut phone)) = self.active.take() {
-            phone.disconnect().await;
+    fn retire_active(&mut self) {
+        if let Some((_, phone)) = self.active.take() {
+            phone.retire_renderer();
+            self.retired = Some(phone);
         }
     }
 
-    async fn retire(&mut self, renderer_epoch: u32) {
+    fn retire(&mut self, renderer_epoch: u32) {
         if renderer_epoch == 0 || renderer_epoch > self.issued_epoch {
             return;
         }
@@ -85,22 +142,22 @@ impl PhoneConnections {
             .as_ref()
             .is_some_and(|(epoch, _)| *epoch == renderer_epoch)
         {
-            self.disconnect_active().await;
+            self.retire_active();
         }
     }
 }
 
 #[tauri::command]
-async fn wifi_phone_begin_renderer(owner: State<'_, PhoneOwner>) -> Result<u32, PhoneCommandError> {
-    owner.0.lock().await.begin_renderer()
+fn wifi_phone_begin_renderer(owner: State<'_, PhoneOwner>) -> Result<u32, PhoneCommandError> {
+    owner.lock().begin_renderer()
 }
 
 #[tauri::command]
-async fn wifi_phone_reserve(
+fn wifi_phone_reserve(
     renderer_epoch: u32,
     owner: State<'_, PhoneOwner>,
 ) -> Result<AttemptId, PhoneCommandError> {
-    owner.0.lock().await.reserve(renderer_epoch)
+    owner.lock().reserve(renderer_epoch)
 }
 
 #[tauri::command]
@@ -111,16 +168,15 @@ async fn wifi_phone_connect(
     owner: State<'_, PhoneOwner>,
 ) -> Result<PhoneStatus, PhoneCommandError> {
     let endpoint = request.private_endpoint()?;
-    let mut connections = owner.0.lock().await;
-    let phone = connections
+    owner
         .start(
             renderer_epoch,
             connection_id,
             endpoint,
             PhoneConnection::connect,
+            PhoneConnection::bridge_status,
         )
-        .await?;
-    Ok(phone.bridge_status())
+        .await
 }
 
 #[tauri::command]
@@ -129,7 +185,7 @@ async fn wifi_phone_confirm_fingerprint(
     owner: State<'_, PhoneOwner>,
 ) -> Result<ConnectionState, PhoneCommandError> {
     let response = {
-        let connections = owner.0.lock().await;
+        let connections = owner.lock();
         let phone = connections
             .get(&attempt_id)
             .ok_or(PhoneCommandError::StaleAttempt)?;
@@ -146,12 +202,12 @@ async fn wifi_phone_status(
     let Some(connection_id) = connection_id else {
         return Ok(ConnectionState::Disconnected.into());
     };
-    let mut connections = owner.0.lock().await;
+    let mut connections = owner.lock();
     if let Some(phone) = connections.get(&connection_id) {
         let pulsed = phone.renderer_pulse(&connection_id);
         let status = phone.bridge_status();
         if !pulsed {
-            connections.disconnect_active().await;
+            connections.retire_active();
         }
         return Ok(status);
     }
@@ -166,11 +222,11 @@ async fn wifi_phone_status(
 }
 
 #[tauri::command]
-async fn wifi_phone_disconnect(
+fn wifi_phone_disconnect(
     renderer_epoch: u32,
     owner: State<'_, PhoneOwner>,
 ) -> Result<PhoneStatus, PhoneCommandError> {
-    owner.0.lock().await.retire(renderer_epoch).await;
+    owner.lock().retire(renderer_epoch);
     Ok(ConnectionState::Disconnected.into())
 }
 
@@ -182,16 +238,15 @@ async fn wifi_phone_repair(
     owner: State<'_, PhoneOwner>,
 ) -> Result<PhoneStatus, PhoneCommandError> {
     let endpoint = request.private_endpoint()?;
-    let mut connections = owner.0.lock().await;
-    let phone = connections
+    owner
         .start(
             renderer_epoch,
             connection_id,
             endpoint,
             PhoneConnection::repair,
+            PhoneConnection::bridge_status,
         )
-        .await?;
-    Ok(phone.bridge_status())
+        .await
 }
 
 #[tauri::command]
@@ -256,7 +311,7 @@ async fn wifi_phone_type(
     owner: State<'_, PhoneOwner>,
 ) -> Result<PhoneInputReceipt, PhoneCommandError> {
     let response = {
-        let connections = owner.0.lock().await;
+        let connections = owner.lock();
         let Some(phone) = connections.get(&connection_id) else {
             return Ok(PhoneInputReceipt::Rejected);
         };
@@ -279,18 +334,15 @@ async fn wifi_phone_reconnect(
     owner: State<'_, PhoneOwner>,
 ) -> Result<PhoneReattachment, PhoneCommandError> {
     let endpoint = request.private_endpoint()?;
-    let mut status = {
-        let mut connections = owner.0.lock().await;
-        connections
-            .start(
-                renderer_epoch,
-                connection_id.clone(),
-                endpoint,
-                PhoneConnection::reconnect,
-            )
-            .await?
-            .subscribe()
-    };
+    let mut status = owner
+        .start(
+            renderer_epoch,
+            connection_id.clone(),
+            endpoint,
+            PhoneConnection::reconnect,
+            PhoneConnection::subscribe,
+        )
+        .await?;
     let connected = *status
         .wait_for(|state| *state != ConnectionState::Connecting)
         .await
@@ -315,14 +367,14 @@ where
     F: Future<Output = Result<T, PhoneCommandError>>,
 {
     let response = {
-        let connections = owner.0.lock().await;
+        let connections = owner.lock();
         let phone = connections
             .get(connection_id)
             .ok_or(PhoneCommandError::StaleAttempt)?;
         request(phone)
     };
     let result = response.await;
-    let connections = owner.0.lock().await;
+    let connections = owner.lock();
     if connections
         .get(connection_id)
         .is_some_and(|phone| phone.status() == ConnectionState::Connected)
@@ -336,6 +388,22 @@ where
 pub(super) fn register_ios_handler<R: Runtime>(builder: Builder<R>) -> Builder<R> {
     builder
         .manage(PhoneOwner::default())
+        .on_page_load(|webview, payload| {
+            if webview.label() == PHONE_WEBVIEW && payload.event() == PageLoadEvent::Started {
+                webview.state::<PhoneOwner>().lock().page_started();
+            }
+        })
+        .on_web_content_process_terminate(|webview| {
+            if webview.label() == PHONE_WEBVIEW {
+                webview.state::<PhoneOwner>().lock().renderer_lost();
+                let _ = webview.reload();
+            }
+        })
+        .on_window_event(|window, event| {
+            if window.label() == PHONE_WEBVIEW && matches!(event, WindowEvent::Destroyed) {
+                window.state::<PhoneOwner>().lock().renderer_lost();
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             super::scaffold_status,
             wifi_phone_begin_renderer,
@@ -361,10 +429,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_renderer_loss_clears_admission_until_a_new_page_starts() {
+        let mut connections = PhoneConnections::default();
+        assert_eq!(
+            connections.begin_renderer(),
+            Err(PhoneCommandError::StaleAttempt)
+        );
+        connections.page_started();
+        let retired = connections.begin_renderer().unwrap();
+        let retired_id = connections.reserve(retired).unwrap();
+        let unreserved = connections.begin_renderer().unwrap();
+
+        connections.renderer_lost();
+        assert_eq!(
+            connections.begin_renderer(),
+            Err(PhoneCommandError::StaleAttempt)
+        );
+        assert_eq!(
+            connections.take_reservation(retired, &retired_id),
+            Err(PhoneCommandError::StaleAttempt)
+        );
+
+        connections.page_started();
+        assert_eq!(
+            connections.reserve(unreserved),
+            Err(PhoneCommandError::StaleAttempt)
+        );
+        let successor = connections.begin_renderer().unwrap();
+        let id = connections.reserve(successor).unwrap();
+        connections.retire(retired);
+        assert_eq!(connections.take_reservation(successor, &id), Ok(()));
+    }
+
+    #[test]
     fn renderer_retirement_before_reserve_closes_admission() {
         let mut connections = PhoneConnections::default();
+        connections.page_started();
         let retired = connections.begin_renderer().unwrap();
-        tauri::async_runtime::block_on(connections.retire(retired));
+        connections.retire(retired);
         assert_eq!(
             connections.reserve(retired),
             Err(PhoneCommandError::StaleAttempt)
@@ -375,6 +477,7 @@ mod tests {
     #[test]
     fn delayed_renderer_commands_leave_successor_reservation_in_place() {
         let mut connections = PhoneConnections::default();
+        connections.page_started();
         let retired = connections.begin_renderer().unwrap();
         let retired_id = connections.reserve(retired).unwrap();
         let successor = connections.begin_renderer().unwrap();
@@ -392,7 +495,7 @@ mod tests {
             connections.take_reservation(successor, &retired_id),
             Err(PhoneCommandError::StaleAttempt)
         );
-        tauri::async_runtime::block_on(connections.retire(retired));
+        connections.retire(retired);
 
         assert_eq!(connections.take_reservation(successor, &id), Ok(()));
         assert_eq!(
@@ -404,10 +507,11 @@ mod tests {
     #[test]
     fn newer_renderer_retirement_fences_an_older_pending_start() {
         let mut connections = PhoneConnections::default();
+        connections.page_started();
         let earlier = connections.begin_renderer().unwrap();
         let id = connections.reserve(earlier).unwrap();
         let retired = connections.begin_renderer().unwrap();
-        tauri::async_runtime::block_on(connections.retire(retired));
+        connections.retire(retired);
 
         assert_eq!(
             connections.take_reservation(earlier, &id),
