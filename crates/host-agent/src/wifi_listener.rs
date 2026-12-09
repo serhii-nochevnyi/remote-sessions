@@ -213,6 +213,7 @@ struct Supervisor<P: Platform> {
     issue: Option<WifiListenerIssue>,
     review: Option<Arc<Gate>>,
     owner_instance: Uuid,
+    disabled_generation: Option<WifiOwnerGeneration>,
     disable_ingress: Arc<DisableIngress>,
     listener_retirements: Arc<AtomicU64>,
 }
@@ -384,12 +385,32 @@ fn owner_channel<P: Platform>(
 #[derive(Default)]
 struct OwnerOutcome {
     issue: Option<WifiListenerIssue>,
-    revoke_issue: Option<WifiListenerIssue>,
+    revocation: Option<Result<Uuid, WifiListenerIssue>>,
     had_listener: bool,
-    revoke_attempted: bool,
 }
 
 type PairedPhone = Result<Option<Uuid>, WifiListenerIssue>;
+
+#[derive(Debug, Eq, PartialEq, Serialize)]
+struct RevocationObservation {
+    approved_phone_id: String,
+    disposition: &'static str,
+    owner_generation: WifiOwnerGeneration,
+}
+
+impl RevocationObservation {
+    fn emit(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            let event = serde_json::to_string(self).expect("fixed revocation observation fields");
+            let message = std::ffi::CString::new(format!("Wi-Fi trial native revocation {event}"))
+                .expect("revocation evidence contains only fixed fields");
+            unsafe {
+                nix::libc::syslog(nix::libc::LOG_NOTICE, c"%s".as_ptr(), message.as_ptr());
+            }
+        }
+    }
+}
 
 impl<P: Platform> Supervisor<P> {
     fn new(platform: P, pairing: Arc<Pairing>) -> Self {
@@ -402,6 +423,7 @@ impl<P: Platform> Supervisor<P> {
             issue: None,
             review: None,
             owner_instance: Uuid::new_v4(),
+            disabled_generation: None,
             disable_ingress: Arc::default(),
             listener_retirements: Arc::new(AtomicU64::new(0)),
         }
@@ -483,15 +505,17 @@ impl<P: Platform> Supervisor<P> {
     }
 
     fn disable(&mut self) -> OwnerEnvelope<WifiOwnerReply> {
-        self.active = None;
+        let closed_listener = self.active.take().is_some();
         self.issue = self.disable_ingress.issue();
         self.disable_ingress.advance_revision();
+        let owner_generation = self.owner_generation();
+        self.disabled_generation = closed_listener.then_some(owner_generation);
         OwnerEnvelope {
             wifi_owner: WifiOwnerReply {
                 candidates: self.last_candidates.clone(),
                 endpoint: None,
                 issue: self.issue,
-                owner_generation: self.owner_generation(),
+                owner_generation,
                 pairing_fingerprint: None,
                 pairing_handle: None,
                 pairing_phone_confirmed: false,
@@ -545,6 +569,7 @@ impl<P: Platform> Supervisor<P> {
                         listener,
                         revalidate_at: now + REVALIDATE_INTERVAL,
                     });
+                    self.disabled_generation = None;
                     self.issue = None;
                 }
                 None => request_issue = Some(WifiListenerIssue::PairingUnavailable),
@@ -574,8 +599,7 @@ impl<P: Platform> Supervisor<P> {
             .as_ref()
             .map(|active| active.connections.control.clone());
         async move {
-            let mut revoke_issue = None;
-            let mut revoke_attempted = false;
+            let mut revocation = None;
             let outcome = match request {
                 WifiOwnerRequest::Approve {
                     handle,
@@ -586,12 +610,11 @@ impl<P: Platform> Supervisor<P> {
                     fingerprint,
                 } => pairing.decide(handle, &fingerprint, false),
                 WifiOwnerRequest::Revoke { device_id } => {
-                    revoke_attempted = true;
                     let _fence = match &control {
                         Some(control) => Some(control.revocation.write().await),
                         None => None,
                     };
-                    revoke_issue = pairing.revoke(device_id).await.err();
+                    revocation = Some(pairing.revoke(device_id).await);
                     Ok(())
                 }
                 _ => unreachable!("only pairing actions use the catalog work path"),
@@ -599,9 +622,8 @@ impl<P: Platform> Supervisor<P> {
             (
                 OwnerOutcome {
                     issue: outcome.err(),
-                    revoke_issue,
+                    revocation,
                     had_listener,
-                    revoke_attempted,
                 },
                 pairing.paired_phone().await,
             )
@@ -630,9 +652,10 @@ impl<P: Platform> Supervisor<P> {
         } else {
             outcome.issue.or(self.issue)
         };
+        let revoke_issue = outcome.revocation.and_then(Result::err);
         let pairing_unconfirmed =
-            outcome.revoke_issue.is_some() || (paired_phone.is_err() && !outcome.revoke_attempted);
-        let issue = match (outcome.revoke_issue, listener_issue) {
+            revoke_issue.is_some() || (paired_phone.is_err() && outcome.revocation.is_none());
+        let issue = match (revoke_issue, listener_issue) {
             // @contract: A durable-store failure must not hide a concurrent listener retirement;
             // preserve semantic PhoneNotPaired errors for a completed revoke lookup.
             (
@@ -661,6 +684,26 @@ impl<P: Platform> Supervisor<P> {
         }
     }
 
+    fn revocation_observation(
+        &self,
+        confirmed: Option<Uuid>,
+        reply: &WifiOwnerReply,
+    ) -> Option<RevocationObservation> {
+        let peer = confirmed?;
+        (self.disabled_generation == Some(reply.owner_generation)
+            && self.active.is_none()
+            && self.owner_generation() == reply.owner_generation
+            && reply.endpoint.is_none()
+            && reply.issue.is_none()
+            && reply.paired_phone.is_none()
+            && !reply.pairing_unconfirmed)
+            .then(|| RevocationObservation {
+                approved_phone_id: peer.simple().to_string(),
+                disposition: "revoked",
+                owner_generation: reply.owner_generation,
+            })
+    }
+
     fn reply_at_revision(
         &mut self,
         revision: u64,
@@ -669,9 +712,16 @@ impl<P: Platform> Supervisor<P> {
         paired_phone: PairedPhone,
         now: Instant,
     ) {
+        let confirmed = outcome.revocation.and_then(Result::ok);
         let response = self.finish_owner(outcome, paired_phone, now);
         let _ingress = self.disable_ingress.state.lock().unwrap();
         if revision == self.disable_ingress.revision() {
+            if !reply.is_closed()
+                && let Some(observation) =
+                    self.revocation_observation(confirmed, &response.wifi_owner)
+            {
+                observation.emit();
+            }
             let _ = reply.send(response);
         }
     }
@@ -3284,6 +3334,181 @@ pub(crate) mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(*disconnected, ConnectionState::Reconnect);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn w4_pairing_durable_revocation_observation() {
+        use crate::{
+            catalog::WifiPeerStore,
+            w4_review_gate::tests::{activate, fixture_gate},
+            wifi_pairing::tests::CatalogFixture,
+        };
+        use tokio::{task::yield_now, time::timeout};
+
+        async fn settle_revoke(
+            supervisor: &mut Supervisor<FakePlatform>,
+            device_id: Uuid,
+        ) -> (WifiOwnerReply, Option<RevocationObservation>) {
+            let now = Instant::now();
+            let (outcome, paired) = supervisor
+                .pairing_work(WifiOwnerRequest::Revoke { device_id }, now)
+                .await;
+            let confirmed = outcome.revocation.and_then(Result::ok);
+            let reply = supervisor.finish_owner(outcome, paired, now).wifi_owner;
+            let observation = supervisor.revocation_observation(confirmed, &reply);
+            (reply, observation)
+        }
+
+        let catalog = CatalogFixture::new().await;
+        let store = WifiPeerStore::Installed(catalog.lane.clone());
+        let (mut supervisor, selection) = fixture();
+        supervisor.pairing = catalog.pairing.clone();
+        let guard = fixture_gate();
+        let guard_id = Uuid::new_v4();
+        activate(&guard, guard_id, Instant::now());
+        supervisor.review = Some(guard.clone());
+        let enabled = owner(
+            &mut supervisor,
+            WifiOwnerRequest::Enable { selection },
+            Instant::now(),
+        )
+        .await;
+        assert!(enabled.endpoint.is_some());
+        assert!(
+            supervisor
+                .revocation_observation(Some(catalog.previous), &enabled)
+                .is_none()
+        );
+        let disabled = supervisor.disable().wifi_owner;
+        assert_eq!(disabled.endpoint, None);
+
+        let (missing, observation) = settle_revoke(&mut supervisor, Uuid::new_v4()).await;
+        assert_eq!(missing.issue, Some(WifiListenerIssue::PhoneNotPaired));
+        assert!(missing.pairing_unconfirmed);
+        assert!(observation.is_none());
+
+        let release = catalog.lane.hold_stop_worker_fixture(1).await;
+        let mut pending = Box::pin(supervisor.pairing_work(
+            WifiOwnerRequest::Revoke {
+                device_id: catalog.previous,
+            },
+            Instant::now(),
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("revoke settled while the catalog was held"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(catalog.lane.fixture_queue_full());
+        drop(pending);
+        release.send(()).unwrap();
+        timeout(crate::IO_TIMEOUT, async {
+            while catalog.lane.fixture_queue_full() {
+                yield_now().await;
+            }
+        })
+        .await
+        .expect("catalog fixture did not reopen its queue after cancellation");
+        assert_eq!(
+            catalog.pairing.paired_phone().await.unwrap(),
+            Some(catalog.previous)
+        );
+
+        store
+            .run(|db, _| {
+                db.execute_batch(
+                    "CREATE TEMP TRIGGER fixture_keep_approved AFTER UPDATE OF revoked ON wifi_peers
+                     WHEN NEW.revoked = 1 BEGIN
+                         UPDATE wifi_peers SET revoked = 0 WHERE device_id = NEW.device_id;
+                     END;",
+                )
+                .unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (still_approved, observation) = settle_revoke(&mut supervisor, catalog.previous).await;
+        assert_eq!(
+            still_approved.issue,
+            Some(WifiListenerIssue::PairingUnavailable)
+        );
+        assert!(still_approved.pairing_unconfirmed);
+        assert_eq!(still_approved.paired_phone, Some(catalog.previous));
+        assert!(observation.is_none());
+        store
+            .run(|db, _| {
+                db.execute_batch("DROP TRIGGER fixture_keep_approved")
+                    .unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let (revoked, observation) = settle_revoke(&mut supervisor, catalog.previous).await;
+        assert_eq!(revoked.issue, None);
+        assert_eq!(revoked.endpoint, None);
+        assert!(!revoked.pairing_unconfirmed);
+        assert_eq!(revoked.paired_phone, None);
+        assert_eq!(
+            observation,
+            Some(RevocationObservation {
+                approved_phone_id: catalog.previous.simple().to_string(),
+                disposition: "revoked",
+                owner_generation: disabled.owner_generation,
+            })
+        );
+        let id = catalog.previous.to_string();
+        let readback = store
+            .run(move |db, _| {
+                Ok(db
+                    .query_row(
+                        "SELECT revoked FROM wifi_peers WHERE device_id = ?1",
+                        [id],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .unwrap())
+            })
+            .await
+            .unwrap();
+        assert!(readback);
+        let (already_revoked, observation) = settle_revoke(&mut supervisor, catalog.previous).await;
+        assert_eq!(
+            already_revoked.issue,
+            Some(WifiListenerIssue::PhoneNotPaired)
+        );
+        assert!(observation.is_none());
+
+        let unavailable = CatalogFixture::new().await;
+        supervisor.pairing = unavailable.pairing.clone();
+        WifiPeerStore::Installed(unavailable.lane.clone())
+            .run(|db, _| {
+                db.execute_batch(
+                    "CREATE TEMP TABLE fixture_parent (id INTEGER PRIMARY KEY);
+                 CREATE TEMP TABLE fixture_child (
+                     id INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED
+                 );
+                 CREATE TEMP TRIGGER fixture_fail_revoke AFTER UPDATE OF revoked ON wifi_peers BEGIN
+                     INSERT INTO fixture_child VALUES (1);
+                 END;",
+                )
+                .unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (failed, observation) = settle_revoke(&mut supervisor, unavailable.previous).await;
+        assert_eq!(failed.issue, Some(WifiListenerIssue::PairingUnavailable));
+        assert!(failed.pairing_unconfirmed);
+        assert!(observation.is_none());
+
+        guard.close(guard_id);
+        assert_ne!(supervisor.owner_generation(), revoked.owner_generation);
+        assert!(
+            supervisor
+                .revocation_observation(Some(catalog.previous), &revoked)
+                .is_none()
+        );
     }
 
     #[tokio::test]
