@@ -330,7 +330,7 @@ impl ResizeLane {
     ) -> Result<Option<StopDispatch>, ProductIssue> {
         #[cfg(any(target_os = "macos", test))]
         {
-            // Invalidate replies from earlier Runtime proofs before Stop can arm.
+            // @invariant: Retire replies from earlier Runtime proofs before Stop can arm.
             let retired = std::mem::take(&mut self.wifi_reply_retired);
             *retired.lock().unwrap() = true;
         }

@@ -619,7 +619,7 @@ impl ObserverReply {
             .into_iter()
             .map(WifiPublicationFence::into_reply_fence)
             .collect();
-        // Inventory can cover multiple Runtimes. Every peer locks them in the same order.
+        // @invariant: Acquire inventory retirement locks in Runtime ID order.
         fences.sort_unstable_by_key(|fence| fence.runtime_id);
         Self { message, fences }
     }
@@ -1067,8 +1067,7 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
                 sample.set(transport.stream.attachment_socket());
             }
         });
-        // Share the retirement lock with Stop for one nonblocking write poll.
-        // A pending or partial frame must check again before handing over more bytes.
+        // @invariant: Each nonblocking write poll is ordered against Stop retirement.
         match REPLY_FENCES.try_with(|fences| {
             let guards: Vec<_> = fences.iter().map(WifiReplyFence::lock_retirement).collect();
             if guards.iter().any(|retired| **retired) {
@@ -2325,11 +2324,13 @@ pub(super) mod tests {
         ));
         observer.view.take();
 
-        for (request, write_prefix) in [
-            (list.clone(), false),
-            (list.clone(), true),
-            (attach.clone(), false),
-            (attach.clone(), true),
+        for (request, write_prefix, settle_before_resume) in [
+            (list.clone(), false, false),
+            (list.clone(), true, false),
+            (list.clone(), false, true),
+            (attach.clone(), false, false),
+            (attach.clone(), true, false),
+            (attach.clone(), false, true),
         ] {
             let deadline = Instant::now() + Duration::from_secs(8);
             timeout_at(deadline, async {
@@ -2376,9 +2377,22 @@ pub(super) mod tests {
                     resume: release,
                 });
 
+                let attachment_id = matches!(request, ObserverMessage::AttachObserver { .. })
+                    .then(|| fixture.0.views.lock().unwrap().next_phone);
                 phone.send_observer(request).await.unwrap();
                 parked.await.unwrap();
                 assert!(engine.wifi_runtime_lane_available(runtime_id));
+                if let Some(attachment_id) = attachment_id {
+                    assert!(
+                        fixture
+                            .0
+                            .views
+                            .lock()
+                            .unwrap()
+                            .phone
+                            .contains_key(&attachment_id)
+                    );
+                }
                 let pending = StopIdentity {
                     mutation_id: Uuid::new_v4(),
                     ..stop
@@ -2394,7 +2408,13 @@ pub(super) mod tests {
                     .await
                     .unwrap()
                     .unwrap();
-                resume.send(()).unwrap();
+                let pending_dispatch = if settle_before_resume {
+                    assert!(dispatch.abandon().await.unwrap());
+                    None
+                } else {
+                    Some(dispatch)
+                };
+                let _ = resume.send(());
                 let expected = if write_prefix {
                     WireError::Io
                 } else {
@@ -2402,7 +2422,12 @@ pub(super) mod tests {
                 };
                 assert_eq!(phone.next_observer_message().await, Err(expected));
                 assert_eq!(served.await.unwrap(), Err(WireError::Io));
-                assert!(dispatch.abandon().await.unwrap());
+                if let Some(attachment_id) = attachment_id {
+                    wait_until(|| fixture.cleanups().contains(&attachment_id)).await;
+                }
+                if let Some(dispatch) = pending_dispatch {
+                    assert!(dispatch.abandon().await.unwrap());
+                }
             })
             .await
             .expect("Stop did not fence the parked observer reply");
