@@ -507,9 +507,7 @@ impl<P: Platform> Supervisor<P> {
         control: ListenerControl,
         now: Instant,
     ) -> Option<OwnerOutcome> {
-        if self.disable_ingress.live().is_none() {
-            return None;
-        }
+        drop(self.disable_ingress.live()?);
         self.retire_review();
         let was_active = self.active.is_some();
         let eligible = self.refresh(now);
