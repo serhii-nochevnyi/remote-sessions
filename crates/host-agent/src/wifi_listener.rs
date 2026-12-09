@@ -52,11 +52,11 @@ pub struct WifiOwnerGeneration {
 }
 
 impl WifiOwnerGeneration {
-    fn new(instance: Uuid, disable_revision: u64, guard_retirements: u64) -> Self {
+    fn new(instance: Uuid, local_revision: u64, guard_retirements: u64) -> Self {
         Self {
             instance,
-            // @contract: Both Disable and guard retirement advance the owner revision.
-            revision: disable_revision + guard_retirements,
+            // @contract: Disable, listener failure and guard retirement advance the owner revision.
+            revision: local_revision + guard_retirements,
         }
     }
 }
@@ -98,7 +98,6 @@ pub(super) struct OwnerEnvelope<T> {
     pub wifi_owner: T,
 }
 
-#[cfg(target_os = "macos")]
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct OwnerRequestEnvelope {
@@ -162,6 +161,7 @@ struct Supervisor<P: Platform> {
     review: Option<Arc<Gate>>,
     owner_instance: Uuid,
     disable_revision: u64,
+    listener_retirements: Arc<AtomicU64>,
 }
 
 type OwnerReply = oneshot::Sender<OwnerEnvelope<WifiOwnerReply>>;
@@ -179,8 +179,8 @@ pub(crate) struct OwnerHandle {
     status: mpsc::Sender<OwnerCall>,
     disable: mpsc::Sender<OwnerReply>,
     disable_revision: Arc<AtomicU64>,
+    listener_retirements: Arc<AtomicU64>,
     review: Option<Arc<Gate>>,
-    #[cfg(target_os = "macos")]
     instance: Uuid,
 }
 
@@ -189,29 +189,80 @@ impl OwnerHandle {
         self.disable_revision.load(Ordering::Acquire)
     }
 
+    pub(crate) async fn call(
+        &self,
+        request: OwnerRequestEnvelope,
+        disable_revision: u64,
+    ) -> anyhow::Result<Vec<u8>> {
+        use anyhow::Context;
+
+        let listener_retirements = self.listener_retirements.load(Ordering::Acquire);
+        let guard_retirements = if matches!(request.wifi_owner, WifiOwnerRequest::Enable { .. }) {
+            let current_retirements = self.review.as_deref().map_or(0, Gate::retirements);
+            // @invariant: Carry the retirement counts validated against the owner token to bind.
+            request
+                .owner_generation
+                .filter(|generation| generation.instance == self.instance)
+                .and_then(|generation| {
+                    generation
+                        .revision
+                        .checked_sub(disable_revision + listener_retirements)
+                })
+                .filter(|&retirements| {
+                    disable_revision == self.disable_revision()
+                        && retirements == current_retirements
+                })
+                .context("Wi-Fi owner action was interrupted")?
+        } else {
+            0
+        };
+        let result = self
+            .submit_at_revision(
+                request.wifi_owner,
+                disable_revision,
+                listener_retirements,
+                guard_retirements,
+            )
+            .await
+            .context("Wi-Fi listener supervisor is unavailable")?;
+        Ok(serde_json::to_vec(
+            &result.await.context("Wi-Fi owner action was interrupted")?,
+        )?)
+    }
+
     #[cfg(test)]
     async fn submit(
         &self,
         request: WifiOwnerRequest,
     ) -> Option<oneshot::Receiver<OwnerEnvelope<WifiOwnerReply>>> {
         let guard_retirements = self.review.as_deref().map_or(0, Gate::retirements);
-        self.submit_at_revision(request, self.disable_revision(), guard_retirements)
-            .await
+        self.submit_at_revision(
+            request,
+            self.disable_revision(),
+            self.listener_retirements.load(Ordering::Acquire),
+            guard_retirements,
+        )
+        .await
     }
 
     async fn submit_at_revision(
         &self,
         request: WifiOwnerRequest,
         disable_revision: u64,
+        listener_retirements: u64,
         guard_retirements: u64,
     ) -> Option<oneshot::Receiver<OwnerEnvelope<WifiOwnerReply>>> {
         let (reply, result) = oneshot::channel();
         if matches!(request, WifiOwnerRequest::Disable {}) {
             self.disable.send(reply).await.ok()?;
         } else {
-            // @invariant: An Enable queued before guard loss cannot bind for its replacement.
-            let listener = matches!(request, WifiOwnerRequest::Enable { .. })
-                .then(|| ListenerControl::for_enable(self.review.clone(), guard_retirements));
+            let listener = matches!(request, WifiOwnerRequest::Enable { .. }).then(|| {
+                ListenerControl::for_enable(
+                    self.review.clone(),
+                    listener_retirements,
+                    guard_retirements,
+                )
+            });
             let queue = if matches!(request, WifiOwnerRequest::Status {}) {
                 &self.status
             } else {
@@ -252,8 +303,8 @@ fn owner_channel<P: Platform>(
             status,
             disable,
             disable_revision: disable_revision.clone(),
+            listener_retirements: supervisor.listener_retirements.clone(),
             review: supervisor.review.clone(),
-            #[cfg(target_os = "macos")]
             instance: supervisor.owner_instance,
         },
         OwnerRequests {
@@ -286,7 +337,12 @@ impl<P: Platform> Supervisor<P> {
             review: None,
             owner_instance: Uuid::new_v4(),
             disable_revision: 0,
+            listener_retirements: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    fn listener_retirements(&self) -> u64 {
+        self.listener_retirements.load(Ordering::Acquire)
     }
 
     fn owner_generation(&self) -> WifiOwnerGeneration {
@@ -295,7 +351,11 @@ impl<P: Platform> Supervisor<P> {
             Some(active) => active.connections.control.guard_retirements_at_enable(),
             None => self.review.as_deref().map_or(0, Gate::retirements),
         };
-        WifiOwnerGeneration::new(self.owner_instance, self.disable_revision, guard_retirements)
+        WifiOwnerGeneration::new(
+            self.owner_instance,
+            self.disable_revision + self.listener_retirements(),
+            guard_retirements,
+        )
     }
 
     fn retire_review(&mut self) {
@@ -305,6 +365,14 @@ impl<P: Platform> Supervisor<P> {
             self.active = None;
             self.issue = Some(WifiListenerIssue::PairingUnavailable);
         }
+    }
+
+    fn retire_listener(&mut self, issue: WifiListenerIssue) {
+        if self.active.is_some() {
+            self.listener_retirements.fetch_add(1, Ordering::Release);
+            self.active = None;
+        }
+        self.issue = Some(issue);
     }
 
     fn refresh(&mut self, now: Instant) -> Vec<InterfaceAddress> {
@@ -324,8 +392,7 @@ impl<P: Platform> Supervisor<P> {
             {
                 active.revalidate_at = now + REVALIDATE_INTERVAL;
             } else {
-                self.active = None;
-                self.issue = Some(WifiListenerIssue::InterfaceLost);
+                self.retire_listener(WifiListenerIssue::InterfaceLost);
             }
         }
         eligible
@@ -364,7 +431,7 @@ impl<P: Platform> Supervisor<P> {
         selection: &WifiAddress,
         control: ListenerControl,
         now: Instant,
-    ) -> OwnerOutcome {
+    ) -> Option<OwnerOutcome> {
         self.retire_review();
         let was_active = self.active.is_some();
         let eligible = self.refresh(now);
@@ -380,6 +447,10 @@ impl<P: Platform> Supervisor<P> {
         } else if was_active {
             request_issue = Some(WifiListenerIssue::InterfaceLost);
         } else if let Some(interface) = selected_interface(&eligible, selection) {
+            // @invariant: Recheck listener authority after identity loading and before bind.
+            if control.listener_retirements != self.listener_retirements() {
+                return None;
+            }
             match control.bind_if_current(now, || self.platform.bind(interface)) {
                 Some(Ok((listener, endpoint)))
                     if *endpoint.ip() == selection.address && endpoint.port() != 0 =>
@@ -404,11 +475,11 @@ impl<P: Platform> Supervisor<P> {
         } else {
             request_issue = Some(WifiListenerIssue::AddressUnavailable);
         }
-        OwnerOutcome {
+        Some(OwnerOutcome {
             issue: request_issue,
             had_listener: was_active || self.active.is_some(),
             ..OwnerOutcome::default()
-        }
+        })
     }
 
     fn pairing_work(
@@ -511,8 +582,7 @@ impl<P: Platform> Supervisor<P> {
                     .map(|_| connection)
             }
             Err(_) => {
-                self.active = None;
-                self.issue = Some(WifiListenerIssue::ListenerFailed);
+                self.retire_listener(WifiListenerIssue::ListenerFailed);
                 None
             }
         }
@@ -593,10 +663,12 @@ async fn supervise<
                             supervisor.enable(&selection, listener, now)
                         } else {
                             supervisor.issue = Some(WifiListenerIssue::KeyStoreUnavailable);
-                            OwnerOutcome::default()
+                            Some(OwnerOutcome::default())
                         };
-                        let _ = reply.send(supervisor.finish_owner(outcome, paired_phone, now));
-                        pairing_read.get_or_insert_with(&read_paired_phone);
+                        if let Some(outcome) = outcome {
+                            let _ = reply.send(supervisor.finish_owner(outcome, paired_phone, now));
+                            pairing_read.get_or_insert_with(&read_paired_phone);
+                        }
                     }
                     OwnerProgress::Settled(outcome, phone) => {
                         pairing_read = None;
@@ -634,6 +706,9 @@ async fn supervise<
                     WifiOwnerRequest::Enable { selection } => {
                         let now = Instant::now();
                         let listener = call.listener.expect("Enable must carry its listener control");
+                        if listener.listener_retirements != supervisor.listener_retirements() {
+                            continue;
+                        }
                         let outcome = if supervisor.active.is_some() {
                             supervisor.enable(&selection, listener, now)
                         } else {
@@ -644,13 +719,15 @@ async fn supervise<
                                 in_flight = Some((call.reply, work));
                                 continue;
                             }
-                            OwnerOutcome {
+                            Some(OwnerOutcome {
                                 issue: Some(WifiListenerIssue::AddressUnavailable),
                                 ..OwnerOutcome::default()
-                            }
+                            })
                         };
-                        let _ = call.reply.send(supervisor.finish_owner(outcome, paired_phone, now));
-                        pairing_read.get_or_insert_with(&read_paired_phone);
+                        if let Some(outcome) = outcome {
+                            let _ = call.reply.send(supervisor.finish_owner(outcome, paired_phone, now));
+                            pairing_read.get_or_insert_with(&read_paired_phone);
+                        }
                     }
                     request => {
                         let work = supervisor.pairing_work(request, Instant::now());
@@ -695,6 +772,7 @@ pub(super) struct ListenerControl {
     pub listening: ListenerAdmission,
     pub revocation: tokio::sync::RwLock<()>,
     pub submission: Arc<Mutex<()>>,
+    listener_retirements: u64,
 }
 
 impl ListenerControl {
@@ -703,10 +781,14 @@ impl ListenerControl {
         let guard_retirements = gate
             .as_deref()
             .map_or(0, |gate| gate.snapshot(Instant::now()).retirements);
-        Self::for_enable(gate, guard_retirements)
+        Self::for_enable(gate, 0, guard_retirements)
     }
 
-    fn for_enable(gate: Option<Arc<Gate>>, guard_retirements: u64) -> Self {
+    fn for_enable(
+        gate: Option<Arc<Gate>>,
+        listener_retirements: u64,
+        guard_retirements: u64,
+    ) -> Self {
         let review = gate
             .filter(|gate| gate.reviewed_build())
             .map(|gate| (gate, guard_retirements));
@@ -717,6 +799,7 @@ impl ListenerControl {
             },
             revocation: tokio::sync::RwLock::new(()),
             submission: Arc::new(Mutex::new(())),
+            listener_retirements,
         }
     }
 
@@ -832,7 +915,6 @@ pub(super) use macos::OwnerListener;
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
-    use anyhow::{Context, Result};
     use nix::libc;
     use remote_sessions_protocol::wifi_keystore::{
         Add, AppleKeyStore, KeyStore, KeyStoreError, KeyValue, Slot, load_or_create_identity,
@@ -1080,38 +1162,6 @@ mod macos {
         }
     }
 
-    impl OwnerHandle {
-        pub(crate) async fn call(
-            &self,
-            request: OwnerRequestEnvelope,
-            disable_revision: u64,
-        ) -> Result<Vec<u8>> {
-            let guard_retirements = if matches!(request.wifi_owner, WifiOwnerRequest::Enable { .. })
-            {
-                let current_retirements = self.review.as_deref().map_or(0, Gate::retirements);
-                // @invariant: Carry the retirement count from the owner token through to bind.
-                request
-                    .owner_generation
-                    .filter(|generation| generation.instance == self.instance)
-                    .and_then(|generation| generation.revision.checked_sub(disable_revision))
-                    .filter(|&retirements| {
-                        disable_revision == self.disable_revision()
-                            && retirements == current_retirements
-                    })
-                    .context("Wi-Fi owner action was interrupted")?
-            } else {
-                0
-            };
-            let result = self
-                .submit_at_revision(request.wifi_owner, disable_revision, guard_retirements)
-                .await
-                .context("Wi-Fi listener supervisor is unavailable")?;
-            Ok(serde_json::to_vec(
-                &result.await.context("Wi-Fi owner action was interrupted")?,
-            )?)
-        }
-    }
-
     pub(crate) struct OwnerListener {
         sender: OwnerHandle,
         task: JoinHandle<()>,
@@ -1210,12 +1260,27 @@ mod macos {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use remote_sessions_protocol::wifi_keystore::{
+        Add, KeyStore, KeyStoreError, KeyValue, Slot, load_or_create_identity,
+    };
     use std::{
         cell::{Cell, RefCell},
         rc::Rc,
     };
 
     const PORT: u16 = 49152;
+
+    struct FixtureIdentity(Slot, u8);
+
+    impl KeyStore for FixtureIdentity {
+        fn read(&self, slot: Slot) -> Result<Option<KeyValue>, KeyStoreError> {
+            Ok((slot == self.0).then(|| KeyValue::new([self.1; 32])))
+        }
+
+        fn add(&self, _: Slot, _: &KeyValue) -> Result<Add, KeyStoreError> {
+            panic!("fixture keys are preloaded")
+        }
+    }
 
     #[derive(Default)]
     struct Observations {
@@ -1336,8 +1401,16 @@ pub(crate) mod tests {
                 supervisor.pairing.paired_phone().await,
             ),
             WifiOwnerRequest::Enable { selection } => {
-                let control = ListenerControl::new(supervisor.review.clone());
-                let outcome = supervisor.enable(&selection, control, now);
+                let guard_retirements = supervisor
+                    .review
+                    .as_deref()
+                    .map_or(0, |gate| gate.snapshot(Instant::now()).retirements);
+                let control = ListenerControl::for_enable(
+                    supervisor.review.clone(),
+                    supervisor.listener_retirements(),
+                    guard_retirements,
+                );
+                let outcome = supervisor.enable(&selection, control, now).unwrap();
                 (outcome, supervisor.pairing.paired_phone().await)
             }
             action => supervisor.pairing_work(action, now).await,
@@ -1345,6 +1418,117 @@ pub(crate) mod tests {
         supervisor
             .finish_owner(outcome, paired_phone, now)
             .wifi_owner
+    }
+
+    async fn assert_retirement_invalidates_enable(issue: WifiListenerIssue) {
+        let (mut supervisor, selection) = fixture();
+        let now = Instant::now();
+        let enable = || WifiOwnerRequest::Enable {
+            selection: selection.clone(),
+        };
+        let enabled = owner(&mut supervisor, enable(), now).await;
+        let endpoint = Some(SocketAddrV4::new(selection.address, PORT));
+        assert_eq!(enabled.endpoint, endpoint);
+        let retired_control = ListenerControl::new(None);
+        let observations = supervisor.platform.observations.clone();
+        let (requests, receiver) = owner_channel(1, &supervisor);
+        let disable_revision = requests.disable_revision();
+        let queued = requests.submit(enable()).await.unwrap();
+
+        let recovered_at = now + REVALIDATE_INTERVAL;
+        match issue {
+            WifiListenerIssue::InterfaceLost => {
+                supervisor.platform.interface_lost.set(true);
+                supervisor.revalidate(recovered_at);
+                supervisor.platform.interface_lost.set(false);
+            }
+            WifiListenerIssue::ListenerFailed => {
+                let accepted = Err::<(tokio::io::DuplexStream, SocketAddr), _>(io::Error::other(
+                    "fixture accept failure",
+                ));
+                assert!(
+                    supervisor
+                        .admit_connection(accepted, recovered_at)
+                        .is_none()
+                );
+            }
+            _ => unreachable!("fixture requires a listener failure"),
+        }
+
+        assert!(supervisor.active.is_none());
+        assert_eq!(observations.borrow().closes, ["listener"]);
+        assert!(
+            supervisor
+                .enable(&selection, retired_control, recovered_at)
+                .is_none()
+        );
+        assert_eq!(observations.borrow().binds.len(), 1);
+
+        let keys = FixtureIdentity(Slot::HostStatic, 1);
+        let identity = Arc::new(load_or_create_identity(&keys, Slot::HostStatic).unwrap());
+        let exercise = async {
+            assert!(queued.await.is_err());
+            let enable_at = async |generation| {
+                requests
+                    .call(
+                        OwnerRequestEnvelope {
+                            wifi_owner: enable(),
+                            owner_generation: Some(generation),
+                        },
+                        disable_revision,
+                    )
+                    .await
+            };
+            let delayed = enable_at(enabled.owner_generation).await.unwrap_err();
+            assert_eq!(delayed.to_string(), "Wi-Fi owner action was interrupted");
+            let current = requests
+                .submit(WifiOwnerRequest::Status {})
+                .await
+                .unwrap()
+                .await
+                .unwrap()
+                .wifi_owner;
+            assert_eq!(current.endpoint, None);
+            assert_eq!(current.issue, Some(issue));
+            assert_eq!(current.candidates, [selection.clone()]);
+            assert_eq!(
+                current.owner_generation,
+                WifiOwnerGeneration {
+                    revision: enabled.owner_generation.revision + 1,
+                    ..enabled.owner_generation
+                }
+            );
+            assert_eq!(requests.disable_revision(), disable_revision);
+            assert_eq!(observations.borrow().binds.len(), 1);
+
+            let fresh = enable_at(current.owner_generation).await.unwrap();
+            let fresh: OwnerEnvelope<WifiOwnerReply> = serde_json::from_slice(&fresh).unwrap();
+            assert_eq!(fresh.wifi_owner.endpoint, endpoint);
+            assert_eq!(fresh.wifi_owner.issue, None);
+            assert_eq!(fresh.wifi_owner.owner_generation, current.owner_generation);
+            assert_eq!(observations.borrow().binds.len(), 2);
+            drop(requests);
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                supervise(supervisor, receiver, || std::future::ready(Some(
+                    identity.clone()
+                ))),
+                exercise
+            );
+        })
+        .await
+        .expect("listener retirement fixture timed out");
+    }
+
+    #[tokio::test]
+    async fn w4_listener_interface_loss_invalidates_enable() {
+        assert_retirement_invalidates_enable(WifiListenerIssue::InterfaceLost).await;
+    }
+
+    #[tokio::test]
+    async fn w4_listener_accept_failure_invalidates_enable() {
+        assert_retirement_invalidates_enable(WifiListenerIssue::ListenerFailed).await;
     }
 
     #[cfg(target_os = "macos")]
@@ -1470,7 +1654,7 @@ pub(crate) mod tests {
                 for stale in [enable(), WifiOwnerRequest::Status {}] {
                     assert!(
                         requests
-                            .submit_at_revision(stale, revision, 0)
+                            .submit_at_revision(stale, revision, 0, 0)
                             .await
                             .unwrap()
                             .await
@@ -2601,21 +2785,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn w4_native_encrypted_connection() {
         use remote_sessions_core::wifi::{ConnectionState, PhoneConnection};
-        use remote_sessions_protocol::wifi_keystore::{
-            Add, KeyStore, KeyStoreError, KeyValue, Slot, load_or_create_identity,
-        };
         use tokio::{io::duplex, time::timeout};
-
-        struct FixtureIdentity(Slot, u8);
-        impl KeyStore for FixtureIdentity {
-            fn read(&self, slot: Slot) -> Result<Option<KeyValue>, KeyStoreError> {
-                Ok((slot == self.0).then(|| KeyValue::new([self.1; 32])))
-            }
-
-            fn add(&self, _: Slot, _: &KeyValue) -> Result<Add, KeyStoreError> {
-                panic!("fixture keys are preloaded")
-            }
-        }
 
         let (mut supervisor, selection) = fixture();
         let now = Instant::now();
