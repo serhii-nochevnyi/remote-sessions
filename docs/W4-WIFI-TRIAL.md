@@ -457,13 +457,13 @@ Hold on a missing prerequisite, unsigned or changed artifact, stale review, unex
 
 ## Cleanup and retry
 
-At the end of Codex, disable Wi-Fi and capture `codex_disabled` with that Codex helper and guard still active. Then end the helper and wait for it to exit. With the listener still off, use the Mac's **Private Wi-Fi** panel to revoke access for the exact paired trial iPhone. Verify that the revoke succeeds, the panel no longer lists a paired phone, and normal Mac-local use and both tmux Runtimes continue. Record the observed results for the final report. If cleanup or revocation is uncertain, keep Wi-Fi disabled and the trial on HOLD.
+At the end of Codex, disable Wi-Fi and run `capture_mac codex_disabled` with that Codex helper and guard still active. After a successful capture, record the SHA-256 printed by the trusted collector in the release account's separate retained record, outside the capture directory and assembled report. Use that recorded value for `W4_FINAL_MAC_CAPTURE_SHA256` when grading. Then end the helper and wait for it to exit. With the listener still off, use the Mac's **Private Wi-Fi** panel to revoke access for the exact paired trial iPhone. Verify that the revoke succeeds, the panel no longer lists a paired phone, and normal Mac-local use and both tmux Runtimes continue. Record the observed results for the final report. If cleanup or revocation is uncertain, keep Wi-Fi disabled and the trial on HOLD.
 
 `codex_disabled` is the last collector stage. Once its helper exits, the run is closed to further captures, even if final revocation is still pending.
 
 | Choice | When to use it | What to do |
 | --- | --- | --- |
-| Regrade the original retained evidence | The original capture chain, independent phone receipt digest and signed artifacts are intact, including after final revocation. | Use the original private files and the separately recorded Codex digest. Preserve attachment receipt modification times. Correct the assembled observations or report from retained records and rerun the full validator. Keep the listener off. |
+| Regrade the original retained evidence | The original capture chain, both independently retained digests and signed artifacts are intact, including after final revocation. | Use the original private files and the separately recorded final Mac capture and Codex iPhone receipt digests. Preserve attachment receipt modification times. Correct the assembled observations or report from retained records and rerun the full validator. Keep the listener off. |
 | Recapture before cleanup | The required live stage is still current, all prior captures are valid, and the original process, guard, launch, listener and trust conditions for this stage still hold. The required output paths must be fresh. | Collect the missing observation in sequence before moving to the next stage or ending the active helper. Keep all earlier and failed evidence. If a capture would overwrite an existing file or the required transition has already passed, keep the run on HOLD and use a fresh trial. |
 | Start a fresh trusted trial | New live evidence is needed after final revocation, or the original capture sequence cannot be completed. | Retain the previous run privately, finish safe cleanup of any pairing from that run, and use the provisioning and approval steps below. Repeat the run from the first capture in a fresh private evidence directory. |
 
@@ -488,6 +488,8 @@ Keep the original `mac-<stage>.json` files in place in the same release-account-
 - Put every other row in `binds` in table order. The pre-restart entries are `helper_enabled`, `helper_terminated`, `keychain_denied`, `claude_before`, and `claude_enabled`. The post-restart entries are `claude_resumed`, `claude_disabled`, `codex_before`, `codex_enabled`, and `codex_disabled`.
 
 Copy each full collector record into its array, including its original process, guard, recheck and provenance fields and its event anchor. The collector samples and rechecks the guard within each capture, even when consecutive rows use the same guard. At `helper_terminated`, the collector observes the probe helper's exit and the retirement of its guard channel from `helper_enabled`. At `codex_before`, it observes the distinct Codex helper and guard channel and verifies in that same capture that the channel active at `claude_disabled` is gone. The listener stays off across that replacement. A failed or missing capture is HOLD. Retain any failed output privately and follow [Cleanup and retry](#cleanup-and-retry).
+
+The grader checks the original bytes of `mac-codex_disabled.json` against the independently retained capture digest and verifies every Mac predecessor link back to `before_restart`. The final disable capture links to `mac-codex_enabled.json`, which binds the Codex iPhone receipt and the digest of `mac-codex_enabled-phone-processes.json`. The independently retained Codex iPhone receipt digest also authenticates the phone receipt chain and ties it to `codex_before`. A missing digest or a missing or changed final capture yields HOLD even when the assembled observations agree. Use the digest recorded at collection. If that record is unavailable, obtain fresh live evidence.
 
 Retain `attachment-claude_initial.json`, `attachment-claude_reconnected.json`, and `attachment-claude_resumed.json` in the same directory as the Mac captures. Preserve their original bytes, mode `0600` and modification times. The retained Mac records for `after_restart` and `claude_disabled` include `attachment_sha256` maps for the receipts collected before those transitions. Copy those maps into `mac-service-observations.json` with the rest of each record. The original two receipts must follow `claude_enabled` and the original signed phone launch capture, with the initial receipt preceding the reconnect and both preceding the Mac restart. After `after_restart`, collect and retain the new phone launch receipt before starting `capture_mac claude_resumed`. Capture the resumed attachment after that bind capture and before the listener disable and Codex captures.
 
@@ -531,6 +533,7 @@ w4 --validate-evidence "$W4_EVIDENCE/report.json" \
   --phone-candidate "$CANDIDATE/phone.ipa" \
   --mac-service-observations "$W4_EVIDENCE/mac-service-observations.json" \
   --mac-capture-dir "$W4_EVIDENCE" \
+  --expected-final-mac-capture-sha256 "$W4_FINAL_MAC_CAPTURE_SHA256" \
   --keychain-denial-observation "$W4_EVIDENCE/keychain-denial.json"
 ~~~
 
