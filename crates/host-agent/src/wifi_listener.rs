@@ -363,7 +363,11 @@ impl<P: Platform> Supervisor<P> {
             && !active.connections.control.listening.load(Ordering::Acquire)
         {
             self.active = None;
-            self.issue = Some(WifiListenerIssue::PairingUnavailable);
+            // @invariant: Preserve a previously recorded interface retirement reason through
+            // delayed owner settlement; pairing review must not downgrade InterfaceLost.
+            if self.issue != Some(WifiListenerIssue::InterfaceLost) {
+                self.issue = Some(WifiListenerIssue::PairingUnavailable);
+            }
         }
     }
 
@@ -546,10 +550,17 @@ impl<P: Platform> Supervisor<P> {
             } else {
                 outcome.issue.or(self.issue)
             };
-        let issue = outcome
-            .revoke_issue
-            .or(listener_issue)
-            .or_else(|| paired_phone.as_ref().err().copied());
+        let issue = match (outcome.revoke_issue, listener_issue) {
+            // @contract: A durable-store failure must not hide a concurrent listener retirement;
+            // preserve semantic PhoneNotPaired errors for a completed revoke lookup.
+            (
+                Some(WifiListenerIssue::PairingUnavailable),
+                Some(WifiListenerIssue::InterfaceLost),
+            ) => Some(WifiListenerIssue::InterfaceLost),
+            (revoke_issue, listener_issue) => revoke_issue
+                .or(listener_issue)
+                .or_else(|| paired_phone.as_ref().err().copied()),
+        };
         OwnerEnvelope {
             wifi_owner: WifiOwnerReply {
                 candidates: self.last_candidates.clone(),
@@ -1490,7 +1501,7 @@ pub(crate) mod tests {
                 .wifi_owner;
             assert_eq!(current.endpoint, None);
             assert_eq!(current.issue, Some(issue));
-            assert_eq!(current.candidates, [selection.clone()]);
+            assert_eq!(current.candidates, std::slice::from_ref(&selection));
             assert_eq!(
                 current.owner_generation,
                 WifiOwnerGeneration {
