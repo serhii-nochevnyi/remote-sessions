@@ -2,8 +2,8 @@ use crate::{
     StopGuard,
     catalog::{
         AttemptIdentity, CatalogLane, DiagnosticCreate, HistoryRecord, LegacyHistoryProof,
-        Operation, OperationStage, PaneIdentity, ServerGeneration, StopDisposition, StopRecord,
-        StopWitness, StoredOutcome,
+        Operation, OperationStage, PaneIdentity, ServerGeneration, StopDispatch, StopDisposition,
+        StopRecord, StopWitness, StoredOutcome,
     },
     model::{
         CommittedGeometry, CreateState, DesktopSessionRequest, DesktopSessionResponse,
@@ -315,11 +315,58 @@ struct ResizeLane {
     reconcile: bool,
     pending_paste: Option<PendingPaste>,
     paste_quarantines: Vec<PasteScope>,
+    #[cfg(any(target_os = "macos", test))]
+    wifi_reply_retired: Arc<Mutex<bool>>,
+}
+
+impl ResizeLane {
+    async fn arm_stop(
+        &mut self,
+        catalog: &CatalogLane,
+        operation: StopIdentity,
+        witness: StopWitness,
+        admitted: &StopGuard,
+        deadline: AsyncInstant,
+    ) -> Result<Option<StopDispatch>, ProductIssue> {
+        #[cfg(any(target_os = "macos", test))]
+        {
+            // Invalidate replies from earlier Runtime proofs before Stop can arm.
+            let retired = std::mem::take(&mut self.wifi_reply_retired);
+            *retired.lock().unwrap() = true;
+        }
+        catalog
+            .arm_stop(operation, witness, admitted, deadline)
+            .await
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
 pub(super) struct WifiPublicationFence {
+    runtime_id: Uuid,
     lane: tokio::sync::OwnedMutexGuard<ResizeLane>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl WifiPublicationFence {
+    pub(super) fn into_reply_fence(self) -> WifiReplyFence {
+        WifiReplyFence {
+            runtime_id: self.runtime_id,
+            retired: self.lane.wifi_reply_retired.clone(),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) struct WifiReplyFence {
+    pub runtime_id: Uuid,
+    retired: Arc<Mutex<bool>>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl WifiReplyFence {
+    pub(super) fn lock_retirement(&self) -> MutexGuard<'_, bool> {
+        self.retired.lock().unwrap()
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -2063,6 +2110,22 @@ impl Engine {
     #[cfg(test)]
     pub(super) fn wifi_runtime_lane_available(&self, runtime: Uuid) -> bool {
         self.lane(runtime).try_lock_owned().is_ok()
+    }
+
+    #[cfg(test)]
+    pub(super) async fn arm_wifi_observer_stop_fixture(
+        &self,
+        catalog: &CatalogLane,
+        operation: StopIdentity,
+        witness: StopWitness,
+        admitted: &StopGuard,
+        deadline: AsyncInstant,
+    ) -> Result<Option<StopDispatch>, ProductIssue> {
+        self.lane(operation.runtime_id)
+            .lock_owned()
+            .await
+            .arm_stop(catalog, operation, witness, admitted, deadline)
+            .await
     }
 
     #[cfg(test)]
@@ -3911,7 +3974,7 @@ impl Engine {
         }
         #[cfg(test)]
         self.pause_after_wifi_proof().await;
-        let fences = self.fence_wifi_inventory(&mut records);
+        let mut fences = self.fence_wifi_inventory(&mut records);
         timeout_at(
             deadline,
             Self::reconcile_wifi_history(catalog, &mut records),
@@ -3936,6 +3999,12 @@ impl Engine {
                 state,
             });
         }
+        fences.retain(|fence| {
+            rows.iter().any(|row| {
+                row.state == ManagedState::Running
+                    && row.runtime_id.as_ref() == Some(fence.runtime_id.as_bytes())
+            })
+        });
         Ok(crate::wifi_observer::InventoryPage {
             rows,
             after: page
@@ -3956,7 +4025,10 @@ impl Engine {
                 if let Some(runtime) = record.row.runtime_id
                     && let Ok(lane) = self.lane(runtime).try_lock_owned()
                 {
-                    Some(WifiPublicationFence { lane })
+                    Some(WifiPublicationFence {
+                        runtime_id: runtime,
+                        lane,
+                    })
                 } else {
                     record.row.observation = HistoryObservation::Unavailable;
                     None
@@ -4018,7 +4090,8 @@ impl Engine {
             let mut read = self.wifi_history_geometry(&record).await?;
             #[cfg(test)]
             self.pause_after_wifi_proof().await;
-            let lane = self.lane(Uuid::from_bytes(target.runtime_id));
+            let runtime_id = Uuid::from_bytes(target.runtime_id);
+            let lane = self.lane(runtime_id);
             let guard = match publication {
                 WifiPublication::Attach => Some(
                     lane.try_lock_owned()
@@ -4051,7 +4124,10 @@ impl Engine {
             }
             let proof = Self::finish_wifi_observer(catalog, record, read).await?;
             client.verify_process()?;
-            Ok((proof, guard.map(|lane| WifiPublicationFence { lane })))
+            Ok((
+                proof,
+                guard.map(|lane| WifiPublicationFence { runtime_id, lane }),
+            ))
         })
         .await?
     }
@@ -8024,8 +8100,14 @@ impl Engine {
         if AsyncInstant::now() >= effect_deadline {
             return Err(ProductIssue::PendingUnavailable);
         }
-        let dispatch = match catalog
-            .arm_stop(operation, witness.clone(), admitted, effect_deadline)
+        let dispatch = match lane
+            .arm_stop(
+                catalog,
+                operation,
+                witness.clone(),
+                admitted,
+                effect_deadline,
+            )
             .await?
         {
             Some(dispatch) => dispatch,

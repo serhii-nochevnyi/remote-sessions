@@ -4,7 +4,7 @@ use crate::{
     catalog::{CatalogLane, ServerGeneration},
     engine::{
         Engine, HISTORY_PAGE_BUDGET, TtyIdentity, WifiPublication, WifiPublicationFence,
-        tty_identity, wifi_client_start,
+        WifiReplyFence, tty_identity, wifi_client_start,
     },
     model::{CommittedGeometry, TerminalSize, TerminalTarget},
     terminal_attachment::{AttachmentSpec, LaunchedAttachment, poll_child, pty_size},
@@ -605,6 +605,35 @@ struct Connection {
     view: Option<View>,
 }
 
+struct ObserverReply {
+    message: ObserverMessage,
+    fences: Vec<WifiReplyFence>,
+}
+
+impl ObserverReply {
+    fn fenced(
+        message: ObserverMessage,
+        fences: impl IntoIterator<Item = WifiPublicationFence>,
+    ) -> Self {
+        let mut fences: Vec<_> = fences
+            .into_iter()
+            .map(WifiPublicationFence::into_reply_fence)
+            .collect();
+        // Inventory can cover multiple Runtimes. Every peer locks them in the same order.
+        fences.sort_unstable_by_key(|fence| fence.runtime_id);
+        Self { message, fences }
+    }
+}
+
+impl From<ObserverMessage> for ObserverReply {
+    fn from(message: ObserverMessage) -> Self {
+        Self {
+            message,
+            fences: Vec::new(),
+        }
+    }
+}
+
 fn continuation() -> InventoryCursor {
     let mut token = [0; 32];
     token[..16].copy_from_slice(Uuid::new_v4().as_bytes());
@@ -613,12 +642,25 @@ fn continuation() -> InventoryCursor {
 }
 
 impl Connection {
+    #[cfg(test)]
     async fn dispatch(
         &mut self,
         authority: &impl ObserverAuthority,
         message: ObserverMessage,
         deadline: Instant,
     ) -> Result<ObserverMessage, WireError> {
+        Ok(self
+            .dispatch_reply(authority, message, deadline)
+            .await?
+            .message)
+    }
+
+    async fn dispatch_reply(
+        &mut self,
+        authority: &impl ObserverAuthority,
+        message: ObserverMessage,
+        deadline: Instant,
+    ) -> Result<ObserverReply, WireError> {
         if let Some(view) = &mut self.view
             && view
                 .grant
@@ -627,12 +669,12 @@ impl Connection {
         {
             view.grant = None;
         }
-        match message {
+        let reply = match message {
             ObserverMessage::ListManagedSessions { cursor } => {
                 let after = match (cursor, self.continuation) {
                     (None, _) => None,
                     (Some(token), Some((expected, after))) if token == expected => Some(after),
-                    _ => return Ok(status(None, ObserverStatus::InvalidCursor)),
+                    _ => return Ok(status(None, ObserverStatus::InvalidCursor).into()),
                 };
                 if after.is_none() {
                     self.continuation = None;
@@ -640,63 +682,72 @@ impl Connection {
                 let Ok(InventoryPage {
                     rows,
                     after,
-                    fences: _fences,
+                    fences,
                 }) = authority.inventory(after).await
                 else {
-                    return Ok(status(None, ObserverStatus::Unavailable));
+                    return Ok(status(None, ObserverStatus::Unavailable).into());
                 };
                 if rows.len() > MAX_INVENTORY_ROWS {
                     return Err(WireError::Length);
                 }
                 self.continuation = after.map(|after| (continuation(), after));
-                Ok(ObserverMessage::SessionInventory {
-                    rows,
-                    next_cursor: self.continuation.map(|(token, _)| token),
-                })
+                return Ok(ObserverReply::fenced(
+                    ObserverMessage::SessionInventory {
+                        rows,
+                        next_cursor: self.continuation.map(|(token, _)| token),
+                    },
+                    fences,
+                ));
             }
             ObserverMessage::AttachObserver { target } => {
                 if self.view.is_some() {
-                    return Ok(status(None, ObserverStatus::Busy));
+                    return Ok(status(None, ObserverStatus::Busy).into());
                 }
                 match attach_fenced(authority, target, self.retired.clone()).await {
-                    Ok((view, _fence)) => {
+                    Ok((view, fence)) => {
                         let scope = view.scope;
                         let TerminalSize { cols, rows } = view.proof.committed.size;
                         self.view = Some(view);
-                        Ok(ObserverMessage::ViewAttached {
-                            target,
-                            scope,
-                            cols,
-                            rows,
-                        })
+                        return Ok(ObserverReply::fenced(
+                            ObserverMessage::ViewAttached {
+                                target,
+                                scope,
+                                cols,
+                                rows,
+                            },
+                            fence,
+                        ));
                     }
-                    Err(_) => Ok(status(None, ObserverStatus::Unavailable)),
+                    Err(_) => status(None, ObserverStatus::Unavailable),
                 }
             }
             ObserverMessage::DetachView { scope } => {
                 if self.view.as_ref().is_some_and(|view| view.scope == scope) {
                     self.view = None;
-                    Ok(status(Some(scope), ObserverStatus::Detached))
+                    status(Some(scope), ObserverStatus::Detached)
                 } else {
-                    Ok(status(Some(scope), ObserverStatus::StaleView))
+                    status(Some(scope), ObserverStatus::StaleView)
                 }
             }
-            ObserverMessage::RequestControl { target, scope } => Ok(self
-                .request_control(authority, target, scope, deadline)
-                .await),
-            ObserverMessage::RenewControl { grant } => {
-                Ok(self.renew_control(authority, grant, deadline).await)
+            ObserverMessage::RequestControl { target, scope } => {
+                self.request_control(authority, target, scope, deadline)
+                    .await
             }
-            ObserverMessage::ReleaseControl { grant } => Ok(self.release_control(grant)),
+            ObserverMessage::RenewControl { grant } => {
+                self.renew_control(authority, grant, deadline).await
+            }
+            ObserverMessage::ReleaseControl { grant } => self.release_control(grant),
             ObserverMessage::TerminalInput {
                 grant,
                 sequence,
                 action,
-            } => Ok(self
-                .terminal_input(authority, grant, sequence, action, deadline)
-                .await),
-            _ => Err(WireError::Message),
-        }
+            } => {
+                self.terminal_input(authority, grant, sequence, action, deadline)
+                    .await
+            }
+            _ => return Err(WireError::Message),
+        };
+        Ok(reply.into())
     }
 
     async fn output(
@@ -866,6 +917,10 @@ fn status(scope: Option<ObserverScope>, status: ObserverStatus) -> ObserverMessa
 
 pub(super) struct PeerTransport<S>(Arc<Mutex<TransportRead<S>>>);
 
+tokio::task_local! {
+    static REPLY_FENCES: Vec<WifiReplyFence>;
+}
+
 pub(super) trait PeerStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {
     fn probe_read(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<Option<u8>>>;
 
@@ -1012,7 +1067,18 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
                 sample.set(transport.stream.attachment_socket());
             }
         });
-        Pin::new(&mut transport.stream).poll_write(cx, bytes)
+        // Share the retirement lock with Stop for one nonblocking write poll.
+        // A pending or partial frame must check again before handing over more bytes.
+        match REPLY_FENCES.try_with(|fences| {
+            let guards: Vec<_> = fences.iter().map(WifiReplyFence::lock_retirement).collect();
+            if guards.iter().any(|retired| **retired) {
+                return Poll::Ready(Err(io::Error::from(ErrorKind::BrokenPipe)));
+            }
+            Pin::new(&mut transport.stream).poll_write(cx, bytes)
+        }) {
+            Ok(result) => result,
+            Err(_) => Pin::new(&mut transport.stream).poll_write(cx, bytes),
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
@@ -1124,7 +1190,7 @@ pub(super) async fn serve<S: PeerStream>(
                     let authority = Arc::clone(authority);
                     let mut writer = tokio::spawn(async move {
                         let reply = connection
-                            .dispatch(authority.as_ref(), message, deadline)
+                            .dispatch_reply(authority.as_ref(), message, deadline)
                             .await;
                         let retired = connection.retire_lost_attachment();
                         (connection, retired, reply)
@@ -1163,7 +1229,7 @@ pub(super) async fn serve<S: PeerStream>(
                 } else {
                     let reply = timeout_at(
                         deadline,
-                        connection.dispatch(authority.as_ref(), message, deadline),
+                        connection.dispatch_reply(authority.as_ref(), message, deadline),
                     )
                     .await
                     .map_err(|_| WireError::Timeout)??;
@@ -1171,7 +1237,8 @@ pub(super) async fn serve<S: PeerStream>(
                 }
             }
             ObserverEvent::Ready(ViewEvent::Output(bytes)) => {
-                connection.output(authority.as_ref(), bytes).await?
+                let (preceding, reply) = connection.output(authority.as_ref(), bytes).await?;
+                (preceding, reply.map(ObserverReply::from))
             }
             ObserverEvent::Ready(ViewEvent::CheckGeometry) => (
                 connection.reconcile_geometry(authority.as_ref()).await?,
@@ -1184,18 +1251,23 @@ pub(super) async fn serve<S: PeerStream>(
                 continue;
             }
         };
-        for message in preceding.into_iter().chain(reply) {
+        for ObserverReply { message, fences } in
+            preceding.into_iter().map(ObserverReply::from).chain(reply)
+        {
             if !trusted() || admission() != RuntimeAdmission::Approved {
                 return Err(WireError::Closed);
             }
             #[cfg(target_os = "macos")]
-            if let ObserverMessage::ViewAttached { .. } = message
+            let attaching = matches!(message, ObserverMessage::ViewAttached { .. });
+            let send = REPLY_FENCES.scope(fences, channel.send_observer(message));
+            #[cfg(target_os = "macos")]
+            if attaching
                 && let Some(listener) = authority.attachment_listener_generation()
                 && let Some(view) = &mut connection.view
             {
                 let socket = ATTACHMENT_SOCKET
                     .scope(Cell::new(None), async {
-                        channel.send_observer(message).await?;
+                        send.await?;
                         Ok::<_, WireError>(ATTACHMENT_SOCKET.with(Cell::get))
                     })
                     .await?;
@@ -1209,7 +1281,7 @@ pub(super) async fn serve<S: PeerStream>(
                 }
                 continue;
             }
-            channel.send_observer(message).await?;
+            send.await?;
         }
     }
 }
@@ -2053,6 +2125,73 @@ pub(super) mod tests {
         }
     }
 
+    struct PausedReplyWrite {
+        write_prefix: bool,
+        reached: Option<oneshot::Sender<()>>,
+        resume: oneshot::Receiver<()>,
+    }
+
+    struct PausedReplyStream {
+        stream: DuplexStream,
+        write: Arc<Mutex<Option<PausedReplyWrite>>>,
+    }
+
+    impl AsyncRead for PausedReplyStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.stream).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for PausedReplyStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let stream = self.get_mut();
+            {
+                let mut write = stream.write.lock().unwrap();
+                if let Some(pause) = write.as_mut() {
+                    if pause.write_prefix && !bytes.is_empty() {
+                        let written = std::task::ready!(
+                            Pin::new(&mut stream.stream).poll_write(cx, &bytes[..1])
+                        )?;
+                        pause.write_prefix = false;
+                        return Poll::Ready(Ok(written));
+                    }
+                    if let Some(reached) = pause.reached.take() {
+                        reached.send(()).unwrap();
+                    }
+                    std::task::ready!(std::future::Future::poll(Pin::new(&mut pause.resume), cx))
+                        .unwrap();
+                    write.take();
+                }
+            }
+            Pin::new(&mut stream.stream).poll_write(cx, bytes)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.stream).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.stream).poll_shutdown(cx)
+        }
+    }
+
+    impl PeerStream for PausedReplyStream {
+        fn probe_read(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<Option<u8>>> {
+            self.stream.probe_read(cx)
+        }
+    }
+
     #[tokio::test]
     async fn w4_observer_publication_fences_armed_stop() {
         let (fixture, _temp) = Fixture::new().with_observer_publication().await;
@@ -2186,10 +2325,94 @@ pub(super) mod tests {
         ));
         observer.view.take();
 
+        for (request, write_prefix) in [
+            (list.clone(), false),
+            (list.clone(), true),
+            (attach.clone(), false),
+            (attach.clone(), true),
+        ] {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            timeout_at(deadline, async {
+                let (phone_stream, host_stream) = duplex(256);
+                let write = Arc::new(Mutex::new(None));
+                let stream = PeerTransport::new(PausedReplyStream {
+                    stream: host_stream,
+                    write: write.clone(),
+                });
+                let authority = fixture.clone();
+                let served = tokio::spawn(async move {
+                    let identity =
+                        load_or_create_identity(&Identity(Slot::HostStatic, 1), Slot::HostStatic)
+                            .unwrap();
+                    let probe = stream.admission_probe();
+                    let channel = Channel::handshake(stream, Role::Host, &identity)
+                        .await
+                        .unwrap();
+                    serve(
+                        channel,
+                        probe,
+                        Some(authority),
+                        || RuntimeAdmission::Approved,
+                        || true,
+                    )
+                    .await
+                });
+                let identity =
+                    load_or_create_identity(&Identity(Slot::PhoneStatic, 2), Slot::PhoneStatic)
+                        .unwrap();
+                let mut phone = Channel::handshake(phone_stream, Role::Phone, &identity)
+                    .await
+                    .unwrap();
+                assert_inventory(
+                    exchange(&mut phone, list.clone()).await,
+                    ManagedState::Running,
+                    Some(target.runtime_id),
+                );
+                let (reached, parked) = oneshot::channel();
+                let (resume, release) = oneshot::channel();
+                *write.lock().unwrap() = Some(PausedReplyWrite {
+                    write_prefix,
+                    reached: Some(reached),
+                    resume: release,
+                });
+
+                phone.send_observer(request).await.unwrap();
+                parked.await.unwrap();
+                assert!(engine.wifi_runtime_lane_available(runtime_id));
+                let pending = StopIdentity {
+                    mutation_id: Uuid::new_v4(),
+                    ..stop
+                };
+                let dispatch = engine
+                    .arm_wifi_observer_stop_fixture(
+                        catalog,
+                        pending,
+                        witness.clone(),
+                        &admitted,
+                        deadline,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                resume.send(()).unwrap();
+                let expected = if write_prefix {
+                    WireError::Io
+                } else {
+                    WireError::Closed
+                };
+                assert_eq!(phone.next_observer_message().await, Err(expected));
+                assert_eq!(served.await.unwrap(), Err(WireError::Io));
+                assert!(dispatch.abandon().await.unwrap());
+            })
+            .await
+            .expect("Stop did not fence the parked observer reply");
+        }
+
         let stopped = StopIdentity {
             mutation_id: Uuid::new_v4(),
             ..stop
         };
+        let deadline = Instant::now() + Duration::from_secs(8);
         let lane = engine.hold_runtime_lane_fixture(runtime_id).await;
         assert!(
             catalog
