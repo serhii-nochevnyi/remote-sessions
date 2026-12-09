@@ -16,11 +16,10 @@ use remote_sessions_protocol::wifi_wire::{
     ManagedSession, ManagedTarget, ObserverEvent, ObserverMessage, ObserverScope, ObserverStatus,
     WireError,
 };
-#[cfg(target_os = "macos")]
-use std::{cell::Cell, net::SocketAddr, os::fd::AsRawFd};
 use std::{
+    cell::Cell,
     fs,
-    future::pending,
+    future::{pending, poll_fn},
     io::{self, ErrorKind, Read},
     path::PathBuf,
     pin::Pin,
@@ -31,6 +30,8 @@ use std::{
     task::{Context as TaskContext, Poll, Waker},
     time::Duration,
 };
+#[cfg(target_os = "macos")]
+use std::{net::SocketAddr, os::fd::AsRawFd};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{mpsc, oneshot, watch},
@@ -212,6 +213,10 @@ pub(super) trait ObserverAuthority: Send + Sync + 'static {
 
     fn writer_submission(&self) -> Option<&Arc<Mutex<()>>>;
 
+    fn attachment_revocation(&self) -> Option<&tokio::sync::RwLock<()>> {
+        None
+    }
+
     #[cfg(target_os = "macos")]
     fn attachment_listener_generation(&self) -> Option<Uuid> {
         None
@@ -343,6 +348,10 @@ impl ObserverAuthority for InstalledObserver {
         self.listener.as_ref().map(|listener| &listener.submission)
     }
 
+    fn attachment_revocation(&self) -> Option<&tokio::sync::RwLock<()>> {
+        self.listener.as_ref().map(|listener| &listener.revocation)
+    }
+
     #[cfg(target_os = "macos")]
     fn attachment_listener_generation(&self) -> Option<Uuid> {
         self.listener_live()
@@ -405,18 +414,13 @@ fn attachment_socket_generation(descriptor: i32) -> Option<u64> {
 }
 
 #[cfg(target_os = "macos")]
-tokio::task_local! {
-    // @invariant: Sample the socket that publishes ViewAttached through the encrypted channel.
-    static ATTACHMENT_SOCKET: Cell<Option<AttachmentSocket>>;
-}
-
-#[cfg(target_os = "macos")]
 struct NativeAttachment(serde_json::Value);
 
 #[cfg(target_os = "macos")]
 impl NativeAttachment {
     fn published(
-        view: &View,
+        target: ManagedTarget,
+        scope: ObserverScope,
         connection: [u8; 32],
         listener: Uuid,
         socket: AttachmentSocket,
@@ -428,10 +432,10 @@ impl NativeAttachment {
             Uuid::from_slice(&connection[16..]).unwrap().simple(),
         );
         let attachment = Self(serde_json::json!({
-            "session_id": Uuid::from_bytes(view.target.session_id).simple().to_string(),
-            "runtime_id": Uuid::from_bytes(view.target.runtime_id).simple().to_string(),
-            "view_id": Uuid::from_bytes(view.scope.view_id).simple().to_string(),
-            "attachment_epoch": Uuid::from_bytes(view.scope.epoch).simple().to_string(),
+            "session_id": Uuid::from_bytes(target.session_id).simple().to_string(),
+            "runtime_id": Uuid::from_bytes(target.runtime_id).simple().to_string(),
+            "view_id": Uuid::from_bytes(scope.view_id).simple().to_string(),
+            "attachment_epoch": Uuid::from_bytes(scope.epoch).simple().to_string(),
             "connection_id": connection_id,
             "native_listener_generation": listener.simple().to_string(),
             "endpoint": socket.endpoint.to_string(),
@@ -440,6 +444,8 @@ impl NativeAttachment {
             "socket_generation": format!("{:016x}", socket.generation),
         }));
         attachment.log("attached");
+        #[cfg(test)]
+        let _ = tests::NATIVE_ATTACHMENTS.try_with(|observed| observed.lock().unwrap().push(scope));
         attachment
     }
 
@@ -465,10 +471,24 @@ struct GridOutput {
     bytes: Vec<u8>,
 }
 
+enum ProducerState {
+    Live(Option<Waker>),
+    Retired,
+}
+
+impl ProducerState {
+    fn retire(&mut self) {
+        if let Self::Live(Some(writer)) = std::mem::replace(self, Self::Retired) {
+            writer.wake();
+        }
+    }
+}
+
 struct GridStream {
     generation: Uuid,
     submission: Option<Arc<Mutex<()>>>,
     overflow: Arc<AtomicBool>,
+    liveness: Arc<Mutex<ProducerState>>,
     output: mpsc::Receiver<GridOutput>,
     producer: JoinHandle<()>,
 }
@@ -546,6 +566,8 @@ impl GridStream {
         let generation = Uuid::new_v4();
         let overflow = Arc::new(AtomicBool::new(false));
         let saturated = overflow.clone();
+        let liveness = Arc::new(Mutex::new(ProducerState::Live(None)));
+        let live = liveness.clone();
         let fence = submission.clone();
         let producer = tokio::spawn(async move {
             let mut buffer = [0; MAX_OUTPUT_BYTES];
@@ -566,6 +588,7 @@ impl GridStream {
                             Ok(()) => {}
                             Err(mpsc::error::TrySendError::Full(_)) => {
                                 saturated.store(true, Ordering::Release);
+                                live.lock().unwrap().retire();
                                 break;
                             }
                             Err(mpsc::error::TrySendError::Closed(_)) => break,
@@ -582,6 +605,7 @@ impl GridStream {
             }
             {
                 let _submission = fence.as_ref().map(|lock| lock.lock().unwrap());
+                live.lock().unwrap().retire();
                 drop(sender);
             }
             drop(reader);
@@ -590,6 +614,7 @@ impl GridStream {
             generation,
             submission,
             overflow,
+            liveness,
             output,
             producer,
         }
@@ -598,6 +623,7 @@ impl GridStream {
 
 impl Drop for GridStream {
     fn drop(&mut self) {
+        self.liveness.lock().unwrap().retire();
         self.producer.abort();
     }
 }
@@ -613,6 +639,7 @@ struct Connection {
 struct ObserverReply {
     message: ObserverMessage,
     fences: Vec<WifiReplyFence>,
+    producer: Option<Arc<Mutex<ProducerState>>>,
 }
 
 impl ObserverReply {
@@ -626,7 +653,11 @@ impl ObserverReply {
             .collect();
         // @invariant: Acquire inventory retirement locks in Runtime ID order.
         fences.sort_unstable_by_key(|fence| fence.runtime_id);
-        Self { message, fences }
+        Self {
+            message,
+            fences,
+            producer: None,
+        }
     }
 }
 
@@ -635,6 +666,7 @@ impl From<ObserverMessage> for ObserverReply {
         Self {
             message,
             fences: Vec::new(),
+            producer: None,
         }
     }
 }
@@ -712,8 +744,7 @@ impl Connection {
                     Ok((view, fence)) => {
                         let scope = view.scope;
                         let TerminalSize { cols, rows } = view.proof.committed.size;
-                        self.view = Some(view);
-                        return Ok(ObserverReply::fenced(
+                        let mut reply = ObserverReply::fenced(
                             ObserverMessage::ViewAttached {
                                 target,
                                 scope,
@@ -721,7 +752,10 @@ impl Connection {
                                 rows,
                             },
                             fence,
-                        ));
+                        );
+                        reply.producer = Some(view.grid.liveness.clone());
+                        self.view = Some(view);
+                        return Ok(reply);
                     }
                     Err(_) => status(None, ObserverStatus::Unavailable),
                 }
@@ -759,9 +793,9 @@ impl Connection {
         &mut self,
         authority: &impl ObserverAuthority,
         output: Option<GridOutput>,
-    ) -> Result<(Option<ObserverMessage>, Option<ObserverMessage>), WireError> {
+    ) -> Result<(Option<ObserverReply>, Option<ObserverReply>), WireError> {
         if output.is_none() {
-            return Ok((Some(self.retire_view()?), None));
+            return Ok((Some(self.retire_view()?.into()), None));
         }
         self.geometry_output(authority, output).await
     }
@@ -792,7 +826,7 @@ impl Connection {
     async fn reconcile_geometry(
         &mut self,
         authority: &impl ObserverAuthority,
-    ) -> Result<Option<ObserverMessage>, WireError> {
+    ) -> Result<Option<ObserverReply>, WireError> {
         Ok(self.geometry_output(authority, None).await?.0)
     }
 
@@ -800,7 +834,7 @@ impl Connection {
         &mut self,
         authority: &impl ObserverAuthority,
         output: Option<GridOutput>,
-    ) -> Result<(Option<ObserverMessage>, Option<ObserverMessage>), WireError> {
+    ) -> Result<(Option<ObserverReply>, Option<ObserverReply>), WireError> {
         let view = self.view.as_mut().ok_or(WireError::Closed)?;
         let deadline = Instant::now() + HISTORY_PAGE_BUDGET;
         if !view.grid.overflow.load(Ordering::Acquire)
@@ -825,11 +859,14 @@ impl Connection {
                             && output.committed == fresh.committed
                     })
                     .map(|output| {
-                        Ok::<_, WireError>(ObserverMessage::TerminalOutput {
-                            scope: view.scope,
-                            sequence: view.next_sequence()?,
-                            bytes: output.bytes,
-                        })
+                        Ok::<_, WireError>(ObserverReply::fenced(
+                            ObserverMessage::TerminalOutput {
+                                scope: view.scope,
+                                sequence: view.next_sequence()?,
+                                bytes: output.bytes,
+                            },
+                            fence,
+                        ))
                     })
                     .transpose()?;
                 return Ok((None, bytes));
@@ -838,7 +875,7 @@ impl Connection {
                 .as_ref()
                 .map_or(WifiPublication::Output, WifiPublication::Redraw);
             if fresh.committed.revision > view.proof.committed.revision
-                && let Ok(Ok((open, _fence))) =
+                && let Ok(Ok((open, redraw_fence))) =
                     timeout_at(deadline, open_verified(authority, view.target, redraw)).await
                 && view.proof.same_target(&open.proof)
                 && (open.proof.committed == fresh.committed
@@ -857,18 +894,21 @@ impl Connection {
                     view.client = open.client;
                     view.proof = open.proof;
                     return Ok((
-                        Some(ObserverMessage::ViewGeometry {
-                            scope: view.scope,
-                            sequence: view.next_sequence()?,
-                            cols,
-                            rows,
-                        }),
+                        Some(ObserverReply::fenced(
+                            ObserverMessage::ViewGeometry {
+                                scope: view.scope,
+                                sequence: view.next_sequence()?,
+                                cols,
+                                rows,
+                            },
+                            redraw_fence,
+                        )),
                         None,
                     ));
                 }
             }
         }
-        Ok((Some(self.retire_view()?), None))
+        Ok((Some(self.retire_view()?.into()), None))
     }
 }
 
@@ -923,11 +963,54 @@ fn status(scope: Option<ObserverScope>, status: ObserverStatus) -> ObserverMessa
 pub(super) struct PeerTransport<S>(Arc<Mutex<TransportRead<S>>>);
 
 tokio::task_local! {
-    static REPLY_FENCES: Vec<WifiReplyFence>;
+    static REPLY_WRITE: ReplyWrite;
+}
+
+struct ReplyWrite {
+    fences: Vec<WifiReplyFence>,
+    initial: Option<InitialReplyWrite>,
+    #[cfg(test)]
+    kind: std::mem::Discriminant<ObserverMessage>,
+}
+
+struct InitialReplyWrite {
+    producer: Arc<Mutex<ProducerState>>,
+    remaining: Cell<Option<usize>>,
+    defer_flush: Cell<bool>,
+    #[cfg(target_os = "macos")]
+    native: Option<NativeAttachWrite>,
+}
+
+#[cfg(target_os = "macos")]
+struct NativeAttachWrite {
+    target: ManagedTarget,
+    scope: ObserverScope,
+    connection: [u8; 32],
+    listener: Uuid,
+    witness: Cell<Option<NativeAttachment>>,
+}
+
+impl InitialReplyWrite {
+    fn accept(&self, bytes: &[u8], count: usize) -> bool {
+        // @contract: Channel writes the two-byte frame length before the ciphertext.
+        let remaining = self
+            .remaining
+            .get()
+            .unwrap_or_else(|| 2 + usize::from(u16::from_be_bytes([bytes[0], bytes[1]])))
+            - count;
+        self.remaining.set(Some(remaining));
+        if remaining == 0 {
+            self.defer_flush.set(true);
+        }
+        remaining == 0
+    }
 }
 
 pub(super) trait PeerStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {
     fn probe_read(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<Option<u8>>>;
+
+    #[cfg(test)]
+    fn report_pending_write(&self) {}
 
     #[cfg(target_os = "macos")]
     fn attachment_socket(&self) -> Option<AttachmentSocket> {
@@ -1066,29 +1149,50 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         let mut transport = self.0.lock().unwrap();
-        #[cfg(target_os = "macos")]
-        let _ = ATTACHMENT_SOCKET.try_with(|sample| {
-            if sample.get().is_none() {
-                sample.set(transport.stream.attachment_socket());
-            }
-        });
-        // @invariant: Each nonblocking write poll is ordered against both Stop
-        // retirement and a committed geometry revision. A prepared attach or
-        // inventory frame is rejected once its proof is stale.
-        match REPLY_FENCES.try_with(|fences| {
-            let _publication_guards: Vec<_> = fences
+        // @invariant: Hold Runtime and producer admission only across a single nonblocking write.
+        match REPLY_WRITE.try_with(|reply| {
+            let Some(_runtime) = reply
+                .fences
                 .iter()
-                .map(|fence| fence.publication.lock().unwrap())
-                .collect();
-            let guards: Vec<_> = fences.iter().map(WifiReplyFence::lock_retirement).collect();
-            if guards.iter().any(|retired| **retired)
-                || fences
-                    .iter()
-                    .any(|fence| fence.revision.load(Ordering::Acquire) != fence.expected_revision)
+                .map(WifiReplyFence::admit)
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Poll::Ready(Err(io::Error::from(ErrorKind::BrokenPipe)));
+            };
+            let mut producer = reply
+                .initial
+                .as_ref()
+                .map(|initial| initial.producer.lock().unwrap());
+            if matches!(producer.as_deref(), Some(ProducerState::Retired))
+                || (producer.is_some() && matches!(transport.probe(), ReadState::Closed))
             {
                 return Poll::Ready(Err(io::Error::from(ErrorKind::BrokenPipe)));
             }
-            Pin::new(&mut transport.stream).poll_write(cx, bytes)
+            let result = Pin::new(&mut transport.stream).poll_write(cx, bytes);
+            if let Some(ProducerState::Live(writer)) = producer.as_deref_mut() {
+                *writer = result.is_pending().then(|| cx.waker().clone());
+            }
+            #[cfg(test)]
+            if result.is_pending() {
+                transport.stream.report_pending_write();
+            }
+            if let (Some(initial), Poll::Ready(Ok(count))) = (&reply.initial, &result)
+                && initial.accept(bytes, *count)
+            {
+                #[cfg(target_os = "macos")]
+                if let Some(native) = &initial.native
+                    && let Some(socket) = transport.stream.attachment_socket()
+                {
+                    native.witness.set(Some(NativeAttachment::published(
+                        native.target,
+                        native.scope,
+                        native.connection,
+                        native.listener,
+                        socket,
+                    )));
+                }
+            }
+            result
         }) {
             Ok(result) => result,
             Err(_) => Pin::new(&mut transport.stream).poll_write(cx, bytes),
@@ -1096,6 +1200,19 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        // @invariant: The initial attach releases listener admission before touching socket flush.
+        if REPLY_WRITE
+            .try_with(|reply| {
+                reply
+                    .initial
+                    .as_ref()
+                    .is_some_and(|initial| initial.defer_flush.replace(false))
+            })
+            .unwrap_or(false)
+        {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
         Pin::new(&mut self.0.lock().unwrap().stream).poll_flush(cx)
     }
 
@@ -1232,7 +1349,7 @@ pub(super) async fn serve<S: PeerStream>(
                                 let (current, retired, reply) =
                                     settled.map_err(|_| WireError::Closed)?;
                                 connection = current;
-                                break (retired?, Some(reply?));
+                                break (retired?.map(ObserverReply::from), Some(reply?));
                             }
                             ObserverEvent::Message(message) if queued.is_none() => {
                                 queued = Some(message);
@@ -1251,8 +1368,7 @@ pub(super) async fn serve<S: PeerStream>(
                 }
             }
             ObserverEvent::Ready(ViewEvent::Output(bytes)) => {
-                let (preceding, reply) = connection.output(authority.as_ref(), bytes).await?;
-                (preceding, reply.map(ObserverReply::from))
+                connection.output(authority.as_ref(), bytes).await?
             }
             ObserverEvent::Ready(ViewEvent::CheckGeometry) => (
                 connection.reconcile_geometry(authority.as_ref()).await?,
@@ -1265,40 +1381,95 @@ pub(super) async fn serve<S: PeerStream>(
                 continue;
             }
         };
-        for ObserverReply { message, fences } in
-            preceding.into_iter().map(ObserverReply::from).chain(reply)
+        for ObserverReply {
+            message,
+            fences,
+            producer,
+        } in preceding.into_iter().chain(reply)
         {
             if !trusted() || admission() != RuntimeAdmission::Approved {
                 return Err(WireError::Closed);
             }
-            #[cfg(target_os = "macos")]
-            let attaching = matches!(message, ObserverMessage::ViewAttached { .. });
-            let send = REPLY_FENCES.scope(fences, channel.send_observer(message));
-            #[cfg(target_os = "macos")]
-            if attaching
-                && let Some(listener) = authority.attachment_listener_generation()
-                && let Some(view) = &mut connection.view
-            {
-                let socket = ATTACHMENT_SOCKET
-                    .scope(Cell::new(None), async {
-                        send.await?;
-                        Ok::<_, WireError>(ATTACHMENT_SOCKET.with(Cell::get))
+            let initial = producer.map(|producer| InitialReplyWrite {
+                producer,
+                remaining: Cell::new(None),
+                defer_flush: Cell::new(false),
+                #[cfg(target_os = "macos")]
+                native: match &message {
+                    ObserverMessage::ViewAttached { target, scope, .. } => authority
+                        .attachment_listener_generation()
+                        .map(|listener| NativeAttachWrite {
+                            target: *target,
+                            scope: *scope,
+                            connection: connection.peer.epoch,
+                            listener,
+                            witness: Cell::new(None),
+                        }),
+                    _ => None,
+                },
+            });
+            let write = ReplyWrite {
+                fences,
+                initial,
+                #[cfg(test)]
+                kind: std::mem::discriminant(&message),
+            };
+            REPLY_WRITE
+                .scope(write, async {
+                    let mut send = std::pin::pin!(channel.send_observer(message));
+                    poll_fn(|cx| {
+                        let checking_initial = REPLY_WRITE.with(|reply| {
+                            reply
+                                .initial
+                                .as_ref()
+                                .is_some_and(|initial| initial.remaining.get() != Some(0))
+                        });
+                        // @invariant: Revocation and ciphertext handoff are ordered per poll.
+                        let revocation = authority
+                            .attachment_revocation()
+                            .filter(|_| checking_initial)
+                            .map(tokio::sync::RwLock::try_read)
+                            .transpose();
+                        let Ok(_revocation) = revocation else {
+                            return Poll::Ready(Err(WireError::Closed));
+                        };
+                        let _submission = if checking_initial {
+                            let submission = authority
+                                .writer_submission()
+                                .map(|lock| lock.lock().unwrap());
+                            if !trusted() || admission() != RuntimeAdmission::Approved {
+                                return Poll::Ready(Err(WireError::Closed));
+                            }
+                            #[cfg(target_os = "macos")]
+                            if REPLY_WRITE.with(|reply| {
+                                reply
+                                    .initial
+                                    .as_ref()
+                                    .and_then(|initial| initial.native.as_ref())
+                                    .is_some_and(|native| {
+                                        authority.attachment_listener_generation()
+                                            != Some(native.listener)
+                                    })
+                            }) {
+                                return Poll::Ready(Err(WireError::Closed));
+                            }
+                            submission
+                        } else {
+                            None
+                        };
+                        send.as_mut().poll(cx)
                     })
                     .await?;
-                if let Some(socket) = socket
-                    && trusted()
-                    && authority.attachment_listener_generation() == Some(listener)
-                {
-                    view._native_attachment = Some(NativeAttachment::published(
-                        view,
-                        connection.peer.epoch,
-                        listener,
-                        socket,
-                    ));
-                }
-                continue;
-            }
-            send.await?;
+                    #[cfg(target_os = "macos")]
+                    if let Some(view) = &mut connection.view
+                        && let Some(witness) = REPLY_WRITE
+                            .with(|reply| reply.initial.as_ref()?.native.as_ref()?.witness.take())
+                    {
+                        view._native_attachment = Some(witness);
+                    }
+                    Ok::<_, WireError>(())
+                })
+                .await?;
         }
     }
 }
@@ -1320,8 +1491,10 @@ pub(super) mod tests {
     use super::*;
     use crate::{
         catalog::{StopDisposition, StopWitness, WifiPeerStore},
-        engine::tests::wifi_history_catalog_fixture,
-        model::{ResizeEpoch, ResizeIntent, StopIdentity},
+        engine::{WifiResizeFixture, tests::wifi_history_catalog_fixture},
+        model::{
+            Request, ResizeEpoch, ResizeIntent, ResizeResult, Response, StopIdentity, TerminalView,
+        },
         w4_review_gate::tests::{activate, fixture_gate},
         wifi_listener::{Connections, ListenerControl},
         wifi_pairing::{Pairing, respond_observer},
@@ -1414,11 +1587,14 @@ pub(super) mod tests {
         client_start: Arc<AtomicUsize>,
         committed_grid: Mutex<CommittedGeometry>,
         reads: Arc<AtomicUsize>,
+        phone_eof: Arc<AtomicBool>,
         views: Mutex<FixtureViews>,
         writer: Option<Arc<Engine>>,
         writer_publication: Option<InstalledObserver>,
         observer_publication: Option<(Engine, CatalogLane)>,
         listener: Arc<ListenerControl>,
+        #[cfg(target_os = "macos")]
+        attachment_listener: Option<Uuid>,
     }
 
     #[derive(Default)]
@@ -1526,12 +1702,16 @@ pub(super) mod tests {
     struct FixtureReader {
         output: fixture_channel::Receiver<Vec<u8>>,
         reads: Arc<AtomicUsize>,
+        eof: Arc<AtomicBool>,
         _attachment: PhoneAttachment,
         _slave: Box<dyn portable_pty::SlavePty + Send>,
     }
 
     impl Read for FixtureReader {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.eof.load(Ordering::Acquire) {
+                return Ok(0);
+            }
             match self.output.try_recv() {
                 Ok(bytes) => {
                     buf[..bytes.len()].copy_from_slice(&bytes);
@@ -1618,11 +1798,14 @@ pub(super) mod tests {
                 client_start: Arc::new(AtomicUsize::new(5)),
                 committed_grid: Mutex::new(INITIAL_GRID),
                 reads: Arc::new(AtomicUsize::new(0)),
+                phone_eof: Arc::new(AtomicBool::new(false)),
                 views: Mutex::default(),
                 writer: None,
                 writer_publication: None,
                 observer_publication: None,
                 listener: Arc::new(ListenerControl::new(None)),
+                #[cfg(target_os = "macos")]
+                attachment_listener: None,
             }))
         }
 
@@ -1649,6 +1832,13 @@ pub(super) mod tests {
             let engine = Engine::new("unused-tmux".into(), "unused-socket".into())
                 .with_wifi_observer_fixture(&state.proof);
             state.observer_publication = Some((engine, catalog));
+            let gate = fixture_gate();
+            activate(&gate, Uuid::new_v4(), Instant::now());
+            state.listener = Arc::new(ListenerControl::new(Some(gate)));
+            #[cfg(target_os = "macos")]
+            {
+                state.attachment_listener = Some(Uuid::new_v4());
+            }
             state.client_start.store(
                 wifi_client_start(std::process::id()).unwrap() as usize,
                 Ordering::SeqCst,
@@ -1774,6 +1964,7 @@ pub(super) mod tests {
             let reader = FixtureReader {
                 output: receive,
                 reads: self.0.reads.clone(),
+                eof: self.0.phone_eof.clone(),
                 _attachment: PhoneAttachment(self.clone(), id),
                 _slave: pair.slave,
             };
@@ -1894,6 +2085,17 @@ pub(super) mod tests {
 
         fn writer_submission(&self) -> Option<&Arc<Mutex<()>>> {
             Some(&self.0.listener.submission)
+        }
+
+        fn attachment_revocation(&self) -> Option<&tokio::sync::RwLock<()>> {
+            Some(&self.0.listener.revocation)
+        }
+
+        #[cfg(target_os = "macos")]
+        fn attachment_listener_generation(&self) -> Option<Uuid> {
+            self.0
+                .attachment_listener
+                .filter(|_| self.0.listener.runtime_live())
         }
     }
 
@@ -2132,6 +2334,30 @@ pub(super) mod tests {
         }
     }
 
+    impl Connection {
+        async fn output_messages(
+            &mut self,
+            authority: &impl ObserverAuthority,
+            output: Option<GridOutput>,
+        ) -> Result<(Option<ObserverMessage>, Option<ObserverMessage>), WireError> {
+            let (preceding, reply) = self.output(authority, output).await?;
+            Ok((
+                preceding.map(|reply| reply.message),
+                reply.map(|reply| reply.message),
+            ))
+        }
+
+        async fn reconcile_geometry_message(
+            &mut self,
+            authority: &impl ObserverAuthority,
+        ) -> Result<Option<ObserverMessage>, WireError> {
+            Ok(self
+                .reconcile_geometry(authority)
+                .await?
+                .map(|reply| reply.message))
+        }
+    }
+
     fn publication_connection(retired: watch::Receiver<()>) -> Connection {
         Connection {
             peer: ControlPeer {
@@ -2145,15 +2371,50 @@ pub(super) mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    tokio::task_local! {
+        pub(super) static NATIVE_ATTACHMENTS: Arc<Mutex<Vec<ObserverScope>>>;
+    }
+
+    struct PausedFrame {
+        accepted: usize,
+        full_length: usize,
+        kind: Option<std::mem::Discriminant<ObserverMessage>>,
+    }
+
     struct PausedReplyWrite {
-        write_prefix: bool,
-        reached: Option<oneshot::Sender<()>>,
-        resume: oneshot::Receiver<()>,
+        pause_after: usize,
+        frame: PausedFrame,
+        peer_eof: bool,
+        reached: Option<oneshot::Sender<PausedFrame>>,
+        resume: Option<oneshot::Receiver<()>>,
+    }
+
+    type ReplyGate = Arc<Mutex<Option<PausedReplyWrite>>>;
+
+    fn pause_reply(
+        write: &ReplyGate,
+        pause_after: usize,
+    ) -> (oneshot::Receiver<PausedFrame>, oneshot::Sender<()>) {
+        let (reached, parked) = oneshot::channel();
+        let (resume, release) = oneshot::channel();
+        *write.lock().unwrap() = Some(PausedReplyWrite {
+            pause_after,
+            frame: PausedFrame {
+                accepted: 0,
+                full_length: 0,
+                kind: None,
+            },
+            peer_eof: false,
+            reached: Some(reached),
+            resume: Some(release),
+        });
+        (parked, resume)
     }
 
     struct PausedReplyStream {
         stream: DuplexStream,
-        write: Arc<Mutex<Option<PausedReplyWrite>>>,
+        write: ReplyGate,
     }
 
     impl AsyncRead for PausedReplyStream {
@@ -2173,25 +2434,33 @@ pub(super) mod tests {
             bytes: &[u8],
         ) -> Poll<io::Result<usize>> {
             let stream = self.get_mut();
-            {
-                let mut write = stream.write.lock().unwrap();
-                if let Some(pause) = write.as_mut() {
-                    if pause.write_prefix && !bytes.is_empty() {
-                        let written = std::task::ready!(
-                            Pin::new(&mut stream.stream).poll_write(cx, &bytes[..1])
-                        )?;
-                        pause.write_prefix = false;
-                        return Poll::Ready(Ok(written));
+            let mut write = stream.write.lock().unwrap();
+            let Some(pause) = write.as_mut() else {
+                return Pin::new(&mut stream.stream).poll_write(cx, bytes);
+            };
+            if pause.frame.full_length == 0 {
+                assert_eq!(bytes.len(), 2);
+                pause.frame.full_length = 2 + usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
+                pause.frame.kind = REPLY_WRITE.try_with(|reply| reply.kind).ok();
+            }
+            let mut limit = bytes.len();
+            if let Some(release) = pause.resume.as_mut() {
+                if pause.frame.accepted == pause.pause_after {
+                    match Pin::new(release).poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok(())) => pause.resume = None,
+                        Poll::Ready(Err(_)) => {
+                            return Poll::Ready(Err(ErrorKind::BrokenPipe.into()));
+                        }
                     }
-                    if let Some(reached) = pause.reached.take() {
-                        reached.send(()).unwrap();
-                    }
-                    std::task::ready!(std::future::Future::poll(Pin::new(&mut pause.resume), cx))
-                        .unwrap();
-                    write.take();
+                } else {
+                    limit = limit.min(pause.pause_after - pause.frame.accepted);
                 }
             }
-            Pin::new(&mut stream.stream).poll_write(cx, bytes)
+            let count =
+                std::task::ready!(Pin::new(&mut stream.stream).poll_write(cx, &bytes[..limit]))?;
+            pause.frame.accepted += count;
+            Poll::Ready(Ok(count))
         }
 
         fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
@@ -2207,15 +2476,85 @@ pub(super) mod tests {
     }
 
     impl PeerStream for PausedReplyStream {
+        fn report_pending_write(&self) {
+            if let Some(pause) = self.write.lock().unwrap().as_mut()
+                && pause.frame.accepted == pause.pause_after
+                && let Some(reached) = pause.reached.take()
+            {
+                let _ = reached.send(PausedFrame {
+                    accepted: pause.frame.accepted,
+                    full_length: pause.frame.full_length,
+                    kind: pause.frame.kind,
+                });
+            }
+        }
+
         fn probe_read(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<Option<u8>>> {
+            if self
+                .write
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|pause| pause.peer_eof)
+            {
+                return Poll::Ready(Ok(None));
+            }
             self.stream.probe_read(cx)
+        }
+
+        #[cfg(target_os = "macos")]
+        fn attachment_socket(&self) -> Option<AttachmentSocket> {
+            Some(AttachmentSocket {
+                descriptor: 12,
+                endpoint: "127.0.0.1:49152".parse().unwrap(),
+                peer_port: 49153,
+                generation: 1,
+            })
         }
     }
 
-    #[tokio::test]
-    async fn w4_observer_publication_fences_armed_stop() {
-        let (fixture, _temp) = Fixture::new().with_observer_publication().await;
-        let (engine, catalog) = fixture.0.observer_publication.as_ref().unwrap();
+    struct PausedObserver {
+        phone: Channel<DuplexStream>,
+        served: JoinHandle<Result<(), WireError>>,
+        write: ReplyGate,
+        #[cfg(target_os = "macos")]
+        witnesses: Arc<Mutex<Vec<ObserverScope>>>,
+    }
+
+    async fn paused_observer(fixture: &Fixture) -> PausedObserver {
+        let (phone_stream, host_stream) = duplex(256);
+        let write = Arc::new(Mutex::new(None));
+        let stream = PausedReplyStream {
+            stream: host_stream,
+            write: write.clone(),
+        };
+        let authority = fixture.clone();
+        let generation = fixture.0.listener.clone();
+        let pairing = Arc::new(Pairing::new(WifiPeerStore::memory()));
+        let paired_host = pairing.clone();
+        let serve = async move {
+            let identity =
+                load_or_create_identity(&Identity(Slot::HostStatic, 1), Slot::HostStatic).unwrap();
+            respond_observer(stream, &identity, paired_host, generation, Some(authority)).await
+        };
+        #[cfg(target_os = "macos")]
+        let witnesses = Arc::new(Mutex::new(Vec::new()));
+        #[cfg(target_os = "macos")]
+        let serve = NATIVE_ATTACHMENTS.scope(witnesses.clone(), serve);
+        let served = tokio::spawn(serve);
+        let mut phone = fixture_phone(phone_stream, PinStatus::NeedsHostPin).await;
+        approve_fixture_phone(&mut phone, &pairing).await;
+        PausedObserver {
+            phone,
+            served,
+            write,
+            #[cfg(target_os = "macos")]
+            witnesses,
+        }
+    }
+
+    async fn stop_fixture_identity(fixture: &Fixture) -> (StopIdentity, StopWitness) {
+        let (_, catalog) = fixture.0.observer_publication.as_ref().unwrap();
         let target = fixture.0.target;
         let runtime_id = Uuid::from_bytes(target.runtime_id);
         let session_id = Uuid::from_bytes(target.session_id);
@@ -2231,17 +2570,450 @@ pub(super) mod tests {
             })
             .await
             .unwrap();
-        let witness = StopWitness {
-            agent_epoch: Uuid::new_v4(),
-            generation: fixture.0.proof.server,
-            terminal: fixture.0.proof.terminal.clone(),
-            attempt: Some(attempt),
+        (
+            StopIdentity {
+                mutation_id: Uuid::new_v4(),
+                session_id,
+                runtime_id,
+            },
+            StopWitness {
+                agent_epoch: Uuid::new_v4(),
+                generation: fixture.0.proof.server,
+                terminal: fixture.0.proof.terminal.clone(),
+                attempt: Some(attempt),
+            },
+        )
+    }
+
+    struct MacResize {
+        terminal: TerminalView,
+        token: Uuid,
+        sequence: u64,
+    }
+
+    impl MacResize {
+        async fn acquire(fixture: &Fixture) -> Self {
+            let (engine, _) = fixture.0.observer_publication.as_ref().unwrap();
+            let terminal = engine.wifi_terminal_view(&fixture.0.proof.terminal, Uuid::new_v4());
+            let Response::TerminalControl { token, .. } = engine
+                .handle(
+                    Request::AcquireTerminal {
+                        terminal: terminal.clone(),
+                    },
+                    None,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("Mac did not acquire resize authority");
+            };
+            Self {
+                terminal,
+                token,
+                sequence: 0,
+            }
+        }
+
+        async fn resize(
+            &mut self,
+            fixture: &Fixture,
+            size: TerminalSize,
+            outcome: WifiResizeFixture,
+        ) -> ResizeResult {
+            let (engine, _) = fixture.0.observer_publication.as_ref().unwrap();
+            engine.set_wifi_resize_fixture(outcome);
+            let Response::Resize { resize } = engine
+                .handle(
+                    Request::ResizeTerminal {
+                        terminal: self.terminal.clone(),
+                        token: self.token,
+                        sequence: self.sequence,
+                        size,
+                    },
+                    None,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("Mac did not receive a resize disposition");
+            };
+            self.sequence += 1;
+            *fixture.0.committed_grid.lock().unwrap() = engine.wifi_observer_grid_fixture();
+            resize
+        }
+    }
+
+    #[tokio::test]
+    async fn w4_observer_grid_handoff() {
+        let resized = TerminalSize { cols: 90, rows: 27 };
+        let newest = TerminalSize {
+            cols: 100,
+            rows: 31,
         };
-        let stop = StopIdentity {
-            mutation_id: Uuid::new_v4(),
-            session_id,
-            runtime_id,
-        };
+        for (geometry, resize) in [
+            (false, Some(WifiResizeFixture::Committed)),
+            (true, Some(WifiResizeFixture::Committed)),
+            (false, Some(WifiResizeFixture::UncertainReadback)),
+            (false, Some(WifiResizeFixture::DelayedReadback)),
+            (false, Some(WifiResizeFixture::Rejected)),
+            (false, None),
+        ] {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            timeout_at(deadline, async {
+                let (fixture, _temp) = Fixture::new().with_observer_publication().await;
+                let (engine, catalog) = fixture.0.observer_publication.as_ref().unwrap();
+                let target = fixture.0.target;
+                let runtime = Uuid::from_bytes(target.runtime_id);
+                let mut mac = MacResize::acquire(&fixture).await;
+                let PausedObserver {
+                    mut phone,
+                    served,
+                    write,
+                    ..
+                } = paused_observer(&fixture).await;
+                let scope = attach_phone(&mut phone, target).await;
+                let (parked, resume) = pause_reply(&write, 3);
+                if geometry {
+                    assert!(matches!(
+                        mac.resize(&fixture, resized, WifiResizeFixture::Committed)
+                            .await,
+                        ResizeResult::Committed { .. }
+                    ));
+                }
+                fixture.emit(target, b"old observer grid");
+                let PausedFrame {
+                    accepted,
+                    full_length,
+                    kind,
+                } = parked.await.unwrap();
+                assert!(accepted > 2 && accepted < full_length);
+                let expected = if geometry {
+                    ObserverMessage::ViewGeometry {
+                        scope,
+                        sequence: 1,
+                        cols: resized.cols,
+                        rows: resized.rows,
+                    }
+                } else {
+                    ObserverMessage::TerminalOutput {
+                        scope,
+                        sequence: 1,
+                        bytes: Vec::new(),
+                    }
+                };
+                assert_eq!(kind, Some(std::mem::discriminant(&expected)));
+                assert!(engine.wifi_runtime_lane_available(runtime));
+                let revision = engine.wifi_observer_grid_fixture().revision;
+
+                if let Some(resize) = resize {
+                    let result = mac.resize(&fixture, newest, resize).await;
+                    match resize {
+                        WifiResizeFixture::Committed => {
+                            let ResizeResult::Committed { status, .. } = result else {
+                                panic!("resize failed while the encrypted frame was pending");
+                            };
+                            assert_eq!(status.committed.revision, revision + 1);
+                            assert_eq!(engine.wifi_observer_grid_fixture(), status.committed);
+                        }
+                        WifiResizeFixture::UncertainReadback => {
+                            assert!(matches!(result, ResizeResult::Uncertain { .. }));
+                            assert_eq!(engine.wifi_observer_grid_fixture().revision, revision + 1);
+                        }
+                        WifiResizeFixture::DelayedReadback => {
+                            let ResizeResult::Uncertain { intent, .. } = result else {
+                                panic!("resize claimed a commitment before readback");
+                            };
+                            assert_eq!(engine.wifi_observer_grid_fixture().revision, revision);
+                            let (_live, retired) = watch::channel(());
+                            let mut candidate = publication_connection(retired);
+                            assert_eq!(
+                                candidate
+                                    .dispatch(
+                                        &fixture,
+                                        ObserverMessage::AttachObserver { target },
+                                        deadline,
+                                    )
+                                    .await
+                                    .unwrap(),
+                                status(None, ObserverStatus::Unavailable)
+                            );
+                            assert!(candidate.view.is_none());
+                            let settled = CommittedGeometry {
+                                size: newest,
+                                revision: revision + 1,
+                                intent: Some(intent),
+                            };
+                            let other_intent = CommittedGeometry {
+                                intent: Some(crate::model::ResizeIntent {
+                                    id: Uuid::new_v4(),
+                                    ..intent
+                                }),
+                                ..settled
+                            };
+                            engine.commit_wifi_observer_grid_fixture(other_intent).await;
+                            *fixture.0.committed_grid.lock().unwrap() = other_intent;
+                            assert_eq!(
+                                candidate
+                                    .dispatch(
+                                        &fixture,
+                                        ObserverMessage::AttachObserver { target },
+                                        deadline,
+                                    )
+                                    .await
+                                    .unwrap(),
+                                status(None, ObserverStatus::Unavailable)
+                            );
+                            assert!(candidate.view.is_none());
+                            engine.commit_wifi_observer_grid_fixture(settled).await;
+                            *fixture.0.committed_grid.lock().unwrap() = settled;
+                            assert!(matches!(
+                                candidate.dispatch(
+                                    &fixture,
+                                    ObserverMessage::AttachObserver { target },
+                                    deadline,
+                                ).await.unwrap(),
+                                ObserverMessage::ViewAttached { cols, rows, .. }
+                                    if TerminalSize { cols, rows } == newest
+                            ));
+                        }
+                        WifiResizeFixture::Rejected => {
+                            assert!(matches!(result, ResizeResult::Rejected { .. }));
+                            assert_eq!(engine.wifi_observer_grid_fixture().revision, revision);
+                            let (_live, retired) = watch::channel(());
+                            let mut candidate = publication_connection(retired);
+                            assert!(matches!(
+                                candidate.dispatch(
+                                    &fixture,
+                                    ObserverMessage::AttachObserver { target },
+                                    deadline,
+                                ).await.unwrap(),
+                                ObserverMessage::ViewAttached { cols, rows, .. }
+                                    if TerminalSize { cols, rows } == GRID
+                            ));
+                        }
+                    }
+                } else {
+                    let (stop, witness) = stop_fixture_identity(&fixture).await;
+                    let admission = engine.stops.admit().unwrap();
+                    let armed = engine
+                        .arm_wifi_observer_stop_fixture(
+                            catalog, stop, witness, &admission, deadline,
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(armed.abandon().await.unwrap());
+                }
+                assert_eq!(
+                    write.lock().unwrap().as_ref().unwrap().frame.accepted,
+                    accepted
+                );
+                resume.send(()).unwrap();
+                assert_eq!(served.await.unwrap(), Err(WireError::Io));
+                assert_eq!(
+                    write.lock().unwrap().as_ref().unwrap().frame.accepted,
+                    accepted
+                );
+                assert_eq!(phone.next_observer_message().await, Err(WireError::Io));
+                wait_until(|| fixture.cleanups().contains(&0)).await;
+            })
+            .await
+            .expect("observer grid fence did not reject the pending frame before its deadline");
+        }
+
+        timeout(Duration::from_secs(8), async {
+            let (fixture, _temp) = Fixture::new().with_observer_publication().await;
+            let target = fixture.0.target;
+            let mut mac = MacResize::acquire(&fixture).await;
+            let PausedObserver {
+                mut phone, served, ..
+            } = paused_observer(&fixture).await;
+            let scope = attach_phone(&mut phone, target).await;
+            assert!(matches!(
+                mac.resize(&fixture, resized, WifiResizeFixture::Committed)
+                    .await,
+                ResizeResult::Committed { .. }
+            ));
+            assert_eq!(
+                phone.next_observer_message().await,
+                Ok(ObserverMessage::ViewGeometry {
+                    scope,
+                    sequence: 1,
+                    cols: resized.cols,
+                    rows: resized.rows,
+                })
+            );
+            wait_until(|| fixture.cleanups() == [0]).await;
+            fixture.emit(target, b"fresh redraw");
+            expect_output(&mut phone, scope, 2, b"fresh redraw").await;
+            drop(phone);
+            assert_eq!(served.await.unwrap(), Err(WireError::Closed));
+        })
+        .await
+        .expect("new grid did not publish geometry before its redraw");
+    }
+
+    #[tokio::test]
+    async fn w4_observer_initial_attach_handoff() {
+        #[derive(Clone, Copy)]
+        enum Retirement {
+            ProducerEof,
+            Overflow,
+            PeerEof,
+            Revoking,
+        }
+
+        for cutoff in [0, 3] {
+            for retirement in [
+                Retirement::ProducerEof,
+                Retirement::Overflow,
+                Retirement::PeerEof,
+                Retirement::Revoking,
+            ] {
+                timeout(Duration::from_secs(8), async {
+                    let (fixture, _temp) = Fixture::new().with_observer_publication().await;
+                    let target = fixture.0.target;
+                    let mac = fixture.mac_view(target);
+                    let PausedObserver {
+                        mut phone,
+                        served,
+                        write,
+                        #[cfg(target_os = "macos")]
+                        witnesses,
+                    } = paused_observer(&fixture).await;
+                    let (parked, resume) = pause_reply(&write, cutoff);
+                    phone
+                        .send_observer(ObserverMessage::AttachObserver { target })
+                        .await
+                        .unwrap();
+                    let PausedFrame {
+                        accepted,
+                        full_length,
+                        ..
+                    } = parked.await.unwrap();
+                    assert_eq!(accepted, cutoff);
+                    assert!(accepted < full_length);
+                    assert!(fixture.0.views.lock().unwrap().phone.contains_key(&0));
+                    let _revoke = if matches!(retirement, Retirement::Revoking) {
+                        Some(fixture.0.listener.revocation.write().await)
+                    } else {
+                        None
+                    };
+                    let mut resume = Some(resume);
+                    match retirement {
+                        Retirement::ProducerEof => {
+                            fixture.0.phone_eof.store(true, Ordering::Release)
+                        }
+                        Retirement::Overflow => {
+                            let views = fixture.0.views.lock().unwrap();
+                            for _ in 0..=MAX_VIEW_OUTPUT_CHUNKS {
+                                views.phone[&0].send(b"queued".to_vec()).unwrap();
+                            }
+                        }
+                        Retirement::PeerEof => {
+                            write.lock().unwrap().as_mut().unwrap().peer_eof = true;
+                            resume.take().unwrap().send(()).unwrap();
+                        }
+                        Retirement::Revoking => resume.take().unwrap().send(()).unwrap(),
+                    }
+                    let send_error = if matches!(retirement, Retirement::Revoking) {
+                        WireError::Closed
+                    } else {
+                        WireError::Io
+                    };
+                    assert_eq!(served.await.unwrap(), Err(send_error));
+                    drop(resume);
+                    assert_eq!(
+                        write.lock().unwrap().as_ref().unwrap().frame.accepted,
+                        cutoff
+                    );
+                    let expected = if cutoff == 0 {
+                        WireError::Closed
+                    } else {
+                        WireError::Io
+                    };
+                    assert_eq!(phone.next_observer_message().await, Err(expected));
+                    wait_until(|| fixture.cleanups() == [0]).await;
+                    if matches!(retirement, Retirement::Overflow) {
+                        assert_eq!(
+                            fixture.0.reads.load(Ordering::SeqCst),
+                            MAX_VIEW_OUTPUT_CHUNKS + 1
+                        );
+                    }
+                    #[cfg(target_os = "macos")]
+                    assert!(witnesses.lock().unwrap().is_empty());
+                    assert!(fixture.0.views.lock().unwrap().phone.is_empty());
+                    fixture.emit(target, b"Mac still attached");
+                    assert_eq!(mac.1.try_recv().unwrap(), b"Mac still attached");
+                })
+                .await
+                .expect("retired initial attachment did not close the pending send");
+            }
+        }
+
+        timeout(Duration::from_secs(8), async {
+            let (fixture, _temp) = Fixture::new().with_observer_publication().await;
+            let target = fixture.0.target;
+            let runtime = Uuid::from_bytes(target.runtime_id);
+            let (engine, _) = fixture.0.observer_publication.as_ref().unwrap();
+            let PausedObserver {
+                mut phone,
+                served,
+                write,
+                #[cfg(target_os = "macos")]
+                witnesses,
+            } = paused_observer(&fixture).await;
+            let (parked, resume) = pause_reply(&write, 3);
+            phone
+                .send_observer(ObserverMessage::AttachObserver { target })
+                .await
+                .unwrap();
+            let PausedFrame {
+                accepted,
+                full_length,
+                ..
+            } = parked.await.unwrap();
+            assert!(accepted > 2 && accepted < full_length);
+            #[cfg(target_os = "macos")]
+            assert!(witnesses.lock().unwrap().is_empty());
+            resume.send(()).unwrap();
+            let ObserverMessage::ViewAttached {
+                target: attached,
+                scope,
+                cols,
+                rows,
+            } = phone.next_observer_message().await.unwrap()
+            else {
+                panic!("live producer did not publish ViewAttached");
+            };
+            assert_eq!(attached, target);
+            assert_eq!(TerminalSize { cols, rows }, GRID);
+            assert_eq!(
+                write.lock().unwrap().take().unwrap().frame.accepted,
+                full_length
+            );
+            #[cfg(target_os = "macos")]
+            assert_eq!(*witnesses.lock().unwrap(), [scope]);
+            assert!(engine.wifi_writer_fixture_unowned(runtime));
+            fixture.emit(target, b"read-only redraw");
+            expect_output(&mut phone, scope, 1, b"read-only redraw").await;
+            #[cfg(target_os = "macos")]
+            assert_eq!(*witnesses.lock().unwrap(), [scope]);
+            drop(phone);
+            assert_eq!(served.await.unwrap(), Err(WireError::Closed));
+            wait_until(|| fixture.cleanups() == [0]).await;
+        })
+        .await
+        .expect("live initial View or its redraw did not publish");
+    }
+
+    #[tokio::test]
+    async fn w4_observer_publication_fences_armed_stop() {
+        let (fixture, _temp) = Fixture::new().with_observer_publication().await;
+        let (engine, catalog) = fixture.0.observer_publication.as_ref().unwrap();
+        let target = fixture.0.target;
+        let runtime_id = Uuid::from_bytes(target.runtime_id);
+        let (stop, witness) = stop_fixture_identity(&fixture).await;
         let deadline = Instant::now() + Duration::from_secs(8);
         let list = ObserverMessage::ListManagedSessions { cursor: None };
         let attach = ObserverMessage::AttachObserver { target };
@@ -2355,48 +3127,18 @@ pub(super) mod tests {
         ] {
             let deadline = Instant::now() + Duration::from_secs(8);
             timeout_at(deadline, async {
-                let (phone_stream, host_stream) = duplex(256);
-                let write = Arc::new(Mutex::new(None));
-                let stream = PeerTransport::new(PausedReplyStream {
-                    stream: host_stream,
-                    write: write.clone(),
-                });
-                let authority = fixture.clone();
-                let served = tokio::spawn(async move {
-                    let identity =
-                        load_or_create_identity(&Identity(Slot::HostStatic, 1), Slot::HostStatic)
-                            .unwrap();
-                    let probe = stream.admission_probe();
-                    let channel = Channel::handshake(stream, Role::Host, &identity)
-                        .await
-                        .unwrap();
-                    serve(
-                        channel,
-                        probe,
-                        Some(authority),
-                        || RuntimeAdmission::Approved,
-                        || true,
-                    )
-                    .await
-                });
-                let identity =
-                    load_or_create_identity(&Identity(Slot::PhoneStatic, 2), Slot::PhoneStatic)
-                        .unwrap();
-                let mut phone = Channel::handshake(phone_stream, Role::Phone, &identity)
-                    .await
-                    .unwrap();
+                let PausedObserver {
+                    mut phone,
+                    served,
+                    write,
+                    ..
+                } = paused_observer(&fixture).await;
                 assert_inventory(
                     exchange(&mut phone, list.clone()).await,
                     ManagedState::Running,
                     Some(target.runtime_id),
                 );
-                let (reached, parked) = oneshot::channel();
-                let (resume, release) = oneshot::channel();
-                *write.lock().unwrap() = Some(PausedReplyWrite {
-                    write_prefix,
-                    reached: Some(reached),
-                    resume: release,
-                });
+                let (parked, resume) = pause_reply(&write, usize::from(write_prefix));
 
                 let attachment_id = matches!(request, ObserverMessage::AttachObserver { .. })
                     .then(|| fixture.0.views.lock().unwrap().next_phone);
@@ -2542,7 +3284,7 @@ pub(super) mod tests {
                 publish.wait().await;
             };
             let (result, ()) = timeout(Duration::from_secs(4), async {
-                tokio::join!(connection.output(&fixture, Some(old)), resize)
+                tokio::join!(connection.output_messages(&fixture, Some(old)), resize)
             })
             .await
             .unwrap();
@@ -2576,7 +3318,10 @@ pub(super) mod tests {
                 .unwrap();
             assert_eq!(redraw.committed.revision, if index == 0 { 1 } else { 3 });
             assert_eq!(
-                connection.output(&fixture, Some(redraw)).await.unwrap(),
+                connection
+                    .output_messages(&fixture, Some(redraw))
+                    .await
+                    .unwrap(),
                 (
                     None,
                     Some(ObserverMessage::TerminalOutput {
@@ -2629,7 +3374,7 @@ pub(super) mod tests {
         fixture.0.wrong_client_pty.store(true, Ordering::SeqCst);
         assert_eq!(
             connection
-                .output(
+                .output_messages(
                     &fixture,
                     Some(GridOutput {
                         generation,
@@ -2682,7 +3427,10 @@ pub(super) mod tests {
         assert_eq!(old_output.bytes, b"old grid in flight");
         assert_eq!(grid.output.len(), 1);
         fixture.commit_grid(TerminalSize { cols: 90, rows: 27 });
-        let (geometry, bytes) = connection.output(&fixture, Some(old_output)).await.unwrap();
+        let (geometry, bytes) = connection
+            .output_messages(&fixture, Some(old_output))
+            .await
+            .unwrap();
         assert_eq!(
             geometry,
             Some(ObserverMessage::ViewGeometry {
@@ -2707,7 +3455,10 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(redraw.committed.revision, 1);
         assert_eq!(
-            connection.output(&fixture, Some(redraw)).await.unwrap(),
+            connection
+                .output_messages(&fixture, Some(redraw))
+                .await
+                .unwrap(),
             (
                 None,
                 Some(ObserverMessage::TerminalOutput {
@@ -2730,7 +3481,10 @@ pub(super) mod tests {
             rows: 31,
         });
         assert_eq!(
-            connection.reconcile_geometry(&fixture).await.unwrap(),
+            connection
+                .reconcile_geometry_message(&fixture)
+                .await
+                .unwrap(),
             Some(ObserverMessage::ViewGeometry {
                 scope,
                 sequence: 3,
@@ -2778,7 +3532,10 @@ pub(super) mod tests {
         let intermediate = output.try_recv().unwrap();
         assert_eq!(old.committed.revision, 0);
         assert_eq!(
-            connection.output(&fixture, Some(old)).await.unwrap(),
+            connection
+                .output_messages(&fixture, Some(old))
+                .await
+                .unwrap(),
             (
                 Some(ObserverMessage::ViewGeometry {
                     scope,
@@ -2791,7 +3548,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             connection
-                .output(&fixture, Some(intermediate))
+                .output_messages(&fixture, Some(intermediate))
                 .await
                 .unwrap(),
             (None, None)
@@ -2813,7 +3570,10 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(redraw.committed.revision, 2);
         assert_eq!(
-            connection.output(&fixture, Some(redraw)).await.unwrap(),
+            connection
+                .output_messages(&fixture, Some(redraw))
+                .await
+                .unwrap(),
             (
                 None,
                 Some(ObserverMessage::TerminalOutput {
@@ -3637,7 +4397,10 @@ pub(super) mod tests {
             race.await.unwrap();
             wait_until(|| fixture.cleanups() == [0]).await;
             assert_eq!(
-                connection.reconcile_geometry(&fixture).await.unwrap(),
+                connection
+                    .reconcile_geometry_message(&fixture)
+                    .await
+                    .unwrap(),
                 Some(status(Some(scope), ObserverStatus::Overflow))
             );
             assert!(connection.view.is_none());
