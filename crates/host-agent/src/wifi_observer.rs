@@ -213,6 +213,10 @@ pub(super) trait ObserverAuthority: Send + Sync + 'static {
 
     fn writer_submission(&self) -> Option<&Arc<Mutex<()>>>;
 
+    fn attachment_revocation(&self) -> Option<&tokio::sync::RwLock<()>> {
+        None
+    }
+
     #[cfg(target_os = "macos")]
     fn attachment_listener_generation(&self) -> Option<Uuid> {
         None
@@ -342,6 +346,10 @@ impl ObserverAuthority for InstalledObserver {
 
     fn writer_submission(&self) -> Option<&Arc<Mutex<()>>> {
         self.listener.as_ref().map(|listener| &listener.submission)
+    }
+
+    fn attachment_revocation(&self) -> Option<&tokio::sync::RwLock<()>> {
+        self.listener.as_ref().map(|listener| &listener.revocation)
     }
 
     #[cfg(target_os = "macos")]
@@ -1001,6 +1009,9 @@ impl InitialReplyWrite {
 pub(super) trait PeerStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {
     fn probe_read(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<Option<u8>>>;
 
+    #[cfg(test)]
+    fn report_pending_write(&self) {}
+
     #[cfg(target_os = "macos")]
     fn attachment_socket(&self) -> Option<AttachmentSocket> {
         None
@@ -1152,12 +1163,19 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
                 .initial
                 .as_ref()
                 .map(|initial| initial.producer.lock().unwrap());
-            if matches!(producer.as_deref(), Some(ProducerState::Retired)) {
+            // A read half-close can still leave the socket writable.
+            if matches!(producer.as_deref(), Some(ProducerState::Retired))
+                || (producer.is_some() && matches!(transport.probe(), ReadState::Closed))
+            {
                 return Poll::Ready(Err(io::Error::from(ErrorKind::BrokenPipe)));
             }
             let result = Pin::new(&mut transport.stream).poll_write(cx, bytes);
             if let Some(ProducerState::Live(writer)) = producer.as_deref_mut() {
                 *writer = result.is_pending().then(|| cx.waker().clone());
+            }
+            #[cfg(test)]
+            if result.is_pending() {
+                transport.stream.report_pending_write();
             }
             if let (Some(initial), Poll::Ready(Ok(count))) = (&reply.initial, &result)
                 && initial.accept(bytes, *count)
@@ -1407,6 +1425,16 @@ pub(super) async fn serve<S: PeerStream>(
                                 .as_ref()
                                 .is_some_and(|initial| initial.remaining.get() != Some(0))
                         });
+                        // @invariant: Revocation and ciphertext handoff are ordered per poll.
+                        // Release the permit on Pending so a stalled phone cannot delay revoke.
+                        let revocation = authority
+                            .attachment_revocation()
+                            .filter(|_| checking_initial)
+                            .map(tokio::sync::RwLock::try_read)
+                            .transpose();
+                        let Ok(_revocation) = revocation else {
+                            return Poll::Ready(Err(WireError::Closed));
+                        };
                         let _submission = if checking_initial {
                             let submission = authority
                                 .writer_submission()
@@ -2061,6 +2089,10 @@ pub(super) mod tests {
             Some(&self.0.listener.submission)
         }
 
+        fn attachment_revocation(&self) -> Option<&tokio::sync::RwLock<()>> {
+            Some(&self.0.listener.revocation)
+        }
+
         #[cfg(target_os = "macos")]
         fn attachment_listener_generation(&self) -> Option<Uuid> {
             self.0
@@ -2355,6 +2387,7 @@ pub(super) mod tests {
     struct PausedReplyWrite {
         pause_after: usize,
         frame: PausedFrame,
+        peer_eof: bool,
         reached: Option<oneshot::Sender<PausedFrame>>,
         resume: Option<oneshot::Receiver<()>>,
     }
@@ -2374,6 +2407,7 @@ pub(super) mod tests {
                 full_length: 0,
                 kind: None,
             },
+            peer_eof: false,
             reached: Some(reached),
             resume: Some(release),
         });
@@ -2415,18 +2449,7 @@ pub(super) mod tests {
             if let Some(release) = pause.resume.as_mut() {
                 if pause.frame.accepted == pause.pause_after {
                     match Pin::new(release).poll(cx) {
-                        Poll::Pending => {
-                            if let Some(reached) = pause.reached.take() {
-                                reached
-                                    .send(PausedFrame {
-                                        accepted: pause.frame.accepted,
-                                        full_length: pause.frame.full_length,
-                                        kind: pause.frame.kind,
-                                    })
-                                    .ok();
-                            }
-                            return Poll::Pending;
-                        }
+                        Poll::Pending => return Poll::Pending,
                         Poll::Ready(Ok(())) => pause.resume = None,
                         Poll::Ready(Err(_)) => {
                             return Poll::Ready(Err(ErrorKind::BrokenPipe.into()));
@@ -2455,7 +2478,29 @@ pub(super) mod tests {
     }
 
     impl PeerStream for PausedReplyStream {
+        fn report_pending_write(&self) {
+            if let Some(pause) = self.write.lock().unwrap().as_mut()
+                && pause.frame.accepted == pause.pause_after
+                && let Some(reached) = pause.reached.take()
+            {
+                let _ = reached.send(PausedFrame {
+                    accepted: pause.frame.accepted,
+                    full_length: pause.frame.full_length,
+                    kind: pause.frame.kind,
+                });
+            }
+        }
+
         fn probe_read(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<Option<u8>>> {
+            if self
+                .write
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|pause| pause.peer_eof)
+            {
+                return Poll::Ready(Ok(None));
+            }
             self.stream.probe_read(cx)
         }
 
@@ -2700,6 +2745,27 @@ pub(super) mod tests {
                                 revision: revision + 1,
                                 intent: Some(intent),
                             };
+                            let other_intent = CommittedGeometry {
+                                intent: Some(crate::model::ResizeIntent {
+                                    id: Uuid::new_v4(),
+                                    ..intent
+                                }),
+                                ..settled
+                            };
+                            engine.commit_wifi_observer_grid_fixture(other_intent).await;
+                            *fixture.0.committed_grid.lock().unwrap() = other_intent;
+                            assert_eq!(
+                                candidate
+                                    .dispatch(
+                                        &fixture,
+                                        ObserverMessage::AttachObserver { target },
+                                        deadline,
+                                    )
+                                    .await
+                                    .unwrap(),
+                                status(None, ObserverStatus::Unavailable)
+                            );
+                            assert!(candidate.view.is_none());
                             engine.commit_wifi_observer_grid_fixture(settled).await;
                             *fixture.0.committed_grid.lock().unwrap() = settled;
                             assert!(matches!(
@@ -2791,8 +2857,21 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn w4_observer_initial_attach_handoff() {
+        #[derive(Clone, Copy)]
+        enum Retirement {
+            ProducerEof,
+            Overflow,
+            PeerEof,
+            Revoking,
+        }
+
         for cutoff in [0, 3] {
-            for overflow in [false, true] {
+            for retirement in [
+                Retirement::ProducerEof,
+                Retirement::Overflow,
+                Retirement::PeerEof,
+                Retirement::Revoking,
+            ] {
                 timeout(Duration::from_secs(8), async {
                     let (fixture, _temp) = Fixture::new().with_observer_publication().await;
                     let target = fixture.0.target;
@@ -2817,15 +2896,35 @@ pub(super) mod tests {
                     assert_eq!(accepted, cutoff);
                     assert!(accepted < full_length);
                     assert!(fixture.0.views.lock().unwrap().phone.contains_key(&0));
-                    if overflow {
-                        let views = fixture.0.views.lock().unwrap();
-                        for _ in 0..=MAX_VIEW_OUTPUT_CHUNKS {
-                            views.phone[&0].send(b"queued".to_vec()).unwrap();
-                        }
+                    let _revoke = if matches!(retirement, Retirement::Revoking) {
+                        Some(fixture.0.listener.revocation.write().await)
                     } else {
-                        fixture.0.phone_eof.store(true, Ordering::Release);
+                        None
+                    };
+                    let mut resume = Some(resume);
+                    match retirement {
+                        Retirement::ProducerEof => {
+                            fixture.0.phone_eof.store(true, Ordering::Release)
+                        }
+                        Retirement::Overflow => {
+                            let views = fixture.0.views.lock().unwrap();
+                            for _ in 0..=MAX_VIEW_OUTPUT_CHUNKS {
+                                views.phone[&0].send(b"queued".to_vec()).unwrap();
+                            }
+                        }
+                        Retirement::PeerEof => {
+                            // Simulate a read half-close while the peer can still receive bytes.
+                            write.lock().unwrap().as_mut().unwrap().peer_eof = true;
+                            resume.take().unwrap().send(()).unwrap();
+                        }
+                        Retirement::Revoking => resume.take().unwrap().send(()).unwrap(),
                     }
-                    assert_eq!(served.await.unwrap(), Err(WireError::Io));
+                    let send_error = if matches!(retirement, Retirement::Revoking) {
+                        WireError::Closed
+                    } else {
+                        WireError::Io
+                    };
+                    assert_eq!(served.await.unwrap(), Err(send_error));
                     drop(resume);
                     assert_eq!(
                         write.lock().unwrap().as_ref().unwrap().frame.accepted,
@@ -2838,7 +2937,7 @@ pub(super) mod tests {
                     };
                     assert_eq!(phone.next_observer_message().await, Err(expected));
                     wait_until(|| fixture.cleanups() == [0]).await;
-                    if overflow {
+                    if matches!(retirement, Retirement::Overflow) {
                         assert_eq!(
                             fixture.0.reads.load(Ordering::SeqCst),
                             MAX_VIEW_OUTPUT_CHUNKS + 1

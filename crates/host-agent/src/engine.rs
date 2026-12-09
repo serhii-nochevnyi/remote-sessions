@@ -334,21 +334,22 @@ struct ResizeLane {
 pub(super) struct WifiGridPublication {
     generation: u64,
     proof: Option<(TerminalTarget, ServerGeneration, CommittedGeometry)>,
-    unsettled_revision: Option<u64>,
+    pending_resize: Option<CommittedGeometry>,
 }
 
 #[cfg(any(target_os = "macos", test))]
 impl WifiGridPublication {
-    fn begin_resize(&mut self, revision: u64) {
+    fn begin_resize(&mut self, committed: CommittedGeometry) -> Option<CommittedGeometry> {
         self.generation += 1;
         self.proof = None;
-        self.unsettled_revision = Some(revision);
+        self.pending_resize.replace(committed)
     }
 
     fn publish(&mut self, read: &GeometryReadback) -> Result<()> {
         ensure!(
-            self.unsettled_revision
-                .is_none_or(|revision| read.committed.revision >= revision),
+            self.pending_resize.is_none_or(|pending| {
+                read.committed == pending || read.committed.revision > pending.revision
+            }),
             "Observer resize has not settled"
         );
         let proof = (read.target.clone(), read.server, read.committed);
@@ -360,12 +361,19 @@ impl WifiGridPublication {
             self.generation += 1;
         }
         self.proof = Some(proof);
-        self.unsettled_revision = None;
+        self.pending_resize = None;
         Ok(())
     }
 }
 
 impl ResizeLane {
+    fn retire_wifi_replies(&mut self) {
+        #[cfg(any(target_os = "macos", test))]
+        {
+            self.wifi_publication.lock().unwrap().generation += 1;
+        }
+    }
+
     async fn arm_stop(
         &mut self,
         catalog: &CatalogLane,
@@ -374,11 +382,8 @@ impl ResizeLane {
         admitted: &StopGuard,
         deadline: AsyncInstant,
     ) -> Result<Option<StopDispatch>, ProductIssue> {
-        #[cfg(any(target_os = "macos", test))]
-        {
-            // @invariant: Retire replies from earlier Runtime proofs before Stop can arm.
-            self.wifi_publication.lock().unwrap().generation += 1;
-        }
+        // @invariant: Retire replies from earlier Runtime proofs before Stop can arm.
+        self.retire_wifi_replies();
         catalog
             .arm_stop(operation, witness, admitted, deadline)
             .await
@@ -417,8 +422,7 @@ impl WifiReplyFence {
 
     pub(super) fn admit(&self) -> Option<MutexGuard<'_, WifiGridPublication>> {
         let publication = self.publication.lock().unwrap();
-        (publication.unsettled_revision.is_none()
-            && publication.generation == self.expected_generation)
+        (publication.pending_resize.is_none() && publication.generation == self.expected_generation)
             .then_some(publication)
     }
 }
@@ -4108,7 +4112,7 @@ impl Engine {
             .filter_map(|(runtime, index)| {
                 if let Ok(lane) = self.lane(runtime).try_lock_owned() {
                     let publication = lane.wifi_publication.lock().unwrap();
-                    if publication.unsettled_revision.is_none() {
+                    if publication.pending_resize.is_none() {
                         let reply = WifiReplyFence::capture(runtime, &lane, publication.generation);
                         drop(publication);
                         return Some(WifiPublicationFence {
@@ -7586,12 +7590,11 @@ impl Engine {
             intent: Some(intent),
         };
         #[cfg(any(target_os = "macos", test))]
-        let prior_unsettled = {
-            let mut publication = lane.wifi_publication.lock().unwrap();
-            let prior = publication.unsettled_revision;
-            publication.begin_resize(revision);
-            prior
-        };
+        let prior_resize = lane
+            .wifi_publication
+            .lock()
+            .unwrap()
+            .begin_resize(committed);
         let resize = match self.commit_geometry(&read, committed).await {
             Ok(Some(after)) => {
                 #[cfg(any(target_os = "macos", test))]
@@ -7613,7 +7616,7 @@ impl Engine {
                     && after.committed == read.committed
                 {
                     let mut publication = lane.wifi_publication.lock().unwrap();
-                    publication.unsettled_revision = prior_unsettled;
+                    publication.pending_resize = prior_resize;
                     let _ = publication.publish(&after);
                 }
                 ResizeResult::Rejected { terminal, intent }
@@ -7922,6 +7925,7 @@ impl Engine {
         let (checked, guard) = self.prepare_stop(&mut lane, read, catalog).await?;
         let witness = format!("rs-stopped-{}", Uuid::new_v4());
         let branch = stop_branch(pane, &runtime.tmux_name, &witness);
+        lane.retire_wifi_replies();
         self.owners().revoke(runtime_id);
         let reply = self
             .command(&["if-shell", "-F", "-t", pane, &guard, &branch])
