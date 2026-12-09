@@ -692,6 +692,7 @@ impl<P: Platform> Supervisor<P> {
         let peer = confirmed?;
         (self.disabled_generation == Some(reply.owner_generation)
             && self.active.is_none()
+            && self.owner_generation() == reply.owner_generation
             && reply.endpoint.is_none()
             && reply.issue.is_none()
             && reply.paired_phone.is_none()
@@ -3338,7 +3339,11 @@ pub(crate) mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn w4_pairing_durable_revocation_observation() {
-        use crate::{catalog::WifiPeerStore, wifi_pairing::tests::CatalogFixture};
+        use crate::{
+            catalog::WifiPeerStore,
+            w4_review_gate::tests::{activate, fixture_gate},
+            wifi_pairing::tests::CatalogFixture,
+        };
         use tokio::{task::yield_now, time::timeout};
 
         async fn settle_revoke(
@@ -3359,6 +3364,10 @@ pub(crate) mod tests {
         let store = WifiPeerStore::Installed(catalog.lane.clone());
         let (mut supervisor, selection) = fixture();
         supervisor.pairing = catalog.pairing.clone();
+        let guard = fixture_gate();
+        let guard_id = Uuid::new_v4();
+        activate(&guard, guard_id, Instant::now());
+        supervisor.review = Some(guard.clone());
         let enabled = owner(
             &mut supervisor,
             WifiOwnerRequest::Enable { selection },
@@ -3492,6 +3501,14 @@ pub(crate) mod tests {
         assert_eq!(failed.issue, Some(WifiListenerIssue::PairingUnavailable));
         assert!(failed.pairing_unconfirmed);
         assert!(observation.is_none());
+
+        guard.close(guard_id);
+        assert_ne!(supervisor.owner_generation(), revoked.owner_generation);
+        assert!(
+            supervisor
+                .revocation_observation(Some(catalog.previous), &revoked)
+                .is_none()
+        );
     }
 
     #[tokio::test]

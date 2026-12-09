@@ -3771,10 +3771,17 @@ class TrialTests(unittest.TestCase):
                 lingering[key].update(stdout=enabled[key]["stdout"], exit=0)
             for key in ("owner_status", "owner_status_recheck"):
                 lingering[key]["endpoint"] = enabled[key]["endpoint"]
+            unconfirmed = deepcopy(final)
+            unconfirmed["owner_status_recheck"]["pairing_unconfirmed"] = True
+            advanced = deepcopy(final)
+            for key in ("revocation", "owner_status", "owner_status_recheck"):
+                advanced[key]["owner_generation"]["revision"] += 1
             for sample, collector_message, grader_message in (
                 (lingering, "inconsistent installed listener or review helper transition", "listeners mismatch"),
                 ({**final, "owner_status_recheck": {**final["owner_status_recheck"], "paired_phone_present": True}},
                  "paired_phone_present mismatch", "paired_phone_present mismatch"),
+                (unconfirmed, "pairing_unconfirmed mismatch", "pairing_unconfirmed mismatch"),
+                (advanced, "revision mismatch", "revision mismatch"),
             ):
                 with replace_fixture_evidence(final_path, None), self.assertRaisesRegex(Hold, collector_message):
                     collect_fixture_final_disable(directory, manifest, sample)
