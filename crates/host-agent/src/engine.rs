@@ -2,8 +2,8 @@ use crate::{
     StopGuard,
     catalog::{
         AttemptIdentity, CatalogLane, DiagnosticCreate, HistoryRecord, LegacyHistoryProof,
-        Operation, OperationStage, PaneIdentity, ServerGeneration, StopDisposition, StopRecord,
-        StopWitness, StoredOutcome,
+        Operation, OperationStage, PaneIdentity, ServerGeneration, StopDispatch, StopDisposition,
+        StopRecord, StopWitness, StoredOutcome,
     },
     model::{
         CommittedGeometry, CreateState, DesktopSessionRequest, DesktopSessionResponse,
@@ -28,8 +28,9 @@ use std::{
         unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
+    pin::Pin,
     process::{Output, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, atomic::AtomicBool},
     task::Poll,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -65,6 +66,10 @@ pub struct Engine {
     resize_fixture_target: Option<TerminalTarget>,
     #[cfg(test)]
     paste_test: PasteTest,
+    #[cfg(test)]
+    wifi_writer_fixture: Option<WifiWriterFixture>,
+    #[cfg(test)]
+    wifi_observer_fixture: Option<Mutex<Option<WifiPublicationPause>>>,
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) stop_after_arm: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     #[cfg(all(test, target_os = "macos"))]
@@ -81,6 +86,200 @@ pub struct Engine {
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) history_before_publish: Mutex<Option<HistoryPublishPause>>,
 }
+
+pub(crate) enum InputOutcome {
+    Accepted,
+    Denied(anyhow::Error),
+    Recovering(PasteAdmission),
+    GuardRejected,
+    Unknown(anyhow::Error),
+}
+
+impl InputOutcome {
+    fn from_reply(reply: Result<String>) -> Self {
+        match reply {
+            Ok(reply) if reply.trim_end() == "rs-input-accepted" => Self::Accepted,
+            Ok(reply) if reply.trim_end() == "rs-input-rejected" => Self::GuardRejected,
+            Ok(_) => Self::Unknown(anyhow::anyhow!("Input target changed")),
+            Err(error) => Self::Unknown(error),
+        }
+    }
+
+    fn local_response(self) -> Result<Response> {
+        match self {
+            Self::Accepted => Ok(Response::Accepted {}),
+            Self::Denied(error) => Err(error),
+            Self::Recovering(hold) => Ok(control_recovering(hold)),
+            Self::GuardRejected => Err(anyhow::anyhow!("Input target changed")),
+            Self::Unknown(error) => Err(error),
+        }
+    }
+}
+
+pub(crate) struct WriterAdmission<'a> {
+    pub submission: MutexGuard<'a, ()>,
+    pub observer: WifiWriterAttachment<'a>,
+    pub revalidate_attachment: Box<dyn FnOnce() -> Result<()> + Send + 'a>,
+    pub probe_submission: Box<dyn FnOnce() -> Result<WriterSubmissionProbe> + Send + 'a>,
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code))]
+pub(crate) enum WriterSubmissionProbe {
+    Ready,
+    FenceRead,
+}
+
+impl<'a> WriterAdmission<'a> {
+    fn into_submission_guard(self) -> Result<Option<MutexGuard<'a, ()>>> {
+        let Self {
+            submission,
+            observer,
+            revalidate_attachment,
+            probe_submission,
+        } = self;
+        // @contract: EOF during revalidation requires a second read fence before submission.
+        match revalidate_attachment().and_then(|()| probe_submission()) {
+            Ok(WriterSubmissionProbe::Ready) => Ok(Some(submission)),
+            Ok(WriterSubmissionProbe::FenceRead) => Ok(None),
+            Err(error) => {
+                observer.retire();
+                Err(error)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WifiWriterAttachment<'a> {
+    pub pid: u32,
+    pub tty: &'a Path,
+    pub target: &'a TerminalTarget,
+    pub server: ServerGeneration,
+    pub committed: CommittedGeometry,
+    pub lost: &'a AtomicBool,
+}
+
+impl WifiWriterAttachment<'_> {
+    fn require_readback(self, read: &GeometryReadback) -> Result<()> {
+        if self.target != &read.target
+            || self.server != read.server
+            || self.committed != read.committed
+        {
+            self.retire();
+            bail!("Wi-Fi writer attachment changed");
+        }
+        Ok(())
+    }
+
+    fn tmux_guard(self, name: &str) -> String {
+        // The pane guard proves this session has exactly one window and pane.
+        // Inside L:, client_session refers to each client's actual session.
+        let client = format_all([
+            format_equal("client_pid", self.pid),
+            format_equal("client_tty", self.tty.display()),
+            format_equal("client_session", name),
+            "#{m/r:(^|#,)ignore-size($|#,),#{client_flags}}".into(),
+        ]);
+        format_all([
+            format_equal(&format!("L:#{{?{client},1,}}"), 1),
+            format_equal(INTENT_OPTION, intent_text(self.committed)),
+            format_equal("window_width", self.committed.size.cols),
+            format_equal("window_height", self.committed.size.rows),
+        ])
+    }
+
+    fn retire(self) {
+        self.lost.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn wifi_input_outcome(
+    reply: Result<String>,
+    observer: Option<WifiWriterAttachment<'_>>,
+) -> InputOutcome {
+    if let Some(observer) = observer
+        && matches!(reply.as_ref(), Ok(text) if text.trim_end() == "rs-observer-changed")
+    {
+        observer.retire();
+        return InputOutcome::GuardRejected;
+    }
+    InputOutcome::from_reply(reply)
+}
+
+enum InputSubmission<'a> {
+    Spawned(Box<tokio::process::Child>, Option<WifiWriterAttachment<'a>>),
+    #[cfg(test)]
+    FixtureReply(Result<String>, Option<WifiWriterAttachment<'a>>),
+}
+
+pub(crate) type WriterCheckFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<WriterAdmission<'a>>> + Send + 'a>>;
+
+#[derive(Clone, Copy)]
+pub(crate) enum WriterCheckKind {
+    GuardedSubmission,
+    PublishLease,
+}
+
+pub(crate) type WriterCheck<'a> = dyn Fn(WriterCheckKind) -> WriterCheckFuture<'a> + Sync + 'a;
+
+async fn with_wifi_submission<'a, Prepared, Submitted>(
+    check: Option<&WriterCheck<'a>>,
+    read: &GeometryReadback,
+    kind: WriterCheckKind,
+    mut prepare: impl FnMut(Option<WifiWriterAttachment<'a>>) -> Prepared,
+    submit: impl FnOnce(Prepared) -> Result<Submitted>,
+) -> Result<Submitted> {
+    let Some(check) = check else {
+        return submit(prepare(None));
+    };
+    loop {
+        let admission = check(kind).await?;
+        let observer = admission.observer;
+        observer.require_readback(read)?;
+        let prepared = prepare(Some(observer));
+        let Some(submission) = admission.into_submission_guard()? else {
+            continue;
+        };
+        let submitted = submit(prepared);
+        drop(submission);
+        return submitted;
+    }
+}
+
+#[cfg(test)]
+type FixtureInputEffect = dyn Fn(&[&str]) -> Result<String> + Send + Sync;
+
+#[cfg(test)]
+type FixtureGrantGeometrySample =
+    dyn Fn(&mut CommittedGeometry, &mut ServerGeneration) + Send + Sync;
+
+#[cfg(test)]
+struct WifiWriterFixture {
+    read: Mutex<GeometryReadback>,
+    send: Box<FixtureInputEffect>,
+    before_epoch_submission: Option<Box<dyn Fn() + Send + Sync>>,
+    client_sample: Option<Box<FixtureClientSample>>,
+    grant_geometry_sample: Option<Box<FixtureGrantGeometrySample>>,
+    resize: Mutex<Option<WifiResizeFixture>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) enum WifiResizeFixture {
+    Committed,
+    UncertainReadback,
+    DelayedReadback,
+    Rejected,
+}
+
+#[cfg(test)]
+pub(crate) type FixtureClientSample = dyn Fn(
+        &crate::wifi_observer::ObserverClient,
+        &[&str],
+    ) -> Pin<Box<dyn Future<Output = Result<String>> + Send>>
+    + Send
+    + Sync;
 
 pub(crate) const HISTORY_PAGE_BUDGET: Duration = Duration::from_millis(2400);
 const HISTORY_DISCOVERY_BUDGET: Duration = Duration::from_millis(450);
@@ -126,7 +325,117 @@ struct ResizeLane {
     reconcile: bool,
     pending_paste: Option<PendingPaste>,
     paste_quarantines: Vec<PasteScope>,
+    #[cfg(any(target_os = "macos", test))]
+    wifi_publication: Arc<Mutex<WifiGridPublication>>,
 }
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+pub(super) struct WifiGridPublication {
+    generation: u64,
+    proof: Option<(TerminalTarget, ServerGeneration, CommittedGeometry)>,
+    pending_resize: Option<CommittedGeometry>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl WifiGridPublication {
+    fn begin_resize(&mut self, committed: CommittedGeometry) -> Option<CommittedGeometry> {
+        self.generation += 1;
+        self.proof = None;
+        self.pending_resize.replace(committed)
+    }
+
+    fn publish(&mut self, read: &GeometryReadback) -> Result<()> {
+        ensure!(
+            self.pending_resize.is_none_or(|pending| {
+                read.committed == pending || read.committed.revision > pending.revision
+            }),
+            "Observer resize has not settled"
+        );
+        let proof = (read.target.clone(), read.server, read.committed);
+        if self
+            .proof
+            .as_ref()
+            .is_some_and(|previous| previous != &proof)
+        {
+            self.generation += 1;
+        }
+        self.proof = Some(proof);
+        self.pending_resize = None;
+        Ok(())
+    }
+}
+
+impl ResizeLane {
+    fn retire_wifi_replies(&mut self) {
+        #[cfg(any(target_os = "macos", test))]
+        {
+            self.wifi_publication.lock().unwrap().generation += 1;
+        }
+    }
+
+    async fn arm_stop(
+        &mut self,
+        catalog: &CatalogLane,
+        operation: StopIdentity,
+        witness: StopWitness,
+        admitted: &StopGuard,
+        deadline: AsyncInstant,
+    ) -> Result<Option<StopDispatch>, ProductIssue> {
+        // @invariant: Retire replies from earlier Runtime proofs before Stop can arm.
+        self.retire_wifi_replies();
+        catalog
+            .arm_stop(operation, witness, admitted, deadline)
+            .await
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) struct WifiPublicationFence {
+    reply: WifiReplyFence,
+    lane: Arc<tokio::sync::OwnedMutexGuard<ResizeLane>>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl WifiPublicationFence {
+    pub(super) fn into_reply_fence(self) -> WifiReplyFence {
+        self.reply
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) struct WifiReplyFence {
+    pub runtime_id: Uuid,
+    expected_generation: u64,
+    publication: Arc<Mutex<WifiGridPublication>>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl WifiReplyFence {
+    fn capture(runtime_id: Uuid, lane: &ResizeLane, expected_generation: u64) -> Self {
+        Self {
+            runtime_id,
+            expected_generation,
+            publication: lane.wifi_publication.clone(),
+        }
+    }
+
+    pub(super) fn admit(&self) -> Option<MutexGuard<'_, WifiGridPublication>> {
+        let publication = self.publication.lock().unwrap();
+        (publication.pending_resize.is_none() && publication.generation == self.expected_generation)
+            .then_some(publication)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) enum WifiPublication<'a> {
+    Attach,
+    Output,
+    Redraw(&'a WifiPublicationFence),
+}
+
+#[cfg(test)]
+type WifiPublicationPause = (Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>);
 
 struct PendingPaste {
     binding: PasteBinding,
@@ -757,6 +1066,7 @@ struct PasteTest {
     now: Arc<Mutex<Option<Instant>>>,
     custody_claim: Mutex<Option<Arc<PasteBarrier>>>,
     admission: Mutex<Option<Arc<PasteBarrier>>>,
+    phone_acquire_admitted: Mutex<Option<Arc<PasteBarrier>>>,
     sender_fixture: bool,
     provider_sample: Option<ProviderSample>,
     geometry_watchdog: Option<Duration>,
@@ -1193,12 +1503,69 @@ fn generation(line: &str) -> Option<ServerGeneration> {
     Some(ServerGeneration { pid, start, token })
 }
 
-fn canonical_tmux_id(value: &str, prefix: char) -> bool {
+pub(crate) fn canonical_tmux_id(value: &str, prefix: char) -> bool {
     value.strip_prefix(prefix).is_some_and(|digits| {
         digits
             .parse::<u32>()
             .is_ok_and(|id| id.to_string() == digits)
     })
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn verify_wifi_client_sample(
+    sample: &str,
+    client: &crate::wifi_observer::ObserverClient,
+    target: &TerminalTarget,
+    server: ServerGeneration,
+    committed: Option<CommittedGeometry>,
+) -> Result<bool> {
+    let pid = client.pid.to_string();
+    let grid = committed.map(|committed| {
+        format!(
+            "|{}|{}|{}",
+            intent_text(committed),
+            committed.size.cols,
+            committed.size.rows
+        )
+    });
+    let mut matched = None;
+    for line in sample.lines() {
+        let mut fields = line.splitn(7, '|');
+        let observed_pid = fields.next().unwrap_or_default();
+        let observed_tty = fields.next().unwrap_or_default();
+        if observed_pid != pid && Path::new(observed_tty) != client.tty {
+            continue;
+        }
+        let session = fields.next();
+        let window = fields.next();
+        let pane = fields.next();
+        let flags = fields.next();
+        let sample = fields.next().unwrap_or_default();
+        let (server_sample, grid_matches) = match &grid {
+            Some(expected) => {
+                let (separator, _) = sample
+                    .match_indices('|')
+                    .nth(2)
+                    .context("Observer tmux grid proof missing")?;
+                let (server, actual) = sample.split_at(separator);
+                (server, actual == expected)
+            }
+            None => (sample, true),
+        };
+        ensure!(
+            matched.is_none()
+                && observed_pid == pid
+                && Path::new(observed_tty) == client.tty
+                && session == Some(target.session.as_str())
+                && window == Some(target.window.as_str())
+                && pane == Some(target.pane.as_str())
+                && flags.is_some_and(|flags| flags.split(',').any(|flag| flag == "ignore-size"))
+                && generation(server_sample) == Some(server),
+            "Observer tmux client attachment changed"
+        );
+        matched = Some(grid_matches);
+    }
+    Ok(matched.unwrap_or(false))
 }
 
 fn pane_identity(fields: &[&str]) -> Option<PaneIdentity> {
@@ -1478,13 +1845,16 @@ impl GeometryReadback {
     }
 
     fn writer_refusal(&self, error: anyhow::Error) -> Result<Response> {
-        if error.is::<UnprovenTerminalBirth>()
-            && self.birth_bound()
-            && let Some(hold) = self.paste_admission_hold()
-        {
-            return Ok(control_recovering(hold));
+        match self.writer_refusal_hold(&error) {
+            Some(hold) => Ok(control_recovering(hold)),
+            None => Err(error),
         }
-        Err(error)
+    }
+
+    fn writer_refusal_hold(&self, error: &anyhow::Error) -> Option<PasteAdmission> {
+        (error.is::<UnprovenTerminalBirth>() && self.birth_bound())
+            .then(|| self.paste_admission_hold())
+            .flatten()
     }
 
     fn guard(&self, predecessor: Option<ResizeEpoch>) -> String {
@@ -1586,14 +1956,21 @@ fn process_start(pid: u32) -> Result<u64> {
         .parse()?)
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn wifi_client_start(pid: u32) -> Result<u64> {
+    let start = process_start(pid)?;
+    ensure!(start > 0, "Observer client process identity unavailable");
+    Ok(start)
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn process_start(_: u32) -> Result<u64> {
     bail!("Process identity unavailable on this platform")
 }
 
-type TtyIdentity = (u64, u64, u64);
+pub(super) type TtyIdentity = (u64, u64, u64);
 
-fn tty_identity(metadata: &fs::Metadata) -> Result<TtyIdentity> {
+pub(super) fn tty_identity(metadata: &fs::Metadata) -> Result<TtyIdentity> {
     ensure!(
         metadata.file_type().is_char_device() && metadata.uid() == nix::unistd::geteuid().as_raw(),
         "Unexpected provider terminal device"
@@ -1672,6 +2049,10 @@ impl Engine {
             resize_fixture_target: None,
             #[cfg(test)]
             paste_test: PasteTest::default(),
+            #[cfg(test)]
+            wifi_writer_fixture: None,
+            #[cfg(test)]
+            wifi_observer_fixture: None,
             #[cfg(all(test, target_os = "macos"))]
             stop_after_arm: None,
             #[cfg(all(test, target_os = "macos"))]
@@ -1687,6 +2068,233 @@ impl Engine {
             #[cfg(all(test, target_os = "macos"))]
             history_before_publish: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_wifi_writer_fixture(
+        mut self,
+        proof: &crate::wifi_observer::ProvenObserver,
+        send: impl Fn(&[&str]) -> Result<String> + Send + Sync + 'static,
+    ) -> Self {
+        let mut read = GeometryReadback {
+            target: proof.terminal.clone(),
+            state: PaneState::Live,
+            server: proof.server,
+            name: "wifi-fixture".into(),
+            nonce: String::new(),
+            diagnostic: None,
+            tty: PathBuf::new(),
+            epoch: None,
+            committed: proof.committed,
+            paste_launch: Uuid::new_v4().to_string(),
+            paste_marker: String::new(),
+            sender_supported: true,
+            input_enabled: true,
+        };
+        read.paste_marker = read.ready_marker(None);
+        self.wifi_writer_fixture = Some(WifiWriterFixture {
+            read: Mutex::new(read),
+            send: Box::new(send),
+            before_epoch_submission: None,
+            client_sample: None,
+            grant_geometry_sample: None,
+            resize: Mutex::new(None),
+        });
+        self.paste_test.provider_sample = Some(ProviderSample {
+            size: proof.committed.size,
+            sampled_at_us: 1,
+        });
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_wifi_client_sample(mut self, sample: Box<FixtureClientSample>) -> Self {
+        self.wifi_writer_fixture
+            .as_mut()
+            .expect("Wi-Fi writer fixture")
+            .client_sample = Some(sample);
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_wifi_observer_fixture(
+        mut self,
+        proof: &crate::wifi_observer::ProvenObserver,
+    ) -> Self {
+        self = self.with_wifi_writer_fixture(proof, |_| panic!("unexpected writer command"));
+        self.wifi_observer_fixture = Some(Mutex::new(None));
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn pause_wifi_publication(&self, participants: usize) -> WifiPublicationPause {
+        let pause = (
+            Arc::new(tokio::sync::Barrier::new(participants)),
+            Arc::new(tokio::sync::Barrier::new(participants)),
+        );
+        *self.wifi_observer_fixture.as_ref().unwrap().lock().unwrap() = Some(pause.clone());
+        pause
+    }
+
+    #[cfg(test)]
+    pub(super) fn resume_wifi_publication(&self) {
+        self.wifi_observer_fixture
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .take();
+    }
+
+    #[cfg(test)]
+    async fn pause_after_wifi_proof(&self) {
+        let pause = self
+            .wifi_observer_fixture
+            .as_ref()
+            .and_then(|pause| pause.lock().unwrap().clone());
+        if let Some((sampled, publish)) = pause {
+            sampled.wait().await;
+            publish.wait().await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn commit_wifi_observer_grid_fixture(&self, committed: CommittedGeometry) {
+        let read = &self.wifi_writer_fixture.as_ref().unwrap().read;
+        let runtime = read.lock().unwrap().target.runtime_id;
+        let _lane = self.lane(runtime).lock_owned().await;
+        read.lock().unwrap().committed = committed;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_wifi_resize_fixture(&self, resize: WifiResizeFixture) {
+        *self
+            .wifi_writer_fixture
+            .as_ref()
+            .unwrap()
+            .resize
+            .lock()
+            .unwrap() = Some(resize);
+    }
+
+    #[cfg(test)]
+    pub(super) fn wifi_observer_grid_fixture(&self) -> CommittedGeometry {
+        self.wifi_writer_fixture
+            .as_ref()
+            .unwrap()
+            .read
+            .lock()
+            .unwrap()
+            .committed
+    }
+
+    #[cfg(test)]
+    pub(super) fn wifi_runtime_lane_available(&self, runtime: Uuid) -> bool {
+        self.lane(runtime).try_lock_owned().is_ok()
+    }
+
+    #[cfg(test)]
+    pub(super) async fn arm_wifi_observer_stop_fixture(
+        &self,
+        catalog: &CatalogLane,
+        operation: StopIdentity,
+        witness: StopWitness,
+        admitted: &StopGuard,
+        deadline: AsyncInstant,
+    ) -> Result<Option<StopDispatch>, ProductIssue> {
+        self.lane(operation.runtime_id)
+            .lock_owned()
+            .await
+            .arm_stop(catalog, operation, witness, admitted, deadline)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_wifi_grant_geometry_sample(
+        mut self,
+        sample: impl Fn(&mut CommittedGeometry, &mut ServerGeneration) + Send + Sync + 'static,
+    ) -> Self {
+        self.wifi_writer_fixture
+            .as_mut()
+            .expect("Wi-Fi writer fixture")
+            .grant_geometry_sample = Some(Box::new(sample));
+        self
+    }
+
+    #[cfg(test)]
+    fn sample_wifi_fixture_grant_geometry(&self, mut read: GeometryReadback) -> GeometryReadback {
+        if let Some(sample) = self
+            .wifi_writer_fixture
+            .as_ref()
+            .and_then(|fixture| fixture.grant_geometry_sample.as_deref())
+        {
+            sample(&mut read.committed, &mut read.server);
+        }
+        read
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wifi_writer_fixture_epoch(&self) -> Option<ResizeEpoch> {
+        self.wifi_writer_fixture
+            .as_ref()
+            .expect("Wi-Fi writer fixture")
+            .read
+            .lock()
+            .unwrap()
+            .epoch
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_wifi_writer_fixture_revision(&self) {
+        self.wifi_writer_fixture
+            .as_ref()
+            .expect("Wi-Fi writer fixture")
+            .read
+            .lock()
+            .unwrap()
+            .committed
+            .revision += 1;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wifi_writer_fixture_unowned(&self, runtime_id: Uuid) -> bool {
+        self.owners().unowned(runtime_id, self.now()).is_ok()
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn wifi_terminal_view(
+        &self,
+        target: &TerminalTarget,
+        view_id: Uuid,
+    ) -> TerminalView {
+        TerminalView {
+            target: target.clone(),
+            agent_epoch: self.agent_epoch,
+            view_id,
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn wifi_writer_deadline(&self, runtime: Uuid, token: Uuid) -> Option<Instant> {
+        self.owners()
+            .deadline(runtime, token)
+            .filter(|deadline| *deadline > self.now())
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn release_wifi_writer(&self, runtime: Uuid, token: Uuid) {
+        let Some(lane) = self.existing_lane(runtime) else {
+            return;
+        };
+        if let Ok(_lane) = lane.try_lock() {
+            self.owners().release(runtime, token);
+            return;
+        }
+        let owners = self.ownership.clone();
+        tokio::spawn(async move {
+            let _lane = lane.lock().await;
+            owners.lock().unwrap().release(runtime, token);
+        });
     }
 
     #[cfg(debug_assertions)]
@@ -1832,7 +2440,7 @@ impl Engine {
             .clone()
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     pub(crate) async fn hold_runtime_lane_fixture(&self, runtime: Uuid) -> impl Send + use<> {
         self.lane(runtime).lock_owned().await
     }
@@ -3271,6 +3879,14 @@ impl Engine {
         operation: &Operation,
         runtime: &Runtime,
     ) -> Result<TerminalTarget> {
+        Ok(self.prove_history_live(operation, runtime).await?.target)
+    }
+
+    async fn prove_history_live(
+        &self,
+        operation: &Operation,
+        runtime: &Runtime,
+    ) -> Result<GeometryReadback> {
         ensure!(
             (runtime.session_id, runtime.runtime_id)
                 == (operation.session_id, operation.runtime_id)
@@ -3288,7 +3904,460 @@ impl Engine {
                 .is_some(),
             "Managed history does not have live terminal proof"
         );
-        Ok(read.target)
+        Ok(read)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    async fn wifi_history_geometry(&self, record: &HistoryRecord) -> Result<GeometryReadback> {
+        ensure!(
+            record.row.origin == HistoryOrigin::Managed
+                && record.row.observation != HistoryObservation::ConfirmedExited,
+            "Managed observer is unavailable"
+        );
+        let operation = record
+            .operation
+            .as_ref()
+            .context("Managed launch unavailable")?;
+        let attempt = operation
+            .launched_identity()
+            .context("Managed launch unresolved")?;
+        let read = async {
+            #[cfg(test)]
+            if self.wifi_observer_fixture.is_some() {
+                let read = self
+                    .geometry(attempt.runtime_id, &attempt.pane.pane)
+                    .await?;
+                ensure!(
+                    read.server == operation.generation,
+                    "Fixture generation changed"
+                );
+                return Ok(read);
+            }
+            let observed = self.observe_history_attempt(operation, &attempt).await?;
+            self.prove_history_live(operation, &observed.runtime).await
+        }
+        .await?;
+        ensure!(
+            record
+                .stop
+                .as_ref()
+                .and_then(|stop| stop.witness.as_ref())
+                .is_none_or(|witness| {
+                    witness.terminal == read.target && witness.generation == read.server
+                }),
+            "Managed observer disagrees with the Stop witness"
+        );
+        Ok(read)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    async fn reconcile_wifi_history(
+        catalog: &CatalogLane,
+        records: &mut [HistoryRecord],
+    ) -> Result<()> {
+        let (indices, cursors): (Vec<_>, Vec<_>) = records
+            .iter()
+            .enumerate()
+            .filter_map(|(index, record)| {
+                let row = &record.row;
+                let identity = (index, row.session_id, row.runtime_id?);
+                Some((identity, record.stop_cursor()?))
+            })
+            .unzip();
+        let current = catalog
+            .run(move |db, _| {
+                // @invariant: Recheck the journal and exact managed identity in the
+                // same catalog lane job, after the asynchronous tmux probes.
+                let journal = db.history_stop_snapshot(&cursors)?;
+                indices
+                    .into_iter()
+                    .zip(journal)
+                    .map(
+                        |((index, session, runtime), (snapshot, intervening_stop))| {
+                            let exact = db.managed_history_exact(session, runtime)?;
+                            let current = exact.filter(|exact| {
+                                snapshot.as_ref().is_some_and(|snapshot| {
+                                    snapshot.same_runtime_proof(exact)
+                                        && snapshot.row.observation == exact.row.observation
+                                        && snapshot.stop == exact.stop
+                                })
+                            });
+                            Ok((index, current, intervening_stop))
+                        },
+                    )
+                    .collect::<std::result::Result<Vec<_>, _>>()
+            })
+            .await
+            .map_err(|issue| anyhow::anyhow!("Managed catalog reconciliation failed: {issue:?}"))?;
+
+        for (index, current, intervening_stop) in current {
+            let record = &mut records[index];
+            record.row.observation = match current {
+                Some(current) if record.same_runtime_proof(&current) => {
+                    if current.row.observation == HistoryObservation::ConfirmedExited {
+                        HistoryObservation::ConfirmedExited
+                    } else if !intervening_stop && record.stop.is_none() && current.stop.is_none() {
+                        record.row.observation
+                    } else {
+                        HistoryObservation::Unavailable
+                    }
+                }
+                _ => HistoryObservation::Unavailable,
+            };
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) async fn wifi_inventory(
+        &self,
+        catalog: &CatalogLane,
+        after: Option<Uuid>,
+    ) -> Result<crate::wifi_observer::InventoryPage> {
+        use crate::model::HISTORY_PAGE_LIMIT;
+        use remote_sessions_protocol::wifi_wire::{
+            MAX_INVENTORY_ROWS, ManagedProvider, ManagedSession, ManagedState,
+        };
+
+        let cursor = after.map(|id| id.simple().to_string());
+        let page = catalog
+            .run(move |db, _| {
+                let mut page = db.history(cursor.as_deref())?;
+                for _ in 1..MAX_INVENTORY_ROWS / HISTORY_PAGE_LIMIT {
+                    let Some(cursor) = page.next_cursor.as_deref() else {
+                        break;
+                    };
+                    let next = db.history(Some(cursor))?;
+                    page.rows.extend(next.rows);
+                    page.next_cursor = next.next_cursor;
+                }
+                Ok(page)
+            })
+            .await
+            .map_err(|issue| anyhow::anyhow!("Managed inventory unavailable: {issue:?}"))?;
+        let deadline = AsyncInstant::now() + HISTORY_PAGE_BUDGET;
+        let probe_deadline = deadline - HISTORY_STOP_PUBLICATION_BUDGET;
+        let mut records = page
+            .rows
+            .into_iter()
+            .filter(|record| record.row.origin == HistoryOrigin::Managed)
+            .collect::<Vec<_>>();
+        for record in &mut records {
+            if record.row.observation != HistoryObservation::ConfirmedExited
+                && AsyncInstant::now() < probe_deadline
+                && matches!(
+                    timeout_at(probe_deadline, self.wifi_history_geometry(record)).await,
+                    Ok(Ok(_))
+                )
+            {
+                record.row.observation = HistoryObservation::Running;
+            }
+        }
+        #[cfg(test)]
+        self.pause_after_wifi_proof().await;
+        let mut fences = self.fence_wifi_inventory(&mut records);
+        timeout_at(
+            deadline,
+            Self::reconcile_wifi_history(catalog, &mut records),
+        )
+        .await??;
+        let mut rows = Vec::new();
+        for HistoryRecord { row, .. } in records {
+            let provider = match row.provider {
+                Some(ProviderProfile::ClaudeCode) => ManagedProvider::ClaudeCode,
+                Some(ProviderProfile::Codex) => ManagedProvider::Codex,
+                None => continue,
+            };
+            let (runtime, state) = match row.observation {
+                HistoryObservation::ConfirmedExited => (row.runtime_id, ManagedState::Exited),
+                HistoryObservation::Running => (row.runtime_id, ManagedState::Running),
+                HistoryObservation::Unavailable => (None, ManagedState::Unavailable),
+            };
+            rows.push(ManagedSession {
+                session_id: *row.session_id.as_bytes(),
+                runtime_id: runtime.map(|id| *id.as_bytes()),
+                provider,
+                state,
+            });
+        }
+        fences.retain(|fence| {
+            rows.iter().any(|row| {
+                row.state == ManagedState::Running
+                    && row.runtime_id.as_ref() == Some(fence.reply.runtime_id.as_bytes())
+            })
+        });
+        Ok(crate::wifi_observer::InventoryPage {
+            rows,
+            after: page
+                .next_cursor
+                .as_deref()
+                .map(Uuid::try_parse)
+                .transpose()?,
+            fences,
+        })
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn fence_wifi_inventory(&self, records: &mut [HistoryRecord]) -> Vec<WifiPublicationFence> {
+        let mut candidates: Vec<_> = records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| record.row.observation == HistoryObservation::Running)
+            .filter_map(|(index, record)| record.row.runtime_id.map(|runtime| (runtime, index)))
+            .collect();
+        // @invariant: Take Runtime lanes and reply guards in Runtime ID order.
+        candidates.sort_unstable_by_key(|(runtime, _)| *runtime);
+        candidates
+            .into_iter()
+            .filter_map(|(runtime, index)| {
+                if let Ok(lane) = self.lane(runtime).try_lock_owned() {
+                    let publication = lane.wifi_publication.lock().unwrap();
+                    if publication.pending_resize.is_none() {
+                        let reply = WifiReplyFence::capture(runtime, &lane, publication.generation);
+                        drop(publication);
+                        return Some(WifiPublicationFence {
+                            reply,
+                            lane: Arc::new(lane),
+                        });
+                    }
+                }
+                records[index].row.observation = HistoryObservation::Unavailable;
+                None
+            })
+            .collect()
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    async fn wifi_observer_record(
+        catalog: &CatalogLane,
+        target: remote_sessions_protocol::wifi_wire::ManagedTarget,
+    ) -> Result<HistoryRecord> {
+        let session = Uuid::from_bytes(target.session_id);
+        let runtime = Uuid::from_bytes(target.runtime_id);
+        catalog
+            .run(move |db, _| db.managed_history_exact(session, runtime))
+            .await
+            .map_err(|issue| anyhow::anyhow!("Managed observer unavailable: {issue:?}"))?
+            .filter(|record| {
+                record.row.session_id == session && record.row.runtime_id == Some(runtime)
+            })
+            .context("Exact managed Runtime is unavailable")
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    async fn finish_wifi_observer(
+        catalog: &CatalogLane,
+        mut record: HistoryRecord,
+        read: GeometryReadback,
+    ) -> Result<crate::wifi_observer::ProvenObserver> {
+        record.row.observation = HistoryObservation::Running;
+        Self::reconcile_wifi_history(catalog, std::slice::from_mut(&mut record)).await?;
+        ensure!(
+            record.row.observation == HistoryObservation::Running,
+            "Observer Runtime proof changed"
+        );
+        Ok(crate::wifi_observer::ProvenObserver {
+            terminal: read.target,
+            server: read.server,
+            committed: read.committed,
+        })
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) async fn wifi_observer_publication(
+        &self,
+        catalog: &CatalogLane,
+        target: remote_sessions_protocol::wifi_wire::ManagedTarget,
+        client: &crate::wifi_observer::ObserverClient,
+        publication: WifiPublication<'_>,
+    ) -> Result<(
+        crate::wifi_observer::ProvenObserver,
+        Option<WifiPublicationFence>,
+    )> {
+        let deadline = AsyncInstant::now() + HISTORY_PAGE_BUDGET;
+        timeout_at(deadline, async {
+            let record = Self::wifi_observer_record(catalog, target).await?;
+            let mut read = self.wifi_history_geometry(&record).await?;
+            #[cfg(test)]
+            self.pause_after_wifi_proof().await;
+            let runtime_id = Uuid::from_bytes(target.runtime_id);
+            let lane = self.lane(runtime_id);
+            let guard = match publication {
+                WifiPublication::Attach => Arc::new(
+                    lane.try_lock_owned()
+                        .context("Runtime mutation in progress")?,
+                ),
+                WifiPublication::Output => Arc::new(lane.lock_owned().await),
+                WifiPublication::Redraw(fence) => {
+                    ensure!(
+                        Arc::ptr_eq(&lane, tokio::sync::OwnedMutexGuard::mutex(&fence.lane)),
+                        "Redraw fence belongs to another Runtime"
+                    );
+                    fence.lane.clone()
+                }
+            };
+            if !self
+                .sample_wifi_client(client, &read.target, read.server, Some(read.committed))
+                .await?
+            {
+                read = self.wifi_history_geometry(&record).await?;
+                ensure!(
+                    self.sample_wifi_client(
+                        client,
+                        &read.target,
+                        read.server,
+                        Some(read.committed)
+                    )
+                    .await?,
+                    "Observer attachment or grid changed"
+                );
+            }
+            let proof = Self::finish_wifi_observer(catalog, record, read.clone()).await?;
+            client.verify_process()?;
+            let reply = {
+                let mut publication = guard.wifi_publication.lock().unwrap();
+                publication.publish(&read)?;
+                WifiReplyFence::capture(runtime_id, &guard, publication.generation)
+            };
+            Ok((proof, Some(WifiPublicationFence { reply, lane: guard })))
+        })
+        .await?
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) async fn wifi_observer_target(
+        &self,
+        catalog: &CatalogLane,
+        target: remote_sessions_protocol::wifi_wire::ManagedTarget,
+        client: Option<&crate::wifi_observer::ObserverClient>,
+    ) -> Result<crate::wifi_observer::ProvenObserver> {
+        let deadline = AsyncInstant::now() + HISTORY_PAGE_BUDGET;
+        timeout_at(deadline, async {
+            let record = Self::wifi_observer_record(catalog, target).await?;
+            let read = self.wifi_history_geometry(&record).await?;
+            if let Some(client) = client {
+                ensure!(
+                    self.sample_wifi_client(client, &read.target, read.server, None)
+                        .await?,
+                    "Observer client is no longer attached"
+                );
+            }
+            let proof = Self::finish_wifi_observer(catalog, record, read).await?;
+            if let Some(client) = client {
+                client.verify_process()?;
+            }
+            Ok(proof)
+        })
+        .await?
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) async fn wifi_open_observer(
+        &self,
+        catalog: &CatalogLane,
+        target: remote_sessions_protocol::wifi_wire::ManagedTarget,
+    ) -> Result<crate::wifi_observer::OpenObserver> {
+        let record = Self::wifi_observer_record(catalog, target).await?;
+        let initial = self.wifi_history_geometry(&record).await?;
+        let spec = crate::terminal_attachment::AttachmentSpec::new(
+            &self.tmux,
+            &self.socket,
+            &initial.target.session,
+            initial.committed.size,
+        )?;
+        let (client, pty) = crate::wifi_observer::ObserverPty::launch(spec)?;
+        let checked = self.wifi_history_geometry(&record).await?;
+        ensure!(
+            initial.target == checked.target
+                && initial.server == checked.server
+                && initial.committed == checked.committed,
+            "Observer Runtime or committed grid changed during attach"
+        );
+        let deadline = AsyncInstant::now() + Duration::from_millis(500);
+        timeout_at(deadline, async {
+            while !self
+                .sample_wifi_client(&client, &checked.target, checked.server, None)
+                .await?
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("Observer client attach timed out")??;
+        let proof = Self::finish_wifi_observer(catalog, record, checked).await?;
+        client.verify_process()?;
+        Ok(crate::wifi_observer::OpenObserver {
+            proof,
+            reader: Box::new(pty),
+            client,
+        })
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) async fn sample_wifi_client(
+        &self,
+        client: &crate::wifi_observer::ObserverClient,
+        target: &TerminalTarget,
+        server: ServerGeneration,
+        committed: Option<CommittedGeometry>,
+    ) -> Result<bool> {
+        const CLIENT_FORMAT: &str = "#{client_pid}|#{client_tty}|#{session_id}|#{window_id}|#{pane_id}|#{client_flags}|#{pid}|#{start_time}|#{@rs_create_generation}";
+        let format = committed.map(|_| {
+            format!("{CLIENT_FORMAT}|#{{{INTENT_OPTION}}}|#{{window_width}}|#{{window_height}}")
+        });
+        let args = [
+            "list-clients",
+            "-F",
+            format.as_deref().unwrap_or(CLIENT_FORMAT),
+        ];
+        client.verify_process()?;
+        #[cfg(test)]
+        let fixture_sample = self
+            .wifi_writer_fixture
+            .as_ref()
+            .and_then(|fixture| fixture.client_sample.as_deref());
+        #[cfg(not(test))]
+        let output = self.command(&args).await?;
+        #[cfg(test)]
+        let output = match fixture_sample {
+            Some(sample) => sample(client, &args).await?,
+            None if self.wifi_observer_fixture.is_some() => {
+                let read = self
+                    .wifi_writer_fixture
+                    .as_ref()
+                    .unwrap()
+                    .read
+                    .lock()
+                    .unwrap();
+                let mut sample = format!(
+                    "{}|{}|{}|{}|{}|ignore-size|{}|{}|{}",
+                    client.pid,
+                    client.tty.display(),
+                    read.target.session,
+                    read.target.window,
+                    read.target.pane,
+                    read.server.pid,
+                    read.server.start,
+                    read.server.token,
+                );
+                if committed.is_some() {
+                    use std::fmt::Write as _;
+                    let grid = read.committed;
+                    write!(
+                        sample,
+                        "|{}|{}|{}",
+                        intent_text(grid),
+                        grid.size.cols,
+                        grid.size.rows
+                    )?;
+                }
+                sample
+            }
+            None => self.command(&args).await?,
+        };
+        client.verify_process()?;
+        verify_wifi_client_sample(&output, client, target, server, committed)
     }
 
     async fn retain_managed_history_exit(
@@ -3705,6 +4774,12 @@ impl Engine {
     }
 
     async fn geometry(&self, runtime_id: Uuid, pane: &str) -> Result<GeometryReadback> {
+        #[cfg(test)]
+        if let Some(fixture) = &self.wifi_writer_fixture {
+            let read = fixture.read.lock().unwrap();
+            ensure!(read.target.runtime_id == runtime_id && read.target.pane == pane);
+            return Ok(read.clone());
+        }
         self.geometry_in_state(runtime_id, pane, false).await
     }
 
@@ -4647,12 +5722,25 @@ impl Engine {
         Ok(sample)
     }
 
-    async fn sample_provider(&self, before: &GeometryReadback) -> Result<ProviderSample> {
-        let (sample, device) = self.measure_provider(before)?;
-        let after = self
+    async fn sample_provider(
+        &self,
+        before: &GeometryReadback,
+    ) -> (Option<GeometryReadback>, Result<ProviderSample>) {
+        let (sample, device) = match self.measure_provider(before) {
+            Ok(measurement) => measurement,
+            Err(error) => return (None, Err(error)),
+        };
+        let after = match self
             .geometry(before.target.runtime_id, &before.target.pane)
-            .await?;
-        Self::verify_provider_sample(before, &after, sample, device)
+            .await
+        {
+            Ok(after) => after,
+            Err(error) => return (None, Err(error)),
+        };
+        #[cfg(test)]
+        let after = self.sample_wifi_fixture_grant_geometry(after);
+        let sample = Self::verify_provider_sample(before, &after, sample, device);
+        (Some(after), sample)
     }
 
     async fn observe_terminal_scope(
@@ -5100,6 +6188,11 @@ impl Engine {
     }
 
     async fn read_custody(&self, server: ServerGeneration) -> Result<CustodySnapshot> {
+        #[cfg(test)]
+        if let Some(fixture) = &self.wifi_writer_fixture {
+            ensure!(fixture.read.lock().unwrap().server == server);
+            return Ok(Box::new(std::array::from_fn(|_| None)));
+        }
         let options: [_; CUSTODY_SLOTS] = std::array::from_fn(|i| custody_option(server, i));
         let guard = format_all([
             generation_guard(server),
@@ -6132,10 +7225,20 @@ impl Engine {
         PasteResult::Acknowledged { writable }
     }
 
+    #[cfg(all(test, target_os = "macos"))]
     async fn rotate_epoch(
         &self,
         from: &GeometryReadback,
         successor: ResizeEpoch,
+    ) -> Result<GeometryReadback> {
+        self.rotate_epoch_checked(from, successor, None).await
+    }
+
+    async fn rotate_epoch_checked(
+        &self,
+        from: &GeometryReadback,
+        successor: ResizeEpoch,
+        check: Option<&WriterCheck<'_>>,
     ) -> Result<GeometryReadback> {
         let conditional_absence = if from.epoch.is_none() { "-o " } else { "" };
         let ready = from.ready_marker(Some(successor));
@@ -6145,26 +7248,73 @@ impl Engine {
             "set-option -p {conditional_absence}-t {pane} {EPOCH_OPTION} {} ; set-option -p -t {pane} {PASTE_OPTION} {ready} ; {witness}",
             epoch_text(Some(successor)),
         );
-        let reply = self
-            .geometry_command(&[
-                "if-shell",
-                "-F",
-                "-t",
-                pane,
-                &self.paste_guard(from),
-                &branch,
-            ])
+        let submit = |mut command: Command| -> Result<Option<tokio::process::Child>> {
+            #[cfg(test)]
+            if let Some(fixture) = &self.wifi_writer_fixture {
+                if let Some(before) = &fixture.before_epoch_submission {
+                    before();
+                }
+                let mut read = fixture.read.lock().unwrap();
+                ensure!(*read == *from);
+                read.epoch = Some(successor);
+                read.paste_marker.clone_from(&ready);
+                return Ok(None);
+            }
+            Ok(Some(command.spawn()?))
+        };
+        let guard = self.paste_guard(from);
+        let (child, observer) = with_wifi_submission(
+            check,
+            from,
+            WriterCheckKind::GuardedSubmission,
+            |observer| {
+                let guard = match observer {
+                    Some(observer) => format_all([guard.clone(), observer.tmux_guard(&from.name)]),
+                    None => guard.clone(),
+                };
+                let mut command =
+                    self.tmux_command(&["if-shell", "-F", "-t", pane, &guard, &branch]);
+                command.stdout(Stdio::piped()).stderr(Stdio::piped());
+                (command, observer)
+            },
+            |(command, observer)| Ok((submit(command)?, observer)),
+        )
+        .await?;
+        if let Some(child) = child {
+            let reply = Self::collect_tmux_output(
+                child.wait_with_output(),
+                self.terminal_command_watchdog(),
+            )
             .await?;
-        ensure!(
-            reply.trim_end() == "rs-fenced",
-            "Engine epoch predecessor changed"
-        );
+            if reply.is_empty()
+                && let Some(observer) = observer
+            {
+                observer.retire();
+            }
+            ensure!(
+                reply.trim_end() == "rs-fenced",
+                "Engine epoch predecessor changed"
+            );
+        }
         let after = self
             .geometry(from.target.runtime_id, &from.target.pane)
-            .await?;
+            .await
+            .and_then(|after| {
+                #[cfg(test)]
+                let after = self.sample_wifi_fixture_grant_geometry(after);
+                ensure!(
+                    after.same_pane(from),
+                    "Engine epoch transition is unconfirmed"
+                );
+                Ok(after)
+            })
+            .inspect_err(|_| {
+                if let Some(observer) = observer {
+                    observer.retire();
+                }
+            })?;
         ensure!(
-            after.same_pane(from)
-                && after.epoch == Some(successor)
+            after.epoch == Some(successor)
                 && after.paste_marker == ready
                 && after.paste_ready()
                 && after.sender_supported,
@@ -6173,12 +7323,14 @@ impl Engine {
         Ok(after)
     }
 
-    async fn acquire_terminal(
+    pub(crate) async fn acquire_terminal(
         &self,
         runtime_id: Uuid,
         terminal: Option<TerminalView>,
         catalog: Option<&CatalogLane>,
+        check: Option<&WriterCheck<'_>>,
     ) -> Result<Response> {
+        let local = check.is_none();
         let read_scope = async || match &terminal {
             Some(terminal) => self.scoped_geometry(terminal).await,
             None => {
@@ -6204,17 +7356,22 @@ impl Engine {
             Err(_) if lane.has_paste_hold() => return Ok(control_hold()),
             Err(error) => return Err(error),
         };
+        with_wifi_submission(check, &read, WriterCheckKind::GuardedSubmission, |_| (), Ok).await?;
+        #[cfg(test)]
+        if !local {
+            PasteBarrier::pause_once(&self.paste_test.phone_acquire_admitted).await;
+        }
         if let Err(error) = self.authorize_terminal_writer(&read, catalog).await {
             return read.writer_refusal(error);
         }
-        if lane.holds_pane(&read) {
+        if lane.holds_pane(&read) || (!local && lane.has_paste_hold()) {
             return Ok(control_hold());
         }
         if !read.sender_supported {
             let hold = read
                 .paste_admission_hold()
                 .unwrap_or(PasteAdmission::Unavailable);
-            if hold == PasteAdmission::PriorSendUnknown {
+            if local && hold == PasteAdmission::PriorSendUnknown {
                 lane.retain_paste(PasteScope::sampled(&read));
             }
             return Ok(control_recovering(hold));
@@ -6236,6 +7393,9 @@ impl Engine {
                     .is_some_and(|active| active.identity().0 == runtime_id)
             })
         {
+            if !local {
+                return Ok(control_hold());
+            }
             if terminal.is_some() {
                 let current = self
                     .geometry_for_runtime(&self.find(runtime_id).await?, read.server)
@@ -6260,7 +7420,7 @@ impl Engine {
             }
         }
         if let Some(hold) = read.paste_admission_hold() {
-            if hold == PasteAdmission::PriorSendUnknown {
+            if local && hold == PasteAdmission::PriorSendUnknown {
                 lane.retain_paste(PasteScope::sampled(&read));
             }
             return Ok(control_recovering(hold));
@@ -6280,13 +7440,26 @@ impl Engine {
             agent: self.agent_epoch,
             owner: Uuid::new_v4(),
         };
-        let after = self.rotate_epoch(&read, epoch).await?;
-        self.sample_provider(&after).await?;
+        let after = self.rotate_epoch_checked(&read, epoch, check).await?;
+        let (provider_read, provider) = self.sample_provider(&after).await;
         let native = terminal.is_some();
-        let token = self
-            .owners()
-            .grant(runtime_id, terminal, Some(epoch), self.now())?;
+        let token = with_wifi_submission(
+            check,
+            provider_read.as_ref().unwrap_or(&after),
+            WriterCheckKind::PublishLease,
+            |observer| (observer, self.owners()),
+            |(observer, mut owners)| {
+                if let Some(observer) = observer {
+                    observer.require_readback(&after)?;
+                }
+                provider?;
+                owners.grant(runtime_id, terminal, Some(epoch), self.now())
+            },
+        )
+        .await?;
         self.expire_writer(runtime_id, token, &lock);
+        #[cfg(any(target_os = "macos", test))]
+        let _ = lane.wifi_publication.lock().unwrap().publish(&after);
         lane.confirmed = Some((after.target, epoch));
         lane.reconcile = false;
         if native {
@@ -6313,9 +7486,28 @@ impl Engine {
             "resize-window -t {} -x {} -y {} ; set-option -p -t {} {INTENT_OPTION} {} ; display-message -p rs-committed",
             read.target.window, committed.size.cols, committed.size.rows, read.target.pane, marker
         );
-        let reply = self
-            .geometry_command(&["if-shell", "-F", "-t", &read.target.pane, &guard, &branch])
-            .await?;
+        #[cfg(test)]
+        let resize_fixture = self.wifi_writer_fixture.as_ref().and_then(|fixture| {
+            let outcome = fixture.resize.lock().unwrap().take()?;
+            if matches!(
+                outcome,
+                WifiResizeFixture::Committed | WifiResizeFixture::UncertainReadback
+            ) {
+                let mut current = fixture.read.lock().unwrap();
+                assert_eq!(*current, *read);
+                current.committed = committed;
+            }
+            Some(outcome)
+        });
+        let args = ["if-shell", "-F", "-t", &read.target.pane, &guard, &branch];
+        #[cfg(not(test))]
+        let reply = self.geometry_command(&args).await?;
+        #[cfg(test)]
+        let reply = match resize_fixture {
+            Some(WifiResizeFixture::Rejected) => String::new(),
+            Some(_) => "rs-committed".to_owned(),
+            None => self.geometry_command(&args).await?,
+        };
         if reply.is_empty() {
             return Ok(None);
         }
@@ -6325,12 +7517,15 @@ impl Engine {
         );
         let after = self
             .geometry(read.target.runtime_id, &read.target.pane)
-            .await?;
+            .await;
+        #[cfg(test)]
         ensure!(
-            after.target == read.target
-                && after.epoch == read.epoch
-                && after.tty == read.tty
-                && after.committed == committed,
+            !matches!(resize_fixture, Some(WifiResizeFixture::UncertainReadback)),
+            "Fixture resize readback unavailable"
+        );
+        let after = after?;
+        ensure!(
+            after.same_pane(read) && after.epoch == read.epoch && after.committed == committed,
             "Engine resize intent is unconfirmed"
         );
         Ok(Some(after))
@@ -6394,8 +7589,16 @@ impl Engine {
             revision,
             intent: Some(intent),
         };
+        #[cfg(any(target_os = "macos", test))]
+        let prior_resize = lane
+            .wifi_publication
+            .lock()
+            .unwrap()
+            .begin_resize(committed);
         let resize = match self.commit_geometry(&read, committed).await {
             Ok(Some(after)) => {
+                #[cfg(any(target_os = "macos", test))]
+                lane.wifi_publication.lock().unwrap().publish(&after)?;
                 lane.reconcile = false;
                 let mut status = after.status(terminal, None);
                 status.observation = ObservationState::Pending;
@@ -6406,6 +7609,16 @@ impl Engine {
             }
             Ok(None) => {
                 self.owners().release(runtime_id, token);
+                #[cfg(any(target_os = "macos", test))]
+                if let Ok(after) = self.geometry(runtime_id, &read.target.pane).await
+                    && after.same_pane(&read)
+                    && after.epoch == read.epoch
+                    && after.committed == read.committed
+                {
+                    let mut publication = lane.wifi_publication.lock().unwrap();
+                    publication.pending_resize = prior_resize;
+                    let _ = publication.publish(&after);
+                }
                 ResizeResult::Rejected { terminal, intent }
             }
             Err(_) => {
@@ -6441,6 +7654,153 @@ impl Engine {
             "Input target changed"
         );
         Ok(read)
+    }
+
+    pub(crate) async fn renew_writer(
+        &self,
+        runtime_id: Uuid,
+        token: Uuid,
+        catalog: Option<&CatalogLane>,
+        check: Option<&WriterCheck<'_>>,
+    ) -> Result<Response> {
+        let lock = self
+            .existing_lane(runtime_id)
+            .context("Керування втрачено")?;
+        let lane = lock.lock().await;
+        let checked = self.writer_geometry(&lane, runtime_id, token).await;
+        if let Err(error) = checked {
+            self.owners().release(runtime_id, token);
+            return Err(error);
+        }
+        let read = checked?;
+        if let Err(error) = self.authorize_terminal_writer(&read, catalog).await {
+            self.owners().release(runtime_id, token);
+            return read.writer_refusal(error);
+        }
+        if lane.holds_pane(&read) {
+            return Ok(control_hold());
+        }
+        if let Some(hold) = read.paste_admission_hold() {
+            self.owners().release(runtime_id, token);
+            return Ok(control_recovering(hold));
+        }
+        with_wifi_submission(
+            check,
+            &read,
+            WriterCheckKind::PublishLease,
+            |_| self.owners(),
+            |mut owners| {
+                owners.renew(runtime_id, token, self.now())?;
+                Ok(Response::Accepted {})
+            },
+        )
+        .await
+        .inspect_err(|_| self.owners().release(runtime_id, token))
+    }
+
+    pub(crate) async fn ordinary_input(
+        &self,
+        runtime_id: Uuid,
+        token: Uuid,
+        sequence: u64,
+        data: &[u8],
+        catalog: Option<&CatalogLane>,
+        check: Option<&WriterCheck<'_>>,
+    ) -> InputOutcome {
+        let result = async {
+            ensure!(
+                (1..=INPUT_CHUNK_LIMIT).contains(&data.len()),
+                "Input must contain 1..4096 bytes"
+            );
+            let lock = self
+                .existing_lane(runtime_id)
+                .context("Керування втрачено")?;
+            let lane = lock.lock().await;
+            let read = self.writer_geometry(&lane, runtime_id, token).await?;
+            if let Err(error) = self.authorize_terminal_writer(&read, catalog).await {
+                return match read.writer_refusal_hold(&error) {
+                    Some(hold) => Ok(InputOutcome::Recovering(hold)),
+                    None => Err(error),
+                };
+            }
+            if lane.holds_pane(&read) {
+                return Ok(InputOutcome::Recovering(PasteAdmission::PriorSendUnknown));
+            }
+            if let Some(hold) = read.paste_admission_hold() {
+                return Ok(InputOutcome::Recovering(hold));
+            }
+            ensure!(read.input_enabled, "Terminal input is disabled");
+            let pane = &read.target.pane;
+            let mut branch = format!("send-keys -H -t {pane}");
+            for byte in data {
+                use std::fmt::Write;
+                write!(branch, " {byte:02x}").expect("write to string");
+            }
+            branch.push_str(" ; ");
+            branch.push_str(&pane_witness(pane, "rs-input-accepted"));
+            let guard = format_all([self.paste_guard(&read), format_equal("pane_input_off", 0)]);
+            let submission = with_wifi_submission(
+                check,
+                &read,
+                WriterCheckKind::GuardedSubmission,
+                |observer| {
+                    let (guard, rejection) = if let Some(observer) = observer {
+                        let attachment = observer.tmux_guard(&read.name);
+                        let rejection = format!(
+                            "if-shell -F -t {pane} {} {} {}",
+                            tmux_word(&attachment),
+                            tmux_word(&rejection_witness(pane, "rs-input-rejected")),
+                            tmux_word(&rejection_witness(pane, "rs-observer-changed")),
+                        );
+                        (format_all([guard.clone(), attachment]), Some(rejection))
+                    } else {
+                        (guard.clone(), None)
+                    };
+                    let mut command =
+                        self.tmux_command(&["if-shell", "-F", "-t", pane, &guard, &branch]);
+                    command
+                        .args(rejection)
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
+                    (command, observer, self.owners())
+                },
+                |(mut command, observer, mut owners)| {
+                    owners.input(runtime_id, token, sequence, self.now())?;
+                    owners.discard_stage(runtime_id, token);
+                    drop(owners);
+                    #[cfg(test)]
+                    if let Some(fixture) = &self.wifi_writer_fixture {
+                        let args: Vec<_> = command
+                            .as_std()
+                            .get_args()
+                            .skip(3)
+                            .map(|arg| arg.to_str().expect("UTF-8 input command argument"))
+                            .collect();
+                        return Ok(InputSubmission::FixtureReply(
+                            (fixture.send)(&args),
+                            observer,
+                        ));
+                    }
+                    Ok(InputSubmission::Spawned(
+                        Box::new(command.spawn()?),
+                        observer,
+                    ))
+                },
+            )
+            .await?;
+            match submission {
+                InputSubmission::Spawned(child, observer) => Ok(wifi_input_outcome(
+                    Self::collect_tmux_output(child.wait_with_output(), TMUX_COMMAND_TIMEOUT).await,
+                    observer,
+                )),
+                #[cfg(test)]
+                InputSubmission::FixtureReply(reply, observer) => {
+                    Ok(wifi_input_outcome(reply, observer))
+                }
+            }
+        }
+        .await;
+        result.unwrap_or_else(InputOutcome::Denied)
     }
 
     async fn prepare_paste_stop(
@@ -6565,6 +7925,7 @@ impl Engine {
         let (checked, guard) = self.prepare_stop(&mut lane, read, catalog).await?;
         let witness = format!("rs-stopped-{}", Uuid::new_v4());
         let branch = stop_branch(pane, &runtime.tmux_name, &witness);
+        lane.retire_wifi_replies();
         self.owners().revoke(runtime_id);
         let reply = self
             .command(&["if-shell", "-F", "-t", pane, &guard, &branch])
@@ -6874,8 +8235,14 @@ impl Engine {
         if AsyncInstant::now() >= effect_deadline {
             return Err(ProductIssue::PendingUnavailable);
         }
-        let dispatch = match catalog
-            .arm_stop(operation, witness.clone(), admitted, effect_deadline)
+        let dispatch = match lane
+            .arm_stop(
+                catalog,
+                operation,
+                witness.clone(),
+                admitted,
+                effect_deadline,
+            )
             .await?
         {
             Some(dispatch) => dispatch,
@@ -7512,7 +8879,7 @@ impl Engine {
                 })
             }
             Request::Acquire { runtime_id } => {
-                self.acquire_terminal(runtime_id, None, catalog).await
+                self.acquire_terminal(runtime_id, None, catalog, None).await
             }
             Request::OpenTerminal {
                 runtime_id,
@@ -7533,14 +8900,14 @@ impl Engine {
                     agent_epoch: self.agent_epoch,
                     view_id,
                 };
-                let sample = self.sample_provider(&read).await.ok();
+                let (_, sample) = self.sample_provider(&read).await;
                 self.remember_historical_view(&terminal, proof.as_ref());
                 Ok(Response::TerminalOpened {
-                    status: read.status(terminal, sample),
+                    status: read.status(terminal, sample.ok()),
                 })
             }
             Request::AcquireTerminal { terminal } => {
-                self.acquire_terminal(terminal.target.runtime_id, Some(terminal), catalog)
+                self.acquire_terminal(terminal.target.runtime_id, Some(terminal), catalog, None)
                     .await
             }
             Request::TerminalStatus { terminal } => {
@@ -7609,33 +8976,7 @@ impl Engine {
                     .await
             }
             Request::Renew { runtime_id, token } => {
-                let lock = self
-                    .existing_lane(runtime_id)
-                    .context("Керування втрачено")?;
-                let lane = lock.lock().await;
-                let checked = self.writer_geometry(&lane, runtime_id, token).await;
-                if let Err(error) = checked {
-                    self.owners().release(runtime_id, token);
-                    return Err(error);
-                }
-                let read = checked?;
-                if let Err(error) = self.authorize_terminal_writer(&read, catalog).await {
-                    self.owners().release(runtime_id, token);
-                    return read.writer_refusal(error);
-                }
-                if lane.holds_pane(&read) {
-                    return Ok(control_hold());
-                }
-                if let Some(hold) = read.paste_admission_hold() {
-                    self.owners().release(runtime_id, token);
-                    return Ok(control_recovering(hold));
-                }
-                let mut owners = self.owners();
-                if let Err(error) = owners.renew(runtime_id, token, self.now()) {
-                    owners.release(runtime_id, token);
-                    return Err(error);
-                }
-                Ok(Response::Accepted {})
+                self.renew_writer(runtime_id, token, catalog, None).await
             }
             Request::Release { runtime_id, token } => {
                 let Some(lock) = self.existing_lane(runtime_id) else {
@@ -7676,48 +9017,9 @@ impl Engine {
                 if paste {
                     return Ok(Response::PasteUnavailable {});
                 }
-                ensure!(
-                    (1..=INPUT_CHUNK_LIMIT).contains(&data.len()),
-                    "Input must contain 1..4096 bytes"
-                );
-                let lock = self
-                    .existing_lane(runtime_id)
-                    .context("Керування втрачено")?;
-                let lane = lock.lock().await;
-                let read = self.writer_geometry(&lane, runtime_id, token).await?;
-                if let Err(error) = self.authorize_terminal_writer(&read, catalog).await {
-                    return read.writer_refusal(error);
-                }
-                if lane.holds_pane(&read) {
-                    return Ok(control_hold());
-                }
-                if let Some(hold) = read.paste_admission_hold() {
-                    return Ok(control_recovering(hold));
-                }
-                ensure!(read.input_enabled, "Terminal input is disabled");
-                let guard =
-                    format_all([self.paste_guard(&read), format_equal("pane_input_off", 0)]);
-                let pane = &read.target.pane;
-                let mut branch = format!("send-keys -H -t {pane}");
-                for byte in data {
-                    use std::fmt::Write;
-                    write!(branch, " {byte:02x}").expect("write to string");
-                }
-                branch.push_str(" ; ");
-                branch.push_str(&pane_witness(pane, "rs-input-accepted"));
-                {
-                    let mut owners = self.owners();
-                    owners.input(runtime_id, token, sequence, self.now())?;
-                    owners.discard_stage(runtime_id, token);
-                }
-                let reply = self
-                    .command(&["if-shell", "-F", "-t", pane, &guard, &branch])
-                    .await?;
-                ensure!(
-                    reply.trim_end() == "rs-input-accepted",
-                    "Input target changed"
-                );
-                Ok(Response::Accepted {})
+                self.ordinary_input(runtime_id, token, sequence, &data, catalog, None)
+                    .await
+                    .local_response()
             }
             Request::Stop {
                 runtime_id,
@@ -7761,9 +9063,319 @@ fn validate_launch(cwd: &Path, argv: &[String]) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::w1_resize_tests::Fixture;
     use super::*;
+    use crate::wifi_observer::{ProvenObserver, tests::PasteControlObserver};
+
+    #[tokio::test]
+    async fn w4_writer_epoch_submission_fences_listener_retirement() {
+        use crate::{
+            catalog::WifiPeerStore,
+            wifi_listener::{Connections, ListenerControl},
+            wifi_observer::{InstalledObserver, ProvenObserver},
+            wifi_pairing::Pairing,
+        };
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        };
+        use tokio::sync::oneshot;
+
+        let runtime_id = Uuid::new_v4();
+        let generation = Uuid::new_v4();
+        let proof = ProvenObserver {
+            terminal: TerminalTarget {
+                runtime_id,
+                generation,
+                session: "$1".into(),
+                window: "@2".into(),
+                pane: "%3".into(),
+                pid: 21,
+                process_start: 22,
+            },
+            server: ServerGeneration {
+                pid: 19,
+                start: 20,
+                token: generation,
+            },
+            committed: CommittedGeometry {
+                size: TerminalSize { cols: 80, rows: 24 },
+                revision: 0,
+                intent: None,
+            },
+        };
+        let mut engine = Engine::new("unused-tmux".into(), "unused-socket".into())
+            .with_wifi_writer_fixture(&proof, |_| panic!("unexpected input"));
+        let listener = Arc::new(ListenerControl::new(None));
+        let (submitting, submit) = mpsc::channel();
+        let (checked, check) = mpsc::channel();
+        let (retired, retirement) = oneshot::channel();
+        let closing = Arc::clone(&listener);
+        let close = tokio::task::spawn_blocking(move || {
+            let connections = Connections::<InstalledObserver>::new(
+                Arc::new(Pairing::new(WifiPeerStore::memory())),
+                Arc::clone(&closing),
+                None,
+            );
+            submit.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(closing.submission.try_lock().is_err());
+            assert!(closing.listening.load(Ordering::Acquire));
+            checked.send(()).unwrap();
+            drop(connections);
+            retired.send(()).unwrap();
+        });
+        let check = Mutex::new(check);
+        engine
+            .wifi_writer_fixture
+            .as_mut()
+            .unwrap()
+            .before_epoch_submission = Some(Box::new(move || {
+            submitting.send(()).unwrap();
+            check
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap();
+        }));
+
+        let terminal = engine.wifi_terminal_view(&proof.terminal, Uuid::new_v4());
+        let checks = AtomicUsize::new(0);
+        let retirement = Mutex::new(Some(retirement));
+        let attachment_lost = AtomicBool::new(false);
+        let observer = WifiWriterAttachment {
+            pid: 24,
+            tty: Path::new("/fixture/observer"),
+            target: &proof.terminal,
+            server: proof.server,
+            committed: proof.committed,
+            lost: &attachment_lost,
+        };
+        let admission = |kind| -> WriterCheckFuture<'_> {
+            let checks = &checks;
+            let retirement = &retirement;
+            let listener = &listener;
+            Box::pin(async move {
+                let publishing = checks.fetch_add(1, Ordering::SeqCst) == 2;
+                assert_eq!(matches!(kind, WriterCheckKind::PublishLease), publishing);
+                if publishing {
+                    let retired = retirement.lock().unwrap().take().unwrap();
+                    tokio::time::timeout(Duration::from_secs(1), retired).await??;
+                }
+                Ok(WriterAdmission {
+                    submission: listener.submission.try_lock().unwrap(),
+                    observer,
+                    revalidate_attachment: Box::new(|| Ok(())),
+                    probe_submission: Box::new(|| {
+                        ensure!(
+                            listener.listening.load(Ordering::Acquire),
+                            "listener retired"
+                        );
+                        Ok(WriterSubmissionProbe::Ready)
+                    }),
+                })
+            })
+        };
+        let error = engine
+            .acquire_terminal(runtime_id, Some(terminal), None, Some(&admission))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "listener retired");
+        assert_eq!(checks.load(Ordering::SeqCst), 3);
+        assert!(attachment_lost.load(Ordering::Acquire));
+        close.await.unwrap();
+        let after = engine
+            .geometry(runtime_id, &proof.terminal.pane)
+            .await
+            .unwrap();
+        assert!(after.epoch.is_some());
+        assert!(engine.owners().unowned(runtime_id, engine.now()).is_ok());
+    }
+
+    pub(crate) async fn wifi_history_catalog_fixture(
+        session: Uuid,
+        terminal: &TerminalTarget,
+        server: ServerGeneration,
+    ) -> (tempfile::TempDir, CatalogLane) {
+        use crate::{
+            model::{ProductRequest, ProductResponse},
+            product_launch::{PreparedLaunch, ServiceProfiles, resolve_workspace},
+        };
+
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let state = root.join("state");
+        crate::catalog::provision(&state).unwrap();
+        let catalog =
+            CatalogLane::start_fixture(move || Ok(state), ServiceProfiles::new(None), None)
+                .await
+                .unwrap();
+        let locator = root.to_str().unwrap().to_owned();
+        let ProductResponse::WorkspaceRegistered { workspace } = catalog
+            .call(ProductRequest::RegisterWorkspace {
+                locator: locator.clone(),
+            })
+            .await
+        else {
+            panic!("workspace fixture must register");
+        };
+        let runtime = terminal.runtime_id;
+        let operation = Operation {
+            key: Uuid::new_v4(),
+            id: Uuid::new_v4(),
+            workspace_id: workspace.workspace_id,
+            profile: ProviderProfile::Codex,
+            session_id: session,
+            runtime_id: runtime,
+            target: tmux_name(session, runtime),
+            nonce: Uuid::new_v4(),
+            generation: server,
+            locator: locator.clone(),
+            policy: PreparedLaunch {
+                policy_version: 1,
+                workspace: resolve_workspace(&root).unwrap(),
+                executable: root.join("codex"),
+                path: locator,
+                executable_identity: (7, 11),
+            },
+            stage: OperationStage::Reserved,
+        };
+        let launched = StoredOutcome::Launched {
+            identity: PaneIdentity {
+                session: terminal.session.clone(),
+                window: terminal.window.clone(),
+                pane: terminal.pane.clone(),
+                pid: terminal.pid,
+            },
+            outcome: Box::new(LaunchOutcome {
+                runtime: Runtime {
+                    session_id: session,
+                    runtime_id: runtime,
+                    tmux_name: operation.target.clone(),
+                    pane_id: terminal.pane.clone(),
+                    command: "codex".into(),
+                    pane_pid: Some(terminal.pid),
+                    exited: false,
+                    width: 100,
+                    height: 30,
+                    origin: RuntimeOrigin::Managed,
+                    workspace_id: Some(operation.workspace_id),
+                    operation_id: Some(operation.id),
+                },
+                setup_issue: None,
+            }),
+        };
+        catalog
+            .run(move |db, _| {
+                assert!(db.reserve(&operation)?);
+                assert!(db.mark(operation.key, runtime)?);
+                assert!(db.finalize(operation.key, runtime, &launched)?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        (temp, catalog)
+    }
+
+    #[tokio::test]
+    async fn w4_inventory_withholds_liveness_after_settled_stop_or_catalog_collision() {
+        let session = Uuid::new_v4();
+        let runtime = Uuid::new_v4();
+        let server = ServerGeneration {
+            pid: 19,
+            start: 20,
+            token: Uuid::new_v4(),
+        };
+        let terminal = TerminalTarget {
+            runtime_id: runtime,
+            generation: server.token,
+            session: "$1".into(),
+            window: "@2".into(),
+            pane: "%3".into(),
+            pid: 21,
+            process_start: 22,
+        };
+        let target = remote_sessions_protocol::wifi_wire::ManagedTarget {
+            session_id: session.into_bytes(),
+            runtime_id: runtime.into_bytes(),
+        };
+        let (_temp, catalog) = wifi_history_catalog_fixture(session, &terminal, server).await;
+        let snapshot = || async {
+            let mut record = Engine::wifi_observer_record(&catalog, target)
+                .await
+                .unwrap();
+            record.row.observation = HistoryObservation::Running;
+            record
+        };
+        let mut stable = [snapshot().await];
+        Engine::reconcile_wifi_history(&catalog, &mut stable)
+            .await
+            .unwrap();
+        assert_eq!(stable[0].row.observation, HistoryObservation::Running);
+
+        let mut before_stop = [snapshot().await];
+        let witness = StopWitness {
+            agent_epoch: Uuid::new_v4(),
+            generation: server,
+            terminal,
+            attempt: before_stop[0]
+                .operation
+                .as_ref()
+                .and_then(Operation::launched_identity),
+        };
+        let stop = StopIdentity {
+            mutation_id: Uuid::new_v4(),
+            session_id: session,
+            runtime_id: runtime,
+        };
+        catalog
+            .run(move |db, _| {
+                use StopDisposition::{Armed, NotStopped, Settled};
+                assert!(db.record_stop(stop, Some(witness.clone()), Armed)?);
+                assert!(db.advance_stop(stop, &witness, Armed, Settled)?);
+                assert!(db.advance_stop(stop, &witness, Settled, NotStopped)?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(snapshot().await.stop.is_none());
+        Engine::reconcile_wifi_history(&catalog, &mut before_stop)
+            .await
+            .unwrap();
+        assert_eq!(
+            before_stop[0].row.observation,
+            HistoryObservation::Unavailable
+        );
+
+        let mut before_collision = [snapshot().await];
+        let conflicting_session = Uuid::new_v4();
+        catalog
+            .run(move |db, _| {
+                db.connection_for_test().execute(
+                "INSERT INTO diagnostic_creates (runtime_id, session_id, target, nonce, generation)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![runtime.to_string(), conflicting_session.to_string(),
+                    tmux_name(conflicting_session, runtime), Uuid::new_v4().to_string(),
+                    serde_json::to_string(&server).unwrap()],
+            ).unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        Engine::reconcile_wifi_history(&catalog, &mut before_collision)
+            .await
+            .unwrap();
+        assert_eq!(
+            before_collision[0].row.observation,
+            HistoryObservation::Unavailable
+        );
+        assert!(
+            Engine::wifi_observer_record(&catalog, target)
+                .await
+                .is_err()
+        );
+    }
 
     const DRAFT: &[u8] = "Україна\n日本語\t🙂".as_bytes();
     fn file(f: &Fixture, name: &str) -> Vec<u8> {
@@ -8312,6 +9924,160 @@ mod tests {
             paste_reply(engine, commit(&next, DRAFT.len())).await,
             PasteResult::Unknown {} | PasteResult::Stale {}
         ));
+    }
+
+    async fn paste_control_observer(
+        engine: &Arc<Engine>,
+        terminal: &TerminalView,
+    ) -> PasteControlObserver {
+        let read = engine.scoped_geometry(terminal).await.unwrap();
+        let (session, _) = parse_name(&read.name).unwrap();
+        PasteControlObserver::new(
+            engine.clone(),
+            session,
+            ProvenObserver {
+                terminal: read.target,
+                server: read.server,
+                committed: read.committed,
+            },
+        )
+    }
+
+    async fn replace_pane_with_unsettled_paste(
+        f: &Fixture,
+        binding: &PasteBinding,
+    ) -> (TerminalView, tokio::process::Child, String) {
+        set(f, "paste-mode", "lost-before");
+        stage(f, binding, DRAFT).await;
+        assert_eq!(
+            paste_reply(&f.engine, commit(binding, DRAFT.len())).await,
+            PasteResult::Unknown {}
+        );
+        let buffer = text(f, "last-load");
+        assert_eq!(file(f, &buffer), DRAFT);
+        let (replacement, process) = f.second_pane(true);
+        set(f, "removed-0", "1");
+        assert_eq!(
+            replacement.target.runtime_id,
+            binding.terminal.target.runtime_id
+        );
+        (replacement, process, buffer)
+    }
+
+    #[tokio::test]
+    async fn w4_phone_acquisition_holds_paste_custody() {
+        for restart in [false, true] {
+            let f = Fixture::paste();
+            let binding = writer(&f).await;
+            let (mut replacement, _process, buffer) =
+                replace_pane_with_unsettled_paste(&f, &binding).await;
+            let engine = if restart {
+                let (engine, _) = f.restart();
+                Arc::new(engine)
+            } else {
+                f.engine.clone()
+            };
+            replacement.agent_epoch = engine.agent_epoch;
+            let runtime = replacement.target.runtime_id;
+            let observer = paste_control_observer(&engine, &replacement).await;
+            let last_write = file(&f, "last-write");
+            let custody_writes = file(&f, "custody-writes");
+            let (retire, mut phone) = observer.attach().await;
+            let admitted = Arc::new(PasteBarrier::default());
+            *engine.paste_test.phone_acquire_admitted.lock().unwrap() = Some(admitted.clone());
+            let request = phone.request_control();
+            tokio::pin!(request);
+            tokio::select! {
+                grant = &mut request => panic!("Phone returned before preliminary admission: {grant:?}"),
+                reached = tokio::time::timeout(Duration::from_secs(3), admitted.reached.notified()) => {
+                    reached.expect("Phone did not reach preliminary Engine admission");
+                }
+            }
+            retire();
+            admitted.proceed.notify_one();
+            assert!(request.await.is_none());
+            assert_eq!(
+                observer.take_control_recovery(),
+                Some(PasteAdmission::PriorSendUnknown)
+            );
+            assert_eq!(file(&f, "last-write"), last_write);
+            assert_eq!(file(&f, "custody-writes"), custody_writes);
+            assert!(file(&f, "deletions").is_empty());
+            assert!(engine.owners().unowned(runtime, engine.now()).is_ok());
+
+            let (_live, mut phone) = observer.attach().await;
+            assert!(phone.request_control().await.is_none());
+            assert_eq!(
+                observer.take_control_recovery(),
+                Some(PasteAdmission::PriorSendUnknown)
+            );
+            assert_eq!(file(&f, "last-write"), last_write);
+            assert_eq!(file(&f, "custody-writes"), custody_writes);
+            assert!(file(&f, "deletions").is_empty());
+            assert_eq!(file(&f, &buffer), DRAFT);
+            assert!(engine.owners().unowned(runtime, engine.now()).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn w4_phone_acquisition_preserves_local_custody_recovery() {
+        let f = Fixture::paste();
+        let binding = writer(&f).await;
+        let initial_observer = paste_control_observer(&f.engine, &binding.terminal).await;
+        let (retire, mut phone) = initial_observer.attach().await;
+        set(&f, "paste-mode", "hold-reply");
+        stage(&f, &binding, DRAFT).await;
+        let submitted = spawn_commit(&f, &binding);
+        witness(&f, "effects").await;
+        assert!(!submitted.is_finished());
+        assert!(phone.request_control().await.is_none());
+        retire();
+        set(&f, "allow-reply", "1");
+        let receipt = receipt(submitted.await.unwrap());
+        f.engine.handle(release(&binding), None).await.unwrap();
+        assert_eq!(
+            paste_reply(&f.engine, ack(&binding, receipt)).await,
+            PasteResult::Acknowledged { writable: false }
+        );
+        assert_eq!(file(&f, "pane0-bytes"), DRAFT);
+
+        let binding = writer(&f).await;
+        let (replacement, _process, buffer) = replace_pane_with_unsettled_paste(&f, &binding).await;
+        let observer = paste_control_observer(&f.engine, &replacement).await;
+        let (retire, mut phone) = observer.attach().await;
+        let last_write = file(&f, "last-write");
+        let custody_writes = file(&f, "custody-writes");
+        assert!(phone.request_control().await.is_none());
+        retire();
+        assert_eq!(
+            observer.take_control_recovery(),
+            Some(PasteAdmission::PriorSendUnknown)
+        );
+        assert_eq!(file(&f, "last-write"), last_write);
+        assert_eq!(file(&f, "custody-writes"), custody_writes);
+        assert!(file(&f, "deletions").is_empty());
+
+        let runtime_id = replacement.target.runtime_id;
+        let (token, _) = f.acquire(replacement).await;
+        assert_eq!(text(&f, "deletions"), format!("{buffer}\n"));
+        assert!(!f.temp.path().join(&buffer).exists());
+        let server = f.engine.generation().await.unwrap();
+        let custody = f.engine.read_custody(server).await.unwrap();
+        assert!(custody.iter().flatten().all(|slot| slot.active.is_none()));
+        assert!(!f.engine.lane(runtime_id).lock().await.has_paste_hold());
+        f.engine
+            .handle(Request::Release { runtime_id, token }, None)
+            .await
+            .unwrap();
+
+        let (_live, mut phone) = observer.attach().await;
+        let grant = phone.request_control().await.expect("fresh phone grant");
+        assert_eq!(grant.target.runtime_id, runtime_id.into_bytes());
+        assert_eq!(file(&f, "submissions"), b"11");
+        assert_eq!(file(&f, "effects"), b"1");
+        assert_eq!(file(&f, "pane0-bytes"), DRAFT);
+        assert!(file(&f, "pane1-bytes").is_empty());
+        assert_eq!(text(&f, "deletions"), format!("{buffer}\n"));
     }
 
     #[tokio::test]

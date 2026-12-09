@@ -1,9 +1,816 @@
-//! Local-only P0 runtime adapter. Network transport is absent; local input requires an exclusive lease.
+//! Runtime access is local-only, and input requires an exclusive lease.
 mod catalog;
 pub mod engine;
 pub mod model;
 pub mod ownership;
 pub mod product_launch;
+pub mod terminal_attachment;
+#[cfg(any(target_os = "macos", test))]
+mod wifi_listener;
+#[cfg(any(target_os = "macos", test))]
+mod wifi_observer;
+#[cfg(any(target_os = "macos", test))]
+mod wifi_pairing;
+#[cfg(any(target_os = "macos", test))]
+mod w4_review_gate {
+    use serde::{Deserialize, Serialize};
+    use std::{
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicU64, Ordering},
+        },
+        time::Duration,
+    };
+    use tokio::{sync::Notify, time::Instant};
+    use uuid::Uuid;
+
+    const LIFETIME: Duration = Duration::from_secs(30);
+    const REFRESH_START: Duration = Duration::from_secs(10);
+
+    #[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct Review {
+        repository: String,
+        pr: u64,
+        base_ref: String,
+        base: String,
+        head_ref: String,
+        head: String,
+        tree: String,
+        archive_sha256: String,
+        artifact_ref: String,
+        artifact_sha256: String,
+    }
+
+    #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Challenge {
+        nonce: [u8; 32],
+        review: Review,
+    }
+
+    type Guest = [u32; 8];
+    type Verify = Arc<dyn Fn() -> Option<Guest> + Send + Sync>;
+
+    struct Pending {
+        challenge: Challenge,
+        deadline: Instant,
+    }
+
+    struct Connection {
+        id: Uuid,
+        guest: Guest,
+        verify: Verify,
+        pending: Option<Pending>,
+        active: Option<(Instant, Instant)>, // @contract: expiry, latest start of the next refresh
+    }
+
+    #[derive(Default)]
+    struct GuardState {
+        connection: Option<Connection>,
+    }
+
+    pub(super) struct GuardSnapshot {
+        pub(super) active: Option<Uuid>,
+        pub(super) retirements: u64,
+    }
+
+    pub(super) struct Gate {
+        review: Option<Review>,
+        state: Mutex<GuardState>,
+        retirements: AtomicU64,
+        retired: Notify,
+        clock: fn(Instant) -> Instant,
+    }
+
+    impl Gate {
+        fn new(review: Option<Review>) -> Self {
+            Self {
+                review,
+                state: Mutex::new(GuardState::default()),
+                retirements: AtomicU64::new(0),
+                retired: Notify::new(),
+                clock: |_| Instant::now(),
+            }
+        }
+
+        fn connect(&self, id: Uuid, verify: Verify) -> Option<()> {
+            self.review.as_ref()?;
+            let mut state = self.state.lock().unwrap();
+            if state.connection.is_some() {
+                return None;
+            }
+            let guest = verify()?;
+            state.connection = Some(Connection {
+                id,
+                guest,
+                verify,
+                pending: None,
+                active: None,
+            });
+            Some(())
+        }
+
+        fn update<T>(
+            &self,
+            state: &mut GuardState,
+            expected_id: Option<Uuid>,
+            sample: Instant,
+            operation: impl FnOnce(&mut Connection, Instant) -> Option<T>,
+        ) -> Option<T> {
+            let connection = state
+                .connection
+                .as_mut()
+                .filter(|connection| expected_id.is_none_or(|id| connection.id == id))?;
+            let same_guest = (connection.verify)() == Some(connection.guest);
+            // @invariant: Sample after locking and guest verification so both delays count toward expiry.
+            let now = (self.clock)(sample);
+            if same_guest
+                && connection.active.is_none_or(|(expiry, _)| now < expiry)
+                && let Some(result) = operation(connection, now)
+            {
+                return Some(result);
+            }
+            self.retire(state);
+            None
+        }
+
+        fn retire(&self, state: &mut GuardState) {
+            if state
+                .connection
+                .take()
+                .is_some_and(|connection| connection.active.is_some())
+            {
+                // @invariant: Record verified guard loss before a successor can activate.
+                self.retirements.fetch_add(1, Ordering::Release);
+                self.retired.notify_one();
+            }
+        }
+
+        fn challenge(
+            &self,
+            id: Uuid,
+            now: Instant,
+            random: impl FnOnce() -> [u8; 32],
+        ) -> Option<Challenge> {
+            let mut state = self.state.lock().unwrap();
+            self.update(&mut state, Some(id), now, |connection, now| {
+                if connection.pending.is_some()
+                    || connection.active.is_some_and(|(_, latest)| now >= latest)
+                {
+                    return None;
+                }
+                let challenge = Challenge {
+                    nonce: random(),
+                    review: self.review.clone()?,
+                };
+                connection.pending = Some(Pending {
+                    challenge: challenge.clone(),
+                    deadline: now + LIFETIME,
+                });
+                Some(challenge)
+            })
+        }
+
+        fn admit(&self, id: Uuid, now: Instant, response: Challenge) -> Option<()> {
+            let mut state = self.state.lock().unwrap();
+            self.update(&mut state, Some(id), now, |connection, now| {
+                let pending = connection.pending.take()?;
+                if now >= pending.deadline || response != pending.challenge {
+                    return None;
+                }
+                connection.active = Some((pending.deadline, now + REFRESH_START));
+                Some(())
+            })
+        }
+
+        pub(super) fn reviewed_build(&self) -> bool {
+            self.review.is_some()
+        }
+
+        pub(super) fn retirements(&self) -> u64 {
+            self.retirements.load(Ordering::Acquire)
+        }
+
+        pub(super) fn snapshot(&self, now: Instant) -> GuardSnapshot {
+            let mut state = self.state.lock().unwrap();
+            self.snapshot_locked(&mut state, now)
+        }
+
+        fn snapshot_locked(&self, state: &mut GuardState, now: Instant) -> GuardSnapshot {
+            let active = self
+                .update(state, None, now, |connection, _| {
+                    Some(connection.active.map(|_| connection.id))
+                })
+                .flatten();
+            GuardSnapshot {
+                active,
+                retirements: self.retirements(),
+            }
+        }
+
+        pub(super) fn bind_if_current<T>(
+            &self,
+            retirements: u64,
+            now: Instant,
+            bind: impl FnOnce() -> T,
+        ) -> Option<T> {
+            let mut state = self.state.lock().unwrap();
+            // @invariant: Serialize bind with guard activation and retirement.
+            (self.snapshot_locked(&mut state, now).retirements == retirements).then(bind)
+        }
+
+        #[cfg(test)]
+        fn current(&self, now: Instant) -> Option<Uuid> {
+            self.snapshot(now).active
+        }
+
+        #[cfg(target_os = "macos")]
+        pub(super) async fn retired(&self) {
+            self.retired.notified().await;
+        }
+
+        pub(super) fn close(&self, id: Uuid) {
+            let mut state = self.state.lock().unwrap();
+            if state
+                .connection
+                .as_ref()
+                .is_some_and(|connection| connection.id == id)
+            {
+                self.retire(&mut state);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) mod tests {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn fixture_review() -> Review {
+            Review {
+                repository: "owner/repository".into(),
+                pr: 13,
+                base_ref: "main".into(),
+                base: "base".into(),
+                head_ref: "trial".into(),
+                head: "head".into(),
+                tree: "tree".into(),
+                archive_sha256: "archive".into(),
+                artifact_ref: "sealed".into(),
+                artifact_sha256: "artifact digest".into(),
+            }
+        }
+
+        pub(crate) fn fixture_gate() -> Arc<Gate> {
+            let mut gate = Gate::new(Some(fixture_review()));
+            gate.clock = |sample| sample;
+            Arc::new(gate)
+        }
+
+        pub(crate) fn activate(gate: &Gate, id: Uuid, now: Instant) {
+            gate.connect(id, Arc::new(|| Some([1; 8]))).unwrap();
+            let challenge = gate.challenge(id, now, || [3; 32]).unwrap();
+            gate.admit(id, now, challenge).unwrap();
+        }
+
+        #[tokio::test]
+        async fn w4_review_guard_expiry_at_admission() {
+            use crate::wifi_listener::ListenerControl;
+            #[cfg(target_os = "macos")]
+            use crate::{
+                engine::Engine,
+                wifi_observer::{InstalledObserver, ObserverAuthority},
+                wifi_pairing::tests::CatalogFixture,
+            };
+            use std::{sync::mpsc, thread};
+
+            let ordinary = ListenerControl::new(Some(Arc::new(Gate::new(None))));
+            assert!(!ordinary.runtime_live());
+
+            #[cfg(target_os = "macos")]
+            let catalog = CatalogFixture::new().await;
+            let gate = Arc::new(Gate::new(Some(fixture_review())));
+            let id = Uuid::from_u128(1);
+            activate(&gate, id, Instant::now());
+            let listener = Arc::new(ListenerControl::new(Some(gate.clone())));
+            assert!(listener.runtime_live());
+
+            #[cfg(target_os = "macos")]
+            let authority = InstalledObserver::for_listener(
+                Arc::new(Engine::new("unused-tmux".into(), "unused-socket".into())),
+                catalog.lane.clone(),
+            )
+            .with_listener_control(listener.clone());
+            #[cfg(target_os = "macos")]
+            {
+                authority
+                    .inventory(None)
+                    .await
+                    .expect("active reviewed guard denied Runtime inventory");
+                assert!(authority.control().is_some());
+            }
+
+            thread::scope(|scope| {
+                let mut state = gate.state.lock().unwrap();
+                let (started, waiting) = mpsc::channel();
+                let lookup_gate = gate.as_ref();
+                let lookup = scope.spawn(move || {
+                    let requested_at = Instant::now();
+                    assert!(lookup_gate.state.try_lock().is_err());
+                    started.send(requested_at).unwrap();
+                    lookup_gate.current(requested_at)
+                });
+                let requested_at = waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+                let deadline = requested_at + Duration::from_millis(100);
+                state
+                    .connection
+                    .as_mut()
+                    .unwrap()
+                    .active
+                    .as_mut()
+                    .unwrap()
+                    .0 = deadline;
+                while Instant::now() < deadline {
+                    thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                }
+                drop(state);
+                assert_eq!(lookup.join().unwrap(), None, "expired guard admitted");
+            });
+
+            assert!(gate.state.lock().unwrap().connection.is_none());
+            assert!(!listener.listening.load(Ordering::Acquire));
+            #[cfg(target_os = "macos")]
+            {
+                let error = authority
+                    .inventory(None)
+                    .await
+                    .err()
+                    .expect("expired guard returned Runtime metadata");
+                assert_eq!(error.to_string(), "Reviewed Wi-Fi listener unavailable");
+                assert!(authority.control().is_none());
+            }
+
+            let replacement = Uuid::from_u128(2);
+            activate(&gate, replacement, Instant::now());
+            assert_eq!(gate.current(Instant::now()), Some(replacement));
+            assert!(!listener.runtime_live());
+            assert!(!listener.listening.load(Ordering::Acquire));
+        }
+
+        #[test]
+        fn w4_review_guard_expiry_at_admission_after_guest_verification() {
+            use std::{sync::OnceLock, thread};
+
+            let gate = Gate::new(Some(fixture_review()));
+            let id = Uuid::from_u128(1);
+            let expiry = Arc::new(OnceLock::<Instant>::new());
+            let verify: Verify = {
+                let expiry = expiry.clone();
+                Arc::new(move || {
+                    if let Some(deadline) = expiry.get() {
+                        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                    }
+                    Some([1; 8])
+                })
+            };
+            gate.connect(id, verify).unwrap();
+            let now = Instant::now();
+            let challenge = gate.challenge(id, now, || [3; 32]).unwrap();
+            assert_eq!(gate.admit(id, now, challenge), Some(()));
+
+            let requested_at = Instant::now();
+            let deadline = requested_at + Duration::from_millis(100);
+            gate.state
+                .lock()
+                .unwrap()
+                .connection
+                .as_mut()
+                .unwrap()
+                .active = Some((deadline, deadline));
+            expiry.set(deadline).unwrap();
+
+            assert_eq!(gate.current(requested_at), None, "expired guard admitted");
+            assert!(gate.state.lock().unwrap().connection.is_none());
+        }
+
+        #[tokio::test]
+        async fn w4_review_gate_denies_runtime_by_default() {
+            let time = Instant::now();
+            let id = Uuid::from_u128(1);
+            let other = Uuid::from_u128(2);
+            let ordinary = Gate::new(None);
+            assert!(
+                ordinary
+                    .connect(
+                        id,
+                        Arc::new(|| panic!("ordinary build verified an IPC guest"))
+                    )
+                    .is_none()
+            );
+            assert!(ordinary.current(time).is_none());
+            assert!(
+                ordinary
+                    .challenge(id, time, || panic!("ordinary build created a challenge"))
+                    .is_none()
+            );
+            let gate = fixture_gate();
+            let expected = (
+                "dev.remotesessions.w4-review-helper",
+                "approved team",
+                "staged CDHash",
+            );
+            for (identity, denied) in [
+                (None, "same-UID process with unverifiable credentials"),
+                (
+                    Some(("other identifier", expected.1, expected.2)),
+                    "wrong identifier",
+                ),
+                (Some((expected.0, "another team", expected.2)), "wrong team"),
+                (
+                    Some((expected.0, expected.1, "another CDHash")),
+                    "wrong candidate",
+                ),
+            ] {
+                let verify = Arc::new(move || (identity == Some(expected)).then_some([1; 8]));
+                assert!(gate.connect(id, verify).is_none(), "{denied}");
+                assert!(gate.current(time).is_none(), "{denied}");
+            }
+            let calls = Arc::new(AtomicUsize::new(0));
+            let guest = Arc::new(AtomicUsize::new(1));
+            let verifier: Verify = {
+                let (calls, guest) = (calls.clone(), guest.clone());
+                Arc::new(move || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let value = guest.load(Ordering::SeqCst);
+                    (value > 0).then_some([value as u32; 8])
+                })
+            };
+            gate.connect(id, verifier.clone()).unwrap();
+            assert!(gate.connect(other, verifier.clone()).is_none());
+            let initial = gate.challenge(id, time, || [1; 32]).unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            assert!(gate.admit(other, time, initial.clone()).is_none());
+            assert_eq!(gate.admit(id, time, initial.clone()), Some(()));
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            assert_eq!(gate.current(time), Some(id));
+            let refresh_time = time + Duration::from_secs(8);
+            let next = gate.challenge(id, refresh_time, || [2; 32]).unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 5);
+            assert_eq!(gate.admit(id, refresh_time, next), Some(()));
+            assert_eq!(calls.load(Ordering::SeqCst), 6);
+            assert_eq!(gate.current(time + LIFETIME), Some(id));
+            assert!(gate.admit(id, refresh_time, initial).is_none());
+            assert!(gate.current(refresh_time).is_none());
+
+            gate.connect(id, verifier.clone()).unwrap();
+            let old_connection = gate.challenge(id, time, || [3; 32]).unwrap();
+            gate.close(id);
+            gate.connect(other, verifier.clone()).unwrap();
+            assert!(gate.challenge(other, time, || [4; 32]).is_some());
+            assert!(gate.admit(other, time, old_connection).is_none());
+            assert!(gate.current(time).is_none());
+
+            for field in [
+                "base_ref",
+                "head_ref",
+                "base",
+                "head",
+                "tree",
+                "archive",
+                "artifact",
+                "artifact_digest",
+                "nonce",
+            ] {
+                gate.connect(id, verifier.clone()).unwrap();
+                let mut changed = gate.challenge(id, time, || [4; 32]).unwrap();
+                match field {
+                    "base_ref" => changed.review.base_ref.push('x'),
+                    "head_ref" => changed.review.head_ref.push('x'),
+                    "base" => changed.review.base.push('x'),
+                    "head" => changed.review.head.push('x'),
+                    "tree" => changed.review.tree.push('x'),
+                    "archive" => changed.review.archive_sha256.push('x'),
+                    "artifact" => changed.review.artifact_ref.push('x'),
+                    "artifact_digest" => changed.review.artifact_sha256.push('x'),
+                    "nonce" => changed.nonce[0] ^= 1,
+                    _ => unreachable!(),
+                }
+                assert!(gate.admit(id, time, changed).is_none(), "{field}");
+                assert!(gate.current(time).is_none(), "{field}");
+            }
+            gate.connect(id, verifier.clone()).unwrap();
+            let stale = gate.challenge(id, time, || [5; 32]).unwrap();
+            assert!(gate.admit(id, time + LIFETIME, stale).is_none());
+            activate(&gate, id, time);
+            assert!(
+                gate.challenge(id, time + REFRESH_START, || [6; 32])
+                    .is_none()
+            );
+            activate(&gate, id, time);
+            let renewal = gate.challenge(id, refresh_time, || [7; 32]).unwrap();
+            assert!(
+                gate.admit(id, time + LIFETIME, renewal).is_none(),
+                "expired guard renewed"
+            );
+
+            gate.connect(id, verifier.clone()).unwrap();
+            let before_exec = gate.challenge(id, time, || [8; 32]).unwrap();
+            guest.store(2, Ordering::SeqCst);
+            assert!(
+                gate.admit(id, time, before_exec).is_none(),
+                "changed guest on same connection"
+            );
+            gate.connect(other, verifier.clone()).unwrap();
+            let challenge = gate.challenge(other, time, || [9; 32]).unwrap();
+            gate.admit(other, time, challenge).unwrap();
+            guest.store(0, Ordering::SeqCst);
+            assert!(gate.current(time).is_none(), "helper process exited");
+
+            activate(&gate, id, time);
+            gate.close(id);
+            assert!(gate.current(time).is_none(), "helper channel EOF");
+            activate(&gate, other, time);
+            gate.close(id);
+            assert_eq!(
+                gate.current(time),
+                Some(other),
+                "old connection retired a new guard"
+            );
+
+            crate::wifi_listener::tests::review_loss_only_retires_trial().await;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) mod mac {
+        use super::*;
+        use crate::{IO_TIMEOUT, read_frame_within};
+        use anyhow::{Context, Result, ensure};
+        use nix::libc;
+        use std::{
+            ffi::c_void,
+            os::fd::{AsRawFd, FromRawFd, OwnedFd},
+            ptr,
+        };
+        use tokio::{io::AsyncWriteExt, net::UnixStream, time::timeout};
+
+        const STAMP: Option<&str> = option_env!("RS_W4_REVIEW_STAMP");
+        const REQUIREMENT: Option<&str> = option_env!("RS_W4_HELPER_REQUIREMENT");
+        const LOCAL_PEERTOKEN: libc::c_int = 0x006; // @contract: Darwin sys/un.h LOCAL_PEERTOKEN
+
+        type Cf = *const c_void;
+
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            fn CFStringCreateWithBytes(
+                a: Cf,
+                bytes: *const u8,
+                len: isize,
+                encoding: u32,
+                external: u8,
+            ) -> Cf;
+            fn CFDataCreate(a: Cf, bytes: *const u8, len: isize) -> Cf;
+            fn CFDictionaryCreate(
+                a: Cf,
+                keys: *const Cf,
+                values: *const Cf,
+                count: isize,
+                key_callbacks: Cf,
+                value_callbacks: Cf,
+            ) -> Cf;
+            fn CFRelease(value: Cf);
+        }
+
+        #[link(name = "Security", kind = "framework")]
+        unsafe extern "C" {
+            static kSecGuestAttributeAudit: Cf;
+            fn SecRequirementCreateWithString(string: Cf, flags: u32, requirement: *mut Cf) -> i32;
+            fn SecCodeCopyGuestWithAttributes(
+                host: Cf,
+                attributes: Cf,
+                flags: u32,
+                guest: *mut Cf,
+            ) -> i32;
+            fn SecCodeCheckValidity(guest: Cf, flags: u32, requirement: Cf) -> i32;
+        }
+
+        struct OwnedCf(Cf);
+
+        impl OwnedCf {
+            fn new(value: Cf) -> Option<Self> {
+                (!value.is_null()).then_some(Self(value))
+            }
+        }
+
+        impl Drop for OwnedCf {
+            fn drop(&mut self) {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+
+        fn verify_peer(fd: &OwnedFd) -> Option<Guest> {
+            let requirement = REQUIREMENT?;
+            let fd = fd.as_raw_fd();
+            let mut peek = 0u8;
+            let alive = unsafe {
+                libc::recv(
+                    fd,
+                    (&mut peek as *mut u8).cast(),
+                    1,
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if alive <= 0
+                && (alive == 0
+                    || std::io::Error::last_os_error().raw_os_error() != Some(libc::EAGAIN))
+            {
+                return None;
+            }
+            let mut token: Guest = [0; 8];
+            let mut uid = 0;
+            let mut gid = 0;
+            let mut pid: libc::pid_t = 0;
+            let mut token_len = size_of::<Guest>() as libc::socklen_t;
+            let mut pid_len = size_of::<libc::pid_t>() as libc::socklen_t;
+            unsafe {
+                if libc::getpeereid(fd, &mut uid, &mut gid) != 0
+                    || uid != libc::geteuid()
+                    || libc::getsockopt(
+                        fd,
+                        0,
+                        libc::LOCAL_PEERPID,
+                        (&mut pid as *mut libc::pid_t).cast(),
+                        &mut pid_len,
+                    ) != 0
+                    || pid_len as usize != size_of::<libc::pid_t>()
+                    || libc::getsockopt(
+                        fd,
+                        0,
+                        LOCAL_PEERTOKEN,
+                        token.as_mut_ptr().cast(),
+                        &mut token_len,
+                    ) != 0
+                    || token_len as usize != size_of::<Guest>()
+                    || pid <= 0
+                    || token[1] != uid
+                    || token[2] != gid
+                    || token[5] != pid as u32
+                {
+                    return None;
+                }
+                let requirement_string = OwnedCf::new(CFStringCreateWithBytes(
+                    ptr::null(),
+                    requirement.as_ptr(),
+                    requirement.len() as isize,
+                    0x0800_0100,
+                    0,
+                ))?;
+                let mut compiled = ptr::null();
+                if SecRequirementCreateWithString(requirement_string.0, 0, &mut compiled) != 0 {
+                    return None;
+                }
+                let compiled = OwnedCf::new(compiled)?;
+                let data = OwnedCf::new(CFDataCreate(
+                    ptr::null(),
+                    token.as_ptr().cast(),
+                    size_of::<Guest>() as isize,
+                ))?;
+                let attrs = OwnedCf::new(CFDictionaryCreate(
+                    ptr::null(),
+                    &kSecGuestAttributeAudit,
+                    &data.0,
+                    1,
+                    ptr::null(),
+                    ptr::null(),
+                ))?;
+                let mut guest = ptr::null();
+                if SecCodeCopyGuestWithAttributes(ptr::null(), attrs.0, 0, &mut guest) != 0 {
+                    return None;
+                }
+                let guest = OwnedCf::new(guest)?;
+                if SecCodeCheckValidity(guest.0, 0, compiled.0) != 0 {
+                    return None;
+                }
+            }
+            Some(token)
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub(crate) struct Envelope {
+            w4_review: Begin,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+        enum Begin {
+            Guard {},
+        }
+
+        #[derive(Deserialize)]
+        #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+        enum Request {
+            Refresh {},
+            Verified {
+                nonce: [u8; 32],
+                review: Box<Review>,
+            },
+        }
+
+        #[derive(Serialize)]
+        #[serde(tag = "op", rename_all = "snake_case")]
+        enum Reply {
+            Challenge {
+                nonce: [u8; 32],
+                review: Box<Review>,
+            },
+            Active {},
+        }
+
+        pub(crate) fn gate() -> Arc<Gate> {
+            let review = match (STAMP, REQUIREMENT) {
+                (Some(stamp), Some(_)) => serde_json::from_str(stamp).ok(),
+                _ => None,
+            };
+            Arc::new(Gate::new(review))
+        }
+
+        struct CloseOnDrop(Arc<Gate>, Uuid);
+
+        impl Drop for CloseOnDrop {
+            fn drop(&mut self) {
+                self.0.close(self.1);
+            }
+        }
+
+        async fn write(stream: &mut UnixStream, reply: Reply) -> Result<()> {
+            let mut frame = serde_json::to_vec(&reply)?;
+            frame.push(b'\n');
+            timeout(IO_TIMEOUT, stream.write_all(&frame)).await??;
+            Ok(())
+        }
+
+        pub(crate) async fn serve(
+            stream: &mut UnixStream,
+            gate: Arc<Gate>,
+            envelope: Envelope,
+        ) -> Result<Vec<u8>> {
+            let Begin::Guard {} = envelope.w4_review;
+            ensure!(
+                gate.review.is_some(),
+                "Reviewed Wi-Fi Runtime access is unavailable"
+            );
+            let fd = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            ensure!(fd >= 0, "Review peer descriptor unavailable");
+            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            let id = Uuid::new_v4();
+            gate.connect(id, Arc::new(move || verify_peer(&fd)))
+                .context("Review helper denied")?;
+            let _retire = CloseOnDrop(gate.clone(), id);
+            loop {
+                let now = Instant::now();
+                let challenge = gate
+                    .challenge(id, now, || {
+                        let mut nonce = [0u8; 32];
+                        unsafe { libc::arc4random_buf(nonce.as_mut_ptr().cast(), nonce.len()) };
+                        nonce
+                    })
+                    .context("Review challenge denied")?;
+                write(
+                    stream,
+                    Reply::Challenge {
+                        nonce: challenge.nonce,
+                        review: Box::new(challenge.review),
+                    },
+                )
+                .await?;
+                let response =
+                    read_frame_within(stream, super::super::REQUEST_LIMIT, LIFETIME).await?;
+                let Request::Verified { nonce, review } = serde_json::from_slice(&response)? else {
+                    anyhow::bail!("Expected a verified review response");
+                };
+                gate.admit(
+                    id,
+                    Instant::now(),
+                    Challenge {
+                        nonce,
+                        review: *review,
+                    },
+                )
+                .context("Review response denied")?;
+                write(stream, Reply::Active {}).await?;
+                let request =
+                    read_frame_within(stream, super::super::REQUEST_LIMIT, REFRESH_START).await?;
+                ensure!(
+                    matches!(serde_json::from_slice(&request)?, Request::Refresh {}),
+                    "Expected a review refresh"
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod w1_create_tests {
     include!("w1_create_tests.rs");
@@ -1046,6 +1853,7 @@ mod w1_create_tests {
             Arc::new(AgentLock::acquire(&fixture.root).unwrap()),
             Some(lane.clone()),
             Some(Arc::new(check_in)),
+            None,
         )));
         fixture.wait_listening(&job).await;
         let workspace = fixture.register().await;
@@ -1578,8 +2386,6 @@ mod w1_create_tests {
         };
         assert_eq!(saved.disposition, disposition);
         if !refuse {
-            // Hold the final exact-absence transition after the guarded reply
-            // is durable. Refresh must settle from that witness without a new Stop.
             reader.execute_batch("BEGIN DEFERRED").unwrap();
             assert_eq!(armed(), "witnessed");
             let (entered, commit) = lane.pause_stop_commit_fixture().await;
@@ -1780,8 +2586,6 @@ mod w1_create_tests {
         } else {
             None
         };
-        // Keep the worker parked until the caller's arm deadline actually
-        // expires, so the test stays ordered regardless of launch timing.
         assert_eq!(
             submit.await,
             DesktopSessionResponse::Blocked {
@@ -3447,8 +4251,6 @@ mod w1_create_tests {
         let write_provision = |id| {
             let path = catalog_path.clone();
             async move {
-                // A separate process tests the actual VFS locks. A second
-                // SQLite connection in this process can see cached lock state.
                 tokio::time::timeout(
                     IO_TIMEOUT,
                     tokio::process::Command::new("/usr/bin/sqlite3")
@@ -4209,6 +5011,10 @@ use tokio::{
 };
 
 pub use catalog::{initialize_catalog, product_catalog_directory};
+#[cfg(target_os = "macos")]
+pub use wifi_listener::{
+    WifiAddress, WifiListenerIssue, WifiOwnerGeneration, WifiOwnerReply, WifiOwnerRequest,
+};
 
 #[doc(hidden)]
 pub fn encode_local_observation(value: &impl Serialize) -> Result<String> {
@@ -4223,6 +5029,9 @@ pub fn decode_local_fixture<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 const REQUEST_LIMIT: usize = 65_536;
 const RESPONSE_LIMIT: usize = 1_048_576;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCAL_REQUEST_SLOTS: usize = 16;
+#[cfg(target_os = "macos")]
+const WIFI_DISABLE_SOCKET: &str = "wifi.sock";
 
 pub fn validate_directory(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path).context("create a private state directory first")?;
@@ -4244,6 +5053,8 @@ pub fn validate_directory(path: &Path) -> Result<()> {
 struct AgentLock {
     _file: File,
     socket: PathBuf,
+    #[cfg(all(test, target_os = "macos"))]
+    wifi_disable_accept_failure: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 impl AgentLock {
     fn acquire(directory: &Path) -> Result<Self> {
@@ -4267,16 +5078,12 @@ impl AgentLock {
         file.try_lock()
             .context("another agent already owns this state directory")?;
         let socket = directory.join("agent.sock");
-        if let Ok(meta) = fs::symlink_metadata(&socket) {
-            ensure!(
-                meta.file_type().is_socket() && meta.uid() == geteuid().as_raw(),
-                "refusing to replace a non-socket agent path"
-            );
-            fs::remove_file(&socket)?;
-        }
+        remove_stale_agent_socket(&socket)?;
         Ok(Self {
             _file: file,
             socket,
+            #[cfg(all(test, target_os = "macos"))]
+            wifi_disable_accept_failure: std::sync::Mutex::default(),
         })
     }
 }
@@ -4286,10 +5093,29 @@ impl Drop for AgentLock {
     }
 }
 
+fn remove_stale_agent_socket(path: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        ensure!(
+            meta.file_type().is_socket() && meta.uid() == geteuid().as_raw(),
+            "refusing to replace a non-socket agent path"
+        );
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
 async fn read_frame<R: AsyncRead + Unpin>(stream: &mut R, limit: usize) -> Result<Vec<u8>> {
+    read_frame_within(stream, limit, IO_TIMEOUT).await
+}
+
+async fn read_frame_within<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    limit: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
     let mut frame = Vec::new();
     let mut reader = BufReader::new(stream.take((limit + 1) as u64));
-    tokio::time::timeout(IO_TIMEOUT, reader.read_until(b'\n', &mut frame))
+    tokio::time::timeout(timeout, reader.read_until(b'\n', &mut frame))
         .await
         .context("IPC read timeout")??;
     ensure!(
@@ -4297,6 +5123,23 @@ async fn read_frame<R: AsyncRead + Unpin>(stream: &mut R, limit: usize) -> Resul
         "IPC frame is incomplete or exceeds limit"
     );
     Ok(frame)
+}
+
+async fn write_local_reply(stream: &mut UnixStream, result: Result<Vec<u8>>) {
+    if result.as_ref().is_ok_and(Vec::is_empty) {
+        return;
+    }
+    let response = result.or_else(|error| {
+        serde_json::to_vec(&Response::Error {
+            message: error.to_string(),
+        })
+    });
+    if let Ok(mut bytes) = response
+        && bytes.len() < RESPONSE_LIMIT
+    {
+        bytes.push(b'\n');
+        let _ = tokio::time::timeout(IO_TIMEOUT, stream.write_all(&bytes)).await;
+    }
 }
 
 pub async fn request(directory: &Path, request: &Request) -> Result<Response> {
@@ -4310,6 +5153,29 @@ pub async fn product_request(
     let reply: ProductEnvelope<ProductResponse> =
         exchange(directory, &ProductEnvelope { product }).await?;
     Ok(reply.product)
+}
+
+#[cfg(target_os = "macos")]
+pub async fn wifi_owner_request(
+    directory: &Path,
+    wifi_owner: WifiOwnerRequest,
+    owner_generation: Option<WifiOwnerGeneration>,
+) -> Result<WifiOwnerReply> {
+    use wifi_listener::{OwnerEnvelope, OwnerRequestEnvelope};
+    let stream = if matches!(wifi_owner, WifiOwnerRequest::Disable {}) {
+        connect_agent_socket(directory, WIFI_DISABLE_SOCKET).await?
+    } else {
+        connect_agent(directory).await?
+    };
+    let reply: OwnerEnvelope<WifiOwnerReply> = exchange_on(
+        stream,
+        &OwnerRequestEnvelope {
+            wifi_owner,
+            owner_generation,
+        },
+    )
+    .await?;
+    Ok(reply.wifi_owner)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4332,13 +5198,14 @@ pub async fn submit_product_create(
 }
 
 async fn connect_agent(directory: &Path) -> Result<UnixStream> {
+    connect_agent_socket(directory, "agent.sock").await
+}
+
+async fn connect_agent_socket(directory: &Path, socket: &str) -> Result<UnixStream> {
     validate_directory(directory)?;
-    let stream = tokio::time::timeout(
-        IO_TIMEOUT,
-        UnixStream::connect(directory.join("agent.sock")),
-    )
-    .await?
-    .context("local agent is unavailable")?;
+    let stream = tokio::time::timeout(IO_TIMEOUT, UnixStream::connect(directory.join(socket)))
+        .await?
+        .context("local agent is unavailable")?;
     ensure!(
         stream.peer_cred()?.uid() == geteuid().as_raw(),
         "unexpected agent UID"
@@ -4489,11 +5356,14 @@ pub async fn serve_with_catalog(directory: PathBuf, tmux: PathBuf, catalog: Path
             move || product_catalog_directory(&catalog),
             ServiceProfiles::new(service_path.as_deref()),
         );
+        let engine = Arc::new(Engine::new(tmux, directory.join("tmux.sock")));
+        let wifi = wifi_listener::OwnerListener::start(lane.clone(), engine.clone());
         return serve_local_with_check_in(
-            Engine::new(tmux, directory.join("tmux.sock")),
+            engine,
             guard,
             Some(lane),
             Some(Arc::new(check_in)),
+            Some(wifi),
         )
         .await;
     }
@@ -5286,7 +6156,6 @@ pub mod w1_history {
             engine.generation().await? == generation,
             "Original W1 tmux generation changed"
         );
-        // Check the bounded batch together within the retention deadline.
         let engine = Arc::new(engine);
         let mut probes = JoinSet::new();
         for (operation, runtime, original) in targets {
@@ -5459,7 +6328,6 @@ pub mod w1_history {
                         accepted = tmux_listener.accept() => {
                             let (mut peer, _) = accepted.unwrap();
                             connections.spawn(async move {
-                                // Keep peer credentials available until the client drops its proof.
                                 let _ = peer.read(&mut [0]).await;
                             });
                         }
@@ -5905,6 +6773,10 @@ async fn dispatch(
     catalog: Option<&CatalogLane>,
 ) -> Result<Vec<u8>> {
     let envelope = serde_json::from_slice::<serde_json::Value>(bytes)?;
+    ensure!(
+        envelope.get("wifi_owner").is_none() && envelope.get("w4_review").is_none(),
+        "invalid or unavailable Wi-Fi owner request"
+    );
     #[cfg(debug_assertions)]
     if let Some(target) = engine.resize_fixture_target() {
         let response = dispatch_resize_fixture(
@@ -5984,6 +6856,8 @@ async fn serve_local(
         catalog,
         #[cfg(target_os = "macos")]
         None,
+        #[cfg(target_os = "macos")]
+        None,
     )
     .await
 }
@@ -6009,26 +6883,163 @@ impl StopAdmission {
     }
 }
 
+#[cfg(target_os = "macos")]
+struct WifiDisableSocket {
+    listener: UnixListener,
+    path: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl WifiDisableSocket {
+    async fn bind(guard: &AgentLock) -> Result<Self> {
+        let path = guard.socket.with_file_name(WIFI_DISABLE_SOCKET);
+        if fs::symlink_metadata(&path)
+            .is_ok_and(|meta| meta.file_type().is_socket() && meta.uid() == geteuid().as_raw())
+        {
+            use std::io::ErrorKind;
+
+            match tokio::time::timeout(IO_TIMEOUT, UnixStream::connect(&path)).await? {
+                Err(error) if error.kind() == ErrorKind::ConnectionRefused => {
+                    remove_stale_agent_socket(&path)?;
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+                Ok(_) => anyhow::bail!("Wi-Fi Disable socket is already serving"),
+            }
+        }
+        let socket = Self {
+            listener: UnixListener::bind(&path)?,
+            path,
+        };
+        fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o600))?;
+        Ok(socket)
+    }
+
+    async fn serve(
+        &self,
+        owner: &wifi_listener::OwnerHandle,
+        #[cfg(test)] mut fail_accept: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> std::io::Error {
+        loop {
+            let accept = self.listener.accept();
+            #[cfg(test)]
+            let accept = async {
+                if let Some(failure) = &mut fail_accept {
+                    tokio::select! {
+                        biased;
+                        _ = failure => Err(std::io::Error::other("fixture Disable accept failure")),
+                        result = accept => result,
+                    }
+                } else {
+                    accept.await
+                }
+            };
+            let (mut stream, _) = match accept.await {
+                Ok(connection) => connection,
+                Err(error) => {
+                    owner.lose_disable_ingress();
+                    return error;
+                }
+            };
+            if !is_same_uid(&stream) {
+                continue;
+            }
+            let Ok(bytes) = read_frame(&mut stream, REQUEST_LIMIT).await else {
+                continue;
+            };
+            let Ok(
+                request @ wifi_listener::OwnerRequestEnvelope {
+                    wifi_owner: WifiOwnerRequest::Disable {},
+                    ..
+                },
+            ) = serde_json::from_slice(&bytes)
+            else {
+                continue;
+            };
+            let result = owner.call(request, owner.disable_revision()).await;
+            write_local_reply(&mut stream, result).await;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for WifiDisableSocket {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn is_same_uid(stream: &UnixStream) -> bool {
+    stream
+        .peer_cred()
+        .is_ok_and(|peer| peer.uid() == geteuid().as_raw())
+}
+
 async fn serve_local_with_check_in(
-    engine: Engine,
+    engine: impl Into<Arc<Engine>>,
     guard: Arc<AgentLock>,
     catalog: Option<CatalogLane>,
     #[cfg(target_os = "macos")] check_in: Option<Arc<installed::CheckIn>>,
+    #[cfg(target_os = "macos")] wifi: Option<wifi_listener::OwnerListener>,
 ) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let wifi_owner = wifi.as_ref().map(wifi_listener::OwnerListener::handle);
+    #[cfg(target_os = "macos")]
+    let wifi_disable = match wifi_owner.as_ref() {
+        Some(owner) => match WifiDisableSocket::bind(&guard).await {
+            Ok(socket) => Some(socket),
+            Err(error) => {
+                owner.lose_disable_ingress();
+                eprintln!("Wi-Fi Disable socket unavailable; retiring Wi-Fi: {error:#}");
+                None
+            }
+        },
+        None => None,
+    };
     let listener = UnixListener::bind(&guard.socket)?;
     fs::set_permissions(&guard.socket, fs::Permissions::from_mode(0o600))?;
-    let engine = Arc::new(engine);
+    let engine = engine.into();
     let creations = Arc::new(Mutex::new(()));
-    let permits = Arc::new(Semaphore::new(16));
+    let permits = Arc::new(Semaphore::new(LOCAL_REQUEST_SLOTS));
     let mut jobs = JoinSet::new();
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let shutdown = Arc::new(tokio::sync::Notify::new());
+    #[cfg(target_os = "macos")]
+    let review_gate = wifi.as_ref().map(wifi_listener::OwnerListener::review_gate);
+    #[cfg(target_os = "macos")]
+    let disable_ingress = wifi_disable.zip(wifi_owner.clone());
+    #[cfg(target_os = "macos")]
+    let disable_owner = disable_ingress.as_ref().map(|(_, owner)| owner.clone());
+    #[cfg(all(test, target_os = "macos"))]
+    let fail_disable_accept = guard.wifi_disable_accept_failure.lock().unwrap().take();
+    let serve_disable = async move {
+        #[cfg(target_os = "macos")]
+        if let Some((socket, owner)) = disable_ingress {
+            let error = socket
+                .serve(
+                    &owner,
+                    #[cfg(test)]
+                    fail_disable_accept,
+                )
+                .await;
+            drop(socket);
+            eprintln!("Wi-Fi Disable socket stopped serving; retiring Wi-Fi: {error}");
+        }
+        std::future::pending::<()>().await;
+    };
+    // @invariant: Keep the installed Disable loop across ordinary accepts.
+    tokio::pin!(serve_disable);
+    #[cfg(target_os = "macos")]
+    if let Some(owner) = disable_owner {
+        owner.open_disable_ingress();
+    }
     eprintln!("local runtime spike listening; remote execution disabled");
     loop {
         tokio::select! {
             _ = term.recv() => break,
             _ = tokio::signal::ctrl_c() => break,
             _ = shutdown.notified() => break,
+            _ = &mut serve_disable => {},
             Some(_) = jobs.join_next(), if !jobs.is_empty() => {},
             accepted = accept_local(
                 &listener,
@@ -6036,8 +7047,10 @@ async fn serve_local_with_check_in(
                 check_in.as_deref(),
             ) => {
                 let (mut stream, _registration_socket) = accepted?;
-                if !stream.peer_cred().is_ok_and(|peer| peer.uid() == geteuid().as_raw()) { continue; }
-                let Ok(permit) = permits.clone().try_acquire_owned() else { continue; };
+                if !is_same_uid(&stream) { continue; }
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    continue;
+                };
                 let engine = engine.clone();
                 let creations = creations.clone();
                 let catalog = catalog.clone();
@@ -6045,6 +7058,10 @@ async fn serve_local_with_check_in(
                 let check_in = check_in.clone();
                 #[cfg(target_os = "macos")]
                 let shutdown = shutdown.clone();
+                #[cfg(target_os = "macos")]
+                let wifi_owner = wifi_owner.as_ref().map(|owner| (owner.clone(), owner.disable_revision()));
+                #[cfg(target_os = "macos")]
+                let review_gate = review_gate.clone();
                 jobs.spawn(async move {
                     let _permit = permit;
                     let result: Result<Vec<u8>> = async {
@@ -6057,26 +7074,36 @@ async fn serve_local_with_check_in(
                                 .respond(&mut stream, &bytes, _registration_socket, &creations, &engine.stops, &shutdown)
                                 .await;
                         }
+                        #[cfg(target_os = "macos")]
+                        if !_registration_socket
+                            && let Some(gate) = review_gate
+                            && let Ok(request) = serde_json::from_slice::<w4_review_gate::mac::Envelope>(&bytes)
+                        {
+                            return w4_review_gate::mac::serve(&mut stream, gate, request).await;
+                        }
+                        #[cfg(target_os = "macos")]
+                        if !_registration_socket
+                            && let Some((wifi_owner, disable_revision)) = wifi_owner
+                            && let Ok(request) = serde_json::from_slice::<wifi_listener::OwnerRequestEnvelope>(&bytes)
+                        {
+                            return wifi_owner.call(request, disable_revision).await;
+                        }
                         dispatch(&bytes, &engine, &creations, catalog.as_ref()).await
                     }.await;
-                    if result.as_ref().is_ok_and(Vec::is_empty) {
-                        return;
-                    }
-                    let response = result.or_else(|error| serde_json::to_vec(&Response::Error { message: error.to_string() }));
-                    if let Ok(mut bytes) = response && bytes.len() < RESPONSE_LIMIT {
-                        bytes.push(b'\n');
-                        let _ = tokio::time::timeout(IO_TIMEOUT, stream.write_all(&bytes)).await;
-                    }
+                    write_local_reply(&mut stream, result).await;
                 });
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    if let Some(wifi) = wifi {
+        wifi.shutdown().await;
+    }
     jobs.abort_all();
     while jobs.join_next().await.is_some() {}
-    // Deliberately no tmux/session stop: the separate service owns all runtimes.
+    // @invariant: Agent shutdown leaves runtimes owned by the separate tmux service.
     drop(listener);
     drop(catalog);
-    drop(guard);
     Ok(())
 }
 
@@ -6322,6 +7349,7 @@ pub mod installed {
             guard,
             Some(lane),
             Some(Arc::new(check_in)),
+            None,
         )
         .await
     }
