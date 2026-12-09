@@ -25,6 +25,7 @@ export type WifiOwnerStatus = {
   readonly issue: WifiOwnerIssue | null;
   readonly pending: { readonly handle: string; readonly fingerprint: string; readonly phoneConfirmed: boolean } | null;
   readonly pairedPhone: string | null;
+  readonly pairingUnconfirmed: boolean;
   readonly generation?: WifiOwnerGeneration;
 };
 
@@ -60,15 +61,17 @@ function isOwnerIssue(value: unknown): value is WifiOwnerIssue {
 function parseWifiOwnerStatus(value: unknown): WifiOwnerStatus {
   const {
     candidates, endpoint, issue, owner_generation: ownerGeneration, pairing_handle: handle, pairing_fingerprint: code,
-    pairing_phone_confirmed: phoneConfirmed, paired_phone: pairedPhone,
+    pairing_phone_confirmed: phoneConfirmed, paired_phone: pairedPhone, pairing_unconfirmed: pairingUnconfirmed,
   } = record(value);
+  const normalizedPairingUnconfirmed = pairingUnconfirmed === undefined ? false : pairingUnconfirmed;
   let pending: WifiOwnerStatus["pending"] = null;
   if (matches(handle, uuid) && matches(code, fingerprint) && typeof phoneConfirmed === "boolean") {
     pending = { handle, fingerprint: code, phoneConfirmed };
   } else if (handle !== undefined || code !== undefined || phoneConfirmed !== false) {
     throw new Error("Invalid Wi-Fi owner status");
   }
-  if (!Array.isArray(candidates) || (endpoint !== null && !wifiEndpoint(endpoint))
+  if (!Array.isArray(candidates) || typeof normalizedPairingUnconfirmed !== "boolean"
+    || (endpoint !== null && !wifiEndpoint(endpoint))
     || (issue !== null && !isOwnerIssue(issue)) || (pairedPhone !== undefined && !matches(pairedPhone, uuid))
     || (pending && endpoint === null)) {
     throw new Error("Invalid Wi-Fi owner status");
@@ -81,7 +84,14 @@ function parseWifiOwnerStatus(value: unknown): WifiOwnerStatus {
     }
     return { interface: name, index, address };
   });
-  const status = { candidates: addresses, endpoint, issue, pending, pairedPhone: pairedPhone ?? null };
+  const status = {
+    candidates: addresses,
+    endpoint,
+    issue,
+    pending,
+    pairedPhone: pairedPhone ?? null,
+    pairingUnconfirmed: normalizedPairingUnconfirmed,
+  };
   if (ownerGeneration === undefined) return status;
   const { instance, revision } = record(ownerGeneration);
   if (!matches(instance, uuid) || !boundedInt(revision, 0, Number.MAX_SAFE_INTEGER)) {

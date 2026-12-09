@@ -6943,10 +6943,29 @@ async fn serve_local_with_check_in(
     #[cfg(target_os = "macos")] wifi: Option<wifi_listener::OwnerListener>,
 ) -> Result<()> {
     #[cfg(target_os = "macos")]
-    let wifi_disable = wifi
-        .as_ref()
-        .map(|_| WifiDisableSocket::bind(&guard))
-        .transpose()?;
+    let wifi_owner = wifi.as_ref().map(wifi_listener::OwnerListener::handle);
+    #[cfg(target_os = "macos")]
+    let wifi_disable = match wifi.as_ref() {
+        Some(_) => match WifiDisableSocket::bind(&guard) {
+            Ok(socket) => Some(socket),
+            Err(error) => {
+                // @invariant: Losing the dedicated Disable ingress must not take
+                // down the local service. Retire Wi-Fi before serving ordinary
+                // requests so no endpoint remains reachable without a Disable
+                // path.
+                eprintln!("Wi-Fi Disable socket unavailable; retiring Wi-Fi: {error:#}");
+                if let Some(owner) = &wifi_owner {
+                    let request = wifi_listener::OwnerRequestEnvelope {
+                        wifi_owner: WifiOwnerRequest::Disable {},
+                        owner_generation: None,
+                    };
+                    let _ = owner.call(request, owner.disable_revision()).await;
+                }
+                None
+            }
+        },
+        None => None,
+    };
     let listener = UnixListener::bind(&guard.socket)?;
     fs::set_permissions(&guard.socket, fs::Permissions::from_mode(0o600))?;
     let engine = engine.into();
@@ -6955,8 +6974,6 @@ async fn serve_local_with_check_in(
     let mut jobs = JoinSet::new();
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let shutdown = Arc::new(tokio::sync::Notify::new());
-    #[cfg(target_os = "macos")]
-    let wifi_owner = wifi.as_ref().map(wifi_listener::OwnerListener::handle);
     #[cfg(target_os = "macos")]
     let review_gate = wifi.as_ref().map(wifi_listener::OwnerListener::review_gate);
     let serve_disable = async {

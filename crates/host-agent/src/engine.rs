@@ -30,7 +30,10 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     process::{Output, Stdio},
-    sync::{Arc, Mutex, MutexGuard, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     task::Poll,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -317,6 +320,10 @@ struct ResizeLane {
     paste_quarantines: Vec<PasteScope>,
     #[cfg(any(target_os = "macos", test))]
     wifi_reply_retired: Arc<Mutex<bool>>,
+    #[cfg(any(target_os = "macos", test))]
+    wifi_grid_revision: Arc<AtomicU64>,
+    #[cfg(any(target_os = "macos", test))]
+    wifi_publication: Arc<Mutex<()>>,
 }
 
 impl ResizeLane {
@@ -343,6 +350,9 @@ impl ResizeLane {
 #[cfg(any(target_os = "macos", test))]
 pub(super) struct WifiPublicationFence {
     runtime_id: Uuid,
+    expected_revision: u64,
+    revision: Arc<AtomicU64>,
+    publication: Arc<Mutex<()>>,
     lane: tokio::sync::OwnedMutexGuard<ResizeLane>,
 }
 
@@ -352,6 +362,9 @@ impl WifiPublicationFence {
         WifiReplyFence {
             runtime_id: self.runtime_id,
             retired: self.lane.wifi_reply_retired.clone(),
+            expected_revision: self.expected_revision,
+            revision: self.revision,
+            publication: self.publication,
         }
     }
 }
@@ -360,6 +373,9 @@ impl WifiPublicationFence {
 pub(super) struct WifiReplyFence {
     pub runtime_id: Uuid,
     retired: Arc<Mutex<bool>>,
+    pub(super) expected_revision: u64,
+    pub(super) revision: Arc<AtomicU64>,
+    pub(super) publication: Arc<Mutex<()>>,
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -4018,19 +4034,32 @@ impl Engine {
 
     #[cfg(any(target_os = "macos", test))]
     fn fence_wifi_inventory(&self, records: &mut [HistoryRecord]) -> Vec<WifiPublicationFence> {
-        records
-            .iter_mut()
-            .filter(|record| record.row.observation == HistoryObservation::Running)
-            .filter_map(|record| {
-                if let Some(runtime) = record.row.runtime_id
-                    && let Ok(lane) = self.lane(runtime).try_lock_owned()
-                {
+        let mut candidates: Vec<_> = records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| record.row.observation == HistoryObservation::Running)
+            .filter_map(|(index, record)| record.row.runtime_id.map(|runtime| (runtime, index)))
+            .collect();
+        // @invariant: Acquire every Runtime lane in a stable order before the
+        // reply fence keeps it through wire publication; this avoids an
+        // inventory/inventory deadlock when pages overlap.
+        candidates.sort_unstable_by_key(|(runtime, _)| *runtime);
+        candidates
+            .into_iter()
+            .filter_map(|(runtime, index)| {
+                if let Ok(lane) = self.lane(runtime).try_lock_owned() {
+                    let revision = lane.wifi_grid_revision.clone();
+                    let publication = lane.wifi_publication.clone();
+                    let expected_revision = revision.load(Ordering::Acquire);
                     Some(WifiPublicationFence {
                         runtime_id: runtime,
+                        expected_revision,
+                        revision,
+                        publication,
                         lane,
                     })
                 } else {
-                    record.row.observation = HistoryObservation::Unavailable;
+                    records[index].row.observation = HistoryObservation::Unavailable;
                     None
                 }
             })
@@ -4124,9 +4153,25 @@ impl Engine {
             }
             let proof = Self::finish_wifi_observer(catalog, record, read).await?;
             client.verify_process()?;
+            if let Some(lane) = guard.as_ref() {
+                let _publication = lane.wifi_publication.lock().unwrap();
+                lane.wifi_grid_revision
+                    .store(proof.committed.revision, Ordering::Release);
+            }
             Ok((
                 proof,
-                guard.map(|lane| WifiPublicationFence { runtime_id, lane }),
+                guard.map(|lane| {
+                    let revision = lane.wifi_grid_revision.clone();
+                    let publication = lane.wifi_publication.clone();
+                    let expected_revision = revision.load(Ordering::Acquire);
+                    WifiPublicationFence {
+                        runtime_id,
+                        expected_revision,
+                        revision,
+                        publication,
+                        lane,
+                    }
+                }),
             ))
         })
         .await?
@@ -7366,6 +7411,11 @@ impl Engine {
         )
         .await?;
         self.expire_writer(runtime_id, token, &lock);
+        {
+            let _publication = lane.wifi_publication.lock().unwrap();
+            lane.wifi_grid_revision
+                .store(after.committed.revision, Ordering::Release);
+        }
         lane.confirmed = Some((after.target, epoch));
         lane.reconcile = false;
         if native {
@@ -7475,6 +7525,11 @@ impl Engine {
         };
         let resize = match self.commit_geometry(&read, committed).await {
             Ok(Some(after)) => {
+                {
+                    let _publication = lane.wifi_publication.lock().unwrap();
+                    lane.wifi_grid_revision
+                        .store(after.committed.revision, Ordering::Release);
+                }
                 lane.reconcile = false;
                 let mut status = after.status(terminal, None);
                 status.observation = ObservationState::Pending;

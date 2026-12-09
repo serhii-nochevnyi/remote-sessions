@@ -1072,10 +1072,20 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
                 sample.set(transport.stream.attachment_socket());
             }
         });
-        // @invariant: Each nonblocking write poll is ordered against Stop retirement.
+        // @invariant: Each nonblocking write poll is ordered against both Stop
+        // retirement and a committed geometry revision. A prepared attach or
+        // inventory frame is rejected once its proof is stale.
         match REPLY_FENCES.try_with(|fences| {
+            let _publication_guards: Vec<_> = fences
+                .iter()
+                .map(|fence| fence.publication.lock().unwrap())
+                .collect();
             let guards: Vec<_> = fences.iter().map(WifiReplyFence::lock_retirement).collect();
-            if guards.iter().any(|retired| **retired) {
+            if guards.iter().any(|retired| **retired)
+                || fences
+                    .iter()
+                    .any(|fence| fence.revision.load(Ordering::Acquire) != fence.expected_revision)
+            {
                 return Poll::Ready(Err(io::Error::from(ErrorKind::BrokenPipe)));
             }
             Pin::new(&mut transport.stream).poll_write(cx, bytes)

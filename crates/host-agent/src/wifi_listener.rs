@@ -90,6 +90,8 @@ pub struct WifiOwnerReply {
     pub pairing_phone_confirmed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paired_phone: Option<Uuid>,
+    #[serde(default)]
+    pub pairing_unconfirmed: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -321,6 +323,7 @@ struct OwnerOutcome {
     issue: Option<WifiListenerIssue>,
     revoke_issue: Option<WifiListenerIssue>,
     had_listener: bool,
+    revoke_attempted: bool,
 }
 
 type PairedPhone = Result<Option<Uuid>, WifiListenerIssue>;
@@ -426,6 +429,7 @@ impl<P: Platform> Supervisor<P> {
                 pairing_handle: None,
                 pairing_phone_confirmed: false,
                 paired_phone: None,
+                pairing_unconfirmed: false,
             },
         }
     }
@@ -501,6 +505,7 @@ impl<P: Platform> Supervisor<P> {
             .map(|active| active.connections.control.clone());
         async move {
             let mut revoke_issue = None;
+            let mut revoke_attempted = false;
             let outcome = match request {
                 WifiOwnerRequest::Approve {
                     handle,
@@ -511,6 +516,7 @@ impl<P: Platform> Supervisor<P> {
                     fingerprint,
                 } => pairing.decide(handle, &fingerprint, false),
                 WifiOwnerRequest::Revoke { device_id } => {
+                    revoke_attempted = true;
                     let _fence = match &control {
                         Some(control) => Some(control.revocation.write().await),
                         None => None,
@@ -525,6 +531,7 @@ impl<P: Platform> Supervisor<P> {
                     issue: outcome.err(),
                     revoke_issue,
                     had_listener,
+                    revoke_attempted,
                 },
                 pairing.paired_phone().await,
             )
@@ -550,6 +557,8 @@ impl<P: Platform> Supervisor<P> {
             } else {
                 outcome.issue.or(self.issue)
             };
+        let pairing_unconfirmed =
+            outcome.revoke_issue.is_some() || (paired_phone.is_err() && !outcome.revoke_attempted);
         let issue = match (outcome.revoke_issue, listener_issue) {
             // @contract: A durable-store failure must not hide a concurrent listener retirement;
             // preserve semantic PhoneNotPaired errors for a completed revoke lookup.
@@ -571,6 +580,10 @@ impl<P: Platform> Supervisor<P> {
                 pairing_handle: pairing.handle,
                 pairing_phone_confirmed: pairing.phone_confirmed,
                 paired_phone: paired_phone.ok().flatten(),
+                // @contract: Keep a failed/unconfirmed pairing lookup visible to
+                // the owner UI; a missing UUID is not proof that the phone was
+                // successfully revoked.
+                pairing_unconfirmed,
             },
         }
     }
@@ -1761,6 +1774,7 @@ pub(crate) mod tests {
                 .wifi_owner;
             assert_eq!(reply.endpoint, None);
             assert_eq!(reply.issue, Some(WifiListenerIssue::PhoneNotPaired));
+            assert!(reply.pairing_unconfirmed);
             assert!(reply.candidates.is_empty());
             drop(requests);
         };
@@ -1853,6 +1867,7 @@ pub(crate) mod tests {
             assert_eq!(reply.endpoint, None);
             assert_eq!(reply.issue, Some(WifiListenerIssue::InterfaceLost));
             assert_eq!(reply.paired_phone, None);
+            assert!(reply.pairing_unconfirmed);
             drop(requests);
         };
         tokio::join!(

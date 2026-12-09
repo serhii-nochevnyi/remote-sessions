@@ -1489,7 +1489,7 @@ test("W4 owner commands carry the live peer handle, fingerprint and paired devic
   await client({ op: "deny", handle, fingerprint: fingerprintA });
   reply = { ...listener, paired_phone: device, pairing_phone_confirmed: false };
   assert.deepEqual(await client({ op: "revoke", device_id: device }), {
-    ...listener, pairedPhone: device, pending: null,
+    ...listener, pairedPhone: device, pairingUnconfirmed: false, pending: null,
   });
   assert.deepEqual(requests, [
     { op: "status" }, { op: "enable", selection }, { op: "approve", handle, fingerprint: fingerprintA },

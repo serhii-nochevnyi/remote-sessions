@@ -116,6 +116,8 @@ export function WifiOwner() {
     </>}
     <small role="status">{message}</small>
     {!unavailable && status?.issue && <small role="status">{wifiIssues[status.issue]}</small>}
+    {!unavailable && status?.pairingUnconfirmed &&
+      <small role="status">Стан пари не підтверджено після помилки. Не вважайте iPhone відкликаним; повторіть перевірку.</small>}
     <div className="terminal-controls">
       <button type="button" disabled={busy || disabling || unavailable || !!endpoint || !selected || !generation}
         onClick={() => selected && generation && void exchange({ op: "enable", selection: selected }, generation)}>Увімкнути</button>
