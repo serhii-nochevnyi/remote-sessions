@@ -1163,7 +1163,6 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
                 .initial
                 .as_ref()
                 .map(|initial| initial.producer.lock().unwrap());
-            // A read half-close can still leave the socket writable.
             if matches!(producer.as_deref(), Some(ProducerState::Retired))
                 || (producer.is_some() && matches!(transport.probe(), ReadState::Closed))
             {
@@ -1426,7 +1425,6 @@ pub(super) async fn serve<S: PeerStream>(
                                 .is_some_and(|initial| initial.remaining.get() != Some(0))
                         });
                         // @invariant: Revocation and ciphertext handoff are ordered per poll.
-                        // Release the permit on Pending so a stalled phone cannot delay revoke.
                         let revocation = authority
                             .attachment_revocation()
                             .filter(|_| checking_initial)
@@ -2913,7 +2911,6 @@ pub(super) mod tests {
                             }
                         }
                         Retirement::PeerEof => {
-                            // Simulate a read half-close while the peer can still receive bytes.
                             write.lock().unwrap().as_mut().unwrap().peer_eof = true;
                             resume.take().unwrap().send(()).unwrap();
                         }
