@@ -64,10 +64,13 @@ ATTACHMENT_STAGES = {
     "claude_initial": ("claude", "claude_enabled"),
     "claude_reconnected": ("claude", "claude_enabled"),
     "claude_resumed": ("after_relaunch", "claude_resumed"),
+    "codex_initial": ("codex", "codex_enabled"),
+    "codex_reconnected": ("codex", "codex_enabled"),
 }
 ATTACHMENT_SEALS = {
     "after_restart": ("claude_initial", "claude_reconnected"),
     "claude_disabled": ("claude_resumed",),
+    "codex_disabled": ("codex_initial", "codex_reconnected"),
 }
 ATTACHMENT_IDS = ("session_id", "runtime_id", "view_id", "attachment_epoch")
 ATTACHMENT_EVENT_PREFIX = "Wi-Fi trial native View "
@@ -77,6 +80,9 @@ HOST_TRUST_PREFIX = "Wi-Fi trial native host trust "
 PHONE_TRUST_PREFIX = "Wi-Fi trial native phone trust "
 HOST_TRUST_FIELDS = {"connection_id", "approved_phone_id", "pin_status", "decision"}
 PHONE_TRUST_FIELDS = {*ATTACHMENT_IDS, "connection_id", "host_pin_sha256", "pin_status", "decision"}
+REVOCATION_PREFIX = "Wi-Fi trial native revocation "
+REVOCATION_SOURCE = "installed_mac_native_peer_revocation"
+REVOCATION_FIELDS = {"approved_phone_id", "disposition", "owner_generation"}
 PHONE_OBSERVATIONS = {"apps.json": ("info.apps", "inventory_sha256"),
                       "launch.json": ("process.launch", "launch_sha256"),
                       "processes.json": ("info.processes", "processes_sha256")}
@@ -1334,12 +1340,16 @@ def retained_attachment(directory, stage):
 
 def seal_attachment_observations(directory, mac_capture):
     stage = mac_capture["stage"]
-    boundary = mac_capture["process_start"] if stage == "after_restart" else mac_capture["capture_begin_unix_us"]
+    boundary = attachment_cutoff(mac_capture)
     digests = {}
     for attachment_stage in ATTACHMENT_SEALS[stage]:
         _, digests[attachment_stage], written = retained_attachment(directory, attachment_stage)
         require(written < boundary, f"Late attachment observation for {attachment_stage}")
     return digests
+
+
+def attachment_cutoff(capture):
+    return capture["process_start"] if capture["stage"] == "after_restart" else capture["capture_begin_unix_us"]
 
 
 def attachment_binding(phone_capture, mac_capture):
@@ -1354,11 +1364,21 @@ def attachment_binding(phone_capture, mac_capture):
 
 def validate_attachment_continuity(record, earlier):
     for previous, written in earlier:
-        require(written < record["observed_unix_us"], "Claude attachment observations are out of order")
+        require(written < record["observed_unix_us"], "Attachment observations are out of order")
         for key in ("session_id", "runtime_id"):
             exact(record, key, observer_id(previous, key))
         for key in ("view_id", "attachment_epoch"):
-            require(record[key] != observer_id(previous, key), f"Claude attachment reused {key}")
+            require(record[key] != observer_id(previous, key), f"Attachment reused {key}")
+
+
+def validate_attachment_target(record, earlier):
+    target = field(record, "mac_target")
+    operation = observer_id(target, "operation_id")
+    provider, _ = record["stage"].split("_", 1)
+    exact(record, "mac_target", {"session_id": record["session_id"], "runtime_id": record["runtime_id"],
+                                 "provider": provider, "operation_id": operation})
+    for previous, _ in earlier:
+        exact(previous, "mac_target", target)
 
 
 def attachment_window(phone_time, bind, earlier):
@@ -1389,19 +1409,24 @@ def validate_native_attachment(record, bind, lower, earlier):
             and native["peer_port"] <= 65535, "Native View does not belong to an accepted TCP connection")
     connection_id = hexadecimal(field(native, "connection_id"), 32, "native connection ID")
     require(any(connection_id), "Invalid native connection ID")
-    listener = observer_id(native, "native_listener_generation")
+    observer_id(native, "native_listener_generation")
     require(lower < positive(field(native, "event_unix_us"), "native View event time") <= record["observed_unix_us"],
-            "Native View event is outside its launch and listener window")
+            "Native View event is out of order with the signed launch, listener or attachment observations")
+    validate_attachment_connections(record, earlier)
+
+
+def validate_attachment_connections(record, earlier):
+    native = record["native_attachment"]
     for previous, _ in earlier:
-        old_native = field(previous, "native_attachment")
-        require(connection_id != hexadecimal(old_native["connection_id"], 32, "prior native connection ID"),
-                "Claude attachment reused the native connection")
+        old_native = previous["native_attachment"]
+        require(native["connection_id"].lower() != old_native["connection_id"].lower(),
+                "Attachment reused the native connection")
         same_listener = previous["mac_capture_sha256"] == record["mac_capture_sha256"]
-        require((listener == old_native["native_listener_generation"]) == same_listener,
+        require((native["native_listener_generation"] == old_native["native_listener_generation"]) == same_listener,
                 "Native View belongs to a different listener generation")
         if same_listener:
-            require(connection["socket_generation"] != previous["tcp_connection"]["socket_generation"],
-                    "Claude attachment reused the accepted TCP socket generation")
+            require(native["socket_generation"] != old_native["socket_generation"],
+                    "Attachment reused the accepted TCP socket generation")
 
 
 def validate_attachment_trust(record, lower, earlier):
@@ -1425,10 +1450,13 @@ def validate_attachment_trust(record, lower, earlier):
     pin_id = string(phone["host_pin_sha256"], "redacted host pin SHA-256", r"[0-9a-f]{64}")
     require(pin_id != "0" * 64, "Invalid redacted host pin SHA-256")
     exact(host, "pin_status", phone["pin_status"])
-    if record["stage"] == "claude_initial":
+    if record["stage"] in ("claude_initial", "codex_initial"):
         exact(host, "decision", "fresh_approval")
         exact(phone, "decision", "fresh_pairing")
-        require(phone["pin_status"] in ("needs_host_pin", "pinned_match"), "Invalid original native pin status")
+        if record["stage"] == "codex_initial":
+            exact(phone, "pin_status", "needs_host_pin")
+        else:
+            require(phone["pin_status"] in ("needs_host_pin", "pinned_match"), "Invalid original native pin status")
     else:
         exact(host, "decision", "existing_approval")
         exact(phone, "decision", "existing_pin")
@@ -1444,9 +1472,9 @@ def validate_attachment_receipt(stage, record, written, phone, mac, earlier, end
         "stage", "observed_unix_us", "mac_target", "native_attachment", "native_trust",
         "tcp_connection", *ATTACHMENT_IDS, *binding,
     }, f"Unexpected fields in attachment observation for {stage}")
-    ids = {key: observer_id(record, key) for key in ATTACHMENT_IDS}
-    target = {key: ids[key] for key in ("session_id", "runtime_id")}
-    for key, value in {"stage": stage, "mac_target": target, **binding}.items():
+    for key in ATTACHMENT_IDS:
+        observer_id(record, key)
+    for key, value in {"stage": stage, **binding}.items():
         exact(record, key, value)
     observed = positive(record["observed_unix_us"], "attachment observation time")
     bind = mac[0]
@@ -1454,39 +1482,114 @@ def validate_attachment_receipt(stage, record, written, phone, mac, earlier, end
     require(lower < observed <= written < ends_before,
             f"Attachment observation for {stage} is out of order")
     validate_attachment_continuity(record, earlier)
+    validate_attachment_target(record, earlier)
     validate_native_attachment(record, bind, lower, earlier)
     validate_attachment_trust(record, lower, earlier)
 
 
+def load_attachment_sequence(directory, stages, phones, macs, observations, ends_before):
+    digests = {}
+    for stage in stages:
+        phone_stage, bind_stage = ATTACHMENT_STAGES[stage]
+        record, digests[stage], written = retained_attachment(directory, stage)
+        validate_attachment_receipt(stage, record, written, phones[phone_stage], macs[bind_stage],
+                                    observations.values(), ends_before)
+        observations[stage] = record, written
+    return digests
+
+
+def validate_provider_attachments(journey, initial, reconnected):
+    for key in ("session_id", "runtime_id"):
+        exact(journey, key, initial[key])
+        exact(journey, f"reconnected_{key}", reconnected[key])
+    for key, suffix in (("view_id", "view"), ("attachment_epoch", "epoch")):
+        exact(journey, f"initial_{suffix}", initial[key])
+        exact(journey, f"reconnected_{suffix}", reconnected[key])
+
+
 def validate_post_restart_attachment(attachment, claude, phones, macs, directory):
     observations = {}
-    for seal_stage, stages in ATTACHMENT_SEALS.items():
+    for seal_stage in ("after_restart", "claude_disabled"):
         seal = macs[seal_stage][0]
-        digests = {}
-        for stage in stages:
-            phone_stage, bind_stage = ATTACHMENT_STAGES[stage]
-            record, digests[stage], written = retained_attachment(directory, stage)
-            ends_before = seal["process_start"] if seal_stage == "after_restart" else seal["capture_begin_unix_us"]
-            validate_attachment_receipt(stage, record, written, phones[phone_stage], macs[bind_stage],
-                                        observations.values(), ends_before)
-            for key in ("session_id", "runtime_id"):
-                exact(record, key, claude[key])
-            observations[stage] = (record, written)
+        digests = load_attachment_sequence(directory, ATTACHMENT_SEALS[seal_stage], phones, macs,
+                                           observations, attachment_cutoff(seal))
         exact(seal, "attachment_sha256", digests)
-
     initial, _ = observations["claude_initial"]
     reconnected, _ = observations["claude_reconnected"]
     resumed, resumed_written = observations["claude_resumed"]
     require(resumed_written < phone_inventory_start(phones["codex"][0]),
             "Claude attachment and Codex inventory are out of order")
-    for key, suffix in (("view_id", "view"), ("attachment_epoch", "epoch")):
-        exact(claude, f"initial_{suffix}", initial[key])
-        exact(claude, f"reconnected_{suffix}", reconnected[key])
+    validate_provider_attachments(claude, initial, reconnected)
     report_keys = (*ATTACHMENT_IDS, "phone_launch_identity", "mac_pid", "mac_process_start", "endpoint")
     require(type(attachment) is dict and set(attachment) == set(report_keys),
             "Unexpected or missing post-restart report fields")
     for key in report_keys:
         exact(attachment, key, resumed[key])
+    return observations
+
+
+def revocation_context(attachments):
+    initial, _ = attachments["codex_initial"]
+    reconnected, written = attachments["codex_reconnected"]
+    peer = initial["native_trust"]["host"]["approved_phone_id"]
+    exact(reconnected["native_trust"]["host"], "approved_phone_id", peer)
+    return peer, written
+
+
+def owner_generation(status):
+    generation = field(status, "owner_generation")
+    require(type(generation) is dict and set(generation) == {"instance", "revision"},
+            "Invalid installed owner generation")
+    instance = string(field(generation, "instance"), "owner instance",
+                      r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+    revision = field(generation, "revision")
+    require(uuid.UUID(instance).int != 0 and type(revision) is int and 0 <= revision < 2**64,
+            "Invalid installed owner generation")
+    return generation
+
+
+def validate_final_revocation(observation, final, enabled, attachments):
+    require(type(observation) is dict and set(observation) == REVOCATION_FIELDS | {
+        "source", "pid", "process_start", "boot_session", "capture_id", "event_unix_us", "observed_ns",
+    }, "Invalid redacted native revocation observation")
+    exact(observation, "source", REVOCATION_SOURCE)
+    exact(observation, "disposition", "revoked")
+    peer, lower = revocation_context(attachments)
+    exact(observation, "approved_phone_id", peer)
+    for key in ("pid", "process_start", "boot_session", "capture_id"):
+        exact(observation, key, final[key])
+    exact(final["event_anchor"], "event", "disable")
+    exact(final["event_anchor"]["after"], "listener", None)
+    prior_generation = owner_generation(enabled["owner_status"])
+    require(owner_generation(enabled["owner_status_recheck"]) == prior_generation,
+            "Enabled owner generation changed during capture")
+    closed_generation = owner_generation(final["owner_status"])
+    exact(closed_generation, "instance", prior_generation["instance"])
+    exact(closed_generation, "revision", prior_generation["revision"] + 1)
+    require(owner_generation(observation) == closed_generation, "Revocation owner_generation mismatch")
+    for status in (final["owner_status"], final["owner_status_recheck"]):
+        require(owner_generation(status) == closed_generation, "Closed owner generation changed during capture")
+        exact(status, "endpoint", None)
+        exact(status, "pairing_unconfirmed", False)
+        exact(status, "paired_phone_present", False)
+    event_time = positive(field(observation, "event_unix_us"), "native revocation event time")
+    require(lower < event_time < final["capture_begin_unix_us"],
+            "Native revocation is outside the final Disable transition")
+    observed = positive(field(observation, "observed_ns"), "native revocation observation time")
+    require(final["collector_output"]["observed_ns"] < observed < final["collector_recheck"]["observed_ns"],
+            "Native revocation was not collected between the installed Mac listener samples")
+
+
+def validate_codex_attachments(journey, phones, macs, directory, claude_attachments):
+    final = macs["codex_disabled"][0]
+    observations = {}
+    digests = load_attachment_sequence(directory, ATTACHMENT_SEALS["codex_disabled"], phones, macs,
+                                       observations, attachment_cutoff(final))
+    exact(final, "attachment_sha256", digests)
+    for record, _ in observations.values():
+        validate_attachment_connections(record, claude_attachments.values())
+    validate_provider_attachments(journey, observations["codex_initial"][0], observations["codex_reconnected"][0])
+    validate_final_revocation(field(final, "revocation"), final, macs["codex_enabled"][0], observations)
 
 
 def validate_evidence(report, manifest, device_observations, mac_observations, keychain_observation,
@@ -1541,8 +1644,9 @@ def validate_evidence(report, manifest, device_observations, mac_observations, k
     phones = validate_phone_samples(device_observations, manifest["phone"], report,
                                     phone_capture_directory, macs, phone_receipt_digest, phone_candidate,
                                     mac_capture_directory=mac_capture_directory)
-    validate_post_restart_attachment(field(recovery, "post_restart_attachment"), journeys["claude"], phones,
-                                     macs, mac_capture_directory)
+    claude_attachments = validate_post_restart_attachment(
+        field(recovery, "post_restart_attachment"), journeys["claude"], phones, macs, mac_capture_directory)
+    validate_codex_attachments(journeys["codex"], phones, macs, mac_capture_directory, claude_attachments)
 
 
 class ProcBSDInfo(ctypes.Structure):
@@ -1665,10 +1769,12 @@ def collect_owner_status(pid):
     status = field(owner_socket_request(pid, b'{"wifi_owner":{"op":"status"}}\n'), "wifi_owner")
     path = home_directory() / OWNER_SOCKET_SUFFIX.lstrip("/")
     return {"peer_pid": pid, "socket_path": os.fspath(path), "endpoint": field(status, "endpoint"),
-            "issue": field(status, "issue"), "observed_ns": time.monotonic_ns()}
+            "issue": field(status, "issue"), "owner_generation": owner_generation(status),
+            "pairing_unconfirmed": field(status, "pairing_unconfirmed"),
+            "paired_phone_present": status.get("paired_phone") is not None, "observed_ns": time.monotonic_ns()}
 
 
-def collect_claude_target(pid, ids):
+def collect_managed_target(pid, ids, provider):
     inventory = owner_socket_request(pid, b'{"op":"list"}\n')
     exact(inventory, "result", "runtimes")
     rows = field(inventory, "runtimes")
@@ -1677,15 +1783,15 @@ def collect_claude_target(pid, ids):
                == ids["runtime_id"]]
     require(len(targets) == 1, "Phone Runtime is absent or ambiguous in installed Mac inventory")
     target = targets[0]
-    exact(target, "command", "claude")
+    exact(target, "command", provider)
     exact(target, "origin", "managed")
     exact(target, "exited", False)
-    operation = string(field(target, "operation_id"), "managed Claude operation ID")
-    require(uuid.UUID(operation).int != 0, "Claude Runtime is missing its managed operation")
+    operation = uuid.UUID(string(field(target, "operation_id"), "managed operation ID"))
+    require(operation.int != 0, "Runtime is missing its managed operation")
     result = {key: uuid.UUID(string(field(target, key), f"Mac {key}")).hex
               for key in ("session_id", "runtime_id")}
     require(all(ids[key] == value for key, value in result.items()), "Mac and phone attachment targets differ")
-    return result
+    return {**result, "provider": provider, "operation_id": operation.hex}
 
 
 def collect_helper_process(app):
@@ -1772,6 +1878,38 @@ def collect_keychain_observation(bind, previous, executable):
             "capture_id": bind["capture_id"], "event_unix_us": times[0], "observed_ns": observed_ns}
 
 
+def collect_final_revocation(sample, executable, attachments):
+    _, lower = revocation_context(attachments)
+    upper = sample["capture_begin_unix_us"]
+    require(lower < upper, "Missing final Disable transition window")
+    predicate = f'eventType == "logEvent" AND eventMessage BEGINSWITH "{REVOCATION_PREFIX}"'
+    data = output("/usr/bin/log", "show", "--style", "json", "--no-pager", "--process", str(sample["pid"]),
+                  "--start", log_time(lower // 1_000_000), "--end", log_time(upper // 1_000_000 + 1),
+                  "--predicate", predicate)
+    observed_ns = time.monotonic_ns()
+    events = decode(data)
+    require(type(events) is list, "Invalid native revocation log output")
+    candidates = []
+    for event in events:
+        event_us = log_event_time(event)
+        if not lower < event_us < upper:
+            continue
+        exact(event, "eventType", "logEvent")
+        exact(event, "processID", sample["pid"])
+        exact(event, "processImagePath", str(executable))
+        require(uuid.UUID(field(event, "bootUUID")).hex == sample["boot_session"],
+                "Native revocation belongs to a different Mac boot")
+        message = string(field(event, "eventMessage"), "native revocation event")
+        require(message.startswith(REVOCATION_PREFIX), "Invalid native revocation event prefix")
+        native = decode(message[len(REVOCATION_PREFIX):])
+        require(type(native) is dict and set(native) == REVOCATION_FIELDS, "Invalid native revocation event fields")
+        candidates.append({**native, "event_unix_us": event_us})
+    require(len(candidates) == 1, "Missing or ambiguous native revocation after the Codex Views")
+    return {**candidates[0], "source": REVOCATION_SOURCE, "pid": sample["pid"],
+            "process_start": sample["process_start"], "boot_session": sample["boot_session"],
+            "capture_id": sample["capture_id"], "observed_ns": observed_ns}
+
+
 def collect_mac(args, manifest):
     mac = manifest["mac"]
     stage = args.capture_mac
@@ -1806,6 +1944,17 @@ def collect_mac(args, manifest):
         sample["collector_output"] = collect_sockets((pid,), "-iTCP", "-sTCP:LISTEN")
         if stage == "keychain_denied":
             observation = collect_keychain_observation(sample, previous, executable)
+        if stage == "codex_disabled":
+            require(previous is not None and previous["stage"] == "codex_enabled",
+                    "Missing installed Codex listener capture before final Disable")
+            validate_mac_capture_chain(captures, mac)
+            phone = attachment_phone_capture(capture_path.parent, "codex", previous["phone_check"]["receipt_sha256"],
+                                             manifest["phone"], captures)
+            attachments = {}
+            attachment_digests = load_attachment_sequence(
+                capture_path.parent, ATTACHMENT_SEALS[stage], {"codex": phone}, {"codex_enabled": captures[-1]},
+                attachments, attachment_cutoff(sample))
+            revocation = collect_final_revocation(sample, executable, attachments)
         sample["collector_recheck"] = collect_sockets((pid,), "-iTCP", "-sTCP:LISTEN")
         sample["tcp_recheck"] = collect_sockets((pid,), "-iTCP", tcp_state=True)
         sample["guard_recheck"] = collect_sockets(guard_pids, "-U")
@@ -1829,7 +1978,10 @@ def collect_mac(args, manifest):
             receipt = capture_path.parent / KEYCHAIN_OBSERVATION_FILE
             sample["keychain_observation_sha256"] = write_private(receipt, observation)
             sample["keychain_observation_file"] = keychain_receipt_identity(receipt)
-        if stage in ATTACHMENT_SEALS:
+        if stage == "codex_disabled":
+            validate_final_revocation(revocation, sample, previous, attachments)
+            sample.update(attachment_sha256=attachment_digests, revocation=revocation)
+        elif stage in ATTACHMENT_SEALS:
             sample["attachment_sha256"] = seal_attachment_observations(capture_path.parent, sample)
         validate_mac_capture_chain([*captures, (sample, None)], mac)
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
@@ -2379,6 +2531,7 @@ def attachment_phone_capture(directory, stage, expected_digest, signed_phone, ca
 
 def collect_attachment(args, manifest):
     stage = args.capture_attachment
+    provider, _ = stage.split("_", 1)
     phone_stage, bind_stage = ATTACHMENT_STAGES[stage]
     path = private_path(args.observation_output)
     directory = path.parent
@@ -2410,6 +2563,8 @@ def collect_attachment(args, manifest):
     for earlier_stage, (_, earlier_bind) in ATTACHMENT_STAGES.items():
         if earlier_stage == stage:
             break
+        if not earlier_stage.startswith(provider + "_"):
+            continue
         previous, earlier_digests[earlier_stage], written = retained_attachment(directory, earlier_stage)
         validate_attachment_receipt(earlier_stage, previous, written, original_phone,
                                     captures[MAC_CAPTURE_ORDER.index(earlier_bind)], earlier, ends_before)
@@ -2437,11 +2592,12 @@ def collect_attachment(args, manifest):
     listener = bind["event_anchor"]["after"]["listener"]
     observe_attachment_phone(directory, phone_stage, phone)
     connection = sample_attachment_tcp(pid, listener)
-    target = collect_claude_target(pid, ids)
+    target = collect_managed_target(pid, ids, provider)
     require(sample_attachment_tcp(pid, listener) == connection, "Live TCP connection changed during attachment capture")
     observed = time.time_ns() // 1000
     native = collect_native_attachment(bind, executable, lower, observed)
     observation.update(observed_unix_us=observed, mac_target=target, native_attachment=native, tcp_connection=connection)
+    validate_attachment_target(observation, earlier)
     validate_native_attachment(observation, bind, lower, earlier)
     trust = {"host": collect_host_trust(bind, executable, native, lower),
              "phone": collect_phone_trust(directory, phone, native, lower)}
@@ -2595,6 +2751,8 @@ def evidence_fixture(artifact, *, phone_candidate=None):
         wall_begin = (begin + (20 if sequence >= 5 else 0)) if pid == 20 else 2100 + sequence * 20
         if name == "keychain_denied":
             wall_begin += 1
+        if name == "codex_disabled":
+            wall_begin += 20
         wall_end = wall_begin + (1 if pid == 20 else 10)
         collector = {"stderr": "", "exit": 1, "stdout": ""}
         if name in ENABLED:
@@ -2606,6 +2764,9 @@ def evidence_fixture(artifact, *, phone_candidate=None):
                  "claude_before": "key_store_unavailable"}.get(name)
         path = "/Users/fixture" + OWNER_SOCKET_SUFFIX
         owner = {"peer_pid": pid, "socket_path": path, "endpoint": binds.get(name), "issue": issue,
+                 "owner_generation": {"instance": str(uuid.UUID(int=pid)),
+                                      "revision": 3 if name == "codex_disabled" else 2},
+                 "pairing_unconfirmed": False, "paired_phone_present": False,
                  "observed_ns": begin * 1000 + 100}
         terminating = {"pid": 30, "process_start": 2005, "kernel_cdhash": mac["review_helper"]["cdhash"]}
         next_helper = {"pid": 31, "process_start": 2007, "kernel_cdhash": mac["review_helper"]["cdhash"]}
@@ -2780,8 +2941,60 @@ def collect_fixture_phone(directory, stage, manifest, previous_digest, *, lldb=F
     return load(receipt), digest
 
 
+def collect_fixture_final_disable(directory, manifest, sample, *, edit_events=None):
+    final = mac_capture_path(directory, "codex_disabled")
+    args = argparse.Namespace(capture_mac="codex_disabled", installed_mac=directory / "fixture.app",
+                              mac_candidate=directory / "mac.zip", observation_output=final)
+    pid, start = process_key(sample)
+    executable = directory / "agent"
+    process = (pid, start, executable, sample["kernel_cdhash"])
+    boot = str(uuid.UUID(sample["boot_session"]))
+    native = {"approved_phone_id": "a" * 32, "disposition": "revoked",
+              "owner_generation": sample["owner_status"]["owner_generation"]}
+    event_time = sample["capture_begin_unix_us"] - 8
+    event = {"eventType": "logEvent", "processID": pid, "processImagePath": str(executable), "bootUUID": boot,
+             "timestamp": f"1970-01-01 00:00:00.{event_time:06d}+0000",
+             "eventMessage": REVOCATION_PREFIX + json.dumps(native), "formatString": "private fixture data"}
+    samples = iter(MAC_SAMPLE_ORDER[1:-1])
+    statuses = iter(sample[key] for key in ("owner_status", "owner_status_recheck"))
+
+    def owner_request(peer_pid, request):
+        assert peer_pid == pid and request == b'{"wifi_owner":{"op":"status"}}\n'
+        status = next(statuses)
+        reply = {key: status[key] for key in ("endpoint", "issue", "owner_generation", "pairing_unconfirmed")}
+        if status["paired_phone_present"]:
+            reply["paired_phone"] = str(uuid.UUID(hex="a" * 32))
+        return {"wifi_owner": reply}
+
+    def tool(*argv):
+        if argv == ("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"):
+            return boot.encode()
+        assert argv[:3] == ("/usr/bin/log", "show", "--style")
+        assert argv[argv.index("--process") + 1] == str(pid)
+        assert REVOCATION_PREFIX in argv[argv.index("--predicate") + 1]
+        return json.dumps(edit_events(event, native) if edit_events else [event]).encode()
+
+    identity = {key: sample[key] for key in (*APP_FIELDS, "outer_app", "identifier", "pid", "process_start",
+                "kernel_cdhash", "service_label", "architecture", "executable_locator", "provenance",
+                "executable_sha256", "packaged_executable_sha256", "mac_artifact_sha256",
+                "bundle_signature_verified", "agent_signature_verified")}
+    ticks = (sample["capture_begin_ns"], sample["owner_status"]["observed_ns"],
+             sample["collector_output"]["observed_ns"] + 1, sample["owner_status_recheck"]["observed_ns"],
+             sample["capture_end_ns"])
+    with (patch.multiple(sys.modules[__name__], output=tool, installed_app=lambda path: path,
+                         launchd_pid=lambda: pid, process_identity=lambda _: process,
+                         installed_mac_identity=lambda *_: identity, home_directory=lambda: Path("/Users/fixture"),
+                         collect_helper_process=lambda _: sample["helper_process"], owner_socket_request=owner_request,
+                         collect_sockets=lambda *_args, **_kwargs: sample[next(samples)]),
+          patch.object(uuid, "uuid4", return_value=uuid.UUID(sample["capture_id"])),
+          patch.object(time, "monotonic_ns", side_effect=ticks),
+          patch.object(time, "time_ns", side_effect=(
+              sample["capture_begin_unix_us"] * 1000, sample["capture_end_unix_us"] * 1000))):
+        return collect_mac(args, manifest)
+
+
 def retain_fixture_attachment_trial(directory, manifest, report, mac_samples, *, lldb_stages=(), candidate=None,
-                                    edit_native_events=None, edit_trust_events=None):
+                                    edit_native_events=None, edit_trust_events=None, edit_inventory=None):
     directory = directory.resolve()
     phones, phone_digests = [], {}
 
@@ -2825,30 +3038,34 @@ def retain_fixture_attachment_trial(directory, manifest, report, mac_samples, *,
             mac["phone_check"] = collect_mac_phone_check(directory, mac, predecessor, manifest["phone"],
                                                          phone_digests[stage])
 
-    claude = report["providers"][0]
+    journeys = unique_records(report["providers"], PROVIDERS)
 
     def collect(stage):
         phone_stage, bind_stage = ATTACHMENT_STAGES[stage]
+        provider, prefix = stage.split("_", 1)
         bind, _ = retained_mac_capture(directory, bind_stage)
         if stage == "claude_resumed":
             ids = report["keychain_recovery"]["post_restart_attachment"]
         else:
-            prefix = "initial" if stage == "claude_initial" else "reconnected"
-            ids = {"session_id": claude["session_id"], "runtime_id": claude["runtime_id"],
-                   "view_id": claude[f"{prefix}_view"], "attachment_epoch": claude[f"{prefix}_epoch"]}
+            journey = journeys[provider]
+            ids = {"session_id": journey["session_id"], "runtime_id": journey["runtime_id"],
+                   "view_id": journey[f"{prefix}_view"], "attachment_epoch": journey[f"{prefix}_epoch"]}
         observation = attachment_path(directory, stage)
         args = argparse.Namespace(capture_attachment=stage, observation_output=observation,
                                   expected_phone_receipt_sha256=phone_digests[phone_stage])
         process = (*process_key(bind), directory / "agent", bind["kernel_cdhash"])
         target = {key: str(uuid.UUID(ids[key])) for key in ("session_id", "runtime_id")}
-        inventory = {"result": "runtimes", "runtimes": [{**target, "command": "claude", "origin": "managed",
-                                                        "exited": False, "operation_id": "1" * 32}]}
-        observed = {"claude_initial": 2060, "claude_reconnected": 2070, "claude_resumed": 2274}[stage]
+        row = {**target, "command": provider, "origin": "managed", "exited": False,
+               "operation_id": ("1" if provider == "claude" else "2") * 32}
+        inventory = {"result": "runtimes", "runtimes": [edit_inventory(stage, row) if edit_inventory else row]}
+        observed = {"claude_initial": 2060, "claude_reconnected": 2070, "claude_resumed": 2274,
+                    "codex_initial": 2334, "codex_reconnected": 2344}[stage]
         capture_times = (observed, observed, observed, observed + 2)
         connection = tuple(ATTACHMENT_STAGES).index(stage) + 1
+        generation = {"claude_enabled": 1, "claude_resumed": 2, "codex_enabled": 3}[bind_stage]
         native = {key: ids[key] for key in ATTACHMENT_IDS}
         native.update(connection_id=f"{connection:064x}",
-                      native_listener_generation=f"{(1 if connection < 3 else 2):032x}",
+                      native_listener_generation=f"{generation:032x}",
                       endpoint=bind["listeners"][0], socket_descriptor=12, peer_port=49153,
                       socket_generation=f"{0x80 + connection:016x}")
         event = {"eventType": "logEvent", "processID": bind["pid"], "processImagePath": str(process[2]),
@@ -2857,7 +3074,7 @@ def retain_fixture_attachment_trial(directory, manifest, report, mac_samples, *,
                  "eventMessage": ATTACHMENT_EVENT_PREFIX + "attached " + json.dumps(native)}
         phone = next(phone for phone in phones if phone["stage"] == phone_stage)
         _, phone_executable = phone_launch_target(directory, phone)
-        initial = stage == "claude_initial"
+        initial = prefix == "initial"
         pin = "needs_host_pin" if initial else "pinned_match"
         host_trust = {"connection_id": native["connection_id"], "approved_phone_id": "a" * 32,
                       "pin_status": pin, "decision": "fresh_approval" if initial else "existing_approval"}
@@ -2908,19 +3125,27 @@ def retain_fixture_attachment_trial(directory, manifest, report, mac_samples, *,
             assert raw["result"]["deviceIdentifier"] == device
             return raw["result"], None
 
+        def capture_inventory(pid, request):
+            assert pid == bind["pid"] and request == b'{"op":"list"}\n'
+            return inventory
+
         with (patch("builtins.input", side_effect=[*(ids[key] for key in ATTACHMENT_IDS), bind["listeners"][0]]),
               patch(f"{__name__}.launchd_pid", return_value=bind["pid"]),
               patch(f"{__name__}.process_identity", return_value=process),
               patch(f"{__name__}.collect_sockets", return_value=tcp),
-              patch(f"{__name__}.owner_socket_request", return_value=inventory),
+              patch(f"{__name__}.owner_socket_request", side_effect=capture_inventory),
               patch(f"{__name__}.output", side_effect=capture_log),
               patch(f"{__name__}.run_phone_command", side_effect=capture_processes),
               patch.object(time, "time_ns", side_effect=(tick * 1000 for tick in capture_times))):
             collect_attachment(args, manifest)
         os.utime(observation, ns=((observed + 3) * 1000,) * 2)
 
-    final_mac_digest = retain_fixture_mac_captures(directory, mac_samples, before_seal=collect,
-                                                   before_capture=collect_mac_phone, after_capture=collect_phone_at)
+    retain_fixture_mac_captures(directory, mac_samples, MAC_CAPTURE_ORDER[:-1], before_seal=collect,
+                                before_capture=collect_mac_phone, after_capture=collect_phone_at)
+    for stage in ATTACHMENT_SEALS["codex_disabled"]:
+        collect(stage)
+    final_mac_digest = collect_fixture_final_disable(directory, manifest, mac_samples["binds"][-1])
+    mac_samples["binds"][-1], _ = retained_mac_capture(directory, "codex_disabled")
     first, after, _ = phones
     report["phone"]["device"] = first["device"]
     report["iphone_app_restart"] = {"before": first["launch_identity"], "after": after["launch_identity"]}
@@ -3339,6 +3564,226 @@ class TrialTests(unittest.TestCase):
                         self.assertEqual(grade(*ipa_args),
                                          (2, "W4 Wi-Fi trial HOLD (staged iPhone artifact SHA-256 mismatch)"))
                     verify.assert_not_called()
+
+    def test_codex_native_attachment_evidence(self):
+        with tempfile.TemporaryDirectory(prefix="w4-codex-attachments-") as scratch:
+            root = Path(scratch).resolve()
+            artifact = root / "mac.zip"
+            artifact.write_bytes(b"fixture Mac candidate")
+            phone_candidate = root / "phone.ipa"
+            manifest, report, mac_samples = evidence_fixture(artifact, phone_candidate=phone_candidate)
+            directory = root / "captures"
+            phones, digests, final_digest = retain_fixture_attachment_trial(directory, manifest, report, mac_samples)
+
+            def grade(samples=mac_samples, anchor=final_digest, owner_report=report):
+                validate_evidence(owner_report, manifest, phones, samples, directory / KEYCHAIN_OBSERVATION_FILE,
+                                  directory, directory, phone_candidate, phone_receipt_digest=digests["codex"],
+                                  final_mac_capture_digest=anchor)
+
+            grade()
+            initial_path, reconnect_path = (attachment_path(directory, stage)
+                                            for stage in ATTACHMENT_SEALS["codex_disabled"])
+            initial, reconnect = load(initial_path), load(reconnect_path)
+            self.assertEqual(initial["mac_target"], reconnect["mac_target"])
+            self.assertEqual(reconnect["mac_target"]["provider"], "codex")
+            self.assertEqual(initial["phone_receipt_sha256"], digests["codex"])
+
+            reconnect_event_ns = reconnect["native_attachment"]["event_unix_us"] * 1000
+            with (replace_fixture_evidence(initial_path, initial_path.read_bytes(), mtime_ns=reconnect_event_ns),
+                  self.assertRaisesRegex(Hold, "out of order")):
+                grade()
+
+            for path, swapped in ((initial_path, reconnect_path), (reconnect_path, initial_path)):
+                for replacement in (None, swapped.read_bytes(), path.read_bytes() + b"\n"):
+                    with (self.subTest(receipt=path.name, replacement=replacement is not None),
+                          replace_fixture_evidence(path, replacement), self.assertRaises(Hold)):
+                        grade()
+
+            for key in ("session_id", "runtime_id", "initial_view", "initial_epoch",
+                        "reconnected_view", "reconnected_epoch"):
+                changed = deepcopy(report)
+                journey = changed["providers"][1]
+                journey[key] = "f" * 32
+                if key in ("session_id", "runtime_id"):
+                    journey[f"reconnected_{key}"] = journey[key]
+                with self.subTest(report_identifier=key), self.assertRaisesRegex(Hold, key):
+                    grade(owner_report=changed)
+
+            claude = load(attachment_path(directory, "claude_resumed"))
+            rewrites = [
+                ({"mac_target": {**reconnect["mac_target"], "provider": "claude"}}, "mac_target mismatch"),
+                ({"mac_target": {**reconnect["mac_target"], "operation_id": "f" * 32}}, "mac_target mismatch"),
+                ({"phone_launch_identity": claude["phone_launch_identity"]}, "phone_launch_identity mismatch"),
+                ({"phone_receipt_sha256": digests["after_relaunch"]}, "phone_receipt_sha256 mismatch"),
+                ({"mac_capture_sha256": claude["mac_capture_sha256"]}, "mac_capture_sha256 mismatch"),
+                ({"listener_generation": claude["listener_generation"]}, "listener_generation mismatch"),
+                ({"observed_unix_us": initial["observed_unix_us"]}, "out of order"),
+            ]
+            for section, key, message in (
+                ("native_attachment", "native_listener_generation", "different listener generation"),
+                ("native_attachment", "connection_id", "reused the native connection"),
+                ("tcp_connection", "socket_generation", "reused the accepted TCP socket generation"),
+                (None, "view_id", "reused view_id"),
+                (None, "attachment_epoch", "reused attachment_epoch"),
+            ):
+                if section is None:
+                    update = {key: initial[key]}
+                else:
+                    source = claude if key == "native_listener_generation" else initial
+                    value = source[section][key]
+                    update = {section: {**reconnect[section], key: value}}
+                    if section == "tcp_connection":
+                        update["native_attachment"] = {**reconnect["native_attachment"], key: value}
+                rewrites.append((update, message))
+
+            final_path = mac_capture_path(directory, "codex_disabled")
+            for update, message in rewrites:
+                replacement = json.dumps({**reconnect, **update}).encode()
+                samples = deepcopy(mac_samples)
+                final = samples["binds"][-1]
+                final["attachment_sha256"]["codex_reconnected"] = hashlib.sha256(replacement).hexdigest()
+                final_bytes = json.dumps(final).encode()
+                with (self.subTest(receipt_fields=tuple(update), rejected=message),
+                      replace_fixture_evidence(reconnect_path, replacement),
+                      replace_fixture_evidence(final_path, final_bytes), self.assertRaisesRegex(Hold, message)):
+                    grade(samples, hashlib.sha256(final_bytes).hexdigest())
+
+            samples = deepcopy(mac_samples)
+            final = samples["binds"][-1]
+            with ExitStack() as crossed:
+                for path, record in ((initial_path, initial), (reconnect_path, reconnect)):
+                    record = deepcopy(record)
+                    record["native_attachment"]["native_listener_generation"] = (
+                        claude["native_attachment"]["native_listener_generation"])
+                    replacement = json.dumps(record).encode()
+                    crossed.enter_context(replace_fixture_evidence(path, replacement))
+                    final["attachment_sha256"][record["stage"]] = hashlib.sha256(replacement).hexdigest()
+                final_bytes = json.dumps(final).encode()
+                crossed.enter_context(replace_fixture_evidence(final_path, final_bytes))
+                with self.assertRaisesRegex(Hold, "different listener generation"):
+                    grade(samples, hashlib.sha256(final_bytes).hexdigest())
+
+            for key, value, message in (("command", "claude", "command mismatch"),
+                                        ("session_id", str(uuid.UUID(int=42)), "attachment targets differ"),
+                                        ("origin", "other", "origin mismatch"),
+                                        ("exited", True, "exited mismatch"),
+                                        ("operation_id", "0" * 32, "missing its managed operation")):
+                def edit_inventory(stage, row):
+                    return {**row, key: value} if stage == "codex_initial" else row
+
+                with self.subTest(installed_inventory=key), self.assertRaisesRegex(Hold, message):
+                    retain_fixture_attachment_trial(root / f"bad-target-{key}", manifest, deepcopy(report),
+                                                    deepcopy(mac_samples), edit_inventory=edit_inventory)
+
+            for stage, role, updates, message in (
+                ("codex_initial", "host", {"decision": "existing_approval"}, "decision mismatch"),
+                ("codex_initial", "phone", {"decision": "existing_pin"}, "decision mismatch"),
+                ("codex_reconnected", "host", {"approved_phone_id": "c" * 32}, "approved_phone_id mismatch"),
+                ("codex_reconnected", "phone", {"host_pin_sha256": "c" * 64}, "host_pin_sha256 mismatch"),
+            ):
+                def edit_trust(event_stage, event_role, event, trust):
+                    if (event_stage, event_role) != (stage, role):
+                        return [event]
+                    prefix = HOST_TRUST_PREFIX if role == "host" else PHONE_TRUST_PREFIX
+                    return [{**event, "eventMessage": prefix + json.dumps({**trust, **updates})}]
+
+                with self.subTest(native_trust=updates), self.assertRaisesRegex(Hold, message):
+                    retain_fixture_attachment_trial(root / f"bad-trust-{stage}-{role}", manifest, deepcopy(report),
+                                                    deepcopy(mac_samples), edit_trust_events=edit_trust)
+            grade()
+
+    def test_final_pairing_revocation_evidence(self):
+        with tempfile.TemporaryDirectory(prefix="w4-final-revocation-") as scratch:
+            root = Path(scratch).resolve()
+            artifact = root / "mac.zip"
+            artifact.write_bytes(b"fixture Mac candidate")
+            phone_candidate = root / "phone.ipa"
+            manifest, report, mac_samples = evidence_fixture(artifact, phone_candidate=phone_candidate)
+            directory = root / "captures"
+            phones, digests, final_digest = retain_fixture_attachment_trial(directory, manifest, report, mac_samples)
+            final_path = mac_capture_path(directory, "codex_disabled")
+            final = mac_samples["binds"][-1]
+            revocation = final["revocation"]
+
+            def grade(samples=mac_samples, anchor=final_digest):
+                validate_evidence(report, manifest, phones, samples, directory / KEYCHAIN_OBSERVATION_FILE,
+                                  directory, directory, phone_candidate, phone_receipt_digest=digests["codex"],
+                                  final_mac_capture_digest=anchor)
+
+            grade()
+            self.assertEqual(revocation["approved_phone_id"], "a" * 32)
+            self.assertEqual(revocation["disposition"], "revoked")
+            self.assertNotIn("private fixture data", final_path.read_text(encoding="utf-8"))
+            self.assertNotIn(os.fspath(directory / "agent"), final_path.read_text(encoding="utf-8"))
+
+            reconnect = load(attachment_path(directory, "codex_reconnected"))
+            for updates, message in (
+                (None, "Missing revocation"),
+                ({"disposition": "unconfirmed"}, "disposition mismatch"),
+                ({"approved_phone_id": "f" * 32}, "approved_phone_id mismatch"),
+                ({"pid": final["pid"] + 1}, "pid mismatch"),
+                ({"process_start": final["process_start"] + 1}, "process_start mismatch"),
+                ({"boot_session": "c" * 32}, "boot_session mismatch"),
+                ({"capture_id": mac_samples["binds"][-2]["capture_id"]}, "capture_id mismatch"),
+                ({"owner_generation": final["owner_status"]["owner_generation"] | {"revision": 4}},
+                 "owner_generation mismatch"),
+                ({"event_unix_us": reconnect["observed_unix_us"]}, "outside the final Disable transition"),
+                ({"event_unix_us": final["capture_begin_unix_us"]}, "outside the final Disable transition"),
+                ({"observed_ns": final["collector_recheck"]["observed_ns"]},
+                 "between the installed Mac listener samples"),
+            ):
+                samples = deepcopy(mac_samples)
+                changed = samples["binds"][-1]
+                if updates is None:
+                    del changed["revocation"]
+                else:
+                    changed["revocation"] = {**revocation, **updates}
+                replacement = json.dumps(changed).encode()
+                with self.subTest(observation=updates), replace_fixture_evidence(final_path, replacement):
+                    with self.assertRaisesRegex(Hold, "Independently retained final Mac capture SHA-256"):
+                        grade(samples)
+                    with self.assertRaisesRegex(Hold, message):
+                        grade(samples, hashlib.sha256(replacement).hexdigest())
+
+            for changes, message in (
+                ({"count": 0}, "Missing or ambiguous native revocation"),
+                ({"count": 2}, "Missing or ambiguous native revocation"),
+                ({"processImagePath": "/different/agent"}, "processImagePath mismatch"),
+                ({"processID": final["pid"] + 1}, "processID mismatch"),
+                ({"bootUUID": str(uuid.UUID(int=15))}, "different Mac boot"),
+                ({"approved_phone_id": "f" * 32}, "approved_phone_id mismatch"),
+                ({"disposition": "pending"}, "disposition mismatch"),
+            ):
+                def edit_events(event, native):
+                    if "count" in changes:
+                        return [event] * changes["count"]
+                    if changes.keys() <= REVOCATION_FIELDS:
+                        return [{**event, "eventMessage": REVOCATION_PREFIX + json.dumps({**native, **changes})}]
+                    return [{**event, **changes}]
+
+                with (self.subTest(native_log=changes), replace_fixture_evidence(final_path, None),
+                      self.assertRaisesRegex(Hold, message)):
+                    collect_fixture_final_disable(directory, manifest, final, edit_events=edit_events)
+
+            lingering = deepcopy(final)
+            enabled = mac_samples["binds"][-2]
+            for key in ("collector_output", "collector_recheck", "tcp_output", "tcp_recheck"):
+                lingering[key].update(stdout=enabled[key]["stdout"], exit=0)
+            for key in ("owner_status", "owner_status_recheck"):
+                lingering[key]["endpoint"] = enabled[key]["endpoint"]
+            for sample, collector_message, grader_message in (
+                (lingering, "inconsistent installed listener or review helper transition", "listeners mismatch"),
+                ({**final, "owner_status_recheck": {**final["owner_status_recheck"], "paired_phone_present": True}},
+                 "paired_phone_present mismatch", "paired_phone_present mismatch"),
+            ):
+                with replace_fixture_evidence(final_path, None), self.assertRaisesRegex(Hold, collector_message):
+                    collect_fixture_final_disable(directory, manifest, sample)
+                samples = deepcopy(mac_samples)
+                samples["binds"][-1] = sample
+                replacement = json.dumps(sample).encode()
+                with replace_fixture_evidence(final_path, replacement), self.assertRaisesRegex(Hold, grader_message):
+                    grade(samples, hashlib.sha256(replacement).hexdigest())
+            grade()
 
     def test_final_mac_capture_requires_independent_anchor(self):
         with tempfile.TemporaryDirectory(prefix="w4-final-mac-capture-") as scratch:

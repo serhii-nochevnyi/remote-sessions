@@ -8,7 +8,7 @@ use remote_sessions_protocol::{
     wifi_keystore::StaticIdentity,
     wifi_wire::{Channel, Message, ObserverEvent, PinStatus, Role, WireError},
 };
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::sync::{Arc, Mutex};
 use tokio::{
     sync::oneshot,
@@ -163,30 +163,41 @@ impl Pairing {
         Ok(())
     }
 
-    pub(super) async fn revoke(self: &Arc<Self>, id: Uuid) -> Result<(), WifiListenerIssue> {
+    pub(super) async fn revoke(self: &Arc<Self>, id: Uuid) -> Result<Uuid, WifiListenerIssue> {
         let pairing = Arc::clone(self);
-        let revoked = self
-            .store
+        self.store
             .run(move |db, cancelled| {
                 let tx = wifi_peers::transaction(db)?;
                 let Some(key) = wifi_peers::revoke(&tx, id)? else {
-                    return Ok(false);
+                    return Ok(Err(WifiListenerIssue::PhoneNotPaired));
                 };
                 if cancelled() {
-                    return Ok(false);
+                    return Ok(Err(WifiListenerIssue::PairingUnavailable));
                 }
                 wifi_peers::commit(tx)?;
-                let mut live = pairing.live.lock().unwrap();
-                if live.as_ref().is_some_and(|peer| peer.key == key) {
-                    live.take();
+                {
+                    let mut live = pairing.live.lock().unwrap();
+                    if live.as_ref().is_some_and(|peer| peer.key == key) {
+                        live.take();
+                    }
                 }
-                Ok(true)
+                // @invariant: Read back the committed row for this exact device and key on the catalog lane.
+                let revoked = db
+                    .query_row(
+                        "SELECT revoked FROM wifi_peers WHERE device_id = ?1 AND public_key = ?2",
+                        params![id.to_string(), key.as_slice()],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .optional()
+                    .map_err(|_| ProductIssue::CatalogUnavailable)?;
+                Ok(if revoked == Some(true) && !cancelled() {
+                    Ok(id)
+                } else {
+                    Err(WifiListenerIssue::PairingUnavailable)
+                })
             })
             .await
-            .map_err(|_| WifiListenerIssue::PairingUnavailable)?;
-        revoked
-            .then_some(())
-            .ok_or(WifiListenerIssue::PhoneNotPaired)
+            .map_err(|_| WifiListenerIssue::PairingUnavailable)?
     }
 
     async fn lookup_stage(
