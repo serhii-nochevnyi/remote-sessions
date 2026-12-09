@@ -5031,7 +5031,7 @@ const RESPONSE_LIMIT: usize = 1_048_576;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCAL_REQUEST_SLOTS: usize = 16;
 #[cfg(target_os = "macos")]
-const LOCAL_OVERFLOW_READ_SLOTS: usize = 2;
+const WIFI_DISABLE_SOCKET: &str = "wifi.sock";
 
 pub fn validate_directory(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path).context("create a private state directory first")?;
@@ -5076,13 +5076,7 @@ impl AgentLock {
         file.try_lock()
             .context("another agent already owns this state directory")?;
         let socket = directory.join("agent.sock");
-        if let Ok(meta) = fs::symlink_metadata(&socket) {
-            ensure!(
-                meta.file_type().is_socket() && meta.uid() == geteuid().as_raw(),
-                "refusing to replace a non-socket agent path"
-            );
-            fs::remove_file(&socket)?;
-        }
+        remove_stale_agent_socket(&socket)?;
         Ok(Self {
             _file: file,
             socket,
@@ -5093,6 +5087,17 @@ impl Drop for AgentLock {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.socket);
     }
+}
+
+fn remove_stale_agent_socket(path: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        ensure!(
+            meta.file_type().is_socket() && meta.uid() == geteuid().as_raw(),
+            "refusing to replace a non-socket agent path"
+        );
+        fs::remove_file(path)?;
+    }
+    Ok(())
 }
 
 async fn read_frame<R: AsyncRead + Unpin>(stream: &mut R, limit: usize) -> Result<Vec<u8>> {
@@ -5153,8 +5158,13 @@ pub async fn wifi_owner_request(
     owner_generation: Option<WifiOwnerGeneration>,
 ) -> Result<WifiOwnerReply> {
     use wifi_listener::{OwnerEnvelope, OwnerRequestEnvelope};
-    let reply: OwnerEnvelope<WifiOwnerReply> = exchange(
-        directory,
+    let stream = if matches!(wifi_owner, WifiOwnerRequest::Disable {}) {
+        connect_agent_socket(directory, WIFI_DISABLE_SOCKET).await?
+    } else {
+        connect_agent(directory).await?
+    };
+    let reply: OwnerEnvelope<WifiOwnerReply> = exchange_on(
+        stream,
         &OwnerRequestEnvelope {
             wifi_owner,
             owner_generation,
@@ -5184,13 +5194,14 @@ pub async fn submit_product_create(
 }
 
 async fn connect_agent(directory: &Path) -> Result<UnixStream> {
+    connect_agent_socket(directory, "agent.sock").await
+}
+
+async fn connect_agent_socket(directory: &Path, socket: &str) -> Result<UnixStream> {
     validate_directory(directory)?;
-    let stream = tokio::time::timeout(
-        IO_TIMEOUT,
-        UnixStream::connect(directory.join("agent.sock")),
-    )
-    .await?
-    .context("local agent is unavailable")?;
+    let stream = tokio::time::timeout(IO_TIMEOUT, UnixStream::connect(directory.join(socket)))
+        .await?
+        .context("local agent is unavailable")?;
     ensure!(
         stream.peer_cred()?.uid() == geteuid().as_raw(),
         "unexpected agent UID"
@@ -6868,6 +6879,62 @@ impl StopAdmission {
     }
 }
 
+#[cfg(target_os = "macos")]
+struct WifiDisableSocket {
+    listener: UnixListener,
+    path: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl WifiDisableSocket {
+    fn bind(guard: &AgentLock) -> Result<Self> {
+        let path = guard.socket.with_file_name(WIFI_DISABLE_SOCKET);
+        remove_stale_agent_socket(&path)?;
+        let socket = Self {
+            listener: UnixListener::bind(&path)?,
+            path,
+        };
+        fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o600))?;
+        Ok(socket)
+    }
+
+    async fn serve(&self, owner: &wifi_listener::OwnerHandle) -> Result<()> {
+        loop {
+            let (mut stream, _) = self.listener.accept().await?;
+            if !is_same_uid(&stream) {
+                continue;
+            }
+            let Ok(bytes) = read_frame(&mut stream, REQUEST_LIMIT).await else {
+                continue;
+            };
+            let Ok(
+                request @ wifi_listener::OwnerRequestEnvelope {
+                    wifi_owner: WifiOwnerRequest::Disable {},
+                    ..
+                },
+            ) = serde_json::from_slice(&bytes)
+            else {
+                continue;
+            };
+            let result = owner.call(request, owner.disable_revision()).await;
+            write_local_reply(&mut stream, result).await;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for WifiDisableSocket {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn is_same_uid(stream: &UnixStream) -> bool {
+    stream
+        .peer_cred()
+        .is_ok_and(|peer| peer.uid() == geteuid().as_raw())
+}
+
 async fn serve_local_with_check_in(
     engine: impl Into<Arc<Engine>>,
     guard: Arc<AgentLock>,
@@ -6875,15 +6942,16 @@ async fn serve_local_with_check_in(
     #[cfg(target_os = "macos")] check_in: Option<Arc<installed::CheckIn>>,
     #[cfg(target_os = "macos")] wifi: Option<wifi_listener::OwnerListener>,
 ) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let wifi_disable = wifi
+        .as_ref()
+        .map(|_| WifiDisableSocket::bind(&guard))
+        .transpose()?;
     let listener = UnixListener::bind(&guard.socket)?;
     fs::set_permissions(&guard.socket, fs::Permissions::from_mode(0o600))?;
     let engine = engine.into();
     let creations = Arc::new(Mutex::new(()));
     let permits = Arc::new(Semaphore::new(LOCAL_REQUEST_SLOTS));
-    #[cfg(target_os = "macos")]
-    let overflow_reads = Arc::new(Semaphore::new(LOCAL_OVERFLOW_READ_SLOTS));
-    #[cfg(target_os = "macos")]
-    let disable_slot = Arc::new(Semaphore::new(1));
     let mut jobs = JoinSet::new();
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let shutdown = Arc::new(tokio::sync::Notify::new());
@@ -6891,12 +6959,22 @@ async fn serve_local_with_check_in(
     let wifi_owner = wifi.as_ref().map(wifi_listener::OwnerListener::handle);
     #[cfg(target_os = "macos")]
     let review_gate = wifi.as_ref().map(wifi_listener::OwnerListener::review_gate);
+    let serve_disable = async {
+        #[cfg(target_os = "macos")]
+        if let Some((socket, owner)) = wifi_disable.as_ref().zip(wifi_owner.as_ref()) {
+            return socket.serve(owner).await;
+        }
+        std::future::pending::<Result<()>>().await
+    };
+    // @invariant: Ordinary accepts must not cancel an in-progress Disable read.
+    tokio::pin!(serve_disable);
     eprintln!("local runtime spike listening; remote execution disabled");
     loop {
         tokio::select! {
             _ = term.recv() => break,
             _ = tokio::signal::ctrl_c() => break,
             _ = shutdown.notified() => break,
+            result = &mut serve_disable => return result,
             Some(_) = jobs.join_next(), if !jobs.is_empty() => {},
             accepted = accept_local(
                 &listener,
@@ -6904,30 +6982,8 @@ async fn serve_local_with_check_in(
                 check_in.as_deref(),
             ) => {
                 let (mut stream, _registration_socket) = accepted?;
-                if !stream.peer_cred().is_ok_and(|peer| peer.uid() == geteuid().as_raw()) { continue; }
+                if !is_same_uid(&stream) { continue; }
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    #[cfg(target_os = "macos")]
-                    if !_registration_socket
-                        && let Some(wifi_owner) = wifi_owner.clone()
-                        && let Ok(read_permit) = overflow_reads.clone().try_acquire_owned()
-                    {
-                        let disable_slot = disable_slot.clone();
-                        jobs.spawn(async move {
-                            // @invariant: One incomplete overflow read leaves capacity to classify Disable.
-                            let request = read_frame(&mut stream, REQUEST_LIMIT)
-                                .await
-                                .ok()
-                                .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-                            drop(read_permit);
-                            let Some(request @ wifi_listener::OwnerRequestEnvelope {
-                                wifi_owner: WifiOwnerRequest::Disable {},
-                                ..
-                            }) = request else { return };
-                            let Ok(_disable_permit) = disable_slot.try_acquire_owned() else { return };
-                            let result = wifi_owner.call(request, wifi_owner.disable_revision()).await;
-                            write_local_reply(&mut stream, result).await;
-                        });
-                    }
                     continue;
                 };
                 let engine = engine.clone();
@@ -6983,7 +7039,6 @@ async fn serve_local_with_check_in(
     // @invariant: Agent shutdown leaves runtimes owned by the separate tmux service.
     drop(listener);
     drop(catalog);
-    drop(guard);
     Ok(())
 }
 

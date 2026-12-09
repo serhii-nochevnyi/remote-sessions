@@ -1839,7 +1839,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn w4_owner_disable_priority_under_ipc_saturation() {
         use crate::{
-            AgentLock, LOCAL_REQUEST_SLOTS, RESPONSE_LIMIT, connect_agent,
+            AgentLock, LOCAL_REQUEST_SLOTS, REQUEST_LIMIT, RESPONSE_LIMIT, WIFI_DISABLE_SOCKET,
+            connect_agent, connect_agent_socket,
             engine::Engine,
             model::{ProductEnvelope, ProductResponse, Response},
             read_frame, serve_local_with_check_in,
@@ -1864,6 +1865,14 @@ pub(crate) mod tests {
             stream
         }
 
+        async fn assert_closed_without_reply(mut stream: UnixStream) {
+            match stream.read(&mut [0]).await {
+                Ok(0) => {}
+                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+                result => panic!("expected IPC to close without a reply, got {result:?}"),
+            }
+        }
+
         let exercise = async {
             let catalog = CatalogFixture::new().await;
             let run = tempfile::tempdir_in("/tmp").unwrap();
@@ -1884,17 +1893,16 @@ pub(crate) mod tests {
                 catalog.lane.clone(),
             ));
             let generation = supervisor.owner_generation();
-            let enable = OwnerRequestEnvelope {
-                wifi_owner: WifiOwnerRequest::Enable { selection },
+            let enable = |generation| OwnerRequestEnvelope {
+                wifi_owner: WifiOwnerRequest::Enable {
+                    selection: selection.clone(),
+                },
                 owner_generation: Some(generation),
             };
-            let enable_frame = serde_json::to_vec(&enable).unwrap();
-            assert!(
-                owner(&mut supervisor, enable.wifi_owner, Instant::now())
-                    .await
-                    .endpoint
-                    .is_some()
-            );
+            let request = enable(generation);
+            let enable_frame = serde_json::to_vec(&request).unwrap();
+            let opened = owner(&mut supervisor, request.wifi_owner, Instant::now()).await;
+            assert!(opened.endpoint.is_some());
             let observations = supervisor.platform.observations.clone();
             let connections = &mut supervisor.active.as_mut().unwrap().connections;
             let control = connections.control.clone();
@@ -1926,6 +1934,9 @@ pub(crate) mod tests {
             while !directory.join("agent.sock").exists() {
                 yield_now().await;
             }
+            let disable_metadata =
+                fs::symlink_metadata(directory.join(WIFI_DISABLE_SOCKET)).unwrap();
+            assert_eq!(disable_metadata.permissions().mode() & 0o777, 0o600);
 
             let release = catalog.lane.hold_stop_worker_fixture(2).await;
             let revoke_frame = serde_json::to_vec(&OwnerEnvelope {
@@ -1949,23 +1960,12 @@ pub(crate) mod tests {
                 yield_now().await;
             }
 
-            let mut pending_overflow = connect_agent(&directory).await.unwrap();
-            pending_overflow
-                .write_all(br#"{"op":"health"}"#)
-                .await
-                .unwrap();
-            for frame in [
-                enable_frame.as_slice(),
-                br#"{"wifi_owner":{"op":"disable","extra":true}}"#,
-            ] {
-                let mut rejected = send(&directory, frame).await;
-                assert_eq!(rejected.read(&mut [0]).await.unwrap(), 0);
-                assert!(control.runtime_live());
+            for _ in 0..2 {
+                let excess = UnixStream::connect(directory.join("agent.sock"))
+                    .await
+                    .unwrap();
+                assert_closed_without_reply(excess).await;
             }
-            assert_eq!(
-                pending_overflow.try_read(&mut [0]).unwrap_err().kind(),
-                io::ErrorKind::WouldBlock
-            );
 
             let disabled = wifi_owner_request(&directory, WifiOwnerRequest::Disable {}, None)
                 .await
@@ -1990,12 +1990,10 @@ pub(crate) mod tests {
                 io::ErrorKind::WouldBlock
             );
             assert_eq!(
-                pending_overflow.try_read(&mut [0]).unwrap_err().kind(),
+                partial_enable.try_read(&mut [0]).unwrap_err().kind(),
                 io::ErrorKind::WouldBlock
             );
 
-            pending_overflow.write_all(b"\n").await.unwrap();
-            assert_eq!(pending_overflow.read(&mut [0]).await.unwrap(), 0);
             partial_enable.write_all(b"\n").await.unwrap();
             queued.push(partial_enable);
             for mut stream in queued {
@@ -2013,13 +2011,30 @@ pub(crate) mod tests {
                     .product,
                 ProductResponse::Ready {}
             );
+            let mut oversized = br#"{"wifi_owner":{"op":"disable"}}"#.to_vec();
+            oversized.resize(REQUEST_LIMIT, b' ');
+            for mut frame in [
+                serde_json::to_vec(&enable(disabled.owner_generation)).unwrap(),
+                br#"{"wifi_owner":{"op":"disable","extra":true}}"#.to_vec(),
+                oversized,
+            ] {
+                frame.push(b'\n');
+                let mut rejected = connect_agent_socket(&directory, WIFI_DISABLE_SOCKET)
+                    .await
+                    .unwrap();
+                rejected.write_all(&frame).await.unwrap();
+                assert_closed_without_reply(rejected).await;
+            }
+
             let status = wifi_owner_request(&directory, WifiOwnerRequest::Status {}, None)
                 .await
                 .unwrap();
             assert_eq!(status.endpoint, None);
+            assert_eq!(status.owner_generation, disabled.owner_generation);
             assert_eq!(observations.borrow().binds.len(), 1);
             server.abort();
             assert!(server.await.unwrap_err().is_cancelled());
+            assert!(!directory.join(WIFI_DISABLE_SOCKET).exists());
         };
         timeout(Duration::from_secs(10), LocalSet::new().run_until(exercise))
             .await
