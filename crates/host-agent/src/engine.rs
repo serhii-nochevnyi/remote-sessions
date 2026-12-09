@@ -19,6 +19,8 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(any(target_os = "macos", test))]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
@@ -30,10 +32,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     process::{Output, Stdio},
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard, atomic::AtomicBool},
     task::Poll,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -7411,6 +7410,7 @@ impl Engine {
         )
         .await?;
         self.expire_writer(runtime_id, token, &lock);
+        #[cfg(any(target_os = "macos", test))]
         {
             let _publication = lane.wifi_publication.lock().unwrap();
             lane.wifi_grid_revision
@@ -7525,6 +7525,7 @@ impl Engine {
         };
         let resize = match self.commit_geometry(&read, committed).await {
             Ok(Some(after)) => {
+                #[cfg(any(target_os = "macos", test))]
                 {
                     let _publication = lane.wifi_publication.lock().unwrap();
                     lane.wifi_grid_revision

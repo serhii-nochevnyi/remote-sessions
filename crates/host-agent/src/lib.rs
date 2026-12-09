@@ -5053,6 +5053,8 @@ pub fn validate_directory(path: &Path) -> Result<()> {
 struct AgentLock {
     _file: File,
     socket: PathBuf,
+    #[cfg(all(test, target_os = "macos"))]
+    wifi_disable_accept_failure: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 impl AgentLock {
     fn acquire(directory: &Path) -> Result<Self> {
@@ -5080,6 +5082,8 @@ impl AgentLock {
         Ok(Self {
             _file: file,
             socket,
+            #[cfg(all(test, target_os = "macos"))]
+            wifi_disable_accept_failure: std::sync::Mutex::default(),
         })
     }
 }
@@ -6887,9 +6891,22 @@ struct WifiDisableSocket {
 
 #[cfg(target_os = "macos")]
 impl WifiDisableSocket {
-    fn bind(guard: &AgentLock) -> Result<Self> {
+    async fn bind(guard: &AgentLock) -> Result<Self> {
         let path = guard.socket.with_file_name(WIFI_DISABLE_SOCKET);
-        remove_stale_agent_socket(&path)?;
+        if fs::symlink_metadata(&path)
+            .is_ok_and(|meta| meta.file_type().is_socket() && meta.uid() == geteuid().as_raw())
+        {
+            use std::io::ErrorKind;
+
+            match tokio::time::timeout(IO_TIMEOUT, UnixStream::connect(&path)).await? {
+                Err(error) if error.kind() == ErrorKind::ConnectionRefused => {
+                    remove_stale_agent_socket(&path)?;
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+                Ok(_) => anyhow::bail!("Wi-Fi Disable socket is already serving"),
+            }
+        }
         let socket = Self {
             listener: UnixListener::bind(&path)?,
             path,
@@ -6898,9 +6915,32 @@ impl WifiDisableSocket {
         Ok(socket)
     }
 
-    async fn serve(&self, owner: &wifi_listener::OwnerHandle) -> Result<()> {
+    async fn serve(
+        &self,
+        owner: &wifi_listener::OwnerHandle,
+        #[cfg(test)] mut fail_accept: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> std::io::Error {
         loop {
-            let (mut stream, _) = self.listener.accept().await?;
+            let accept = self.listener.accept();
+            #[cfg(test)]
+            let accept = async {
+                if let Some(failure) = &mut fail_accept {
+                    tokio::select! {
+                        biased;
+                        _ = failure => Err(std::io::Error::other("fixture Disable accept failure")),
+                        result = accept => result,
+                    }
+                } else {
+                    accept.await
+                }
+            };
+            let (mut stream, _) = match accept.await {
+                Ok(connection) => connection,
+                Err(error) => {
+                    owner.lose_disable_ingress();
+                    return error;
+                }
+            };
             if !is_same_uid(&stream) {
                 continue;
             }
@@ -6945,22 +6985,12 @@ async fn serve_local_with_check_in(
     #[cfg(target_os = "macos")]
     let wifi_owner = wifi.as_ref().map(wifi_listener::OwnerListener::handle);
     #[cfg(target_os = "macos")]
-    let wifi_disable = match wifi.as_ref() {
-        Some(_) => match WifiDisableSocket::bind(&guard) {
+    let wifi_disable = match wifi_owner.as_ref() {
+        Some(owner) => match WifiDisableSocket::bind(&guard).await {
             Ok(socket) => Some(socket),
             Err(error) => {
-                // @invariant: Losing the dedicated Disable ingress must not take
-                // down the local service. Retire Wi-Fi before serving ordinary
-                // requests so no endpoint remains reachable without a Disable
-                // path.
+                owner.lose_disable_ingress();
                 eprintln!("Wi-Fi Disable socket unavailable; retiring Wi-Fi: {error:#}");
-                if let Some(owner) = &wifi_owner {
-                    let request = wifi_listener::OwnerRequestEnvelope {
-                        wifi_owner: WifiOwnerRequest::Disable {},
-                        owner_generation: None,
-                    };
-                    let _ = owner.call(request, owner.disable_revision()).await;
-                }
                 None
             }
         },
@@ -6976,22 +7006,40 @@ async fn serve_local_with_check_in(
     let shutdown = Arc::new(tokio::sync::Notify::new());
     #[cfg(target_os = "macos")]
     let review_gate = wifi.as_ref().map(wifi_listener::OwnerListener::review_gate);
-    let serve_disable = async {
+    #[cfg(target_os = "macos")]
+    let disable_ingress = wifi_disable.zip(wifi_owner.clone());
+    #[cfg(target_os = "macos")]
+    let disable_owner = disable_ingress.as_ref().map(|(_, owner)| owner.clone());
+    #[cfg(all(test, target_os = "macos"))]
+    let fail_disable_accept = guard.wifi_disable_accept_failure.lock().unwrap().take();
+    let serve_disable = async move {
         #[cfg(target_os = "macos")]
-        if let Some((socket, owner)) = wifi_disable.as_ref().zip(wifi_owner.as_ref()) {
-            return socket.serve(owner).await;
+        if let Some((socket, owner)) = disable_ingress {
+            let error = socket
+                .serve(
+                    &owner,
+                    #[cfg(test)]
+                    fail_disable_accept,
+                )
+                .await;
+            drop(socket);
+            eprintln!("Wi-Fi Disable socket stopped serving; retiring Wi-Fi: {error}");
         }
-        std::future::pending::<Result<()>>().await
+        std::future::pending::<()>().await;
     };
-    // @invariant: Ordinary accepts must not cancel an in-progress Disable read.
+    // @invariant: Keep the installed Disable loop across ordinary accepts.
     tokio::pin!(serve_disable);
+    #[cfg(target_os = "macos")]
+    if let Some(owner) = disable_owner {
+        owner.open_disable_ingress();
+    }
     eprintln!("local runtime spike listening; remote execution disabled");
     loop {
         tokio::select! {
             _ = term.recv() => break,
             _ = tokio::signal::ctrl_c() => break,
             _ = shutdown.notified() => break,
-            result = &mut serve_disable => return result,
+            _ = &mut serve_disable => {},
             Some(_) = jobs.join_next(), if !jobs.is_empty() => {},
             accepted = accept_local(
                 &listener,
