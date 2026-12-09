@@ -19,8 +19,6 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, bail, ensure};
-#[cfg(any(target_os = "macos", test))]
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
@@ -263,6 +261,16 @@ struct WifiWriterFixture {
     before_epoch_submission: Option<Box<dyn Fn() + Send + Sync>>,
     client_sample: Option<Box<FixtureClientSample>>,
     grant_geometry_sample: Option<Box<FixtureGrantGeometrySample>>,
+    resize: Mutex<Option<WifiResizeFixture>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) enum WifiResizeFixture {
+    Committed,
+    UncertainReadback,
+    DelayedReadback,
+    Rejected,
 }
 
 #[cfg(test)]
@@ -318,11 +326,43 @@ struct ResizeLane {
     pending_paste: Option<PendingPaste>,
     paste_quarantines: Vec<PasteScope>,
     #[cfg(any(target_os = "macos", test))]
-    wifi_reply_retired: Arc<Mutex<bool>>,
-    #[cfg(any(target_os = "macos", test))]
-    wifi_grid_revision: Arc<AtomicU64>,
-    #[cfg(any(target_os = "macos", test))]
-    wifi_publication: Arc<Mutex<()>>,
+    wifi_publication: Arc<Mutex<WifiGridPublication>>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+pub(super) struct WifiGridPublication {
+    generation: u64,
+    proof: Option<(TerminalTarget, ServerGeneration, CommittedGeometry)>,
+    unsettled_revision: Option<u64>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl WifiGridPublication {
+    fn begin_resize(&mut self, revision: u64) {
+        self.generation += 1;
+        self.proof = None;
+        self.unsettled_revision = Some(revision);
+    }
+
+    fn publish(&mut self, read: &GeometryReadback) -> Result<()> {
+        ensure!(
+            self.unsettled_revision
+                .is_none_or(|revision| read.committed.revision >= revision),
+            "Observer resize has not settled"
+        );
+        let proof = (read.target.clone(), read.server, read.committed);
+        if self
+            .proof
+            .as_ref()
+            .is_some_and(|previous| previous != &proof)
+        {
+            self.generation += 1;
+        }
+        self.proof = Some(proof);
+        self.unsettled_revision = None;
+        Ok(())
+    }
 }
 
 impl ResizeLane {
@@ -337,8 +377,7 @@ impl ResizeLane {
         #[cfg(any(target_os = "macos", test))]
         {
             // @invariant: Retire replies from earlier Runtime proofs before Stop can arm.
-            let retired = std::mem::take(&mut self.wifi_reply_retired);
-            *retired.lock().unwrap() = true;
+            self.wifi_publication.lock().unwrap().generation += 1;
         }
         catalog
             .arm_stop(operation, witness, admitted, deadline)
@@ -348,39 +387,39 @@ impl ResizeLane {
 
 #[cfg(any(target_os = "macos", test))]
 pub(super) struct WifiPublicationFence {
-    runtime_id: Uuid,
-    expected_revision: u64,
-    revision: Arc<AtomicU64>,
-    publication: Arc<Mutex<()>>,
-    lane: tokio::sync::OwnedMutexGuard<ResizeLane>,
+    reply: WifiReplyFence,
+    lane: Arc<tokio::sync::OwnedMutexGuard<ResizeLane>>,
 }
 
 #[cfg(any(target_os = "macos", test))]
 impl WifiPublicationFence {
     pub(super) fn into_reply_fence(self) -> WifiReplyFence {
-        WifiReplyFence {
-            runtime_id: self.runtime_id,
-            retired: self.lane.wifi_reply_retired.clone(),
-            expected_revision: self.expected_revision,
-            revision: self.revision,
-            publication: self.publication,
-        }
+        self.reply
     }
 }
 
 #[cfg(any(target_os = "macos", test))]
 pub(super) struct WifiReplyFence {
     pub runtime_id: Uuid,
-    retired: Arc<Mutex<bool>>,
-    pub(super) expected_revision: u64,
-    pub(super) revision: Arc<AtomicU64>,
-    pub(super) publication: Arc<Mutex<()>>,
+    expected_generation: u64,
+    publication: Arc<Mutex<WifiGridPublication>>,
 }
 
 #[cfg(any(target_os = "macos", test))]
 impl WifiReplyFence {
-    pub(super) fn lock_retirement(&self) -> MutexGuard<'_, bool> {
-        self.retired.lock().unwrap()
+    fn capture(runtime_id: Uuid, lane: &ResizeLane, expected_generation: u64) -> Self {
+        Self {
+            runtime_id,
+            expected_generation,
+            publication: lane.wifi_publication.clone(),
+        }
+    }
+
+    pub(super) fn admit(&self) -> Option<MutexGuard<'_, WifiGridPublication>> {
+        let publication = self.publication.lock().unwrap();
+        (publication.unsettled_revision.is_none()
+            && publication.generation == self.expected_generation)
+            .then_some(publication)
     }
 }
 
@@ -2055,6 +2094,7 @@ impl Engine {
             before_epoch_submission: None,
             client_sample: None,
             grant_geometry_sample: None,
+            resize: Mutex::new(None),
         });
         self.paste_test.provider_sample = Some(ProviderSample {
             size: proof.committed.size,
@@ -2120,6 +2160,28 @@ impl Engine {
         let runtime = read.lock().unwrap().target.runtime_id;
         let _lane = self.lane(runtime).lock_owned().await;
         read.lock().unwrap().committed = committed;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_wifi_resize_fixture(&self, resize: WifiResizeFixture) {
+        *self
+            .wifi_writer_fixture
+            .as_ref()
+            .unwrap()
+            .resize
+            .lock()
+            .unwrap() = Some(resize);
+    }
+
+    #[cfg(test)]
+    pub(super) fn wifi_observer_grid_fixture(&self) -> CommittedGeometry {
+        self.wifi_writer_fixture
+            .as_ref()
+            .unwrap()
+            .read
+            .lock()
+            .unwrap()
+            .committed
     }
 
     #[cfg(test)]
@@ -4017,7 +4079,7 @@ impl Engine {
         fences.retain(|fence| {
             rows.iter().any(|row| {
                 row.state == ManagedState::Running
-                    && row.runtime_id.as_ref() == Some(fence.runtime_id.as_bytes())
+                    && row.runtime_id.as_ref() == Some(fence.reply.runtime_id.as_bytes())
             })
         });
         Ok(crate::wifi_observer::InventoryPage {
@@ -4039,28 +4101,24 @@ impl Engine {
             .filter(|(_, record)| record.row.observation == HistoryObservation::Running)
             .filter_map(|(index, record)| record.row.runtime_id.map(|runtime| (runtime, index)))
             .collect();
-        // @invariant: Acquire every Runtime lane in a stable order before the
-        // reply fence keeps it through wire publication; this avoids an
-        // inventory/inventory deadlock when pages overlap.
+        // @invariant: Take Runtime lanes and reply guards in Runtime ID order.
         candidates.sort_unstable_by_key(|(runtime, _)| *runtime);
         candidates
             .into_iter()
             .filter_map(|(runtime, index)| {
                 if let Ok(lane) = self.lane(runtime).try_lock_owned() {
-                    let revision = lane.wifi_grid_revision.clone();
-                    let publication = lane.wifi_publication.clone();
-                    let expected_revision = revision.load(Ordering::Acquire);
-                    Some(WifiPublicationFence {
-                        runtime_id: runtime,
-                        expected_revision,
-                        revision,
-                        publication,
-                        lane,
-                    })
-                } else {
-                    records[index].row.observation = HistoryObservation::Unavailable;
-                    None
+                    let publication = lane.wifi_publication.lock().unwrap();
+                    if publication.unsettled_revision.is_none() {
+                        let reply = WifiReplyFence::capture(runtime, &lane, publication.generation);
+                        drop(publication);
+                        return Some(WifiPublicationFence {
+                            reply,
+                            lane: Arc::new(lane),
+                        });
+                    }
                 }
+                records[index].row.observation = HistoryObservation::Unavailable;
+                None
             })
             .collect()
     }
@@ -4121,17 +4179,17 @@ impl Engine {
             let runtime_id = Uuid::from_bytes(target.runtime_id);
             let lane = self.lane(runtime_id);
             let guard = match publication {
-                WifiPublication::Attach => Some(
+                WifiPublication::Attach => Arc::new(
                     lane.try_lock_owned()
                         .context("Runtime mutation in progress")?,
                 ),
-                WifiPublication::Output => Some(lane.lock_owned().await),
+                WifiPublication::Output => Arc::new(lane.lock_owned().await),
                 WifiPublication::Redraw(fence) => {
                     ensure!(
                         Arc::ptr_eq(&lane, tokio::sync::OwnedMutexGuard::mutex(&fence.lane)),
                         "Redraw fence belongs to another Runtime"
                     );
-                    None
+                    fence.lane.clone()
                 }
             };
             if !self
@@ -4150,28 +4208,14 @@ impl Engine {
                     "Observer attachment or grid changed"
                 );
             }
-            let proof = Self::finish_wifi_observer(catalog, record, read).await?;
+            let proof = Self::finish_wifi_observer(catalog, record, read.clone()).await?;
             client.verify_process()?;
-            if let Some(lane) = guard.as_ref() {
-                let _publication = lane.wifi_publication.lock().unwrap();
-                lane.wifi_grid_revision
-                    .store(proof.committed.revision, Ordering::Release);
-            }
-            Ok((
-                proof,
-                guard.map(|lane| {
-                    let revision = lane.wifi_grid_revision.clone();
-                    let publication = lane.wifi_publication.clone();
-                    let expected_revision = revision.load(Ordering::Acquire);
-                    WifiPublicationFence {
-                        runtime_id,
-                        expected_revision,
-                        revision,
-                        publication,
-                        lane,
-                    }
-                }),
-            ))
+            let reply = {
+                let mut publication = guard.wifi_publication.lock().unwrap();
+                publication.publish(&read)?;
+                WifiReplyFence::capture(runtime_id, &guard, publication.generation)
+            };
+            Ok((proof, Some(WifiPublicationFence { reply, lane: guard })))
         })
         .await?
     }
@@ -7411,11 +7455,7 @@ impl Engine {
         .await?;
         self.expire_writer(runtime_id, token, &lock);
         #[cfg(any(target_os = "macos", test))]
-        {
-            let _publication = lane.wifi_publication.lock().unwrap();
-            lane.wifi_grid_revision
-                .store(after.committed.revision, Ordering::Release);
-        }
+        let _ = lane.wifi_publication.lock().unwrap().publish(&after);
         lane.confirmed = Some((after.target, epoch));
         lane.reconcile = false;
         if native {
@@ -7442,9 +7482,28 @@ impl Engine {
             "resize-window -t {} -x {} -y {} ; set-option -p -t {} {INTENT_OPTION} {} ; display-message -p rs-committed",
             read.target.window, committed.size.cols, committed.size.rows, read.target.pane, marker
         );
-        let reply = self
-            .geometry_command(&["if-shell", "-F", "-t", &read.target.pane, &guard, &branch])
-            .await?;
+        #[cfg(test)]
+        let resize_fixture = self.wifi_writer_fixture.as_ref().and_then(|fixture| {
+            let outcome = fixture.resize.lock().unwrap().take()?;
+            if matches!(
+                outcome,
+                WifiResizeFixture::Committed | WifiResizeFixture::UncertainReadback
+            ) {
+                let mut current = fixture.read.lock().unwrap();
+                assert_eq!(*current, *read);
+                current.committed = committed;
+            }
+            Some(outcome)
+        });
+        let args = ["if-shell", "-F", "-t", &read.target.pane, &guard, &branch];
+        #[cfg(not(test))]
+        let reply = self.geometry_command(&args).await?;
+        #[cfg(test)]
+        let reply = match resize_fixture {
+            Some(WifiResizeFixture::Rejected) => String::new(),
+            Some(_) => "rs-committed".to_owned(),
+            None => self.geometry_command(&args).await?,
+        };
         if reply.is_empty() {
             return Ok(None);
         }
@@ -7454,12 +7513,15 @@ impl Engine {
         );
         let after = self
             .geometry(read.target.runtime_id, &read.target.pane)
-            .await?;
+            .await;
+        #[cfg(test)]
         ensure!(
-            after.target == read.target
-                && after.epoch == read.epoch
-                && after.tty == read.tty
-                && after.committed == committed,
+            !matches!(resize_fixture, Some(WifiResizeFixture::UncertainReadback)),
+            "Fixture resize readback unavailable"
+        );
+        let after = after?;
+        ensure!(
+            after.same_pane(read) && after.epoch == read.epoch && after.committed == committed,
             "Engine resize intent is unconfirmed"
         );
         Ok(Some(after))
@@ -7523,14 +7585,17 @@ impl Engine {
             revision,
             intent: Some(intent),
         };
+        #[cfg(any(target_os = "macos", test))]
+        let prior_unsettled = {
+            let mut publication = lane.wifi_publication.lock().unwrap();
+            let prior = publication.unsettled_revision;
+            publication.begin_resize(revision);
+            prior
+        };
         let resize = match self.commit_geometry(&read, committed).await {
             Ok(Some(after)) => {
                 #[cfg(any(target_os = "macos", test))]
-                {
-                    let _publication = lane.wifi_publication.lock().unwrap();
-                    lane.wifi_grid_revision
-                        .store(after.committed.revision, Ordering::Release);
-                }
+                lane.wifi_publication.lock().unwrap().publish(&after)?;
                 lane.reconcile = false;
                 let mut status = after.status(terminal, None);
                 status.observation = ObservationState::Pending;
@@ -7541,6 +7606,16 @@ impl Engine {
             }
             Ok(None) => {
                 self.owners().release(runtime_id, token);
+                #[cfg(any(target_os = "macos", test))]
+                if let Ok(after) = self.geometry(runtime_id, &read.target.pane).await
+                    && after.same_pane(&read)
+                    && after.epoch == read.epoch
+                    && after.committed == read.committed
+                {
+                    let mut publication = lane.wifi_publication.lock().unwrap();
+                    publication.unsettled_revision = prior_unsettled;
+                    let _ = publication.publish(&after);
+                }
                 ResizeResult::Rejected { terminal, intent }
             }
             Err(_) => {
