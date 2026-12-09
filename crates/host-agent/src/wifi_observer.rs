@@ -415,7 +415,12 @@ struct NativeAttachment(serde_json::Value);
 
 #[cfg(target_os = "macos")]
 impl NativeAttachment {
-    fn published(view: &View, connection: [u8; 32], listener: Uuid, socket: AttachmentSocket) -> Self {
+    fn published(
+        view: &View,
+        connection: [u8; 32],
+        listener: Uuid,
+        socket: AttachmentSocket,
+    ) -> Self {
         // @security: The connection ID is the Noise transcript hash. Exclude peer keys and payloads.
         let connection_id = format!(
             "{}{}",
@@ -1275,7 +1280,10 @@ pub(super) async fn serve<S: PeerStream>(
                     && authority.attachment_listener_generation() == Some(listener)
                 {
                     view._native_attachment = Some(NativeAttachment::published(
-                        view, connection.peer.epoch, listener, socket,
+                        view,
+                        connection.peer.epoch,
+                        listener,
+                        socket,
                     ));
                 }
                 continue;
@@ -1947,7 +1955,10 @@ pub(super) mod tests {
         phone
     }
 
-    async fn send_fixture_hello(phone_stream: DuplexStream, pin: PinStatus) -> Channel<DuplexStream> {
+    async fn send_fixture_hello(
+        phone_stream: DuplexStream,
+        pin: PinStatus,
+    ) -> Channel<DuplexStream> {
         let keys = Identity(Slot::PhoneStatic, 2);
         let phone_identity = load_or_create_identity(&keys, Slot::PhoneStatic).unwrap();
         let mut phone = Channel::handshake(phone_stream, Role::Phone, &phone_identity)
@@ -4194,7 +4205,8 @@ pub(super) mod tests {
             let catalog = CatalogFixture::new().await;
             let pairing = &catalog.pairing;
             let host = fixture_host_identity();
-            let (mut original, served) = connect(pairing, &host, None, PinStatus::NeedsHostPin).await;
+            let (mut original, served) =
+                connect(pairing, &host, None, PinStatus::NeedsHostPin).await;
             approve_fixture_phone(&mut original, pairing).await;
             let paired = pairing.paired_phone().await.unwrap().unwrap();
             drop(original);
@@ -4206,7 +4218,13 @@ pub(super) mod tests {
             let generation = Arc::new(ListenerControl::new(Some(gate)));
             assert!(generation.runtime_live());
             let start = || {
-                start_in_generation(pairing, &host, Some(fixture.clone()), 256, generation.clone())
+                start_in_generation(
+                    pairing,
+                    &host,
+                    Some(fixture.clone()),
+                    256,
+                    generation.clone(),
+                )
             };
 
             let (blocked, release) = pairing.block_lookup_fixture();
@@ -4234,7 +4252,10 @@ pub(super) mod tests {
 
             release.send(()).unwrap();
             assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
-            assert_eq!(phone.next_pairing_message().await, Ok(Message::PairingPending));
+            assert_eq!(
+                phone.next_pairing_message().await,
+                Ok(Message::PairingPending)
+            );
             let status = pairing.status();
             assert_eq!(status.handle, Some(successor_id));
             assert_eq!(status.fingerprint, Some(phone.fingerprint()));
