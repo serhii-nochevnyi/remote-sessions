@@ -4251,9 +4251,11 @@ impl Engine {
                     fence.lane.clone()
                 }
             };
-            if guard.confirmed.as_ref().is_some_and(|(target, epoch)| {
-                *target == read.target && Some(*epoch) != read.epoch
-            }) {
+            if guard
+                .confirmed
+                .as_ref()
+                .is_some_and(|(target, epoch)| *target == read.target && Some(*epoch) != read.epoch)
+            {
                 read = self.wifi_history_geometry(&record).await?;
             }
             if !self
