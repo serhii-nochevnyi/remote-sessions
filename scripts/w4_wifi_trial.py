@@ -5443,7 +5443,7 @@ class TrialTests(unittest.TestCase):
                 launch.assert_not_called()
 
     def test_collector_keeps_observed_transition_when_requested_stage_is_wrong(self):
-        self.check_retained_termination("claude_disabled")
+        self.check_retained_termination("codex_before")
 
     def test_collector_keeps_contradictory_socket_observation(self):
         unexpected_listener = "p20\nf11\nd0xbb\nn192.168.42.8:49152\nTST=LISTEN\n"
