@@ -849,7 +849,6 @@ async fn poll_io_before<T>(
     mut poll_io: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
 ) -> Result<T, WireError> {
     poll_fn(|cx| {
-        // @security: Check before each I/O poll, including when a pending writer wakes.
         if Instant::now() >= deadline {
             return Poll::Ready(Err(WireError::Timeout));
         }
@@ -984,7 +983,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
         })
         .await;
         if result == Err(WireError::Timeout) {
-            // @invariant: A timed-out encrypted frame may have left a partial prefix on the wire.
             self.stream = None;
         }
         result
@@ -1505,7 +1503,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn w4_encrypted_frame_deadline_before_write_poll() {
-        // Exercise both the frame deadline and an earlier pairing approval deadline.
         for approval_remaining in [APPROVAL_TIMEOUT, FRAME_TIMEOUT / 2] {
             let (phone, _host) = pair().await;
             let capacity = Cell::new(3);
@@ -1530,7 +1527,6 @@ mod tests {
 
                 let write_budget = approval_remaining.min(FRAME_TIMEOUT);
                 tokio::time::advance(write_budget + Duration::from_millis(1)).await;
-                // Open the gate before polling the suspended write again.
                 capacity.set(usize::MAX);
                 assert_eq!(
                     send.as_mut().poll(&mut cx),
