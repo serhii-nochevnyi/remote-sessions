@@ -1369,7 +1369,18 @@ def keychain_receipt_identity(path):
     return {"inode": metadata.st_ino, "mtime_ns": metadata.st_mtime_ns}
 
 
+def validate_keychain_preapproval(bind):
+    before, after = (field(bind, key) for key in ("owner_status", "owner_status_recheck"))
+    require(owner_generation(before) == owner_generation(after), "Keychain denial owner generation changed")
+    for status in (before, after):
+        exact(status, "paired_phone_present", False)
+        exact(status, "pairing_unconfirmed", False)
+        exact(status, "pairing_catalog_confirmed", True)
+
+
 def validate_keychain_denial(denial, observation_path, macs, capture_directory):
+    bind, _ = macs["keychain_denied"]
+    validate_keychain_preapproval(bind)
     exact(denial, "source", KEYCHAIN_SOURCE)
     exact(denial, "native_error", "AccessDenied")
     exact(denial, "before_trusted_approval", True)
@@ -1378,7 +1389,6 @@ def validate_keychain_denial(denial, observation_path, macs, capture_directory):
     exact(denial, "grants", 0)
     exact(denial, "listener_bound", False)
     require(observation_path is not None, "Missing retained native Keychain observation")
-    bind, _ = macs["keychain_denied"]
     digest = field(bind, "keychain_observation_sha256")
     match_hash(field(denial, "log_sha256"), digest, 32, "Mac-bound Keychain observation SHA-256")
     try:
@@ -1925,6 +1935,7 @@ def collect_owner_status(pid):
     observation = {"peer_pid": pid, "socket_path": os.fspath(path), "endpoint": field(status, "endpoint"),
                    "issue": field(status, "issue"), "owner_generation": owner_generation(status),
                    "pairing_unconfirmed": field(status, "pairing_unconfirmed"),
+                   "pairing_catalog_confirmed": status.get("pairing_catalog_confirmed") is True,
                    "paired_phone_present": status.get("paired_phone") is not None,
                    "observed_ns": time.monotonic_ns()}
     if "listener_closure" in status:
@@ -2131,6 +2142,7 @@ def collect_mac(args, manifest):
         sample["capture_end_unix_us"] = time.time_ns() // 1000
         sample["event_anchor"] = mac_event_anchor(sample, previous, digest, mac)
         if stage == "keychain_denied":
+            validate_keychain_preapproval(sample)
             validate_keychain_observation(observation, sample, previous)
             require(sample["event_anchor"]["event"] == "keychain_denial", "Missing installed Keychain denial transition")
             receipt = capture_path.parent / KEYCHAIN_OBSERVATION_FILE
@@ -2940,6 +2952,7 @@ def evidence_fixture(artifact, *, phone_candidate=None):
                  "owner_generation": {"instance": str(uuid.UUID(int=pid)),
                                       "revision": 3 if name == "codex_disabled" else 2},
                  "pairing_unconfirmed": False, "paired_phone_present": False,
+                 "pairing_catalog_confirmed": name == "keychain_denied",
                  "observed_ns": begin * 1000 + 100}
         if name == "codex_disabled":
             owner["listener_closure"] = {"listener_generation": owner["owner_generation"] | {"revision": 2},
@@ -3150,7 +3163,8 @@ def collect_fixture_final_disable(directory, manifest, sample, *, edit_events=No
     def owner_request(peer_pid, request):
         assert peer_pid == pid and request == b'{"wifi_owner":{"op":"status"}}\n'
         status = next(statuses)
-        reply = {key: status[key] for key in ("endpoint", "issue", "owner_generation", "pairing_unconfirmed")}
+        reply = {key: status[key] for key in ("endpoint", "issue", "owner_generation", "pairing_unconfirmed",
+                                             "pairing_catalog_confirmed")}
         if "listener_closure" in status:
             reply["listener_closure"] = status["listener_closure"]
         if status["paired_phone_present"]:
@@ -4197,14 +4211,27 @@ class TrialTests(unittest.TestCase):
                       "processImagePath": str(executable), "bootUUID": str(uuid.UUID(sample["boot_session"])),
                       "timestamp": "1970-01-01 02:00:00.002008+0200", "formatString": "private fixture data"}
 
-            def capture(directory, events):
+            status_keys = ("owner_status", "owner_status_recheck")
+
+            def capture(directory, events, bind=sample):
                 retain_fixture_mac_captures(directory, mac_samples, MAC_CAPTURE_ORDER[:3])
                 args = argparse.Namespace(capture_mac="keychain_denied", installed_mac=root / "fixture.app",
                                           mac_candidate=artifact,
                                           observation_output=mac_capture_path(directory, "keychain_denied"))
-                statuses = iter(sample[key] for key in ("owner_status", "owner_status_recheck"))
+                statuses = iter(bind[key] for key in status_keys)
                 sockets = iter(MAC_SAMPLE_ORDER[1:-1])
                 socket_samples = []
+
+                def owner_request(peer_pid, request):
+                    self.assertEqual(peer_pid, pid)
+                    self.assertEqual(request, b'{"wifi_owner":{"op":"status"}}\n')
+                    status = next(statuses)
+                    reply = {key: status[key] for key in (
+                        "endpoint", "issue", "owner_generation", "pairing_unconfirmed", "pairing_catalog_confirmed"
+                    ) if key in status}
+                    if status["paired_phone_present"]:
+                        reply["paired_phone"] = str(uuid.UUID(hex="a" * 32))
+                    return {"wifi_owner": reply}
 
                 def collect_fixture_sockets(*_args, **_kwargs):
                     key = next(sockets)
@@ -4230,10 +4257,11 @@ class TrialTests(unittest.TestCase):
                                      launchd_pid=lambda: pid, process_identity=lambda _: process,
                                      installed_mac_identity=lambda *_: identity,
                                      collect_helper_process=lambda _: sample["helper_process"],
-                                     collect_owner_status=lambda _: next(statuses),
+                                     owner_socket_request=owner_request, home_directory=lambda: Path("/Users/fixture"),
                                      collect_sockets=collect_fixture_sockets),
-                      patch.object(time, "monotonic_ns", side_effect=(sample["capture_begin_ns"], observed,
-                                                                    sample["capture_end_ns"])),
+                      patch.object(time, "monotonic_ns", side_effect=(
+                          sample["capture_begin_ns"], sample["owner_status"]["observed_ns"], observed,
+                          sample["owner_status_recheck"]["observed_ns"], sample["capture_end_ns"])),
                       patch.object(time, "time_ns", side_effect=(sample["capture_begin_unix_us"] * 1000,
                                                                sample["capture_end_unix_us"] * 1000))):
                     return collect_mac(args, manifest)
@@ -4251,6 +4279,38 @@ class TrialTests(unittest.TestCase):
                 "pid": pid, "process_start": start, "boot_session": sample["boot_session"],
                 "capture_id": macs["keychain_denied"][0]["capture_id"], "event_unix_us": 2008, "observed_ns": observed,
             })
+
+            for status_key in status_keys:
+                for name, key, value in (
+                    ("existing approval", "paired_phone_present", True),
+                    ("unconfirmed lookup", "pairing_unconfirmed", True),
+                    ("delayed lookup", "pairing_catalog_confirmed", False),
+                    ("missing lookup", "pairing_catalog_confirmed", None),
+                    ("invalid confirmation", "pairing_catalog_confirmed", 1),
+                ):
+                    with self.subTest(status=status_key, catalog=name):
+                        changed = deepcopy(macs)
+                        bind = changed["keychain_denied"][0]
+                        if value is None:
+                            del bind[status_key][key]
+                        else:
+                            bind[status_key][key] = value
+                        failed = root / f"{status_key}-{name}"
+                        with self.assertRaisesRegex(Hold, key):
+                            capture(failed, [native], bind)
+                        self.assertFalse((failed / KEYCHAIN_OBSERVATION_FILE).exists())
+                        retained = load(mac_capture_path(failed, "keychain_denied"))[status_key]
+                        self.assertNotIn("paired_phone", retained)
+                        with self.assertRaisesRegex(Hold, key):
+                            validate_keychain_denial(denial, path, changed, directory)
+
+            changed = deepcopy(macs)
+            bind = changed["keychain_denied"][0]
+            bind["owner_status_recheck"]["owner_generation"]["revision"] += 1
+            with self.assertRaisesRegex(Hold, "owner generation changed"):
+                capture(root / "changed-generation", [native], bind)
+            with self.assertRaisesRegex(Hold, "owner generation changed"):
+                validate_keychain_denial(denial, path, changed, directory)
 
             for name, events in (
                 ("absent", []),

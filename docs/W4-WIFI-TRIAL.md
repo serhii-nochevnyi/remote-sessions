@@ -455,7 +455,7 @@ The collector checks the four transcribed identifiers against the installed agen
    capture_mac keychain_denied
    ~~~
 
-   Verify that no listener is bound. The collector queries the local macOS unified log for the installed agent's exact native `AccessDenied` event between its initial listener sample and recheck. It writes `keychain-denial.json` beside `mac-keychain_denied.json`. Record the printed receipt SHA-256 at collection. After a successful capture, restore normal login Keychain access while leaving the helper running. Keep that same helper and guard through `keychain_denied`, `claude_before`, and `claude_enabled`.
+   Verify that no listener is bound. The collector queries the local macOS unified log for the installed agent's exact native `AccessDenied` event between its initial listener sample and recheck. Both owner status samples must show that the catalog lookup after the failed enable confirmed no approved phone. The collector writes `keychain-denial.json` beside `mac-keychain_denied.json` after those checks pass. Record the printed receipt SHA-256 at collection. After a successful capture, restore normal login Keychain access while leaving the helper running. Keep that same helper and guard through `keychain_denied`, `claude_before`, and `claude_enabled`.
 
 2. **Claude Code.** Use a disposable Runtime already created on Mac. Set `PHONE_STAGE=claude`, run `capture_phone`, and retain the printed digest. With the listener still off after Keychain recovery, run `capture_mac claude_before --expected-phone-receipt-sha256 "$W4_PHONE_CLAUDE_SHA256"`. Explicitly enable the selected private Wi-Fi address, run `capture_mac claude_enabled`, and make a fresh connection from the foreground iPhone to the displayed endpoint. Record local-network permission, reachability and no inventory before approval. Compare both live fingerprints. Confirm on iPhone, then use Mac's exact pending connection approval. Open a read-only View of that existing Runtime, observe redraw, and run `capture_attachment claude_initial "$W4_PHONE_CLAUDE_SHA256"`. Deliberately acquire control. On an empty disposable line type one x without Enter and observe it once as delivery evidence.
 3. **Disconnect and reconnect.** Confirm the Mac View and managed tmux Runtime survive. Edit the unsent line locally without submitting. Reconnect from iPhone to the same Session and Runtime on the original listener. Verify a fresh View and epoch, redraw, no second Runtime, no replay, and control still unclaimed. Run `capture_attachment claude_reconnected "$W4_PHONE_CLAUDE_SHA256"` before restarting the Mac agent.
@@ -527,6 +527,16 @@ Keep the collector's original `keychain-denial.json` in place in the private Mac
 
 The redacted receipt records the fixed event and error, PID and process start, boot and capture identifiers, native event time and the collector's monotonic observation time. The event must follow both `helper_terminated` and the Claude helper's start and precede the start of `keychain_denied`. The collector rechecks the listener, guard, owner status and process after the query. The emitting executable must match the installed agent checked by the collector. Keep raw unified logs, executable paths, unrelated messages, credentials, Keychain material and terminal payloads out of the receipt and published evidence.
 
+After identity loading fails, the agent discards its prior pairing lookup and starts a fresh catalog read. Owner status can still report the listener and its failure while that read is pending. The retained Mac capture records whether the lookup succeeded and whether an approved phone exists, using booleans. Both PID-checked status samples must agree on the owner generation.
+
+| Native owner status samples during denial | Denial grade |
+| --- | --- |
+| Both show `pairing_catalog_confirmed` true, `pairing_unconfirmed` false and `paired_phone_present` false | Eligible for PASS when the native `AccessDenied` event, unbound listener and remaining denial checks are verified |
+| Either shows an existing approved phone | HOLD |
+| Either shows an unconfirmed catalog lookup | HOLD |
+| Either lacks catalog confirmation, including a delayed read or a cache cleared on Disable | HOLD |
+| The owner generation changes between samples | HOLD |
+
 Missing, unreadable, linked, replaced, altered, stale, generic-only, ambiguous or mismatched evidence yields HOLD. If the collector cannot obtain the event or the original receipt is unavailable, follow [Cleanup and retry](#cleanup-and-retry) for a fresh run.
 
 Write a redacted report with schema set to 1 and the fields below. Set a boolean only after witnessing the corresponding outcome. Record opaque identifiers and connection states, with no terminal content or key material.
@@ -539,7 +549,7 @@ Write a redacted report with schema set to 1 and the fields below. Set a boolean
 | endpoints | The displayed address/port strings for helper_enabled, claude_enabled, claude_resumed, and codex_enabled. |
 | mac_service_restart | before_pid, before_start, after_pid, after_start from the installed collector. |
 | iphone_app_restart | before and after launch identities from the claude and after_relaunch phone observations. |
-| keychain_denial | source set to installed_mac_native_host_static, native_error set to AccessDenied, pid, process_start, log_sha256, before_trusted_approval set to true, zero metadata_rows, views, grants, and listener_bound set to false. |
+| keychain_denial | source set to installed_mac_native_host_static, native_error set to AccessDenied, pid, process_start, log_sha256, before_trusted_approval set to true, zero metadata_rows, views, grants, and listener_bound set to false. The grader verifies pre-approval state from both retained native owner status samples. |
 | keychain_recovery | Record `control_unclaimed` and include `post_restart_attachment` as described below. The grader obtains trust recovery from the sealed native attachment receipts. |
 | providers | One record with stage claude and another with stage codex. Include session_id, runtime_id, reconnected_session_id, reconnected_runtime_id, initial_view, initial_epoch, reconnected_view, reconnected_epoch, zero preapproval_metadata_rows, non_submitting_marker set to x, one marker_deliveries, and the observations listed below. |
 | source_lifecycle | source set to disposable_archive_launchd_tmux, command set to make check-runtime, exit set to 0, archive_sha256 set to the verified source archive digest and evidence_sha256 set to the digest of the original lifecycle report bytes. |
