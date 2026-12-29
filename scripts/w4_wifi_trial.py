@@ -1719,6 +1719,28 @@ def validate_final_revocation(observation, final, enabled, attachments):
             "Native revocation was not collected between the installed Mac listener samples")
 
 
+def codex_peer_retirement(final, attachments):
+    pid = final["pid"]
+    samples = {key: sockets_from_capture(field(final, key), (pid,), tcp_state=True).get(pid, {})
+               for key in ("tcp_output", "tcp_recheck")}
+    retirement = {}
+    for stage in ATTACHMENT_SEALS["codex_disabled"]:
+        receipt, _ = field(attachments, stage)
+        connection = field(receipt, "tcp_connection")
+        generation = int(connection["socket_generation"], 16)
+        for key, sockets in samples.items():
+            for fd, (device, name, state) in sockets.items():
+                if device != generation:
+                    continue
+                local, separator, peer = name.partition("->")
+                require(fd == connection["socket_descriptor"] and separator and local == receipt["endpoint"]
+                        and int(endpoint(peer).rsplit(":", 1)[1]) == connection["peer_port"] and state != "LISTEN",
+                        f"Contradictory Codex TCP socket identity for {stage} in {key}")
+                raise Hold(f"Codex TCP peer still present for {stage} in {key}")
+        retirement[stage] = {"tcp_connection": connection, "samples": dict.fromkeys(samples, "absent")}
+    return retirement
+
+
 def validate_codex_attachments(journey, phones, macs, directory, claude_attachments):
     final = macs["codex_disabled"][0]
     observations = {}
@@ -1729,6 +1751,9 @@ def validate_codex_attachments(journey, phones, macs, directory, claude_attachme
         validate_attachment_connections(record, claude_attachments.values())
     validate_provider_attachments(journey, observations["codex_initial"][0], observations["codex_reconnected"][0])
     validate_final_revocation(field(final, "revocation"), final, macs["codex_enabled"][0], observations)
+    retirement = codex_peer_retirement(final, observations)
+    require(json.dumps(field(final, "codex_peer_retirement"), sort_keys=True) == json.dumps(retirement, sort_keys=True),
+            "Retained Codex peer retirement comparison mismatch")
 
 
 def source_lifecycle_binding(archive_digest, evidence_digest):
@@ -2151,6 +2176,7 @@ def collect_mac(args, manifest):
         if stage == "codex_disabled":
             validate_final_revocation(revocation, sample, previous, attachments)
             sample.update(attachment_sha256=attachment_digests, revocation=revocation)
+            sample["codex_peer_retirement"] = codex_peer_retirement(sample, attachments)
         elif stage in ATTACHMENT_SEALS:
             sample["attachment_sha256"] = seal_attachment_observations(capture_path.parent, sample)
         validate_mac_capture_chain([*captures, (sample, None)], mac)
@@ -4075,6 +4101,90 @@ class TrialTests(unittest.TestCase):
                 with replace_fixture_evidence(final_path, replacement), self.assertRaisesRegex(Hold, grader_message):
                     grade(samples, hashlib.sha256(replacement).hexdigest())
             grade()
+
+    def test_final_disable_capture_retires_codex_peers(self):
+        with tempfile.TemporaryDirectory(prefix="w4-codex-peer-retirement-") as scratch:
+            root = Path(scratch).resolve()
+            artifact = root / "mac.zip"
+            artifact.write_bytes(b"fixture Mac candidate")
+            phone_candidate = root / "phone.ipa"
+            manifest, report, mac_samples = evidence_fixture(artifact, phone_candidate=phone_candidate)
+            directory = root / "captures"
+            phones, digests, final_digest = retain_fixture_attachment_trial(directory, manifest, report, mac_samples)
+            lifecycle = retain_fixture_source_lifecycle(root, manifest, report)
+            final_path = mac_capture_path(directory, "codex_disabled")
+            final = mac_samples["binds"][-1]
+            sample_keys = ("tcp_output", "tcp_recheck")
+            receipts = {stage: load(attachment_path(directory, stage)) for stage in ATTACHMENT_SEALS["codex_disabled"]}
+
+            def grade(sample=final, digest=final_digest):
+                samples = {**mac_samples, "binds": [*mac_samples["binds"][:-1], sample]}
+                validate_evidence(report, manifest, phones, samples, directory / KEYCHAIN_OBSERVATION_FILE,
+                                  directory, directory, phone_candidate, phone_receipt_digest=digests["codex"],
+                                  final_mac_capture_digest=digest, **lifecycle)
+
+            def tcp(receipt, *, change=None, state="ESTABLISHED"):
+                connection = {**receipt["tcp_connection"], **(change or {})}
+                return (f'p{final["pid"]}\nf{connection["socket_descriptor"]}\nd0x{connection["socket_generation"]}\n'
+                        f'n{receipt["endpoint"]}->192.168.42.9:{connection["peer_port"]}\nTST={state}\n')
+
+            grade()
+            self.assertEqual(final_digest, sha256(final_path))
+            self.assertEqual(final["codex_peer_retirement"], {
+                stage: {"tcp_connection": receipt["tcp_connection"], "samples": dict.fromkeys(sample_keys, "absent")}
+                for stage, receipt in receipts.items()
+            })
+
+            reused = deepcopy(final)
+            for key, receipt in zip(sample_keys, receipts.values()):
+                unrelated = {**receipt, "endpoint": "192.168.42.8:49154"}
+                reused[key].update(exit=0, stdout=tcp(unrelated, change={"socket_generation": "f" * 16}))
+            with replace_fixture_evidence(final_path, None):
+                digest = collect_fixture_final_disable(directory, manifest, reused)
+                grade(load(final_path), digest)
+
+            for stage, receipt in receipts.items():
+                for key in sample_keys:
+                    for label, change, state, message in (
+                        ("live peer", None, "ESTABLISHED", "Codex TCP peer still present"),
+                        ("closing peer", None, "CLOSE_WAIT", "Codex TCP peer still present"),
+                        ("conflicting port", {"peer_port": 49154}, "ESTABLISHED", "Contradictory Codex TCP"),
+                        ("conflicting descriptor", {"socket_descriptor": 13}, "ESTABLISHED", "Contradictory Codex TCP"),
+                    ):
+                        sample = deepcopy(final)
+                        sample[key].update(exit=0, stdout=tcp(receipt, change=change, state=state))
+                        expected = f"{message}.*{stage} in {key}"
+                        with self.subTest(stage=stage, sample=key, case=label):
+                            with replace_fixture_evidence(final_path, None):
+                                with self.assertRaisesRegex(Hold, expected):
+                                    collect_fixture_final_disable(directory, manifest, sample)
+                                failed = load(final_path)
+                                self.assertEqual(failed[key], sample[key])
+                                self.assertEqual(failed["attachment_sha256"], final["attachment_sha256"])
+                                self.assertRegex(failed["transition_error"], expected)
+                            data = json.dumps(sample).encode()
+                            with replace_fixture_evidence(final_path, data), self.assertRaisesRegex(Hold, expected):
+                                grade(sample, hashlib.sha256(data).hexdigest())
+
+                path = attachment_path(directory, stage)
+                incomplete = {key: value for key, value in receipt.items() if key != "tcp_connection"}
+                for replacement, message in ((None, "Missing or non-private attachment observation"),
+                                             (json.dumps(incomplete).encode(), "Unexpected fields in attachment observation")):
+                    with (self.subTest(stage=stage, missing_receipt=replacement is None),
+                          replace_fixture_evidence(path, replacement)):
+                        with replace_fixture_evidence(final_path, None), self.assertRaisesRegex(Hold, message):
+                            collect_fixture_final_disable(directory, manifest, final)
+                        with self.assertRaisesRegex(Hold, message):
+                            grade()
+
+            changed = deepcopy(final)
+            changed["codex_peer_retirement"]["codex_initial"]["samples"]["tcp_recheck"] = "present"
+            for sample, message in ((changed, "Retained Codex peer retirement comparison mismatch"),
+                                    ({key: value for key, value in final.items() if key != "codex_peer_retirement"},
+                                     "Missing codex_peer_retirement")):
+                data = json.dumps(sample).encode()
+                with replace_fixture_evidence(final_path, data), self.assertRaisesRegex(Hold, message):
+                    grade(sample, hashlib.sha256(data).hexdigest())
 
     def test_listener_closure_identity_after_disable_retry(self):
         with tempfile.TemporaryDirectory(prefix="w4-listener-closure-") as scratch:
