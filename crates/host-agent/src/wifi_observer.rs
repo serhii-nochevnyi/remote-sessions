@@ -7,7 +7,7 @@ use crate::{
         WifiReplyFence, tty_identity, wifi_client_start,
     },
     model::{CommittedGeometry, TerminalSize, TerminalTarget},
-    terminal_attachment::{AttachmentSpec, LaunchedAttachment, poll_child, pty_size},
+    terminal_attachment::{AttachmentSpec, LaunchedAttachment, pty_size},
     wifi_listener::RuntimeAdmission,
 };
 use anyhow::{Context, Result, ensure};
@@ -28,13 +28,14 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Context as TaskContext, Poll, Waker},
-    time::Duration,
+    thread,
+    time::{Duration, Instant as MonotonicInstant},
 };
 #[cfg(target_os = "macos")]
 use std::{net::SocketAddr, os::fd::AsRawFd};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{mpsc, oneshot, watch},
+    sync::{Semaphore, SemaphorePermit, mpsc, oneshot, watch},
     task::JoinHandle,
     time::{Instant, sleep_until, timeout_at},
 };
@@ -46,6 +47,9 @@ use wifi_control::{ControlAuthority, ControlPeer, Grant, PeerLifetime};
 
 const PTY_POLL: Duration = Duration::from_millis(5);
 const GRID_POLL: Duration = Duration::from_millis(500);
+const OBSERVER_REAP_BUDGET: Duration = Duration::from_millis(500);
+const MAX_OBSERVER_CHILDREN: usize = 8;
+static OBSERVER_CLEANUP: ObserverCleanup = ObserverCleanup::new(MAX_OBSERVER_CHILDREN);
 
 pub(super) struct InventoryPage {
     pub rows: Vec<ManagedSession>,
@@ -113,26 +117,87 @@ pub(super) struct OpenObserver {
 
 pub(super) struct ObserverPty {
     reader: Box<dyn Read + Send>,
-    child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
+    retirement: Option<ObserverRetirement>,
 }
 
-const _: () = {
-    let _ = AttachmentSpec::launch_observer;
-};
+struct SpawnedObserver<T> {
+    reader: Box<dyn Read + Send>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    client: T,
+}
+
+struct ObserverCleanup {
+    slots: Semaphore,
+    unreaped: Mutex<Vec<UnreapedObserver>>,
+}
+
+impl ObserverCleanup {
+    const fn new(capacity: usize) -> Self {
+        Self {
+            slots: Semaphore::const_new(capacity),
+            unreaped: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+struct UnreapedObserver {
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    _slot: SemaphorePermit<'static>,
+}
+
+struct ObserverRetirement {
+    cleanup: &'static ObserverCleanup,
+    pending: Option<UnreapedObserver>,
+}
+
+impl ObserverRetirement {
+    fn run(mut self) {
+        let deadline = MonotonicInstant::now() + OBSERVER_REAP_BUDGET;
+        let child = &mut self.pending.as_mut().unwrap().child;
+        let mut signalled = false;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    drop(self.pending.take());
+                    return;
+                }
+                _ if MonotonicInstant::now() >= deadline => return,
+                Ok(None) if !signalled => {
+                    signalled = child.kill().is_ok();
+                }
+                _ => {}
+            }
+            thread::sleep(
+                PTY_POLL.min(deadline.saturating_duration_since(MonotonicInstant::now())),
+            );
+        }
+    }
+}
+
+impl Drop for ObserverRetirement {
+    fn drop(&mut self) {
+        if let Some(child) = self.pending.take() {
+            self.cleanup.unreaped.lock().unwrap().push(child);
+        }
+    }
+}
 
 impl ObserverPty {
     pub(super) fn launch(spec: AttachmentSpec) -> Result<(ObserverClient, Self)> {
-        let LaunchedAttachment {
-            reader,
-            master,
-            child,
-            tty,
-        } = spec.launch()?;
-        let pid = child.process_id();
-        let pty = Self {
-            reader,
-            child: Some(child),
-        };
+        let (pty, (pid, master, tty)) = Self::launch_with(&OBSERVER_CLEANUP, || {
+            let LaunchedAttachment {
+                reader,
+                child,
+                master,
+                tty,
+            } = spec.launch()?;
+            let pid = child.process_id();
+            Ok(SpawnedObserver {
+                reader,
+                child,
+                client: (pid, master, tty),
+            })
+        })?;
         let pid = pid
             .filter(|pid| *pid > 0)
             .context("Observer client PID unavailable")?;
@@ -145,6 +210,29 @@ impl ObserverPty {
         };
         Ok((client, pty))
     }
+
+    fn launch_with<T>(
+        cleanup: &'static ObserverCleanup,
+        launch: impl FnOnce() -> Result<SpawnedObserver<T>>,
+    ) -> Result<(Self, T)> {
+        let slot = cleanup
+            .slots
+            .try_acquire()
+            .context("Observer PTY child capacity reached")?;
+        let SpawnedObserver {
+            reader,
+            child,
+            client,
+        } = launch()?;
+        let pty = Self {
+            reader,
+            retirement: Some(ObserverRetirement {
+                cleanup,
+                pending: Some(UnreapedObserver { child, _slot: slot }),
+            }),
+        };
+        Ok((pty, client))
+    }
 }
 
 impl Read for ObserverPty {
@@ -155,13 +243,10 @@ impl Read for ObserverPty {
 
 impl Drop for ObserverPty {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            tokio::task::spawn_blocking(move || {
-                let mut signalled = false;
-                while !poll_child(child.as_mut(), &mut signalled) {
-                    std::thread::sleep(PTY_POLL);
-                }
-            });
+        if let Some(retirement) = self.retirement.take() {
+            let _ = thread::Builder::new()
+                .name("observer-pty-retirement".into())
+                .spawn(move || retirement.run());
         }
     }
 }
@@ -213,7 +298,7 @@ pub(super) trait ObserverAuthority: Send + Sync + 'static {
 
     fn writer_submission(&self) -> Option<&Arc<Mutex<()>>>;
 
-    fn attachment_revocation(&self) -> Option<&tokio::sync::RwLock<()>> {
+    fn peer_revocation(&self) -> Option<&tokio::sync::RwLock<()>> {
         None
     }
 
@@ -348,7 +433,7 @@ impl ObserverAuthority for InstalledObserver {
         self.listener.as_ref().map(|listener| &listener.submission)
     }
 
-    fn attachment_revocation(&self) -> Option<&tokio::sync::RwLock<()>> {
+    fn peer_revocation(&self) -> Option<&tokio::sync::RwLock<()>> {
         self.listener.as_ref().map(|listener| &listener.revocation)
     }
 
@@ -968,15 +1053,22 @@ tokio::task_local! {
 
 struct ReplyWrite {
     fences: Vec<WifiReplyFence>,
+    runtime: Option<Cell<RuntimeWrite>>,
     initial: Option<InitialReplyWrite>,
     #[cfg(test)]
     kind: std::mem::Discriminant<ObserverMessage>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuntimeWrite {
+    NeedsAuthority,
+    Authorized,
+    Flushing,
+}
+
 struct InitialReplyWrite {
     producer: Arc<Mutex<ProducerState>>,
     remaining: Cell<Option<usize>>,
-    defer_flush: Cell<bool>,
     #[cfg(target_os = "macos")]
     native: Option<NativeAttachWrite>,
 }
@@ -999,9 +1091,6 @@ impl InitialReplyWrite {
             .unwrap_or_else(|| 2 + usize::from(u16::from_be_bytes([bytes[0], bytes[1]])))
             - count;
         self.remaining.set(Some(remaining));
-        if remaining == 0 {
-            self.defer_flush.set(true);
-        }
         remaining == 0
     }
 }
@@ -1148,9 +1237,14 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
         cx: &mut TaskContext<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let mut transport = self.0.lock().unwrap();
-        // @invariant: Hold Runtime and producer admission only across a single nonblocking write.
         match REPLY_WRITE.try_with(|reply| {
+            if let Some(runtime) = &reply.runtime
+                && runtime.replace(RuntimeWrite::NeedsAuthority) != RuntimeWrite::Authorized
+            {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let mut transport = self.0.lock().unwrap();
             let Some(_runtime) = reply
                 .fences
                 .iter()
@@ -1164,7 +1258,7 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
                 .as_ref()
                 .map(|initial| initial.producer.lock().unwrap());
             if matches!(producer.as_deref(), Some(ProducerState::Retired))
-                || (producer.is_some() && matches!(transport.probe(), ReadState::Closed))
+                || (reply.runtime.is_some() && matches!(transport.probe(), ReadState::Closed))
             {
                 return Poll::Ready(Err(io::Error::from(ErrorKind::BrokenPipe)));
             }
@@ -1195,18 +1289,16 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
             result
         }) {
             Ok(result) => result,
-            Err(_) => Pin::new(&mut transport.stream).poll_write(cx, bytes),
+            Err(_) => Pin::new(&mut self.0.lock().unwrap().stream).poll_write(cx, bytes),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        // @invariant: The initial attach releases listener admission before touching socket flush.
         if REPLY_WRITE
             .try_with(|reply| {
-                reply
-                    .initial
-                    .as_ref()
-                    .is_some_and(|initial| initial.defer_flush.replace(false))
+                reply.runtime.as_ref().is_some_and(|runtime| {
+                    runtime.replace(RuntimeWrite::Flushing) != RuntimeWrite::Flushing
+                })
             })
             .unwrap_or(false)
         {
@@ -1393,7 +1485,6 @@ pub(super) async fn serve<S: PeerStream>(
             let initial = producer.map(|producer| InitialReplyWrite {
                 producer,
                 remaining: Cell::new(None),
-                defer_flush: Cell::new(false),
                 #[cfg(target_os = "macos")]
                 native: match &message {
                     ObserverMessage::ViewAttached { target, scope, .. } => authority
@@ -1410,6 +1501,14 @@ pub(super) async fn serve<S: PeerStream>(
             });
             let write = ReplyWrite {
                 fences,
+                runtime: matches!(
+                    &message,
+                    ObserverMessage::SessionInventory { .. }
+                        | ObserverMessage::ViewAttached { .. }
+                        | ObserverMessage::TerminalOutput { .. }
+                        | ObserverMessage::ViewGeometry { .. }
+                )
+                .then(|| Cell::new(RuntimeWrite::NeedsAuthority)),
                 initial,
                 #[cfg(test)]
                 kind: std::mem::discriminant(&message),
@@ -1418,45 +1517,50 @@ pub(super) async fn serve<S: PeerStream>(
                 .scope(write, async {
                     let mut send = std::pin::pin!(channel.send_observer(message));
                     poll_fn(|cx| {
-                        let checking_initial = REPLY_WRITE.with(|reply| {
+                        let needs_authority = REPLY_WRITE.with(|reply| {
+                            reply
+                                .runtime
+                                .as_ref()
+                                .is_some_and(|runtime| runtime.get() != RuntimeWrite::Flushing)
+                        });
+                        if !needs_authority {
+                            return send.as_mut().poll(cx);
+                        }
+                        let Ok(_revocation) = authority
+                            .peer_revocation()
+                            .map(tokio::sync::RwLock::try_read)
+                            .transpose()
+                        else {
+                            return Poll::Ready(Err(WireError::Closed));
+                        };
+                        let Ok(_submission) = authority
+                            .writer_submission()
+                            .map(|lock| lock.try_lock())
+                            .transpose()
+                        else {
+                            return Poll::Ready(Err(WireError::Io));
+                        };
+                        if !trusted() || admission() != RuntimeAdmission::Approved {
+                            return Poll::Ready(Err(WireError::Closed));
+                        }
+                        #[cfg(target_os = "macos")]
+                        if REPLY_WRITE.with(|reply| {
                             reply
                                 .initial
                                 .as_ref()
-                                .is_some_and(|initial| initial.remaining.get() != Some(0))
-                        });
-                        // @invariant: Revocation and ciphertext handoff are ordered per poll.
-                        let revocation = authority
-                            .attachment_revocation()
-                            .filter(|_| checking_initial)
-                            .map(tokio::sync::RwLock::try_read)
-                            .transpose();
-                        let Ok(_revocation) = revocation else {
+                                .and_then(|initial| initial.native.as_ref())
+                                .is_some_and(|native| {
+                                    authority.attachment_listener_generation()
+                                        != Some(native.listener)
+                                })
+                        }) {
                             return Poll::Ready(Err(WireError::Closed));
-                        };
-                        let _submission = if checking_initial {
-                            let submission = authority
-                                .writer_submission()
-                                .map(|lock| lock.lock().unwrap());
-                            if !trusted() || admission() != RuntimeAdmission::Approved {
-                                return Poll::Ready(Err(WireError::Closed));
+                        }
+                        REPLY_WRITE.with(|reply| {
+                            if let Some(runtime) = &reply.runtime {
+                                runtime.set(RuntimeWrite::Authorized);
                             }
-                            #[cfg(target_os = "macos")]
-                            if REPLY_WRITE.with(|reply| {
-                                reply
-                                    .initial
-                                    .as_ref()
-                                    .and_then(|initial| initial.native.as_ref())
-                                    .is_some_and(|native| {
-                                        authority.attachment_listener_generation()
-                                            != Some(native.listener)
-                                    })
-                            }) {
-                                return Poll::Ready(Err(WireError::Closed));
-                            }
-                            submission
-                        } else {
-                            None
-                        };
+                        });
                         send.as_mut().poll(cx)
                     })
                     .await?;
@@ -1704,7 +1808,7 @@ pub(super) mod tests {
         reads: Arc<AtomicUsize>,
         eof: Arc<AtomicBool>,
         _attachment: PhoneAttachment,
-        _slave: Box<dyn portable_pty::SlavePty + Send>,
+        _slave: Option<Box<dyn portable_pty::SlavePty + Send>>,
     }
 
     impl Read for FixtureReader {
@@ -1853,6 +1957,25 @@ pub(super) mod tests {
             MacAttachment(self.clone(), receive)
         }
 
+        fn phone_reader(
+            &self,
+            slave: Option<Box<dyn portable_pty::SlavePty + Send>>,
+        ) -> FixtureReader {
+            let (send, receive) = fixture_channel::channel();
+            let mut views = self.0.views.lock().unwrap();
+            let id = views.next_phone;
+            views.next_phone += 1;
+            views.phone.insert(id, send);
+            drop(views);
+            FixtureReader {
+                output: receive,
+                reads: self.0.reads.clone(),
+                eof: self.0.phone_eof.clone(),
+                _attachment: PhoneAttachment(self.clone(), id),
+                _slave: slave,
+            }
+        }
+
         fn emit(&self, target: ManagedTarget, bytes: &[u8]) {
             assert_eq!(target, self.0.target);
             let views = self.0.views.lock().unwrap();
@@ -1955,19 +2078,7 @@ pub(super) mod tests {
                 assert!(!engine.wifi_runtime_lane_available(proof.terminal.runtime_id));
             }
             let pair = portable_pty::native_pty_system().openpty(pty_size(proof.committed.size))?;
-            let (send, receive) = fixture_channel::channel();
-            let mut views = self.0.views.lock().unwrap();
-            let id = views.next_phone;
-            views.next_phone += 1;
-            views.phone.insert(id, send);
-            drop(views);
-            let reader = FixtureReader {
-                output: receive,
-                reads: self.0.reads.clone(),
-                eof: self.0.phone_eof.clone(),
-                _attachment: PhoneAttachment(self.clone(), id),
-                _slave: pair.slave,
-            };
+            let reader = self.phone_reader(Some(pair.slave));
             let tty = pair.master.tty_name().context("Fixture PTY unavailable")?;
             let (pid, start) =
                 if self.0.writer_publication.is_some() || self.0.observer_publication.is_some() {
@@ -2087,7 +2198,7 @@ pub(super) mod tests {
             Some(&self.0.listener.submission)
         }
 
-        fn attachment_revocation(&self) -> Option<&tokio::sync::RwLock<()>> {
+        fn peer_revocation(&self) -> Option<&tokio::sync::RwLock<()>> {
             Some(&self.0.listener.revocation)
         }
 
@@ -2371,6 +2482,145 @@ pub(super) mod tests {
         }
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum RetirementOutcome {
+        NormalExit,
+        SignalFailure,
+        ReapFailure,
+    }
+
+    #[derive(Debug, Default)]
+    struct RetirementProbe {
+        signals: AtomicUsize,
+        reap_errors: AtomicUsize,
+        dropped: AtomicBool,
+    }
+
+    #[derive(Debug)]
+    struct RetirementChild(RetirementOutcome, Arc<RetirementProbe>);
+
+    impl portable_pty::ChildKiller for RetirementChild {
+        fn kill(&mut self) -> io::Result<()> {
+            self.1.signals.fetch_add(1, Ordering::SeqCst);
+            match self.0 {
+                RetirementOutcome::SignalFailure => Err(ErrorKind::PermissionDenied.into()),
+                _ => Ok(()),
+            }
+        }
+
+        fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+            Box::new(Self(self.0, self.1.clone()))
+        }
+    }
+
+    impl portable_pty::Child for RetirementChild {
+        fn try_wait(&mut self) -> io::Result<Option<portable_pty::ExitStatus>> {
+            if self.1.signals.load(Ordering::SeqCst) == 0 {
+                return Ok(None);
+            }
+            match self.0 {
+                RetirementOutcome::NormalExit => {
+                    Ok(Some(portable_pty::ExitStatus::with_exit_code(0)))
+                }
+                RetirementOutcome::SignalFailure => Ok(None),
+                RetirementOutcome::ReapFailure => {
+                    self.1.reap_errors.fetch_add(1, Ordering::SeqCst);
+                    Err(io::Error::other("fixture reap failure"))
+                }
+            }
+        }
+
+        fn wait(&mut self) -> io::Result<portable_pty::ExitStatus> {
+            panic!("Observer retirement must poll for exit");
+        }
+
+        fn process_id(&self) -> Option<u32> {
+            None
+        }
+    }
+
+    impl Drop for RetirementChild {
+        fn drop(&mut self) {
+            self.1.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn w4_observer_pty_cleanup_bounded() {
+        static CLEANUP: ObserverCleanup = ObserverCleanup::new(2);
+
+        timeout(Duration::from_secs(5), async {
+            let fixture = Fixture::new();
+            let target = fixture.0.target;
+            let runtime = fixture.resolve(target).await.unwrap();
+            let mac = fixture.mac_view(target);
+            let (_live, retired) = watch::channel(());
+            let mut failures = Vec::new();
+            for (index, outcome) in [
+                RetirementOutcome::NormalExit,
+                RetirementOutcome::SignalFailure,
+                RetirementOutcome::ReapFailure,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let probe = Arc::new(RetirementProbe::default());
+                let (pty, ()) = ObserverPty::launch_with(&CLEANUP, || {
+                    Ok(SpawnedObserver {
+                        reader: Box::new(fixture.phone_reader(None)),
+                        child: Box::new(RetirementChild(outcome, probe.clone())),
+                        client: (),
+                    })
+                })
+                .expect("retirement fixture should have an available observer slot");
+                let mut grid =
+                    GridStream::start(runtime.committed, Box::new(pty), retired.clone(), None);
+                fixture.emit(target, b"Runtime redraw");
+                assert_eq!(
+                    grid.output.recv().await.expect("observer redraw").bytes,
+                    b"Runtime redraw"
+                );
+                assert_eq!(mac.1.try_recv().unwrap(), b"Runtime redraw");
+                drop(grid);
+                wait_until(|| fixture.cleanups().len() == index + 1).await;
+                if matches!(outcome, RetirementOutcome::NormalExit) {
+                    wait_until(|| CLEANUP.slots.available_permits() == 2).await;
+                    assert!(probe.dropped.load(Ordering::SeqCst));
+                    assert_eq!(probe.signals.load(Ordering::SeqCst), 1);
+                    assert!(CLEANUP.unreaped.lock().unwrap().is_empty());
+                } else {
+                    failures.push(probe);
+                }
+            }
+
+            let error =
+                ObserverPty::launch_with::<()>(&CLEANUP, || panic!("spawn at observer cap"))
+                    .err()
+                    .expect("observer cap should reject launch");
+            assert_eq!(error.to_string(), "Observer PTY child capacity reached");
+            wait_until(|| CLEANUP.unreaped.lock().unwrap().len() == 2).await;
+            assert_eq!(CLEANUP.slots.available_permits(), 0);
+            assert!(failures[0].signals.load(Ordering::SeqCst) > 0);
+            assert_eq!(failures[1].signals.load(Ordering::SeqCst), 1);
+            assert!(failures[1].reap_errors.load(Ordering::SeqCst) > 0);
+            assert!(
+                failures
+                    .iter()
+                    .all(|probe| !probe.dropped.load(Ordering::SeqCst))
+            );
+            assert_eq!(fixture.cleanups(), [0, 1, 2]);
+            assert!(fixture.resolve(target).await.unwrap().same_target(&runtime));
+            fixture.emit(target, b"Mac View still receives Runtime output");
+            assert_eq!(
+                mac.1.try_recv().unwrap(),
+                b"Mac View still receives Runtime output"
+            );
+            assert_eq!(fixture.0.views.lock().unwrap().mac_cleanups, 0);
+        })
+        .await
+        .expect("observer PTY retirement did not reach a bounded disposition");
+    }
+
     #[cfg(target_os = "macos")]
     tokio::task_local! {
         pub(super) static NATIVE_ATTACHMENTS: Arc<Mutex<Vec<ObserverScope>>>;
@@ -2517,6 +2767,7 @@ pub(super) mod tests {
         phone: Channel<DuplexStream>,
         served: JoinHandle<Result<(), WireError>>,
         write: ReplyGate,
+        pairing: Arc<Pairing>,
         #[cfg(target_os = "macos")]
         witnesses: Arc<Mutex<Vec<ObserverScope>>>,
     }
@@ -2548,6 +2799,7 @@ pub(super) mod tests {
             phone,
             served,
             write,
+            pairing,
             #[cfg(target_os = "macos")]
             witnesses,
         }
@@ -2880,6 +3132,7 @@ pub(super) mod tests {
                         write,
                         #[cfg(target_os = "macos")]
                         witnesses,
+                        ..
                     } = paused_observer(&fixture).await;
                     let (parked, resume) = pause_reply(&write, cutoff);
                     phone
@@ -2962,6 +3215,7 @@ pub(super) mod tests {
                 write,
                 #[cfg(target_os = "macos")]
                 witnesses,
+                ..
             } = paused_observer(&fixture).await;
             let (parked, resume) = pause_reply(&write, 3);
             phone
@@ -3005,6 +3259,223 @@ pub(super) mod tests {
         })
         .await
         .expect("live initial View or its redraw did not publish");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w4_observer_peer_authority_before_write() {
+        #[derive(Clone, Copy, Debug)]
+        enum Data {
+            Inventory,
+            Output,
+            Geometry,
+        }
+        #[derive(Clone, Copy, Debug)]
+        enum AuthorityChange {
+            Revoking,
+            Revoked,
+            ListenerRetired,
+            Current,
+        }
+        use AuthorityChange::{Current, ListenerRetired, Revoked, Revoking};
+
+        for data in [Data::Inventory, Data::Output, Data::Geometry] {
+            for (cutoff, change) in [
+                (0, Revoking),
+                (3, Revoking),
+                (3, Revoked),
+                (3, ListenerRetired),
+                (3, Current),
+            ] {
+                timeout(Duration::from_secs(8), async {
+                    let (mut fixture, _temp) = Fixture::new().with_observer_publication().await;
+                    let review = fixture_gate();
+                    let review_id = Uuid::new_v4();
+                    activate(&review, review_id, Instant::now());
+                    Arc::get_mut(&mut fixture.0).unwrap().listener =
+                        Arc::new(ListenerControl::new(Some(review.clone())));
+                    let listener = &fixture.0.listener;
+                    let target = fixture.0.target;
+                    let PausedObserver {
+                        mut phone,
+                        served,
+                        write,
+                        pairing,
+                        ..
+                    } = paused_observer(&fixture).await;
+                    let device = pairing.paired_phone().await.unwrap().unwrap();
+                    let scope = match data {
+                        Data::Inventory => None,
+                        Data::Output | Data::Geometry => {
+                            Some(attach_phone(&mut phone, target).await)
+                        }
+                    };
+                    let (parked, resume) = pause_reply(&write, cutoff);
+                    let expected = match data {
+                        Data::Inventory => {
+                            phone
+                                .send_observer(ObserverMessage::ListManagedSessions {
+                                    cursor: None,
+                                })
+                                .await
+                                .unwrap();
+                            ObserverMessage::SessionInventory {
+                                rows: vec![ManagedSession {
+                                    session_id: target.session_id,
+                                    runtime_id: Some(target.runtime_id),
+                                    provider: ManagedProvider::Codex,
+                                    state: ManagedState::Running,
+                                }],
+                                next_cursor: None,
+                            }
+                        }
+                        Data::Output => {
+                            let bytes = b"observer output".to_vec();
+                            fixture.emit(target, &bytes);
+                            ObserverMessage::TerminalOutput {
+                                scope: scope.unwrap(),
+                                sequence: 1,
+                                bytes,
+                            }
+                        }
+                        Data::Geometry => {
+                            let size = TerminalSize { cols: 90, rows: 27 };
+                            let mut mac = MacResize::acquire(&fixture).await;
+                            assert!(matches!(
+                                mac.resize(&fixture, size, WifiResizeFixture::Committed)
+                                    .await,
+                                ResizeResult::Committed { .. }
+                            ));
+                            ObserverMessage::ViewGeometry {
+                                scope: scope.unwrap(),
+                                sequence: 1,
+                                cols: size.cols,
+                                rows: size.rows,
+                            }
+                        }
+                    };
+                    let PausedFrame {
+                        accepted,
+                        full_length,
+                        kind,
+                    } = parked.await.unwrap();
+                    assert_eq!(kind, Some(std::mem::discriminant(&expected)));
+                    assert_eq!(accepted, cutoff);
+                    assert!(accepted < full_length);
+
+                    let revocation = match change {
+                        Revoking => Some(listener.revocation.write().await),
+                        Revoked => {
+                            let _revocation = listener.revocation.write().await;
+                            assert_eq!(pairing.revoke(device).await.unwrap(), device);
+                            None
+                        }
+                        ListenerRetired => {
+                            review.close(review_id);
+                            assert!(listener.admission() == RuntimeAdmission::Closed);
+                            None
+                        }
+                        Current => None,
+                    };
+                    if matches!(change, Revoked) {
+                        let _ = resume.send(());
+                    } else {
+                        resume.send(()).unwrap();
+                    }
+                    if matches!(change, Current) {
+                        assert_eq!(phone.next_observer_message().await, Ok(expected));
+                        assert_eq!(
+                            write.lock().unwrap().take().unwrap().frame.accepted,
+                            full_length
+                        );
+                        let _revocation = listener.revocation.write().await;
+                        assert_eq!(pairing.revoke(device).await.unwrap(), device);
+                        assert_eq!(phone.next_observer_message().await, Err(WireError::Closed));
+                    } else {
+                        let error = if cutoff == 0 {
+                            WireError::Closed
+                        } else {
+                            WireError::Io
+                        };
+                        assert_eq!(phone.next_observer_message().await, Err(error));
+                        assert_eq!(
+                            write.lock().unwrap().as_ref().unwrap().frame.accepted,
+                            cutoff
+                        );
+                    }
+                    assert_eq!(served.await.unwrap(), Err(WireError::Closed));
+                    drop(revocation);
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("{data:?} did not settle at byte {cutoff} with {change:?}")
+                });
+            }
+        }
+
+        timeout(Duration::from_secs(8), async {
+            let (entered, submitted) = oneshot::channel();
+            let entered = Mutex::new(Some(entered));
+            let (resume, settle) = fixture_channel::channel();
+            let settle = Mutex::new(settle);
+            let (fixture, _temp) = Fixture::new()
+                .with_writer(move |_| {
+                    entered.lock().unwrap().take().unwrap().send(()).unwrap();
+                    settle
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(3))?;
+                    Ok("rs-input-accepted".into())
+                })
+                .with_observer_publication()
+                .await;
+            let PausedObserver {
+                mut phone,
+                served,
+                pairing,
+                ..
+            } = paused_observer(&fixture).await;
+            let target = fixture.0.target;
+            let scope = attach_phone(&mut phone, target).await;
+            let ObserverMessage::ControlGranted { grant } = exchange(
+                &mut phone,
+                ObserverMessage::RequestControl { target, scope },
+            )
+            .await
+            else {
+                panic!("phone writer grant missing");
+            };
+            phone
+                .send_observer(ObserverMessage::TerminalInput {
+                    grant,
+                    sequence: 0,
+                    action: TerminalAction::Scalar('x'),
+                })
+                .await
+                .unwrap();
+            submitted.await.unwrap();
+            let mut revoking = std::pin::pin!(fixture.0.listener.revocation.write());
+            tokio::select! {
+                biased;
+                _ = &mut revoking => panic!("revocation overtook admitted input"),
+                _ = std::future::ready(()) => {}
+            }
+            resume.send(()).unwrap();
+            let _revocation = revoking.await;
+            assert_eq!(
+                phone.next_observer_message().await,
+                Ok(ObserverMessage::InputDisposition {
+                    grant,
+                    sequence: 0,
+                    disposition: InputDisposition::Accepted,
+                })
+            );
+            let device = pairing.paired_phone().await.unwrap().unwrap();
+            assert_eq!(pairing.revoke(device).await.unwrap(), device);
+            assert_eq!(phone.next_observer_message().await, Err(WireError::Closed));
+            assert_eq!(served.await.unwrap(), Err(WireError::Closed));
+        })
+        .await
+        .expect("admitted input did not settle during revocation");
     }
 
     #[tokio::test]
