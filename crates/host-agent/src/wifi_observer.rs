@@ -557,14 +557,27 @@ struct GridOutput {
 }
 
 enum ProducerState {
+    Starting(Option<Waker>),
     Live(Option<Waker>),
     Retired,
 }
 
 impl ProducerState {
+    fn mark_ready(&mut self) {
+        if let Self::Starting(waiter) = self {
+            let waiter = waiter.take();
+            *self = Self::Live(None);
+            if let Some(waiter) = waiter {
+                waiter.wake();
+            }
+        }
+    }
+
     fn retire(&mut self) {
-        if let Self::Live(Some(writer)) = std::mem::replace(self, Self::Retired) {
-            writer.wake();
+        if let Self::Starting(Some(waiter)) | Self::Live(Some(waiter)) =
+            std::mem::replace(self, Self::Retired)
+        {
+            waiter.wake();
         }
     }
 }
@@ -651,13 +664,28 @@ impl GridStream {
         let generation = Uuid::new_v4();
         let overflow = Arc::new(AtomicBool::new(false));
         let saturated = overflow.clone();
-        let liveness = Arc::new(Mutex::new(ProducerState::Live(None)));
+        let liveness = Arc::new(Mutex::new(ProducerState::Starting(None)));
         let live = liveness.clone();
         let fence = submission.clone();
         let producer = tokio::spawn(async move {
             let mut buffer = [0; MAX_OUTPUT_BYTES];
             while retired.has_changed().is_ok() {
-                match reader.read(&mut buffer) {
+                let read = {
+                    let mut state = live.lock().unwrap();
+                    let read = reader.read(&mut buffer);
+                    match &read {
+                        Ok(0) => state.retire(),
+                        Ok(_) if sender.capacity() == 0 => state.retire(),
+                        Err(error) => match error.kind() {
+                            ErrorKind::WouldBlock => state.mark_ready(),
+                            ErrorKind::Interrupted => {}
+                            _ => state.retire(),
+                        },
+                        Ok(_) => {}
+                    }
+                    read
+                };
+                match read {
                     Ok(0) => break,
                     Ok(count) => {
                         let output = GridOutput {
@@ -703,6 +731,18 @@ impl GridStream {
             output,
             producer,
         }
+    }
+
+    async fn wait_ready(&self) -> Result<()> {
+        poll_fn(|cx| match &mut *self.liveness.lock().unwrap() {
+            ProducerState::Starting(waiter) => {
+                *waiter = Some(cx.waker().clone());
+                Poll::Pending
+            }
+            ProducerState::Live(_) => Poll::Ready(Ok(())),
+            ProducerState::Retired => Poll::Ready(Err(anyhow::anyhow!("Observer PTY retired"))),
+        })
+        .await
     }
 }
 
@@ -1009,6 +1049,7 @@ async fn attach_fenced(
         retired,
         authority.writer_submission().cloned(),
     );
+    view.grid.wait_ready().await?;
     Ok((view, fence))
 }
 
@@ -1257,8 +1298,10 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
                 .initial
                 .as_ref()
                 .map(|initial| initial.producer.lock().unwrap());
-            if matches!(producer.as_deref(), Some(ProducerState::Retired))
-                || (reply.runtime.is_some() && matches!(transport.probe(), ReadState::Closed))
+            if matches!(
+                producer.as_deref(),
+                Some(ProducerState::Starting(_) | ProducerState::Retired)
+            ) || (reply.runtime.is_some() && matches!(transport.probe(), ReadState::Closed))
             {
                 return Poll::Ready(Err(io::Error::from(ErrorKind::BrokenPipe)));
             }
@@ -1691,7 +1734,7 @@ pub(super) mod tests {
         client_start: Arc<AtomicUsize>,
         committed_grid: Mutex<CommittedGeometry>,
         reads: Arc<AtomicUsize>,
-        phone_eof: Arc<AtomicBool>,
+        phone_read: Arc<Mutex<FixtureRead>>,
         views: Mutex<FixtureViews>,
         writer: Option<Arc<Engine>>,
         writer_publication: Option<InstalledObserver>,
@@ -1803,19 +1846,37 @@ pub(super) mod tests {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum FixtureRead {
+        Live,
+        Eof,
+        BufferedEof,
+        Error,
+    }
+
     struct FixtureReader {
         output: fixture_channel::Receiver<Vec<u8>>,
         reads: Arc<AtomicUsize>,
-        eof: Arc<AtomicBool>,
+        state: Arc<Mutex<FixtureRead>>,
         _attachment: PhoneAttachment,
         _slave: Option<Box<dyn portable_pty::SlavePty + Send>>,
     }
 
     impl Read for FixtureReader {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if self.eof.load(Ordering::Acquire) {
-                return Ok(0);
+            let mut state = self.state.lock().unwrap();
+            match *state {
+                FixtureRead::Live => {}
+                FixtureRead::Eof => return Ok(0),
+                FixtureRead::BufferedEof => {
+                    *state = FixtureRead::Eof;
+                    buf[0] = b'x';
+                    self.reads.fetch_add(1, Ordering::SeqCst);
+                    return Ok(1);
+                }
+                FixtureRead::Error => return Err(ErrorKind::Other.into()),
             }
+            drop(state);
             match self.output.try_recv() {
                 Ok(bytes) => {
                     buf[..bytes.len()].copy_from_slice(&bytes);
@@ -1902,7 +1963,7 @@ pub(super) mod tests {
                 client_start: Arc::new(AtomicUsize::new(5)),
                 committed_grid: Mutex::new(INITIAL_GRID),
                 reads: Arc::new(AtomicUsize::new(0)),
-                phone_eof: Arc::new(AtomicBool::new(false)),
+                phone_read: Arc::new(Mutex::new(FixtureRead::Live)),
                 views: Mutex::default(),
                 writer: None,
                 writer_publication: None,
@@ -1970,7 +2031,7 @@ pub(super) mod tests {
             FixtureReader {
                 output: receive,
                 reads: self.0.reads.clone(),
-                eof: self.0.phone_eof.clone(),
+                state: self.0.phone_read.clone(),
                 _attachment: PhoneAttachment(self.clone(), id),
                 _slave: slave,
             }
@@ -3109,7 +3170,7 @@ pub(super) mod tests {
     async fn w4_observer_initial_attach_handoff() {
         #[derive(Clone, Copy)]
         enum Retirement {
-            ProducerEof,
+            Producer(FixtureRead),
             Overflow,
             PeerEof,
             Revoking,
@@ -3117,7 +3178,8 @@ pub(super) mod tests {
 
         for cutoff in [0, 3] {
             for retirement in [
-                Retirement::ProducerEof,
+                Retirement::Producer(FixtureRead::Eof),
+                Retirement::Producer(FixtureRead::Error),
                 Retirement::Overflow,
                 Retirement::PeerEof,
                 Retirement::Revoking,
@@ -3154,8 +3216,8 @@ pub(super) mod tests {
                     };
                     let mut resume = Some(resume);
                     match retirement {
-                        Retirement::ProducerEof => {
-                            fixture.0.phone_eof.store(true, Ordering::Release)
+                        Retirement::Producer(read) => {
+                            *fixture.0.phone_read.lock().unwrap() = read;
                         }
                         Retirement::Overflow => {
                             let views = fixture.0.views.lock().unwrap();
@@ -3259,6 +3321,59 @@ pub(super) mod tests {
         })
         .await
         .expect("live initial View or its redraw did not publish");
+    }
+
+    #[tokio::test]
+    async fn w4_observer_initial_pty_liveness() {
+        timeout(Duration::from_secs(8), async {
+            let (fixture, _temp) = Fixture::new().with_observer_publication().await;
+            let target = fixture.0.target;
+            let mac = fixture.mac_view(target);
+            let PausedObserver {
+                mut phone,
+                served,
+                #[cfg(target_os = "macos")]
+                witnesses,
+                ..
+            } = paused_observer(&fixture).await;
+
+            for (index, read) in [
+                FixtureRead::Eof,
+                FixtureRead::BufferedEof,
+                FixtureRead::Error,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                *fixture.0.phone_read.lock().unwrap() = read;
+                assert_eq!(
+                    exchange(&mut phone, ObserverMessage::AttachObserver { target }).await,
+                    status(None, ObserverStatus::Unavailable)
+                );
+                wait_until(|| fixture.cleanups().len() == index + 1).await;
+                assert!(fixture.0.views.lock().unwrap().phone.is_empty());
+                #[cfg(target_os = "macos")]
+                assert!(witnesses.lock().unwrap().is_empty());
+            }
+            assert_eq!(fixture.0.reads.load(Ordering::SeqCst), 1);
+
+            *fixture.0.phone_read.lock().unwrap() = FixtureRead::Live;
+            let scope = attach_phone(&mut phone, target).await;
+            assert_eq!(
+                exchange(&mut phone, ObserverMessage::AttachObserver { target }).await,
+                status(None, ObserverStatus::Busy)
+            );
+            fixture.emit(target, b"live redraw");
+            expect_output(&mut phone, scope, 1, b"live redraw").await;
+            assert_eq!(mac.1.try_recv().unwrap(), b"live redraw");
+            #[cfg(target_os = "macos")]
+            assert_eq!(*witnesses.lock().unwrap(), [scope]);
+            drop(phone);
+            assert_eq!(served.await.unwrap(), Err(WireError::Closed));
+            wait_until(|| fixture.cleanups() == [0, 1, 2, 3]).await;
+        })
+        .await
+        .expect("initial attach did not distinguish retired and live PTY producers");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
