@@ -4693,6 +4693,7 @@ class TrialTests(unittest.TestCase):
         cases = (
             (None, None, [HELPER, AGENT, APP, "iOS"]),
             ("helper source", "Staged source changed", []),
+            ("helper source deletion", r"Staged source missing: scripts/w4_review_helper\.swift", []),
             ("Mac source", "Staged source changed", [HELPER]),
             ("iOS source", "Staged source missing", [HELPER, AGENT, APP]),
             ("iOS config", "Staged source changed", [HELPER, AGENT, APP]),
@@ -4724,8 +4725,12 @@ class TrialTests(unittest.TestCase):
                         self.assertEqual(settings["source"], source)
                         self.assertEqual(settings["review"], review)
                     compiled.append(name)
-                    if name == "w4-review-helper" and mutation == "helper source":
-                        (extracted / "scripts/w4_review_helper.swift").write_text("changed", encoding="utf-8")
+                    if name == "w4-review-helper":
+                        helper_source = extracted / "scripts/w4_review_helper.swift"
+                        if mutation == "helper source":
+                            helper_source.write_text("changed", encoding="utf-8")
+                        elif mutation == "helper source deletion":
+                            helper_source.unlink()
                     return scratch / name
 
                 def stage_mac(extracted, authenticated_review, helper, tools, requirement, recheck):
