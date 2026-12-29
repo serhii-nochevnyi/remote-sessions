@@ -1560,9 +1560,7 @@ mod tests {
         let phone_exchange = async {
             let stream = phone.stream.as_mut().unwrap();
             for expected in [Message::Ping, Message::Pong] {
-                let frame = read_frame(stream, TAG_BYTES, MAX_CIPHERTEXT)
-                    .await
-                    .unwrap();
+                let frame = read_frame(stream, TAG_BYTES, MAX_CIPHERTEXT).await.unwrap();
                 assert_eq!(phone.codec.open(&frame), Ok(expected));
             }
             phone
