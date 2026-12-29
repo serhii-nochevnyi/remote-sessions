@@ -69,54 +69,8 @@ impl AttachmentSpec {
         })
     }
 
-    #[cfg(any(target_os = "macos", test))]
-    pub(crate) fn launch_observer(self) -> Result<impl Read + Send> {
-        let LaunchedAttachment {
-            reader,
-            master,
-            child,
-            ..
-        } = self.launch()?;
-        Ok(ObserverAttachment {
-            reader,
-            _master: master,
-            _child: ObserverChild(Some(child)),
-        })
-    }
-
     fn launch_with<T>(self, launch: impl FnOnce(PtySize, CommandBuilder) -> T) -> T {
         launch(self.grid, self.command)
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
-struct ObserverAttachment {
-    reader: Box<dyn Read + Send>,
-    _master: Box<dyn MasterPty + Send>,
-    _child: ObserverChild,
-}
-
-#[cfg(any(target_os = "macos", test))]
-impl Read for ObserverAttachment {
-    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
-        self.reader.read(bytes)
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
-struct ObserverChild(Option<Box<dyn Child + Send + Sync>>);
-
-#[cfg(any(target_os = "macos", test))]
-impl Drop for ObserverChild {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            tokio::task::spawn_blocking(move || {
-                let mut signalled = false;
-                while !poll_child(child.as_mut(), &mut signalled) {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-            });
-        }
     }
 }
 
