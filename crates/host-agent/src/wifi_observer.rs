@@ -7,7 +7,7 @@ use crate::{
         WifiReplyFence, tty_identity, wifi_client_start,
     },
     model::{CommittedGeometry, TerminalSize, TerminalTarget},
-    terminal_attachment::{AttachmentSpec, LaunchedAttachment, poll_child, pty_size},
+    terminal_attachment::{AttachmentSpec, LaunchedAttachment, pty_size},
     wifi_listener::RuntimeAdmission,
 };
 use anyhow::{Context, Result, ensure};
@@ -28,13 +28,14 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Context as TaskContext, Poll, Waker},
-    time::Duration,
+    thread,
+    time::{Duration, Instant as MonotonicInstant},
 };
 #[cfg(target_os = "macos")]
 use std::{net::SocketAddr, os::fd::AsRawFd};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{mpsc, oneshot, watch},
+    sync::{Semaphore, SemaphorePermit, mpsc, oneshot, watch},
     task::JoinHandle,
     time::{Instant, sleep_until, timeout_at},
 };
@@ -46,6 +47,9 @@ use wifi_control::{ControlAuthority, ControlPeer, Grant, PeerLifetime};
 
 const PTY_POLL: Duration = Duration::from_millis(5);
 const GRID_POLL: Duration = Duration::from_millis(500);
+const OBSERVER_REAP_BUDGET: Duration = Duration::from_millis(500);
+const MAX_OBSERVER_CHILDREN: usize = 8;
+static OBSERVER_CLEANUP: ObserverCleanup = ObserverCleanup::new(MAX_OBSERVER_CHILDREN);
 
 pub(super) struct InventoryPage {
     pub rows: Vec<ManagedSession>,
@@ -113,26 +117,87 @@ pub(super) struct OpenObserver {
 
 pub(super) struct ObserverPty {
     reader: Box<dyn Read + Send>,
-    child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
+    retirement: Option<ObserverRetirement>,
 }
 
-const _: () = {
-    let _ = AttachmentSpec::launch_observer;
-};
+struct SpawnedObserver<T> {
+    reader: Box<dyn Read + Send>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    client: T,
+}
+
+struct ObserverCleanup {
+    slots: Semaphore,
+    unreaped: Mutex<Vec<UnreapedObserver>>,
+}
+
+impl ObserverCleanup {
+    const fn new(capacity: usize) -> Self {
+        Self {
+            slots: Semaphore::const_new(capacity),
+            unreaped: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+struct UnreapedObserver {
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    _slot: SemaphorePermit<'static>,
+}
+
+struct ObserverRetirement {
+    cleanup: &'static ObserverCleanup,
+    pending: Option<UnreapedObserver>,
+}
+
+impl ObserverRetirement {
+    fn run(mut self) {
+        let deadline = MonotonicInstant::now() + OBSERVER_REAP_BUDGET;
+        let child = &mut self.pending.as_mut().unwrap().child;
+        let mut signalled = false;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    drop(self.pending.take());
+                    return;
+                }
+                _ if MonotonicInstant::now() >= deadline => return,
+                Ok(None) if !signalled => {
+                    signalled = child.kill().is_ok();
+                }
+                _ => {}
+            }
+            thread::sleep(
+                PTY_POLL.min(deadline.saturating_duration_since(MonotonicInstant::now())),
+            );
+        }
+    }
+}
+
+impl Drop for ObserverRetirement {
+    fn drop(&mut self) {
+        if let Some(child) = self.pending.take() {
+            self.cleanup.unreaped.lock().unwrap().push(child);
+        }
+    }
+}
 
 impl ObserverPty {
     pub(super) fn launch(spec: AttachmentSpec) -> Result<(ObserverClient, Self)> {
-        let LaunchedAttachment {
-            reader,
-            master,
-            child,
-            tty,
-        } = spec.launch()?;
-        let pid = child.process_id();
-        let pty = Self {
-            reader,
-            child: Some(child),
-        };
+        let (pty, (pid, master, tty)) = Self::launch_with(&OBSERVER_CLEANUP, || {
+            let LaunchedAttachment {
+                reader,
+                child,
+                master,
+                tty,
+            } = spec.launch()?;
+            let pid = child.process_id();
+            Ok(SpawnedObserver {
+                reader,
+                child,
+                client: (pid, master, tty),
+            })
+        })?;
         let pid = pid
             .filter(|pid| *pid > 0)
             .context("Observer client PID unavailable")?;
@@ -145,6 +210,29 @@ impl ObserverPty {
         };
         Ok((client, pty))
     }
+
+    fn launch_with<T>(
+        cleanup: &'static ObserverCleanup,
+        launch: impl FnOnce() -> Result<SpawnedObserver<T>>,
+    ) -> Result<(Self, T)> {
+        let slot = cleanup
+            .slots
+            .try_acquire()
+            .context("Observer PTY child capacity reached")?;
+        let SpawnedObserver {
+            reader,
+            child,
+            client,
+        } = launch()?;
+        let pty = Self {
+            reader,
+            retirement: Some(ObserverRetirement {
+                cleanup,
+                pending: Some(UnreapedObserver { child, _slot: slot }),
+            }),
+        };
+        Ok((pty, client))
+    }
 }
 
 impl Read for ObserverPty {
@@ -155,13 +243,10 @@ impl Read for ObserverPty {
 
 impl Drop for ObserverPty {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            tokio::task::spawn_blocking(move || {
-                let mut signalled = false;
-                while !poll_child(child.as_mut(), &mut signalled) {
-                    std::thread::sleep(PTY_POLL);
-                }
-            });
+        if let Some(retirement) = self.retirement.take() {
+            let _ = thread::Builder::new()
+                .name("observer-pty-retirement".into())
+                .spawn(move || retirement.run());
         }
     }
 }
@@ -1704,7 +1789,7 @@ pub(super) mod tests {
         reads: Arc<AtomicUsize>,
         eof: Arc<AtomicBool>,
         _attachment: PhoneAttachment,
-        _slave: Box<dyn portable_pty::SlavePty + Send>,
+        _slave: Option<Box<dyn portable_pty::SlavePty + Send>>,
     }
 
     impl Read for FixtureReader {
@@ -1853,6 +1938,25 @@ pub(super) mod tests {
             MacAttachment(self.clone(), receive)
         }
 
+        fn phone_reader(
+            &self,
+            slave: Option<Box<dyn portable_pty::SlavePty + Send>>,
+        ) -> FixtureReader {
+            let (send, receive) = fixture_channel::channel();
+            let mut views = self.0.views.lock().unwrap();
+            let id = views.next_phone;
+            views.next_phone += 1;
+            views.phone.insert(id, send);
+            drop(views);
+            FixtureReader {
+                output: receive,
+                reads: self.0.reads.clone(),
+                eof: self.0.phone_eof.clone(),
+                _attachment: PhoneAttachment(self.clone(), id),
+                _slave: slave,
+            }
+        }
+
         fn emit(&self, target: ManagedTarget, bytes: &[u8]) {
             assert_eq!(target, self.0.target);
             let views = self.0.views.lock().unwrap();
@@ -1955,19 +2059,7 @@ pub(super) mod tests {
                 assert!(!engine.wifi_runtime_lane_available(proof.terminal.runtime_id));
             }
             let pair = portable_pty::native_pty_system().openpty(pty_size(proof.committed.size))?;
-            let (send, receive) = fixture_channel::channel();
-            let mut views = self.0.views.lock().unwrap();
-            let id = views.next_phone;
-            views.next_phone += 1;
-            views.phone.insert(id, send);
-            drop(views);
-            let reader = FixtureReader {
-                output: receive,
-                reads: self.0.reads.clone(),
-                eof: self.0.phone_eof.clone(),
-                _attachment: PhoneAttachment(self.clone(), id),
-                _slave: pair.slave,
-            };
+            let reader = self.phone_reader(Some(pair.slave));
             let tty = pair.master.tty_name().context("Fixture PTY unavailable")?;
             let (pid, start) =
                 if self.0.writer_publication.is_some() || self.0.observer_publication.is_some() {
@@ -2369,6 +2461,145 @@ pub(super) mod tests {
             continuation: None,
             view: None,
         }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum RetirementOutcome {
+        NormalExit,
+        SignalFailure,
+        ReapFailure,
+    }
+
+    #[derive(Debug, Default)]
+    struct RetirementProbe {
+        signals: AtomicUsize,
+        reap_errors: AtomicUsize,
+        dropped: AtomicBool,
+    }
+
+    #[derive(Debug)]
+    struct RetirementChild(RetirementOutcome, Arc<RetirementProbe>);
+
+    impl portable_pty::ChildKiller for RetirementChild {
+        fn kill(&mut self) -> io::Result<()> {
+            self.1.signals.fetch_add(1, Ordering::SeqCst);
+            match self.0 {
+                RetirementOutcome::SignalFailure => Err(ErrorKind::PermissionDenied.into()),
+                _ => Ok(()),
+            }
+        }
+
+        fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+            Box::new(Self(self.0, self.1.clone()))
+        }
+    }
+
+    impl portable_pty::Child for RetirementChild {
+        fn try_wait(&mut self) -> io::Result<Option<portable_pty::ExitStatus>> {
+            if self.1.signals.load(Ordering::SeqCst) == 0 {
+                return Ok(None);
+            }
+            match self.0 {
+                RetirementOutcome::NormalExit => {
+                    Ok(Some(portable_pty::ExitStatus::with_exit_code(0)))
+                }
+                RetirementOutcome::SignalFailure => Ok(None),
+                RetirementOutcome::ReapFailure => {
+                    self.1.reap_errors.fetch_add(1, Ordering::SeqCst);
+                    Err(io::Error::other("fixture reap failure"))
+                }
+            }
+        }
+
+        fn wait(&mut self) -> io::Result<portable_pty::ExitStatus> {
+            panic!("Observer retirement must poll for exit");
+        }
+
+        fn process_id(&self) -> Option<u32> {
+            None
+        }
+    }
+
+    impl Drop for RetirementChild {
+        fn drop(&mut self) {
+            self.1.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn w4_observer_pty_cleanup_bounded() {
+        static CLEANUP: ObserverCleanup = ObserverCleanup::new(2);
+
+        timeout(Duration::from_secs(5), async {
+            let fixture = Fixture::new();
+            let target = fixture.0.target;
+            let runtime = fixture.resolve(target).await.unwrap();
+            let mac = fixture.mac_view(target);
+            let (_live, retired) = watch::channel(());
+            let mut failures = Vec::new();
+            for (index, outcome) in [
+                RetirementOutcome::NormalExit,
+                RetirementOutcome::SignalFailure,
+                RetirementOutcome::ReapFailure,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let probe = Arc::new(RetirementProbe::default());
+                let (pty, ()) = ObserverPty::launch_with(&CLEANUP, || {
+                    Ok(SpawnedObserver {
+                        reader: Box::new(fixture.phone_reader(None)),
+                        child: Box::new(RetirementChild(outcome, probe.clone())),
+                        client: (),
+                    })
+                })
+                .expect("retirement fixture should have an available observer slot");
+                let mut grid =
+                    GridStream::start(runtime.committed, Box::new(pty), retired.clone(), None);
+                fixture.emit(target, b"Runtime redraw");
+                assert_eq!(
+                    grid.output.recv().await.expect("observer redraw").bytes,
+                    b"Runtime redraw"
+                );
+                assert_eq!(mac.1.try_recv().unwrap(), b"Runtime redraw");
+                drop(grid);
+                wait_until(|| fixture.cleanups().len() == index + 1).await;
+                if matches!(outcome, RetirementOutcome::NormalExit) {
+                    wait_until(|| CLEANUP.slots.available_permits() == 2).await;
+                    assert!(probe.dropped.load(Ordering::SeqCst));
+                    assert_eq!(probe.signals.load(Ordering::SeqCst), 1);
+                    assert!(CLEANUP.unreaped.lock().unwrap().is_empty());
+                } else {
+                    failures.push(probe);
+                }
+            }
+
+            let error =
+                ObserverPty::launch_with::<()>(&CLEANUP, || panic!("spawn at observer cap"))
+                    .err()
+                    .expect("observer cap should reject launch");
+            assert_eq!(error.to_string(), "Observer PTY child capacity reached");
+            wait_until(|| CLEANUP.unreaped.lock().unwrap().len() == 2).await;
+            assert_eq!(CLEANUP.slots.available_permits(), 0);
+            assert!(failures[0].signals.load(Ordering::SeqCst) > 0);
+            assert_eq!(failures[1].signals.load(Ordering::SeqCst), 1);
+            assert!(failures[1].reap_errors.load(Ordering::SeqCst) > 0);
+            assert!(
+                failures
+                    .iter()
+                    .all(|probe| !probe.dropped.load(Ordering::SeqCst))
+            );
+            assert_eq!(fixture.cleanups(), [0, 1, 2]);
+            assert!(fixture.resolve(target).await.unwrap().same_target(&runtime));
+            fixture.emit(target, b"Mac View still receives Runtime output");
+            assert_eq!(
+                mac.1.try_recv().unwrap(),
+                b"Mac View still receives Runtime output"
+            );
+            assert_eq!(fixture.0.views.lock().unwrap().mac_cleanups, 0);
+        })
+        .await
+        .expect("observer PTY retirement did not reach a bounded disposition");
     }
 
     #[cfg(target_os = "macos")]
