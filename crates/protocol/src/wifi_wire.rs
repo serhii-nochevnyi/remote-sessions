@@ -1,8 +1,14 @@
 use crate::wifi_keystore::StaticIdentity;
 use snow::{Builder, HandshakeState, TransportState};
-use std::{io, time::Duration};
+use std::{
+    future::poll_fn,
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
     time::{Instant, sleep_until, timeout_at},
 };
 
@@ -815,15 +821,39 @@ async fn write_frame(
     frame: &[u8],
     min: usize,
     max: usize,
+    deadline: Instant,
 ) -> Result<(), WireError> {
     check_length(frame.len(), min, max)?;
-    finish_before(Instant::now() + FRAME_TIMEOUT, async {
-        stream
-            .write_all(&(frame.len() as u16).to_be_bytes())
-            .await?;
-        stream.write_all(frame).await?;
-        stream.flush().await?;
-        Ok(())
+    let deadline = deadline.min(Instant::now() + FRAME_TIMEOUT);
+    let header = (frame.len() as u16).to_be_bytes();
+    finish_before(deadline, async {
+        for mut remaining in [header.as_slice(), frame] {
+            while !remaining.is_empty() {
+                let written = poll_io_before(deadline, |cx| {
+                    Pin::new(&mut *stream).poll_write(cx, remaining)
+                })
+                .await?;
+                if written == 0 {
+                    return Err(WireError::Io);
+                }
+                remaining = &remaining[written..];
+            }
+        }
+        poll_io_before(deadline, |cx| Pin::new(&mut *stream).poll_flush(cx)).await
+    })
+    .await
+}
+
+async fn poll_io_before<T>(
+    deadline: Instant,
+    mut poll_io: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
+) -> Result<T, WireError> {
+    poll_fn(|cx| {
+        // @security: Check before each I/O poll, including when a pending writer wakes.
+        if Instant::now() >= deadline {
+            return Poll::Ready(Err(WireError::Timeout));
+        }
+        poll_io(cx).map(|result| result.map_err(WireError::from))
     })
     .await
 }
@@ -845,16 +875,17 @@ async fn read_handshake(
 async fn write_handshake(
     stream: &mut (impl AsyncWrite + Unpin),
     state: &mut HandshakeState,
+    deadline: Instant,
 ) -> Result<(), WireError> {
     let mut frame = [0; MAX_HANDSHAKE];
     let length = state
         .write_message(&[], &mut frame)
         .map_err(|_| WireError::Noise)?;
-    write_frame(stream, &frame[..length], 1, MAX_HANDSHAKE).await
+    write_frame(stream, &frame[..length], 1, MAX_HANDSHAKE, deadline).await
 }
 
 pub struct Channel<S> {
-    stream: S,
+    stream: Option<S>,
     codec: Codec,
     established: Instant,
     last_received: Instant,
@@ -867,7 +898,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
         role: Role,
         identity: &StaticIdentity,
     ) -> Result<Self, WireError> {
-        let codec = finish_before(Instant::now() + HANDSHAKE_TIMEOUT, async {
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        let codec = finish_before(deadline, async {
             let builder = noise_builder()?
                 .prologue(PROLOGUE)
                 .map_err(|_| WireError::Noise)?
@@ -880,10 +912,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
             .map_err(|_| WireError::Noise)?;
 
             if role == Role::Phone {
-                write_handshake(&mut stream, &mut state).await?;
+                write_handshake(&mut stream, &mut state, deadline).await?;
             }
             read_handshake(&mut stream, &mut state).await?;
-            write_handshake(&mut stream, &mut state).await?;
+            write_handshake(&mut stream, &mut state, deadline).await?;
             if role == Role::Host {
                 read_handshake(&mut stream, &mut state).await?;
             }
@@ -893,7 +925,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
 
         let established = Instant::now();
         Ok(Self {
-            stream,
+            stream: Some(stream),
             codec,
             established,
             last_received: established,
@@ -936,24 +968,40 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
     }
 
     pub async fn send(&mut self, message: Message) -> Result<(), WireError> {
-        finish_before(self.pairing_deadline(), async {
-            let frame = self.codec.seal(message)?;
-            write_frame(&mut self.stream, &frame, TAG_BYTES, MAX_CIPHERTEXT).await
+        self.send_encrypted(self.pairing_deadline(), |codec| codec.seal(message))
+            .await
+    }
+
+    async fn send_encrypted(
+        &mut self,
+        deadline: Instant,
+        seal: impl FnOnce(&mut Codec) -> Result<Vec<u8>, WireError>,
+    ) -> Result<(), WireError> {
+        let stream = self.stream.as_mut().ok_or(WireError::Closed)?;
+        let result = finish_before(deadline, async {
+            let frame = seal(&mut self.codec)?;
+            write_frame(stream, &frame, TAG_BYTES, MAX_CIPHERTEXT, deadline).await
         })
-        .await
+        .await;
+        if result == Err(WireError::Timeout) {
+            // @invariant: A timed-out encrypted frame may have left a partial prefix on the wire.
+            self.stream = None;
+        }
+        result
     }
 
     // @contract: Callers retire the channel after a read or write failure.
     pub async fn next_pairing_message(&mut self) -> Result<Message, WireError> {
         loop {
             let deadline = self.pairing_deadline();
+            let stream = self.stream.as_mut().ok_or(WireError::Closed)?;
             let frame = finish_before(deadline, async {
                 let first = tokio::select! {
                     biased;
                     _ = sleep_until(self.next_ping) => return Ok(None),
-                    first = read_start(&mut self.stream) => first?,
+                    first = read_start(stream) => first?,
                 };
-                read_rest(&mut self.stream, first, TAG_BYTES, MAX_CIPHERTEXT)
+                read_rest(stream, first, TAG_BYTES, MAX_CIPHERTEXT)
                     .await
                     .map(Some)
             })
@@ -990,11 +1038,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
     }
 
     async fn send_active(&mut self, plain: &[u8]) -> Result<(), WireError> {
-        finish_before(self.observer_deadline(), async {
-            let frame = self.codec.encrypt(plain)?;
-            write_frame(&mut self.stream, &frame, TAG_BYTES, MAX_CIPHERTEXT).await
-        })
-        .await
+        self.send_encrypted(self.observer_deadline(), |codec| codec.encrypt(plain))
+            .await
     }
 
     pub async fn next_observer_message(&mut self) -> Result<ObserverMessage, WireError> {
@@ -1015,6 +1060,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
         let mut ready = std::pin::pin!(ready);
         loop {
             let deadline = self.observer_deadline();
+            let stream = self.stream.as_mut().ok_or(WireError::Closed)?;
             let first = tokio::select! {
                 biased;
                 _ = sleep_until(deadline) => return Err(WireError::Timeout),
@@ -1023,12 +1069,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
                     self.next_ping = Instant::now() + HEARTBEAT_INTERVAL;
                     continue;
                 }
-                first = read_start(&mut self.stream) => first?,
+                first = read_start(stream) => first?,
                 event = &mut ready => return Ok(ObserverEvent::Ready(event)),
             };
             let frame = finish_before(
                 deadline,
-                read_rest(&mut self.stream, first, TAG_BYTES, MAX_CIPHERTEXT),
+                read_rest(stream, first, TAG_BYTES, MAX_CIPHERTEXT),
             )
             .await?;
             let plain = self.codec.decrypt(&frame)?;
@@ -1053,6 +1099,7 @@ mod tests {
         store_host_pin,
     };
     use std::cell::{Cell, RefCell};
+    use tokio::io::{AsyncWriteExt, ReadBuf};
 
     #[test]
     fn observer_wire_rejects_malformed_and_oversized_messages() {
@@ -1417,6 +1464,86 @@ mod tests {
         pair_with_capacity(MAX_HANDSHAKE).await
     }
 
+    struct GatedWriter<'a> {
+        capacity: &'a Cell<usize>,
+        accepted: &'a RefCell<Vec<u8>>,
+    }
+
+    impl AsyncRead for GatedWriter<'_> {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for GatedWriter<'_> {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buffer: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut accepted = self.accepted.borrow_mut();
+            let count = buffer.len().min(self.capacity.get() - accepted.len());
+            if count == 0 {
+                return Poll::Pending;
+            }
+            accepted.extend_from_slice(&buffer[..count]);
+            Poll::Ready(Ok(count))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn w4_encrypted_frame_deadline_before_write_poll() {
+        // Exercise both the frame deadline and an earlier pairing approval deadline.
+        for approval_remaining in [APPROVAL_TIMEOUT, FRAME_TIMEOUT / 2] {
+            let (phone, _host) = pair().await;
+            let capacity = Cell::new(3);
+            let accepted = RefCell::new(Vec::new());
+            let mut phone = Channel {
+                stream: Some(GatedWriter {
+                    capacity: &capacity,
+                    accepted: &accepted,
+                }),
+                codec: phone.codec,
+                established: phone.established - (APPROVAL_TIMEOUT - approval_remaining),
+                last_received: phone.last_received,
+                next_ping: phone.next_ping,
+            };
+            let prefix = {
+                let mut send = std::pin::pin!(phone.send(Message::Ping));
+                let mut cx = Context::from_waker(std::task::Waker::noop());
+                assert!(send.as_mut().poll(&mut cx).is_pending());
+                let prefix = accepted.borrow().clone();
+                assert_eq!(prefix.len(), 3);
+                assert_eq!(prefix[..2], ((TAG_BYTES + 2) as u16).to_be_bytes());
+
+                let write_budget = approval_remaining.min(FRAME_TIMEOUT);
+                tokio::time::advance(write_budget + Duration::from_millis(1)).await;
+                // Open the gate before polling the suspended write again.
+                capacity.set(usize::MAX);
+                assert_eq!(
+                    send.as_mut().poll(&mut cx),
+                    Poll::Ready(Err(WireError::Timeout))
+                );
+                prefix
+            };
+            assert!(phone.stream.is_none());
+            assert_eq!(phone.send(Message::Ping).await, Err(WireError::Closed));
+            assert_eq!(*accepted.borrow(), prefix);
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn heartbeat_reply_uses_refreshed_idle_deadline() {
         let (mut phone, mut host) = pair_with_capacity(2 + TAG_BYTES + 2).await;
@@ -1435,8 +1562,9 @@ mod tests {
         tokio::time::advance(Duration::from_secs(2)).await;
 
         let phone_exchange = async {
+            let stream = phone.stream.as_mut().unwrap();
             for expected in [Message::Ping, Message::Pong] {
-                let frame = read_frame(&mut phone.stream, TAG_BYTES, MAX_CIPHERTEXT)
+                let frame = read_frame(stream, TAG_BYTES, MAX_CIPHERTEXT)
                     .await
                     .unwrap();
                 assert_eq!(phone.codec.open(&frame), Ok(expected));
