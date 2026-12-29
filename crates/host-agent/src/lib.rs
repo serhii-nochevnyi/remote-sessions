@@ -6884,9 +6884,44 @@ impl StopAdmission {
 }
 
 #[cfg(target_os = "macos")]
+struct WifiDisableEndpoint {
+    path: PathBuf,
+    identity: model::LocalFileIdentity,
+}
+
+#[cfg(target_os = "macos")]
+impl WifiDisableEndpoint {
+    fn matches(&self, metadata: &fs::Metadata) -> bool {
+        metadata.file_type().is_socket() && installed::file_identity(metadata) == self.identity
+    }
+
+    fn check(&self) -> std::io::Result<()> {
+        let metadata = fs::symlink_metadata(&self.path)?;
+        if !self.matches(&metadata)
+            || metadata.uid() != geteuid().as_raw()
+            || metadata.mode() & 0o777 != 0o600
+        {
+            return Err(std::io::Error::other("Wi-Fi Disable endpoint changed"));
+        }
+        Ok(())
+    }
+
+    async fn watch(&self) -> std::io::Error {
+        let mut interval = tokio::time::interval(Duration::from_millis(100));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            if let Err(error) = self.check() {
+                return error;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 struct WifiDisableSocket {
     listener: UnixListener,
-    path: PathBuf,
+    endpoint: Arc<WifiDisableEndpoint>,
 }
 
 #[cfg(target_os = "macos")]
@@ -6907,11 +6942,19 @@ impl WifiDisableSocket {
                 Ok(_) => anyhow::bail!("Wi-Fi Disable socket is already serving"),
             }
         }
-        let socket = Self {
-            listener: UnixListener::bind(&path)?,
+        let listener = UnixListener::bind(&path)?;
+        let metadata = fs::symlink_metadata(&path)?;
+        ensure!(
+            metadata.file_type().is_socket() && metadata.uid() == geteuid().as_raw(),
+            "Wi-Fi Disable endpoint changed during bind"
+        );
+        let endpoint = Arc::new(WifiDisableEndpoint {
             path,
-        };
-        fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o600))?;
+            identity: installed::file_identity(&metadata),
+        });
+        let socket = Self { listener, endpoint };
+        fs::set_permissions(&socket.endpoint.path, fs::Permissions::from_mode(0o600))?;
+        socket.endpoint.check()?;
         Ok(socket)
     }
 
@@ -6936,10 +6979,7 @@ impl WifiDisableSocket {
             };
             let (mut stream, _) = match accept.await {
                 Ok(connection) => connection,
-                Err(error) => {
-                    owner.lose_disable_ingress();
-                    return error;
-                }
+                Err(error) => return error,
             };
             if !is_same_uid(&stream) {
                 continue;
@@ -6965,7 +7005,11 @@ impl WifiDisableSocket {
 #[cfg(target_os = "macos")]
 impl Drop for WifiDisableSocket {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if fs::symlink_metadata(&self.endpoint.path)
+            .is_ok_and(|metadata| self.endpoint.matches(&metadata))
+        {
+            let _ = fs::remove_file(&self.endpoint.path);
+        }
     }
 }
 
@@ -7009,19 +7053,24 @@ async fn serve_local_with_check_in(
     #[cfg(target_os = "macos")]
     let disable_ingress = wifi_disable.zip(wifi_owner.clone());
     #[cfg(target_os = "macos")]
-    let disable_owner = disable_ingress.as_ref().map(|(_, owner)| owner.clone());
+    if let Some((socket, owner)) = &disable_ingress {
+        owner.open_disable_ingress(socket.endpoint.clone());
+    }
     #[cfg(all(test, target_os = "macos"))]
     let fail_disable_accept = guard.wifi_disable_accept_failure.lock().unwrap().take();
     let serve_disable = async move {
         #[cfg(target_os = "macos")]
         if let Some((socket, owner)) = disable_ingress {
-            let error = socket
-                .serve(
+            let error = tokio::select! {
+                biased;
+                error = socket.endpoint.watch() => error,
+                error = socket.serve(
                     &owner,
                     #[cfg(test)]
                     fail_disable_accept,
-                )
-                .await;
+                ) => error,
+            };
+            owner.lose_disable_ingress();
             drop(socket);
             eprintln!("Wi-Fi Disable socket stopped serving; retiring Wi-Fi: {error}");
         }
@@ -7029,10 +7078,6 @@ async fn serve_local_with_check_in(
     };
     // @invariant: Keep the installed Disable loop across ordinary accepts.
     tokio::pin!(serve_disable);
-    #[cfg(target_os = "macos")]
-    if let Some(owner) = disable_owner {
-        owner.open_disable_ingress();
-    }
     eprintln!("local runtime spike listening; remote execution disabled");
     loop {
         tokio::select! {
