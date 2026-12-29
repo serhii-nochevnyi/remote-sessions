@@ -1583,7 +1583,9 @@ pub(crate) mod tests {
 
     fn fixture() -> (Supervisor<FakePlatform>, WifiAddress) {
         let (supervisor, selection) = closed_ingress_fixture();
-        supervisor.disable_ingress.open(DisableIngressState::Fixture);
+        supervisor
+            .disable_ingress
+            .open(DisableIngressState::Fixture);
         (supervisor, selection)
     }
 
@@ -1818,7 +1820,9 @@ pub(crate) mod tests {
                 bound_endpoint: bound_endpoint.clone(),
             };
             let supervisor = Supervisor::new(platform, catalog.pairing.clone());
-            supervisor.disable_ingress.open(DisableIngressState::Fixture);
+            supervisor
+                .disable_ingress
+                .open(DisableIngressState::Fixture);
             let (requests, receiver) = owner_channel(1, &supervisor);
             let host = fixture_host_identity();
             let exercise = async {
