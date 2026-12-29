@@ -91,6 +91,19 @@ PHONE_COLLECTOR = "remote-sessions.w4-phone-collector.v2"
 PHONE_EXPORT_METHOD = "NSBundle.mainBundle.executableURL + SBProcess.ReadMemory"
 PHONE_EXECUTABLE_LIMIT = 128 * 1024 * 1024
 MAC_STAGES = ("before_restart", "after_restart")
+SOURCE_LIFECYCLE_CHECKS = (
+    "private IPC, single-agent lock and bounded/unknown-request rejection",
+    "real process created through agent; duplicate create rejected",
+    "two ordinary read-only PTY attachments render live output without input/resize authority",
+    "normal detach and SIGKILL client loss preserve process identity and progress",
+    "SIGTERM agent shutdown and launchd restart preserve tmux/runtime identity",
+    "forced launchctl kickstart -k recovers stale IPC and inventory without respawning runtime",
+    "fresh PTY reattachment after service restart displays current output",
+    "stop precondition rejects stale target; explicit stop leaves unrelated runtime alive",
+    "natural CLI exit is retained as exited and never resurrected",
+    "missing tmux service fails closed; agent never starts its own replacement",
+)
+SOURCE_LIFECYCLE_CLEANUP = "Both temporary launchd jobs unloaded; private test directory removed."
 SOURCE_KEYS = ("repository", "pr", "base_ref", "base", "head_ref", "head", "tree", "archive_sha256")
 REVIEW_KEYS = (*SOURCE_KEYS, "artifact_ref", "artifact_sha256")
 TAURI_SOURCE = Path("apps/client/src-tauri")
@@ -1708,9 +1721,38 @@ def validate_codex_attachments(journey, phones, macs, directory, claude_attachme
     validate_final_revocation(field(final, "revocation"), final, macs["codex_enabled"][0], observations)
 
 
+def source_lifecycle_binding(archive_digest, evidence_digest):
+    archive = hexadecimal(archive_digest, 32, "reviewed source archive").hex()
+    evidence = hexadecimal(evidence_digest, 32, "source lifecycle report").hex()
+    binding = f"remote-sessions.w4-source-lifecycle.v1\n{archive}\n{evidence}\n"
+    return hashlib.sha256(binding.encode("ascii")).hexdigest()
+
+
+def validate_source_lifecycle(summary, archive_digest, path, expected_binding_digest):
+    require(path is not None and expected_binding_digest, "Missing retained source lifecycle result or binding digest")
+    exact(summary, "source", "disposable_archive_launchd_tmux")
+    exact(summary, "command", "make check-runtime")
+    exact(summary, "exit", 0)
+    match_hash(field(summary, "archive_sha256"), archive_digest, 32, "source lifecycle archive")
+    try:
+        path = private_path(path, existing=True)
+    except (OSError, ValueError) as error:
+        raise Hold("Missing or non-private retained source lifecycle result") from error
+    data = read_evidence(path)
+    evidence_digest = hashlib.sha256(data).hexdigest()
+    match_hash(source_lifecycle_binding(archive_digest, evidence_digest), expected_binding_digest, 32,
+               "retained source lifecycle binding SHA-256")
+    match_hash(field(summary, "evidence_sha256"), evidence_digest, 32, "source lifecycle report SHA-256")
+    result = decode(data)
+    exact(result, "platform", "darwin")
+    string(field(result, "tmux"), "source lifecycle tmux version", r"tmux (?:next-)?[0-9][0-9A-Za-z.+_-]{0,63}")
+    exact(result, "checks", list(SOURCE_LIFECYCLE_CHECKS))
+    exact(result, "cleanup", SOURCE_LIFECYCLE_CLEANUP)
+
+
 def validate_evidence(report, manifest, device_observations, mac_observations, keychain_observation,
                       mac_capture_directory, phone_capture_directory, phone_candidate, *, phone_receipt_digest,
-                      final_mac_capture_digest):
+                      final_mac_capture_digest, source_lifecycle_report, source_lifecycle_binding_digest):
     verify_phone_candidate(phone_candidate, manifest["phone"])
     exact(report, "schema", 1)
     exact(report, "review", manifest["review"])
@@ -1720,12 +1762,8 @@ def validate_evidence(report, manifest, device_observations, mac_observations, k
     exact(report, "local_network_purpose", PURPOSE)
     passed(report, "foreground_privacy_permission", "listener_disabled_after_each_run",
            "trial_pairing_revoked", "mac_local_use_after_revoke")
-    validation = field(report, "source_lifecycle")
-    exact(validation, "source", "disposable_archive_launchd_tmux")
-    exact(validation, "command", "make check-runtime")
-    exact(validation, "exit", 0)
-    match_hash(field(validation, "archive_sha256"), manifest["review"]["archive_sha256"], 32, "source lifecycle archive")
-    hexadecimal(field(validation, "evidence_sha256"), 32, "separate source lifecycle evidence")
+    validate_source_lifecycle(field(report, "source_lifecycle"), manifest["review"]["archive_sha256"],
+                              source_lifecycle_report, source_lifecycle_binding_digest)
     helper = field(report, "signed_helper")
     validated_signing(helper, HELPER)
     exact(helper, "team", manifest["mac"]["review_helper"]["team"])
@@ -2996,6 +3034,15 @@ def evidence_fixture(artifact, *, phone_candidate=None):
     return manifest, report, mac_observations
 
 
+def retain_fixture_source_lifecycle(root, manifest, report):
+    path = root.resolve() / "source-lifecycle.json"
+    digest = write_private(path, {"platform": "darwin", "tmux": "tmux 3.8",
+                                  "checks": list(SOURCE_LIFECYCLE_CHECKS), "cleanup": SOURCE_LIFECYCLE_CLEANUP})
+    report["source_lifecycle"]["evidence_sha256"] = digest
+    return {"source_lifecycle_report": path,
+            "source_lifecycle_binding_digest": source_lifecycle_binding(manifest["review"]["archive_sha256"], digest)}
+
+
 def retain_fixture_mac_captures(directory, observations, stages=MAC_CAPTURE_ORDER, *, before_seal=None,
                                 before_capture=None, after_capture=None):
     directory.mkdir(mode=0o700, exist_ok=True)
@@ -3336,11 +3383,12 @@ def self_test_evidence():
         phone_captures = captures
         devices, phone_digests, final_mac_digest = retain_fixture_attachment_trial(
             captures, manifest, report, mac_samples)
+        lifecycle = retain_fixture_source_lifecycle(root, manifest, report)
 
         def validate(owner_report, candidate, phone, mac, observation=observation_path, directory=captures):
             validate_evidence(owner_report, candidate, phone, mac, observation, directory, phone_captures,
                               phone_candidate, phone_receipt_digest=phone_digests["codex"],
-                              final_mac_capture_digest=final_mac_digest)
+                              final_mac_capture_digest=final_mac_digest, **lifecycle)
 
         validate(report, retained, devices, mac_samples)
         assert_holds(lambda: validate(report, retained, devices, mac_samples, directory=root))
@@ -3654,7 +3702,94 @@ def self_test_evidence():
     print("W4 Wi-Fi trial evidence self-test: PASS")
 
 
+def fixture_grader_args(root, mac, manifest, report, phones, mac_samples, directory, phone_digest, final_mac_digest):
+    manifest_path = root / "candidate.json"
+    manifest_digest = write_private(manifest_path, manifest)
+    report_path = root / "report.json"
+    phones_path = root / "phones.json"
+    macs_path = root / "macs.json"
+    write_private(report_path, report)
+    write_private(phones_path, phones)
+    write_private(macs_path, mac_samples)
+    return ["w4_wifi_trial.py", "--validate-evidence", str(report_path),
+            "--candidate-manifest", str(manifest_path), "--mac-candidate", str(mac),
+            "--expected-candidate-manifest-sha256", manifest_digest,
+            "--device-observations", str(phones_path), "--phone-capture-dir", str(directory),
+            "--expected-phone-receipt-sha256", phone_digest,
+            "--mac-service-observations", str(macs_path), "--mac-capture-dir", str(directory),
+            "--expected-final-mac-capture-sha256", final_mac_digest,
+            "--keychain-denial-observation", str(directory / KEYCHAIN_OBSERVATION_FILE)]
+
+
 class TrialTests(unittest.TestCase):
+    def test_retained_source_lifecycle_requires_authenticated_result(self):
+        with tempfile.TemporaryDirectory(prefix="w4-retained-source-lifecycle-") as scratch:
+            root = Path(scratch).resolve()
+            mac = root / "mac.zip"
+            mac.write_bytes(b"fixture Mac candidate")
+            candidate = root / "phone.ipa"
+            manifest, report, mac_samples = evidence_fixture(mac, phone_candidate=candidate)
+            directory = root / "captures"
+            phones, digests, final_mac_digest = retain_fixture_attachment_trial(directory, manifest, report, mac_samples)
+            lifecycle = retain_fixture_source_lifecycle(root, manifest, report)
+            path = lifecycle["source_lifecycle_report"]
+            archive = manifest["review"]["archive_sha256"]
+            digest = report["source_lifecycle"]["evidence_sha256"]
+            pin = lifecycle["source_lifecycle_binding_digest"]
+            argv = fixture_grader_args(root, mac, manifest, report, phones, mac_samples, directory,
+                                       digests["codex"], final_mac_digest)
+            argv += ["--phone-candidate", str(candidate)]
+            report_path = root / "report.json"
+            report_arg = ("--source-lifecycle-report", str(path))
+            pin_arg = ("--expected-source-lifecycle-binding-sha256", pin)
+
+            def grade(*args):
+                with patch.object(sys, "argv", [*argv, *args]), patch("builtins.print") as message:
+                    result = main()
+                return result, message.call_args.args[0]
+
+            self.assertEqual(grade(*report_arg, *pin_arg), (0, "W4 Wi-Fi trial evidence: PASS"))
+            for args in (report_arg, pin_arg):
+                with self.subTest(args=args):
+                    self.assertEqual(grade(*args),
+                                     (2, "W4 Wi-Fi trial HOLD (Missing retained source lifecycle result or binding digest)"))
+            for replacement in (None, path.with_name(path.name + ".original")):
+                with self.subTest(replacement=replacement), replace_fixture_evidence(path, replacement):
+                    self.assertEqual(grade(*report_arg, *pin_arg),
+                                     (2, "W4 Wi-Fi trial HOLD (Missing or non-private retained source lifecycle result)"))
+            stale = source_lifecycle_binding("0" * 64, digest)
+            mismatch = (2, "W4 Wi-Fi trial HOLD (retained source lifecycle binding SHA-256 mismatch)")
+            self.assertEqual(grade(*report_arg, pin_arg[0], stale), mismatch)
+
+            for key, wrong, message in (("archive_sha256", "0" * 64, "source lifecycle archive mismatch"),
+                                        ("evidence_sha256", "0" * 64, "source lifecycle report SHA-256 mismatch"),
+                                        ("exit", 1, "exit mismatch")):
+                changed = {**report, "source_lifecycle": {**report["source_lifecycle"], key: wrong}}
+                with (self.subTest(summary_field=key),
+                      replace_fixture_evidence(report_path, json.dumps(changed).encode())):
+                    self.assertEqual(grade(*report_arg, *pin_arg), (2, f"W4 Wi-Fi trial HOLD ({message})"))
+
+            edited = path.read_bytes() + b"\n"
+            changed = {**report, "source_lifecycle": {**report["source_lifecycle"],
+                                                     "evidence_sha256": hashlib.sha256(edited).hexdigest()}}
+            with (replace_fixture_evidence(path, edited),
+                  replace_fixture_evidence(report_path, json.dumps(changed).encode())):
+                self.assertEqual(grade(*report_arg, *pin_arg), mismatch)
+
+            outcome = load(path)
+            for key, wrong, message in (("platform", "linux", "platform mismatch"),
+                                        ("tmux", "tmux unavailable", "Invalid source lifecycle tmux version"),
+                                        ("checks", outcome["checks"][:-1], "checks mismatch"),
+                                        ("cleanup", "Cleanup failed", "cleanup mismatch")):
+                edited = json.dumps({**outcome, key: wrong}).encode()
+                edited_digest = hashlib.sha256(edited).hexdigest()
+                changed = {**report, "source_lifecycle": {**report["source_lifecycle"], "evidence_sha256": edited_digest}}
+                with (self.subTest(result_field=key), replace_fixture_evidence(path, edited),
+                      replace_fixture_evidence(report_path, json.dumps(changed).encode())):
+                    self.assertEqual(grade(*report_arg, pin_arg[0], source_lifecycle_binding(archive, edited_digest)),
+                                     (2, f"W4 Wi-Fi trial HOLD ({message})"))
+            self.assertEqual(grade(*report_arg, *pin_arg), (0, "W4 Wi-Fi trial evidence: PASS"))
+
     def test_physical_grading_requires_retained_ipa(self):
         branches = (((), "devicectl device info apps arm64"),
                     (PHONE_STAGES, "LLDB SBProcess.ReadMemory + codesign arm64"))
@@ -3665,8 +3800,6 @@ class TrialTests(unittest.TestCase):
                 mac.write_bytes(b"fixture Mac candidate")
                 candidate = root / "phone.ipa"
                 manifest, report, mac_samples = evidence_fixture(mac, phone_candidate=candidate)
-                manifest_path = root / "candidate.json"
-                manifest_digest = write_private(manifest_path, manifest)
                 directory = root / "captures"
                 phone = manifest["phone"]
                 signature = {key: phone[key] for key in ("identifier", "team", "cdhash")}
@@ -3675,20 +3808,11 @@ class TrialTests(unittest.TestCase):
                         directory, manifest, report, mac_samples, lldb_stages=lldb_stages, candidate=candidate)
                     self.assertEqual([capture["signature_method"] for capture in phones],
                                      [method] * len(PHONE_STAGES))
-                    report_path = root / "report.json"
-                    phones_path = root / "phones.json"
-                    macs_path = root / "macs.json"
-                    write_private(report_path, report)
-                    write_private(phones_path, phones)
-                    write_private(macs_path, mac_samples)
-                    argv = ["w4_wifi_trial.py", "--validate-evidence", str(report_path),
-                            "--candidate-manifest", str(manifest_path), "--mac-candidate", str(mac),
-                            "--expected-candidate-manifest-sha256", manifest_digest,
-                            "--device-observations", str(phones_path), "--phone-capture-dir", str(directory),
-                            "--expected-phone-receipt-sha256", digests["codex"],
-                            "--mac-service-observations", str(macs_path), "--mac-capture-dir", str(directory),
-                            "--expected-final-mac-capture-sha256", final_mac_digest,
-                            "--keychain-denial-observation", str(directory / KEYCHAIN_OBSERVATION_FILE)]
+                    lifecycle = retain_fixture_source_lifecycle(root, manifest, report)
+                    argv = fixture_grader_args(root, mac, manifest, report, phones, mac_samples, directory,
+                                               digests["codex"], final_mac_digest)
+                    argv += ["--source-lifecycle-report", str(lifecycle["source_lifecycle_report"]),
+                             "--expected-source-lifecycle-binding-sha256", lifecycle["source_lifecycle_binding_digest"]]
 
                     def grade(*ipa_args):
                         with patch.object(sys, "argv", [*argv, *ipa_args]), patch("builtins.print") as message:
@@ -3718,11 +3842,12 @@ class TrialTests(unittest.TestCase):
             manifest, report, mac_samples = evidence_fixture(artifact, phone_candidate=phone_candidate)
             directory = root / "captures"
             phones, digests, final_digest = retain_fixture_attachment_trial(directory, manifest, report, mac_samples)
+            lifecycle = retain_fixture_source_lifecycle(root, manifest, report)
 
             def grade(samples=mac_samples, anchor=final_digest, owner_report=report):
                 validate_evidence(owner_report, manifest, phones, samples, directory / KEYCHAIN_OBSERVATION_FILE,
                                   directory, directory, phone_candidate, phone_receipt_digest=digests["codex"],
-                                  final_mac_capture_digest=anchor)
+                                  final_mac_capture_digest=anchor, **lifecycle)
 
             grade()
             initial_path, reconnect_path = (attachment_path(directory, stage)
@@ -3845,6 +3970,7 @@ class TrialTests(unittest.TestCase):
             manifest, report, mac_samples = evidence_fixture(artifact, phone_candidate=phone_candidate)
             directory = root / "captures"
             phones, digests, final_digest = retain_fixture_attachment_trial(directory, manifest, report, mac_samples)
+            lifecycle = retain_fixture_source_lifecycle(root, manifest, report)
             final_path = mac_capture_path(directory, "codex_disabled")
             final = mac_samples["binds"][-1]
             revocation = final["revocation"]
@@ -3852,7 +3978,7 @@ class TrialTests(unittest.TestCase):
             def grade(samples=mac_samples, anchor=final_digest):
                 validate_evidence(report, manifest, phones, samples, directory / KEYCHAIN_OBSERVATION_FILE,
                                   directory, directory, phone_candidate, phone_receipt_digest=digests["codex"],
-                                  final_mac_capture_digest=anchor)
+                                  final_mac_capture_digest=anchor, **lifecycle)
 
             grade()
             self.assertEqual(revocation["approved_phone_id"], "a" * 32)
@@ -3945,6 +4071,7 @@ class TrialTests(unittest.TestCase):
             manifest, report, mac_samples = evidence_fixture(artifact, phone_candidate=phone_candidate)
             directory = root / "captures"
             phones, digests, _ = retain_fixture_attachment_trial(directory, manifest, report, mac_samples)
+            lifecycle = retain_fixture_source_lifecycle(root, manifest, report)
             final_path = mac_capture_path(directory, "codex_disabled")
             status_keys = ("owner_status", "owner_status_recheck")
             retried = deepcopy(mac_samples["binds"][-1])
@@ -3955,7 +4082,7 @@ class TrialTests(unittest.TestCase):
                 samples = {**mac_samples, "binds": [*mac_samples["binds"][:-1], sample]}
                 validate_evidence(report, manifest, phones, samples, directory / KEYCHAIN_OBSERVATION_FILE,
                                   directory, directory, phone_candidate, phone_receipt_digest=digests["codex"],
-                                  final_mac_capture_digest=digest)
+                                  final_mac_capture_digest=digest, **lifecycle)
 
             with replace_fixture_evidence(final_path, None):
                 digest = collect_fixture_final_disable(directory, manifest, retried)
@@ -4012,13 +4139,14 @@ class TrialTests(unittest.TestCase):
             directory = root / "captures"
             phones, phone_digests, final_mac_digest = retain_fixture_attachment_trial(
                 directory, manifest, report, mac_samples)
+            lifecycle = retain_fixture_source_lifecycle(root, manifest, report)
             denial = directory / KEYCHAIN_OBSERVATION_FILE
             final_path = mac_capture_path(directory, "codex_disabled")
 
             def grade(samples=mac_samples, expected=final_mac_digest):
                 validate_evidence(report, manifest, phones, samples, denial, directory, directory,
                                   phone_candidate, phone_receipt_digest=phone_digests["codex"],
-                                  final_mac_capture_digest=expected)
+                                  final_mac_capture_digest=expected, **lifecycle)
 
             grade()
             digest_label = "Independently retained final Mac capture SHA-256"
@@ -4174,12 +4302,13 @@ class TrialTests(unittest.TestCase):
             trial = root / "trial"
             devices, phone_digests, final_mac_digest = retain_fixture_attachment_trial(
                 trial, manifest, report, mac_samples)
+            lifecycle = retain_fixture_source_lifecycle(root, manifest, report)
             path = trial / KEYCHAIN_OBSERVATION_FILE
 
             def grade():
                 validate_evidence(report, manifest, devices, mac_samples, path, trial, trial,
                                   phone_candidate, phone_receipt_digest=phone_digests["codex"],
-                                  final_mac_capture_digest=final_mac_digest)
+                                  final_mac_capture_digest=final_mac_digest, **lifecycle)
 
             grade()
             with (replace_fixture_evidence(path, None),
@@ -4198,9 +4327,10 @@ class TrialTests(unittest.TestCase):
             manifest, report, mac_samples = evidence_fixture(artifact, phone_candidate=phone_candidate)
             directory = root / "captures"
             phones, digests, final_mac_digest = retain_fixture_attachment_trial(directory, manifest, report, mac_samples)
+            lifecycle = retain_fixture_source_lifecycle(root, manifest, report)
             validate_evidence(report, manifest, phones, mac_samples, directory / KEYCHAIN_OBSERVATION_FILE,
                               directory, directory, phone_candidate, phone_receipt_digest=digests["codex"],
-                              final_mac_capture_digest=final_mac_digest)
+                              final_mac_capture_digest=final_mac_digest, **lifecycle)
 
             macs = validate_mac_samples(mac_samples, manifest["mac"], report, directory,
                                         final_capture_digest=final_mac_digest)
@@ -4342,12 +4472,13 @@ class TrialTests(unittest.TestCase):
             directory = root / "captures"
             phones, phone_digests, final_mac_digest = retain_fixture_attachment_trial(
                 directory, manifest, report, mac_samples)
+            lifecycle = retain_fixture_source_lifecycle(root, manifest, report)
             denial = directory / KEYCHAIN_OBSERVATION_FILE
 
             def validate(owner_report=report):
                 validate_evidence(owner_report, manifest, phones, mac_samples, denial, directory, directory,
                                   phone_candidate, phone_receipt_digest=phone_digests["codex"],
-                                  final_mac_capture_digest=final_mac_digest)
+                                  final_mac_capture_digest=final_mac_digest, **lifecycle)
 
             validate()
             for stage in ATTACHMENT_STAGES:
@@ -4943,11 +5074,12 @@ class TrialTests(unittest.TestCase):
                 devices, digests, final_mac_digest = retain_fixture_attachment_trial(
                     directory, manifest, report, mac_samples, lldb_stages=("after_relaunch", "codex"),
                     candidate=candidate)
+                lifecycle = retain_fixture_source_lifecycle(root, manifest, report)
 
                 def validate(observations=devices, expected=digests["codex"]):
                     validate_evidence(report, manifest, observations, mac_samples, denial, directory, directory,
                                       candidate, phone_receipt_digest=expected,
-                                      final_mac_capture_digest=final_mac_digest)
+                                      final_mac_capture_digest=final_mac_digest, **lifecycle)
 
                 validate()
                 self.assertEqual(verify.call_count, 4)
@@ -5553,6 +5685,10 @@ def main():
     parser.add_argument("--mac-candidate", type=Path)
     parser.add_argument("--phone-candidate", type=Path,
                         help="retained signed iPhone IPA required for physical grading and LLDB verification")
+    parser.add_argument("--source-lifecycle-report", type=Path,
+                        help="original private JSON report produced by the reviewed archive's runtime check")
+    parser.add_argument("--expected-source-lifecycle-binding-sha256",
+                        help="independently retained digest binding the reviewed archive and its runtime report")
     parser.add_argument("--mac-service-observations", type=Path)
     parser.add_argument("--mac-capture-dir", type=Path,
                         help="private directory containing original mac-<stage>.json collector outputs")
@@ -5592,7 +5728,9 @@ def main():
                                   args.mac_capture_dir or args.mac_service_observations.parent,
                                   args.phone_capture_dir, args.phone_candidate,
                                   phone_receipt_digest=args.expected_phone_receipt_sha256,
-                                  final_mac_capture_digest=args.expected_final_mac_capture_sha256)
+                                  final_mac_capture_digest=args.expected_final_mac_capture_sha256,
+                                  source_lifecycle_report=args.source_lifecycle_report,
+                                  source_lifecycle_binding_digest=args.expected_source_lifecycle_binding_sha256)
                 print("W4 Wi-Fi trial evidence: PASS")
             elif args.capture_mac:
                 require(args.installed_mac and args.observation_output, "Missing installed Mac or capture path")
