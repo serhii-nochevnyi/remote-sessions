@@ -334,21 +334,76 @@ struct ResizeLane {
 pub(super) struct WifiGridPublication {
     generation: u64,
     proof: Option<(TerminalTarget, ServerGeneration, CommittedGeometry)>,
-    pending_resize: Option<CommittedGeometry>,
+    pending_resize: Option<PendingWifiResize>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+struct PendingWifiResize {
+    before: GeometryReadback,
+    requested: CommittedGeometry,
+    awaiting_successor: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl PendingWifiResize {
+    fn observed_commit(&self, read: &GeometryReadback) -> bool {
+        read.committed == self.requested || read.committed.revision > self.requested.revision
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
 impl WifiGridPublication {
-    fn begin_resize(&mut self, committed: CommittedGeometry) -> Option<CommittedGeometry> {
+    fn begin_resize(
+        &mut self,
+        before: &GeometryReadback,
+        requested: CommittedGeometry,
+    ) -> Option<PendingWifiResize> {
         self.generation += 1;
         self.proof = None;
-        self.pending_resize.replace(committed)
+        self.pending_resize.replace(PendingWifiResize {
+            before: before.clone(),
+            requested,
+            awaiting_successor: false,
+        })
+    }
+
+    fn begin_writer_epoch(&mut self) {
+        self.generation += 1;
+        if let Some(pending) = &mut self.pending_resize {
+            pending.awaiting_successor = true;
+        }
+    }
+
+    fn publish_writer_successor(
+        &mut self,
+        successor: ResizeEpoch,
+        read: &GeometryReadback,
+    ) -> Result<()> {
+        ensure!(
+            read.epoch == Some(successor),
+            "Observer writer is unconfirmed"
+        );
+        if let Some(pending) = &self.pending_resize {
+            ensure!(
+                pending.awaiting_successor
+                    && Some(successor) != pending.before.epoch
+                    && read.same_pane(&pending.before)
+                    && (read.committed == pending.before.committed
+                        || pending.observed_commit(read)),
+                "Observer resize recovery is unconfirmed"
+            );
+            self.pending_resize = None;
+        }
+        self.publish(read)
     }
 
     fn publish(&mut self, read: &GeometryReadback) -> Result<()> {
         ensure!(
-            self.pending_resize.is_none_or(|pending| {
-                read.committed == pending || read.committed.revision > pending.revision
+            self.pending_resize.as_ref().is_none_or(|pending| {
+                !pending.awaiting_successor
+                    && read.epoch == pending.before.epoch
+                    && read.same_pane(&pending.before)
+                    && pending.observed_commit(read)
             }),
             "Observer resize has not settled"
         );
@@ -4196,6 +4251,11 @@ impl Engine {
                     fence.lane.clone()
                 }
             };
+            if guard.confirmed.as_ref().is_some_and(|(target, epoch)| {
+                *target == read.target && Some(*epoch) != read.epoch
+            }) {
+                read = self.wifi_history_geometry(&record).await?;
+            }
             if !self
                 .sample_wifi_client(client, &read.target, read.server, Some(read.committed))
                 .await?
@@ -7440,6 +7500,8 @@ impl Engine {
             agent: self.agent_epoch,
             owner: Uuid::new_v4(),
         };
+        #[cfg(any(target_os = "macos", test))]
+        lane.wifi_publication.lock().unwrap().begin_writer_epoch();
         let after = self.rotate_epoch_checked(&read, epoch, check).await?;
         let (provider_read, provider) = self.sample_provider(&after).await;
         let native = terminal.is_some();
@@ -7458,9 +7520,13 @@ impl Engine {
         )
         .await?;
         self.expire_writer(runtime_id, token, &lock);
+        lane.confirmed = Some((after.target.clone(), epoch));
         #[cfg(any(target_os = "macos", test))]
-        let _ = lane.wifi_publication.lock().unwrap().publish(&after);
-        lane.confirmed = Some((after.target, epoch));
+        let _ = lane
+            .wifi_publication
+            .lock()
+            .unwrap()
+            .publish_writer_successor(epoch, &after);
         lane.reconcile = false;
         if native {
             Ok(Response::TerminalControl { token, epoch })
@@ -7594,7 +7660,7 @@ impl Engine {
             .wifi_publication
             .lock()
             .unwrap()
-            .begin_resize(committed);
+            .begin_resize(&read, committed);
         let resize = match self.commit_geometry(&read, committed).await {
             Ok(Some(after)) => {
                 #[cfg(any(target_os = "macos", test))]
@@ -9276,6 +9342,149 @@ pub(super) mod tests {
             .unwrap();
 
         (temp, catalog)
+    }
+
+    #[tokio::test]
+    async fn w4_grid_writer_recovery() {
+        use remote_sessions_protocol::wifi_wire::{ManagedState, ManagedTarget};
+        use std::sync::atomic::Ordering;
+
+        for outcome in [
+            WifiResizeFixture::DelayedReadback,
+            WifiResizeFixture::UncertainReadback,
+        ] {
+            let session = Uuid::new_v4();
+            let runtime = Uuid::new_v4();
+            let server = ServerGeneration {
+                pid: 19,
+                start: 20,
+                token: Uuid::new_v4(),
+            };
+            let target = TerminalTarget {
+                runtime_id: runtime,
+                generation: server.token,
+                session: "$1".into(),
+                window: "@2".into(),
+                pane: "%3".into(),
+                pid: 21,
+                process_start: 22,
+            };
+            let managed = ManagedTarget {
+                session_id: session.into_bytes(),
+                runtime_id: runtime.into_bytes(),
+            };
+            let initial = CommittedGeometry {
+                size: TerminalSize { cols: 80, rows: 24 },
+                revision: 0,
+                intent: None,
+            };
+            let (_temp, catalog) = wifi_history_catalog_fixture(session, &target, server).await;
+            let reject_readback = Arc::new(AtomicBool::new(false));
+            let engine = Engine::new("unused-tmux".into(), "unused-socket".into())
+                .with_wifi_observer_fixture(&ProvenObserver {
+                    terminal: target.clone(),
+                    server,
+                    committed: initial,
+                })
+                .with_wifi_grant_geometry_sample({
+                    let reject_readback = reject_readback.clone();
+                    move |_, server| {
+                        if reject_readback.swap(false, Ordering::SeqCst) {
+                            server.start += 1;
+                        }
+                    }
+                });
+            let terminal = engine.wifi_terminal_view(&target, Uuid::new_v4());
+            let acquire = || engine.acquire_terminal(runtime, Some(terminal.clone()), None, None);
+            let Response::TerminalControl { token, epoch } = acquire().await.unwrap() else {
+                panic!("initial writer unavailable");
+            };
+            let mut inventory = engine.wifi_inventory(&catalog, None).await.unwrap();
+            let stale = inventory.fences.pop().unwrap().into_reply_fence();
+            assert!(stale.admit().is_some());
+
+            engine.set_wifi_resize_fixture(outcome);
+            let size = TerminalSize { cols: 90, rows: 27 };
+            let Response::Resize {
+                resize: ResizeResult::Uncertain { intent, .. },
+            } = engine
+                .resize_terminal(terminal.clone(), token, 0, size, None, None)
+                .await
+                .unwrap()
+            else {
+                panic!("resize must require recovery");
+            };
+            assert_eq!(intent.epoch, epoch);
+            let expected = if matches!(outcome, WifiResizeFixture::UncertainReadback) {
+                CommittedGeometry {
+                    size,
+                    revision: 1,
+                    intent: Some(intent),
+                }
+            } else {
+                initial
+            };
+            let predecessor = engine.scoped_geometry(&terminal).await.unwrap();
+            assert_eq!(predecessor.epoch, Some(epoch));
+            assert_eq!(predecessor.committed, expected);
+            reject_readback.store(true, Ordering::SeqCst);
+            assert!(acquire().await.is_err());
+            let unconfirmed = engine.scoped_geometry(&terminal).await.unwrap();
+            assert_ne!(unconfirmed.epoch, Some(epoch));
+            let before_recovery = {
+                let mut publication = stale.publication.lock().unwrap();
+                assert!(publication.publish(&predecessor).is_err());
+                assert!(publication.publish(&unconfirmed).is_err());
+                assert!(publication.pending_resize.is_some());
+                assert!(publication.proof.is_none());
+                publication.generation
+            };
+            let unavailable = engine.wifi_inventory(&catalog, None).await.unwrap();
+            assert_eq!(unavailable.rows[0].state, ManagedState::Unavailable);
+            assert!(unavailable.fences.is_empty());
+            assert!(stale.admit().is_none());
+
+            let Response::TerminalControl {
+                token: recovered_token,
+                epoch: successor,
+            } = acquire().await.unwrap()
+            else {
+                panic!("recovered writer unavailable");
+            };
+            assert_ne!(successor, epoch);
+            assert_ne!(Some(successor), unconfirmed.epoch);
+            assert_ne!(recovered_token, token);
+
+            let mut fresh = engine.wifi_inventory(&catalog, None).await.unwrap();
+            assert_eq!(fresh.rows[0].state, ManagedState::Running);
+            assert_eq!(fresh.rows[0].session_id, managed.session_id);
+            assert_eq!(fresh.rows[0].runtime_id, Some(managed.runtime_id));
+            let fence = fresh.fences.pop().unwrap().into_reply_fence();
+            assert!(fence.expected_generation > before_recovery);
+            {
+                let publication = fence.admit().unwrap();
+                assert_eq!(publication.proof, Some((target.clone(), server, expected)));
+            }
+            assert!(stale.admit().is_none());
+
+            let observer = engine
+                .wifi_observer_target(&catalog, managed, None)
+                .await
+                .unwrap();
+            assert_eq!(observer.terminal, target);
+            assert_eq!(observer.server, server);
+            assert_eq!(observer.committed, expected);
+            let lane = engine.lane(runtime);
+            let lane = lane.lock().await;
+            let view = engine
+                .writer_geometry(&lane, runtime, recovered_token)
+                .await
+                .unwrap()
+                .status(terminal.clone(), None);
+            assert_eq!(view.terminal, terminal);
+            assert_eq!(view.epoch, Some(successor));
+            assert_eq!(view.committed, expected);
+        }
     }
 
     #[tokio::test]
