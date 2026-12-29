@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 import errno
 import fcntl
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -32,13 +33,13 @@ import uuid
 
 if __package__:
     from .build_installed_mac import (APP, bundle_executable, package_reviewed_assets, private_path,
-                                      reviewed_entries, sha256, stage, validate_bundle, write_private)
+                                      reviewed_entries, sha256, stage, tree_digest, validate_bundle, write_private)
 else:
 # @contract: isolated Python omits the script directory; the release kit owns this sibling.
     if sys.flags.isolated:
         sys.path.append(str(Path(__file__).absolute().parent))
     from build_installed_mac import (APP, bundle_executable, package_reviewed_assets, private_path,
-                                     reviewed_entries, sha256, stage, validate_bundle, write_private)
+                                     reviewed_entries, sha256, stage, tree_digest, validate_bundle, write_private)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -92,6 +93,11 @@ PHONE_EXECUTABLE_LIMIT = 128 * 1024 * 1024
 MAC_STAGES = ("before_restart", "after_restart")
 SOURCE_KEYS = ("repository", "pr", "base_ref", "base", "head_ref", "head", "tree", "archive_sha256")
 REVIEW_KEYS = (*SOURCE_KEYS, "artifact_ref", "artifact_sha256")
+TAURI_SOURCE = Path("apps/client/src-tauri")
+TAURI_CONFIG_SOURCE = TAURI_SOURCE / "tauri.conf.json"
+GENERATED_SOURCE_DIRS = {Path("node_modules"), Path("apps/client/node_modules"), Path("apps/client/dist"),
+                         TAURI_SOURCE / "gen/schemas", TAURI_SOURCE / "gen/apple"}
+GENERATED_SOURCE_FILE = Path("apps/client/tsconfig.node.tsbuildinfo")
 RELEASE_AUTHORIZATION_SCHEMA = "remote-sessions.w4-release-authorization.v1"
 RELEASE_AUTHORIZATION_KEYS = {"schema", "review", "reviewer_id", "approval_id", "approval_body_sha256", "expires_at"}
 RELEASE_AUTHORIZATION_LIMIT = 16 * 1024
@@ -483,6 +489,84 @@ def live_source(worktree, tools):
     return source, graph, archive, w3_commit
 
 
+def single_regular_file(metadata):
+    return stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1
+
+
+class ReleaseSource:
+    def __init__(self, scratch, archive, archive_sha256):
+        self.root = scratch / "source"
+        self.archive = scratch / "source.tar"
+        self.archive_sha256 = archive_sha256
+        self.phone_config_sha256 = None
+        self._files = {}
+        self._directories = {Path(".")}
+        match_hash(hashlib.sha256(archive).hexdigest(), archive_sha256, 32, "reviewed source archive")
+        self.archive.write_bytes(archive)
+        self.root.mkdir(mode=0o700)
+        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
+            for entry in tar.getmembers():
+                path = Path(entry.name)
+                require(path.parts and path.as_posix() == entry.name and not path.is_absolute()
+                        and ".." not in path.parts and path not in self._files and path not in self._directories,
+                        f"Invalid reviewed source path: {entry.name}")
+                require(path != GENERATED_SOURCE_FILE
+                        and not any(directory == path or directory in path.parents for directory in GENERATED_SOURCE_DIRS),
+                        f"Reviewed archive contains a generated build path: {path}")
+                if entry.isdir():
+                    self._directories.add(path)
+                else:
+                    require(entry.isfile(), f"Unsupported reviewed source entry: {path}")
+                    with tar.extractfile(entry) as stream:
+                        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    self._files[path] = (bool(entry.mode & stat.S_IXUSR), digest)
+            tar.extractall(self.root, filter="data")
+        self.verify()
+
+    def verify(self):
+        require(single_regular_file(self.archive.lstat()), "Invalid staged source archive")
+        match_hash(sha256(self.archive), self.archive_sha256, 32, "staged source archive")
+        files = self._files.copy()
+        directories = self._directories.copy()
+        if self.phone_config_sha256 is not None:
+            executable, _ = files[TAURI_CONFIG_SOURCE]
+            files[TAURI_CONFIG_SOURCE] = (executable, self.phone_config_sha256)
+
+        def verify_entry(path):
+            relative = path.relative_to(self.root)
+            metadata = path.lstat()
+            if relative in GENERATED_SOURCE_DIRS:
+                require(stat.S_ISDIR(metadata.st_mode), f"Invalid generated build directory: {relative}")
+            elif relative == GENERATED_SOURCE_FILE:
+                require(single_regular_file(metadata), f"Invalid generated build file: {relative}")
+            elif relative in directories or relative == TAURI_SOURCE / "gen":
+                require(stat.S_ISDIR(metadata.st_mode), f"Staged source changed: {relative}")
+                directories.discard(relative)
+                for child in path.iterdir():
+                    verify_entry(child)
+            else:
+                require(relative in files and single_regular_file(metadata), f"Staged source changed: {relative}")
+                executable, digest = files.pop(relative)
+                require(bool(metadata.st_mode & stat.S_IXUSR) == executable and sha256(path) == digest,
+                        f"Staged source changed: {relative}")
+
+        verify_entry(self.root)
+        missing = sorted(files.keys() | directories)
+        require(not missing, f"Staged source missing: {', '.join(map(str, missing))}")
+
+    def configure_phone(self, version, team):
+        self.verify()
+        path = self.root / TAURI_CONFIG_SOURCE
+        data = read_evidence(path)
+        _, digest = self._files[TAURI_CONFIG_SOURCE]
+        match_hash(hashlib.sha256(data).hexdigest(), digest, 32, "reviewed Tauri configuration")
+        config = decode(data)
+        config["bundle"].setdefault("iOS", {}).update(bundleVersion=version, developmentTeam=team)
+        data = json.dumps(config, sort_keys=True).encode("utf-8")
+        path.write_bytes(data)
+        self.phone_config_sha256 = hashlib.sha256(data).hexdigest()
+
+
 def reserve_build_number(ledger):
     """One durable ledger for this bundle across all release staging runs."""
     path = ledger / "iphone-build-numbers"
@@ -628,10 +712,10 @@ def archive_mac_app(app, archive, team):
 
 
 def build_mac(source, review, helper, tools, requirement, recheck):
-    target = source / "target"
+    target = source.parent / "mac-target"
     env = {**os.environ, "CARGO_TARGET_DIR": str(target)}
     for key in ("RS_W4_REVIEW_STAMP", "RS_W4_HELPER_REQUIREMENT", "APPLE_SIGNING_IDENTITY",
-                "APPLE_CERTIFICATE", "APPLE_CERTIFICATE_PASSWORD"):
+                "APPLE_CERTIFICATE", "APPLE_CERTIFICATE_PASSWORD", "TAURI_CONFIG"):
         env.pop(key, None)
     host_env = {**env, "RS_W4_REVIEW_STAMP": json.dumps(review, separators=(",", ":"), sort_keys=True),
                 "RS_W4_HELPER_REQUIREMENT": requirement}
@@ -657,24 +741,29 @@ def sign_mac_release(path, signing_identity, recheck, *, identifier=None):
 
 
 def build_phone(source, version, team, recheck):
-    ios = source / "apps/client/src-tauri"
-    config_path = ios / "tauri.conf.json"
-    config = load(config_path)
-    config["bundle"].setdefault("iOS", {}).update(bundleVersion=version, developmentTeam=team)
-    config_path.write_text(json.dumps(config), encoding="utf-8")
-    env = {**os.environ, "APPLE_DEVELOPMENT_TEAM": team, "CARGO_TARGET_DIR": str(source / "target")}
+    source.configure_phone(version, team)
+    ios = source.root / TAURI_SOURCE
+    project = ios / "gen/apple"
+    require(not os.path.lexists(project), "Expected a fresh generated iOS project")
+    env = {**os.environ, "APPLE_DEVELOPMENT_TEAM": team, "CARGO_TARGET_DIR": str(source.root.parent / "ios-target")}
     for key in ("RS_W4_REVIEW_STAMP", "RS_W4_HELPER_REQUIREMENT", "TAURI_CONFIG"):
         env.pop(key, None)
-    cli = source / "node_modules/@tauri-apps/cli/tauri.js"
+    cli = source.root / "node_modules/@tauri-apps/cli/tauri.js"
     run("node", cli, "ios", "init", "--skip-targets-install", "--ci", cwd=ios, env=env)
+    require(stat.S_ISDIR(project.lstat().st_mode), "Invalid generated iOS project")
+    project_digest = tree_digest(project)
     recheck()
+    match_hash(tree_digest(project), project_digest, 32, "generated iOS project")
     run("node", cli, "ios", "build", "--target", "aarch64", "--export-method", "debugging", "--ci",
         "--", "--locked", cwd=ios, env=env)
-    archives = list((ios / "gen/apple").rglob("*.ipa"))
+    archives = list(project.rglob("*.ipa"))
     require(len(archives) == 1, "Expected one signed physical-device IPA")
-    payload = source / "phone-payload"
+    archive = archives[0]
+    require(single_regular_file(archive.lstat()) and archive.resolve(strict=True) == archive, "Invalid signed iPhone IPA")
+    digest = sha256(archive)
+    payload = source.root.parent / "phone-payload"
     payload.mkdir()
-    run("/usr/bin/ditto", "-x", "-k", archives[0], payload)
+    run("/usr/bin/ditto", "-x", "-k", archive, payload)
     apps = list((payload / "Payload").glob("*.app"))
     require(len(apps) == 1, "Expected one signed iPhone app in the staged IPA")
     app = apps[0]
@@ -686,7 +775,8 @@ def build_phone(source, version, team, recheck):
     require(output("/usr/libexec/PlistBuddy", "-c", "Print :NSLocalNetworkUsageDescription",
                    app / "Info.plist").decode().strip() == PURPOSE,
             "Signed iPhone app has the wrong local network purpose")
-    return archives[0], identity
+    match_hash(sha256(archive), digest, 32, "verified iPhone IPA")
+    return archive, {**identity, "artifact_sha256": digest}
 
 
 def retained_release_authority():
@@ -740,8 +830,7 @@ def stage_release(args):
         git(worktree, env_for(tools), "merge-base", "--is-ancestor", w3_commit, w3["revision"])
         git(worktree, env_for(tools), "merge-base", "--is-ancestor", w3["revision"], source["base"])
 
-        archive_path = scratch / "source.tar"
-        extracted = scratch / "source"
+        release_source = None
         settings = {"source": source, "review": None, "team": team, "reviewer_id": args.reviewer_id,
                     "worktree": str(worktree), "graph": str(graph), "tools": tool_digests,
                     "expected_verifier_install_sha256": verifier_install_sha256}
@@ -749,6 +838,8 @@ def stage_release(args):
         def snapshot():
             actual, actual_graph, _, actual_w3 = live_source(worktree, tools)
             require(actual_graph == graph and actual_w3 == w3_commit, "Canonical graph or landed service base changed")
+            if release_source is not None:
+                release_source.verify()
             return actual
 
         def authenticate(actual):
@@ -756,18 +847,17 @@ def stage_release(args):
             return authorize_live_review(authority, settings)
 
         def prepare_preflight(review):
-            archive_path.write_bytes(archive)
-            match_hash(sha256(archive_path), review["archive_sha256"], 32, "immutable build source")
-            extracted.mkdir()
-            with tarfile.open(archive_path) as tar:
-                tar.extractall(extracted, filter="data")
+            nonlocal release_source
+            release_source = ReleaseSource(scratch, archive, review["archive_sha256"])
             preflight_tools = scratch / "W4Verifier"
             shutil.copytree(tools, preflight_tools)
-            preflight = build_swift(extracted, scratch, "preflight", {**settings, "review": review},
+            release_source.verify()
+            preflight = build_swift(release_source.root, scratch, "preflight", {**settings, "review": review},
                                     mode="W4_PREFLIGHT")
             return lambda: decode(output(preflight, cwd=scratch, env=env_for(preflight_tools), timeout=90))
 
         def candidates(review, recheck):
+            extracted = release_source.root
             run("/usr/bin/xcodebuild", "-version")
             run("/usr/bin/xcrun", "--sdk", "iphoneos", "--show-sdk-path")
             installed = output("rustup", "target", "list", "--installed", cwd=extracted).decode().splitlines()
@@ -806,12 +896,12 @@ def stage_release(args):
                 binding = sign(candidate_binding_payload(review, mac_identity))
             build = reserve_build_number(ledger)
             recheck()
-            ipa, phone_identity = build_phone(extracted, build, team, recheck)
+            ipa, phone_identity = build_phone(release_source, build, team, recheck)
             phone_archive = scratch / "phone.ipa"
             shutil.copyfile(ipa, phone_archive)
             manifest = {"schema": 1, "review": review, "w3": {**w3, "integration_commit": w3_commit},
                         "mac": {**mac_identity, "host_agent": host_identity, "review_helper": helper_signature},
-                        "phone": {**phone_identity, "artifact_sha256": sha256(phone_archive)}}
+                        "phone": phone_identity}
             return manifest, binding
 
         (manifest, binding), authorization, recheck = reviewed_stage(
@@ -820,13 +910,15 @@ def stage_release(args):
         destination = staging / ("candidate-" + manifest["phone"]["bundle_version"])
         pending = scratch / "candidate"
         pending.mkdir(mode=0o700)
-        for filename, expected in (("mac.zip", manifest["mac"]["artifact_sha256"]),
-                                   ("phone.ipa", manifest["phone"]["artifact_sha256"]),
-                                   ("source.tar", authorization["review"]["archive_sha256"])):
-            retained = pending / filename
-            (scratch / filename).rename(retained)
+        artifacts = {"mac.zip": manifest["mac"]["artifact_sha256"], "phone.ipa": manifest["phone"]["artifact_sha256"],
+                     "source.tar": release_source.archive_sha256}
+        for filename in artifacts:
+            origin, retained = scratch / filename, pending / filename
+            if origin == release_source.archive:
+                shutil.copyfile(origin, retained)
+            else:
+                origin.rename(retained)
             retained.chmod(0o600)
-            match_hash(sha256(retained), expected, 32, f"retained {filename}")
         mac = manifest["mac"]
         mac["candidate_binding_sha256"] = write_private(pending / CANDIDATE_BINDING_FILE, binding)
         digest = write_private(pending / "candidate.json", manifest)
@@ -836,9 +928,15 @@ def stage_release(args):
             "candidate_binding_sha256": mac["candidate_binding_sha256"],
             "verifier_install_sha256": verifier_install_sha256,
             "live_review_authorization": authorization,
+            "source_custody": {"archive_sha256": release_source.archive_sha256,
+                               "ios_config_sha256": release_source.phone_config_sha256},
         })
         require(not os.path.lexists(destination), "Candidate destination already exists")
         recheck()
+        for filename, expected in artifacts.items():
+            retained = pending / filename
+            require(single_regular_file(retained.lstat()), f"Invalid retained {filename}")
+            match_hash(sha256(retained), expected, 32, f"retained {filename}")
         pending.rename(destination)
         print(f"W4_CANDIDATE={destination}")
         print(f"W4_CANDIDATE_MANIFEST_SHA256={digest}")
@@ -2663,6 +2761,21 @@ def staging_fixture():
 def authorization_fixture(review, expiry):
     return {"schema": RELEASE_AUTHORIZATION_SCHEMA, "review": review, "reviewer_id": 987,
             "approval_id": 456, "approval_body_sha256": "f" * 64, "expires_at": expiry}
+
+
+def source_archive_fixture():
+    contents = io.BytesIO()
+    with tarfile.open(fileobj=contents, mode="w") as archive:
+        for directory in ("apps", "apps/client", str(TAURI_SOURCE), "scripts"):
+            entry = tarfile.TarInfo(directory)
+            entry.type = tarfile.DIRTYPE
+            archive.addfile(entry)
+        for name, data in ((TAURI_CONFIG_SOURCE, b'{"bundle": {}}'),
+                           (Path("scripts/w4_review_helper.swift"), b"fixture helper source")):
+            entry = tarfile.TarInfo(str(name))
+            entry.size = len(data)
+            archive.addfile(entry, io.BytesIO(data))
+    return contents.getvalue()
 
 
 def self_test():
@@ -4554,19 +4667,179 @@ class TrialTests(unittest.TestCase):
                 invoke.assert_called_once()
 
         with tempfile.TemporaryDirectory(prefix="w4-phone-signing-") as temporary:
-            source_dir = Path(temporary)
-            ios = source_dir / "apps/client/src-tauri"
-            ios.mkdir(parents=True)
-            (ios / "tauri.conf.json").write_text('{"bundle": {}}', encoding="utf-8")
-            with patch(f"{__name__}.run") as invoke:
+            archive = source_archive_fixture()
+            staged = ReleaseSource(Path(temporary), archive, hashlib.sha256(archive).hexdigest())
+            project = staged.root / TAURI_SOURCE / "gen/apple"
+            with patch(f"{__name__}.run", side_effect=lambda *_, **__: project.mkdir(parents=True)) as invoke:
                 def expired_after_init():
                     invoke.assert_called_once()
                     self.assertEqual(invoke.call_args.args[2:4], ("ios", "init"))
                     raise Hold("External independent approval is stale")
 
                 with self.assertRaisesRegex(Hold, "approval is stale"):
-                    build_phone(source_dir, "1000.0.1", "EXAMPLETEA", expired_after_init)
+                    build_phone(staged, "1000.0.1", "EXAMPLETEA", expired_after_init)
                 invoke.assert_called_once()
+
+    def test_release_source_snapshot_custody(self):
+        archive = source_archive_fixture()
+        archive_sha256 = hashlib.sha256(archive).hexdigest()
+        source, review = ({**item, "archive_sha256": archive_sha256} for item in staging_fixture())
+        authorization = authorization_fixture(review, int(time.time()) + 600)
+        team, version = "TEAMID0001", "1000.0.1"
+        signatures = {
+            name: {"identifier": identifier, "team": team, "cdhash": "1" * 40}
+            for name, identifier in (("w4-review-helper", HELPER), ("host-agent", AGENT), ("Phone.app", BUNDLE))
+        }
+        cases = (
+            (None, None, [HELPER, AGENT, APP, "iOS"]),
+            ("helper source", "Staged source changed", []),
+            ("helper source deletion", r"Staged source missing: scripts/w4_review_helper\.swift", []),
+            ("Mac source", "Staged source changed", [HELPER]),
+            ("iOS source", "Staged source missing", [HELPER, AGENT, APP]),
+            ("iOS config", "Staged source changed", [HELPER, AGENT, APP]),
+            ("iOS project", "generated iOS project mismatch", [HELPER, AGENT, APP]),
+            ("publication", "Staged source changed", [HELPER, AGENT, APP, "iOS"]),
+            ("retained IPA", "retained phone.ipa mismatch", [HELPER, AGENT, APP, "iOS"]),
+        )
+        for mutation, hold, expected_signatures in cases:
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory(prefix="w4-release-custody-") as tmp:
+                root = Path(tmp).resolve()
+                worktree = root / "checkout"
+                staging = root / "staging"
+                kit = root / "kit"
+                for directory in (worktree, staging, kit / "W4Verifier", root / "Library/Application Support"):
+                    directory.mkdir(mode=0o700, parents=True)
+                args = argparse.Namespace(
+                    release_worktree=worktree, staging_dir=staging, team=team, reviewer_id=authorization["reviewer_id"],
+                    expected_verifier_install_sha256="0" * 64, mac_signing_identity="fixture identity",
+                    w3_evidence=None, w3_evidence_sha256=None, w3_build_record=None,
+                )
+                w3 = {"revision": "1" * 40, "tree": "2" * 40, "producer_sha256": "3" * 64, "evidence_sha256": "4" * 64}
+                signed = []
+                compiled = []
+
+                def compile_swift(extracted, scratch, name, settings=None, *, mode=None):
+                    self.assertEqual(extracted, scratch / "source")
+                    self.assertEqual(sha256(scratch / "source.tar"), archive_sha256)
+                    if settings is not None:
+                        self.assertEqual(settings["source"], source)
+                        self.assertEqual(settings["review"], review)
+                    compiled.append(name)
+                    if name == "w4-review-helper":
+                        helper_source = extracted / "scripts/w4_review_helper.swift"
+                        if mutation == "helper source":
+                            helper_source.write_text("changed", encoding="utf-8")
+                        elif mutation == "helper source deletion":
+                            helper_source.unlink()
+                    return scratch / name
+
+                def stage_mac(extracted, authenticated_review, helper, tools, requirement, recheck):
+                    self.assertEqual(authenticated_review, review)
+                    app = extracted.parent / APP
+                    host = app / "Contents/Resources/host-agent"
+                    host.parent.mkdir(parents=True)
+                    host.write_bytes(b"fixture host agent")
+                    if mutation == "Mac source":
+                        (extracted / "apps/client/vite.config.ts").write_text("injected", encoding="utf-8")
+                    return app
+
+                def archive_mac(app, path, expected_team):
+                    path.write_bytes(b"fixture Mac ZIP")
+                    identity = {"identifier": BUNDLE, "team": expected_team, "cdhash": "2" * 40,
+                                "executable_sha256": "3" * 64}
+                    return app, {"bundle_id": BUNDLE, "bundle_version": "0.1.0", "outer_app": identity,
+                                 "artifact_sha256": sha256(path)}
+
+                def run_tool(*argv, cwd=None, env=None):
+                    if argv[0] == "node":
+                        extracted = cwd.parents[2]
+                        self.assertEqual(extracted.name, "source")
+                        self.assertEqual(argv[1], extracted / "node_modules/@tauri-apps/cli/tauri.js")
+                        self.assertEqual(env["CARGO_TARGET_DIR"], str(extracted.parent / "ios-target"))
+                        self.assertEqual(load(cwd / "tauri.conf.json")["bundle"]["iOS"],
+                                         {"bundleVersion": version, "developmentTeam": team})
+                        project = cwd / "gen/apple"
+                        if argv[3] == "init":
+                            project.mkdir(parents=True)
+                            (project / "project.pbxproj").write_text("generated", encoding="utf-8")
+                            if mutation == "iOS config":
+                                (cwd / "tauri.conf.json").write_text('{"bundle": {}}', encoding="utf-8")
+                            if mutation == "iOS source":
+                                (extracted / "scripts/w4_review_helper.swift").unlink()
+                        else:
+                            self.assertEqual(argv[3], "build")
+                            signed.append("iOS")
+                            (project / "Phone.ipa").write_bytes(b"fixture IPA")
+                    elif argv[0] == "/usr/bin/ditto":
+                        (argv[-1] / "Payload/Phone.app").mkdir(parents=True)
+
+                def tool_output(tool, *argv, **kwargs):
+                    if tool == "rustup":
+                        return b"aarch64-apple-ios\n"
+                    if tool == "node":
+                        return b"v24.0.0\n"
+                    if tool == "/usr/libexec/PlistBuddy":
+                        return PURPOSE.encode()
+                    self.assertEqual(tool.name, "preflight")
+                    return json.dumps(review).encode()
+
+                def authorize(_authority, settings):
+                    self.assertEqual(settings["source"], source)
+                    for extracted in staging.glob("w4-release-*/source"):
+                        project_file = extracted / TAURI_SOURCE / "gen/apple/project.pbxproj"
+                        if mutation == "iOS project" and project_file.is_file():
+                            project_file.write_text("changed after generation", encoding="utf-8")
+                        pending = extracted.parent / "candidate"
+                        if (pending / "release-record.json").is_file():
+                            if mutation == "publication":
+                                (extracted / "scripts/w4_review_helper.swift").write_text("changed", encoding="utf-8")
+                            if mutation == "retained IPA":
+                                (pending / "phone.ipa").write_bytes(b"changed signed artifact")
+                    return authorization
+
+                def codesign(argv, **kwargs):
+                    self.assertEqual(argv[0], "/usr/bin/codesign")
+                    name = argv[-1].name
+                    signed.append(APP if name == APP else signatures[name]["identifier"])
+
+                @contextmanager
+                def signer(_path):
+                    yield "fixture public key", lambda payload: {"payload": base64.b64encode(payload).decode(),
+                                                                  "signature": base64.b64encode(bytes(64)).decode()}
+
+                with (patch.object(sys, "platform", "darwin"),
+                      patch.object(os, "uname", return_value=argparse.Namespace(machine="arm64")),
+                      patch.object(subprocess, "run", side_effect=codesign),
+                      patch.multiple(sys.modules[__name__], home_directory=lambda: root,
+                                     retained_release_authority=lambda: kit / "w4-release-authority",
+                                     retained_release_tools=lambda *_: {},
+                                     live_source=lambda *_: (source, root / "graph", archive, "5" * 40),
+                                     validated_w3=lambda *_: w3, git=lambda *_: w3["tree"].encode(),
+                                     authorize_live_review=authorize, build_swift=compile_swift, output=tool_output,
+                                     run=run_tool, build_mac=stage_mac, archive_mac_app=archive_mac,
+                                     candidate_signer=signer, verify_code=lambda *_, **__: None,
+                                     sign_info=lambda path: signatures[path.name],
+                                     bundle_identity=lambda *_args, **_kwargs: {
+                                         "bundle_id": BUNDLE, "bundle_version": version, "executable": "Phone"}),
+                      patch("builtins.print")):
+                    if hold:
+                        with self.assertRaisesRegex(Hold, hold):
+                            stage_release(args)
+                    else:
+                        stage_release(args)
+                self.assertEqual(compiled, ["preflight", "candidate-signer", "w4-review-helper"])
+                self.assertEqual(signed, expected_signatures)
+                candidate = staging / f"candidate-{version}"
+                if hold:
+                    self.assertFalse(candidate.exists())
+                else:
+                    record = load(candidate / "release-record.json")
+                    self.assertEqual(record["live_review_authorization"], authorization)
+                    self.assertEqual(record["source_custody"]["archive_sha256"], archive_sha256)
+                    self.assertEqual((candidate / "source.tar").read_bytes(), archive)
+                    config = {"bundle": {"iOS": {"bundleVersion": version, "developmentTeam": team}}}
+                    self.assertEqual(record["source_custody"]["ios_config_sha256"],
+                                     hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest())
 
     def test_release_staging(self):
         self_test()
@@ -5170,7 +5443,7 @@ class TrialTests(unittest.TestCase):
                 launch.assert_not_called()
 
     def test_collector_keeps_observed_transition_when_requested_stage_is_wrong(self):
-        self.check_retained_termination("claude_disabled")
+        self.check_retained_termination("codex_before")
 
     def test_collector_keeps_contradictory_socket_observation(self):
         unexpected_listener = "p20\nf11\nd0xbb\nn192.168.42.8:49152\nTST=LISTEN\n"
