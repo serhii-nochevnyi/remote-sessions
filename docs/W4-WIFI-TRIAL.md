@@ -133,7 +133,7 @@ W4_SOURCE_CHECKOUT=$(mktemp -d "${TMPDIR%/}/w4-source.XXXXXXXX")
 shasum -a 256 "$CANDIDATE/source.tar" "$CANDIDATE/mac.zip" "$CANDIDATE/phone.ipa"
 ~~~
 
-Compare the three hashes against the manifest and retained release record before extracting or installing.
+Compare the three hashes against the manifest and retained release record before extracting or installing. Set `W4_SOURCE_ARCHIVE_SHA256` to the verified digest of `source.tar`.
 
 ~~~sh
 tar -xf "$CANDIDATE/source.tar" -C "$W4_SOURCE_CHECKOUT"
@@ -146,7 +146,25 @@ fi
 CARGO_TARGET_DIR="$W4_SOURCE_CHECKOUT/target" make -C "$W4_SOURCE_CHECKOUT" check-runtime
 ~~~
 
-Keep the fresh source lifecycle report in the scratch tree or copy it to the private evidence directory. Record its digest and exit status under source_lifecycle as a disposable archive launchd/tmux check.
+Require every source check to succeed. After `make check-runtime` exits zero, retain the newly generated `docs/P0-RUNTIME-EVIDENCE.json` byte for byte as `source-lifecycle.json` in the private evidence directory. Use a fresh destination and mode `0600`. Keep any archived historical report under its separate name.
+
+~~~sh
+(
+  umask 077
+  set -C
+  cat "$W4_SOURCE_CHECKOUT/docs/P0-RUNTIME-EVIDENCE.json" > "$W4_EVIDENCE/source-lifecycle.json" &&
+    shasum -a 256 "$W4_EVIDENCE/source-lifecycle.json"
+)
+~~~
+
+Set `W4_SOURCE_LIFECYCLE_SHA256` to the digest just printed. At collection, compute the binding digest from the verified archive digest and the fresh report digest, both in lowercase hex.
+
+~~~sh
+printf 'remote-sessions.w4-source-lifecycle.v1\n%s\n%s\n' \
+  "$W4_SOURCE_ARCHIVE_SHA256" "$W4_SOURCE_LIFECYCLE_SHA256" | shasum -a 256
+~~~
+
+Record the printed binding digest in the release account's separate retained record, outside the evidence directory and assembled report. Use that recorded value for `W4_SOURCE_LIFECYCLE_BINDING_SHA256` at grading. If the original report or its independent binding record is unavailable, obtain a fresh lifecycle result from the verified archive.
 
 ### Verify administrator custody before launch
 
@@ -467,7 +485,7 @@ Record the SHA-256 printed by the successful final capture in the release accoun
 
 | Choice | When to use it | What to do |
 | --- | --- | --- |
-| Regrade the original retained evidence | The original capture chain, both independently retained digests and signed artifacts are intact, including after final revocation. | Use the original private files and the separately recorded final Mac capture and Codex iPhone receipt digests. Preserve attachment receipt modification times. Correct the assembled observations or report from retained records and rerun the full validator. Keep the listener off. |
+| Regrade the original retained evidence | The source lifecycle result, original capture chains, independent digests and signed artifacts are intact, including after final revocation. | Use the original private files and the separately recorded lifecycle binding, final Mac capture and Codex iPhone receipt digests. Preserve attachment receipt modification times. Correct the assembled observations or report from retained records and rerun the full validator. Keep the listener off. |
 | Recapture before cleanup | The required live stage is still current, all prior captures are valid, and the original process, guard, launch, listener and trust conditions for this stage still hold. The required output paths must be fresh. | Collect the missing observation in sequence before moving to the next stage or ending the active helper. Keep all earlier and failed evidence. If a capture would overwrite an existing file or the required transition has already passed, keep the run on HOLD and use a fresh trial. |
 | Start a fresh trusted trial | New live evidence is needed after final revocation, or the original capture sequence cannot be completed. | Retain the previous run privately, finish safe cleanup of any pairing from that run, and use the provisioning and approval steps below. Repeat the run from the first capture in a fresh private evidence directory. |
 
@@ -524,7 +542,7 @@ Write a redacted report with schema set to 1 and the fields below. Set a boolean
 | keychain_denial | source set to installed_mac_native_host_static, native_error set to AccessDenied, pid, process_start, log_sha256, before_trusted_approval set to true, zero metadata_rows, views, grants, and listener_bound set to false. |
 | keychain_recovery | Record `control_unclaimed` and include `post_restart_attachment` as described below. The grader obtains trust recovery from the sealed native attachment receipts. |
 | providers | One record with stage claude and another with stage codex. Include session_id, runtime_id, reconnected_session_id, reconnected_runtime_id, initial_view, initial_epoch, reconnected_view, reconnected_epoch, zero preapproval_metadata_rows, non_submitting_marker set to x, one marker_deliveries, and the observations listed below. |
-| source_lifecycle | source set to disposable_archive_launchd_tmux, command set to make check-runtime, exit set to 0, archive_sha256 and the fresh source report's evidence_sha256. |
+| source_lifecycle | source set to disposable_archive_launchd_tmux, command set to make check-runtime, exit set to 0, archive_sha256 set to the verified source archive digest and evidence_sha256 set to the digest of the original lifecycle report bytes. |
 | Final status | listener_disabled_after_each_run, trial_pairing_revoked, mac_local_use_after_revoke. |
 
 For each provider record selected_private_wifi, reachable, fingerprints_matched, exact_connection_approved, read_only_redraw, deliberately_acquired_control, mac_edit_after_disconnect, mac_tmux_continued, reconnect_redraw, no_second_runtime, no_input_replay, and no_automatic_control. For Codex also record explicit_phone_repair.
@@ -533,8 +551,12 @@ For each provider, use its initial and reconnect receipts to populate the corres
 
 Pass the original signed `phone.ipa` to the physical grader. Before grading device observations, the validator computes the IPA digest (SHA-256) and compares it with `phone.artifact_sha256` in the candidate manifest authenticated by the independently retained manifest digest. A missing, unreadable or mismatched IPA yields HOLD for both device-reported and LLDB signing evidence.
 
+The grader opens the original private lifecycle report and authenticates its bytes against the independently retained binding and the reviewed archive digest in the manifest. It checks the macOS platform, tmux version, all lifecycle checks and successful cleanup. It also checks that the assembled `source_lifecycle` entry agrees with the authenticated evidence. Missing, changed, incomplete or stale source evidence yields HOLD even when the installed Mac and iPhone captures are valid.
+
 ~~~sh
 w4 --validate-evidence "$W4_EVIDENCE/report.json" \
+  --source-lifecycle-report "$W4_EVIDENCE/source-lifecycle.json" \
+  --expected-source-lifecycle-binding-sha256 "$W4_SOURCE_LIFECYCLE_BINDING_SHA256" \
   --device-observations "$W4_EVIDENCE/device-observations.json" \
   --phone-capture-dir "$W4_EVIDENCE" \
   --expected-phone-receipt-sha256 "$W4_PHONE_CODEX_SHA256" \
