@@ -335,11 +335,16 @@ impl Pairing {
                     else {
                         return Ok(None);
                     };
-                    let read = probe();
-                    if pending_generation.admission() == RuntimeAdmission::Closed
-                        || cancelled()
-                        || Instant::now() >= peer.expires
+                    if pending_generation.listening.review_state(Ordering::Acquire)
+                        == RuntimeAdmission::Closed
                     {
+                        return Ok(None);
+                    }
+                    let read = probe();
+                    let Some(_runtime) = pending_generation.listening.runtime_submission() else {
+                        return Ok(None);
+                    };
+                    if cancelled() || Instant::now() >= peer.expires {
                         return Ok(None);
                     }
                     match read {
@@ -891,7 +896,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn w4_pairing_activation_retirement_order() {
         use crate::{
-            w4_review_gate::tests::{activate, fixture_gate},
+            w4_review_gate::tests::{activate_with_verification, fixture_gate},
             wifi_listener::Connections,
             wifi_observer::InstalledObserver,
         };
@@ -903,6 +908,7 @@ pub(super) mod tests {
             RetiredGeneration,
             ClosedPeer,
             BufferedBeforeClose,
+            EofDuringReviewVerification,
             ReviewLostDuringProbe,
         }
 
@@ -922,13 +928,18 @@ pub(super) mod tests {
                 BeforeAdmission::RetiredGeneration,
                 BeforeAdmission::ClosedPeer,
                 BeforeAdmission::BufferedBeforeClose,
+                BeforeAdmission::EofDuringReviewVerification,
                 BeforeAdmission::ReviewLostDuringProbe,
             ] {
                 let fixture = CatalogFixture::new().await;
                 let pairing = &fixture.pairing;
                 let review = fixture_gate();
                 let review_id = Uuid::new_v4();
-                activate(&review, review_id, Instant::now());
+                let phone_to_close = Arc::new(Mutex::new(None));
+                activate_with_verification(&review, review_id, Instant::now(), {
+                    let phone_to_close = Arc::clone(&phone_to_close);
+                    move || drop(phone_to_close.lock().unwrap().take())
+                });
                 let generation = Arc::new(ListenerControl::new(Some(review.clone())));
                 assert!(generation.runtime_live());
                 let (id, _) = pending_peer(pairing, &generation, NEW_KEY, deadline());
@@ -970,10 +981,17 @@ pub(super) mod tests {
                         phone.write_u8(17).await.unwrap();
                         phone.shutdown().await.unwrap();
                     }
+                    BeforeAdmission::EofDuringReviewVerification => {
+                        *phone_to_close.lock().unwrap() = Some(phone);
+                    }
                     BeforeAdmission::ReviewLostDuringProbe => {}
                 }
                 release.send(()).unwrap();
                 let result = settling.await.unwrap();
+                if matches!(case, BeforeAdmission::EofDuringReviewVerification) {
+                    assert!(phone_to_close.lock().unwrap().is_none());
+                    assert!(generation.runtime_live());
+                }
                 if matches!(case, BeforeAdmission::BufferedBeforeClose) {
                     assert_eq!(result, Ok(Activation::ReadPending));
                     assert_eq!(pairing.peer_key(id, Stage::AwaitingPin), Some(NEW_KEY));
