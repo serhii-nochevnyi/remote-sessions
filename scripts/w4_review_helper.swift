@@ -415,6 +415,21 @@ private func verifyToolTree(_ tools: URL, digests: [String: String], retained: B
     try require(actual == Set(digests.keys), "Packaged verifier is incomplete")
 }
 
+private func verifyReviewContext(_ settings: Settings, home: String) throws {
+    let installation = URL(fileURLWithPath: home)
+        .appendingPathComponent(".codex/agents/.shipyard-manifest.json")
+    let installerDigest = try hash(installation, max: 2 * 1024 * 1024)
+    try require(installerDigest == settings.expected_verifier_install_sha256,
+        "Verifier installation differs from the release-authorized digest")
+    for (path, label) in [(settings.worktree, "checkout"), (settings.graph, "graph")] {
+        var directory: ObjCBool = false
+        let manager = FileManager.default
+        try require(path.hasPrefix("/") && manager.fileExists(atPath: path, isDirectory: &directory)
+            && directory.boolValue && manager.isExecutableFile(atPath: path),
+            "Signed review \(label) unavailable in this login")
+    }
+}
+
 private final class Verifier {
     private enum Tool { case gh, node, git }
     let settings: Settings
@@ -444,15 +459,6 @@ private final class Verifier {
         try require(settings.source.repository == repository && settings.source.head_ref == epic
             && settings.source.pr > 0 && settings.reviewer_id > 0
             && matches(settings.team, #"\A[A-Z0-9]{10}\z"#), "Invalid release settings")
-    }
-
-    private func verifyTools(retained: Bool) throws {
-        let installation = URL(fileURLWithPath: home)
-            .appendingPathComponent(".codex/agents/.shipyard-manifest.json")
-        let installerDigest = try hash(installation, max: 2 * 1024 * 1024)
-        try require(installerDigest == settings.expected_verifier_install_sha256,
-            "Verifier installation differs from the release-authorized digest")
-        try verifyToolTree(tools, digests: settings.tools, retained: retained)
     }
 
     private func run(_ tool: Tool, _ args: [String], limit: Int = 2 * 1024 * 1024) throws -> Data {
@@ -564,7 +570,8 @@ private final class Verifier {
             try require(matches(oid, #"\A[0-9a-f]{40}\z"#), "Invalid source object ID")
         }
         try require(matches(source.archive_sha256, #"\A[0-9a-f]{64}\z"#), "Invalid archive digest")
-        try verifyTools(retained: retainedTools)
+        try verifyReviewContext(settings, home: home)
+        try verifyToolTree(tools, digests: settings.tools, retained: retainedTools)
         let path = "repos/\(repository)/pulls/\(source.pr)"
         let repo: Repository = try api("repos/\(repository)")
         let pull: Pull = try api(path)
@@ -728,8 +735,7 @@ private func authorizeRelease(executable: URL) throws {
         try require(configuration.count <= inputLimit, "Release authority settings exceed their bound")
     }
     let settings = try decoder.decode(Settings.self, from: configuration)
-    try require(settings.review == nil && settings.candidate_binding_public_key == nil,
-        "External authorization must start from live source without a candidate review or signing key")
+    try require(settings.candidate_binding_public_key == nil, "External authorization cannot take a candidate signing key")
     let tools = kit.appendingPathComponent("W4Verifier", isDirectory: true)
     let verifier = try Verifier(settings: settings, executable: executable, installed: false, authorityTools: tools)
     let result = try JSONEncoder().encode(verifier.authenticate())
@@ -819,15 +825,18 @@ private struct CandidateObservation: Decodable {
     let installed_after_review: OuterAppIdentity?
     let live: Review
     let challenge: Challenge?
+    let review_home: String?
 }
 
 private func testCandidateBinding() throws {
-    let candidate = try InstalledCandidate(settings: releaseSettings(), environment: ProcessInfo.processInfo.environment)
+    let settings = try releaseSettings()
+    let candidate = try InstalledCandidate(settings: settings, environment: ProcessInfo.processInfo.environment)
     while let line = readLine() {
         let observation = try decoder.decode(CandidateObservation.self, from: Data(line.utf8))
         var installed = observation.installed
         let installedIdentity: (OuterAppIdentity) throws -> OuterAppIdentity = { _ in installed }
         let liveReview = {
+            if let home = observation.review_home { try verifyReviewContext(settings, home: home) }
             installed = observation.installed_after_review ?? installed
             return observation.live
         }

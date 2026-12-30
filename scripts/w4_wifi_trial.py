@@ -224,24 +224,32 @@ def reviewed_tuple(review):
     hexadecimal(review["artifact_sha256"], 32, "sealed review digest")
 
 
+def validate_live_authorization(authorization, source, reviewer_id):
+    require(isinstance(authorization, dict) and authorization.keys() == RELEASE_AUTHORIZATION_KEYS,
+            "Missing external live review authorization")
+    exact(authorization, "schema", RELEASE_AUTHORIZATION_SCHEMA)
+    exact(authorization, "reviewer_id", reviewer_id)
+    positive(authorization["approval_id"], "current independent approval ID")
+    hexadecimal(authorization["approval_body_sha256"], 32, "independent approval body digest")
+    review = authorization["review"]
+    reviewed_tuple(review)
+    require(source == {key: review[key] for key in SOURCE_KEYS}, "External verifier approved different source")
+
+
+def require_current_approval(authorization):
+    require(positive(authorization["expires_at"], "independent approval expiry") > time.time() + HOST_GUARD_LIFETIME,
+            "External independent approval is stale")
+
+
 def reviewed_stage(snapshot, authorize, prepare_preflight, stage_effect, reviewer_id):
     """Authenticate outside the candidate before preflight, signing or publication."""
     source = snapshot()
 
     def authenticate():
         authorization = authorize(source)
-        require(isinstance(authorization, dict) and authorization.keys() == RELEASE_AUTHORIZATION_KEYS,
-                "Missing external live review authorization")
-        exact(authorization, "schema", RELEASE_AUTHORIZATION_SCHEMA)
-        exact(authorization, "reviewer_id", reviewer_id)
-        positive(authorization["approval_id"], "current independent approval ID")
-        hexadecimal(authorization["approval_body_sha256"], 32, "independent approval body digest")
-        review = authorization["review"]
-        reviewed_tuple(review)
-        require(source == {key: review[key] for key in SOURCE_KEYS}, "External verifier approved different source")
+        validate_live_authorization(authorization, source, reviewer_id)
         require(snapshot() == source, "Source or live PR changed during authentication")
-        require(positive(authorization["expires_at"], "independent approval expiry") > time.time() + HOST_GUARD_LIFETIME,
-                "External independent approval is stale")
+        require_current_approval(authorization)
         return authorization
 
     authorization = authenticate()
@@ -1098,7 +1106,7 @@ def build_phone(source, inputs, version, team, tools, custody, recheck):
 def retained_release_authority():
     script = RELEASE_KIT / "scripts/w4_wifi_trial.py"
     require(Path(__file__).absolute() == script and sys.flags.isolated and sys.flags.no_site,
-            "Run release staging from the administrator's release kit with isolated Python (-I -S)")
+            "Run from the administrator's release kit with isolated Python (-I -S)")
     authority = RELEASE_KIT / "w4-release-authority"
     for path in reversed(script.parents):
         retained_entry(path, directory=True)
@@ -1111,7 +1119,7 @@ def authorize_live_review(authority, settings):
     kit = authority.parent
     result = subprocess.run([authority], input=json.dumps(settings).encode(), cwd=kit,
                             env=env_for(kit / "W4Verifier"), stdout=subprocess.PIPE, timeout=90)
-    require(result.returncode == 0, "External live review authority rejected staging")
+    require(result.returncode == 0, "External live review authority rejected the request")
     require(len(result.stdout) <= RELEASE_AUTHORIZATION_LIMIT, "External live review authorization exceeds its bound")
     try:
         return decode(result.stdout)
@@ -1240,6 +1248,8 @@ def stage_release(args):
             phone_archive = release_source.outputs / "phone.ipa"
             shutil.copyfile(ipa, phone_archive)
             manifest = {"schema": 1, "review": review, "w3": {**w3, "integration_commit": w3_commit},
+                        "installed_review_context": {key: settings[key] for key in (
+                            "worktree", "graph", "reviewer_id", "tools", "expected_verifier_install_sha256")},
                         "mac": {**mac_identity, "host_agent": host_identity, "review_helper": helper_signature},
                         "phone": phone_identity}
             return manifest, binding
@@ -1354,11 +1364,54 @@ def validate_manifest(manifest):
     exact(outer, "team", host["team"])
 
 
-def retained_manifest(path, expected, mac_candidate):
+def load_candidate_manifest(path, expected):
     manifest = load_retained(path, expected, "retained manifest SHA-256")
     validate_manifest(manifest)
+    return manifest
+
+
+def retained_manifest(path, expected, mac_candidate):
+    manifest = load_candidate_manifest(path, expected)
     match_hash(sha256(mac_candidate), manifest["mac"]["artifact_sha256"], 32, "staged Mac artifact SHA-256")
     return manifest
+
+
+def verify_handoff(args):
+    path = args.candidate_manifest
+    directory = path.parent
+    manifest = load_candidate_manifest(path, args.expected_candidate_manifest_sha256)
+    review = manifest["review"]
+    artifacts = (
+        ("source.tar", review["archive_sha256"], "reviewed source archive"),
+        ("mac.zip", manifest["mac"]["artifact_sha256"], "staged Mac artifact"),
+        ("phone.ipa", manifest["phone"]["artifact_sha256"], "staged iPhone artifact"),
+    )
+    for filename, digest, label in artifacts:
+        artifact = directory / filename
+        require(single_regular_file(artifact.lstat()), f"Invalid received {filename}")
+        match_hash(sha256(artifact), digest, 32, f"{label} SHA-256")
+    load_manifest_binding(path, manifest)
+
+    context = field(manifest, "installed_review_context")
+    worktree = Path(string(field(context, "worktree"), "signed release worktree"))
+    graph = Path(string(field(context, "graph"), "signed review graph"))
+    require(worktree.is_absolute() and graph.is_absolute(), "Invalid signed review paths")
+    require(args.release_worktree.resolve(strict=True) == worktree,
+            "Destination checkout differs from the signed review worktree")
+    reviewer_id = positive(field(context, "reviewer_id"), "authorized independent reviewer user ID")
+    source = {key: review[key] for key in SOURCE_KEYS}
+    settings = {"source": source, "review": review, "team": manifest["mac"]["outer_app"]["team"],
+                "worktree": str(worktree), "graph": str(graph), "reviewer_id": reviewer_id,
+                "tools": field(context, "tools"),
+                "expected_verifier_install_sha256": field(context, "expected_verifier_install_sha256")}
+    authority = retained_release_authority()
+    authorization = authorize_live_review(authority, settings)
+    validate_live_authorization(authorization, source, reviewer_id)
+    exact(authorization, "review", review)
+    require_current_approval(authorization)
+    print("W4 Wi-Fi trial handoff: PASS")
+    print(f"W4_SOURCE_ARCHIVE_SHA256={review['archive_sha256']}")
+    print(f"W4_IPHONE_BUNDLE_VERSION={manifest['phone']['bundle_version']}")
 
 
 PID_SOURCE = f"launchctl print gui/<uid>/{SERVICE}"
@@ -3395,12 +3448,18 @@ def collect_attachment(args, manifest):
     write_private(path, observation)
 
 
-def start_installed(args, manifest):
+def load_manifest_binding(manifest_path, manifest):
     mac = manifest["mac"]
-    binding_path = args.candidate_manifest.absolute().with_name(CANDIDATE_BINDING_FILE)
+    binding_path = manifest_path.absolute().with_name(CANDIDATE_BINDING_FILE)
     binding_digest = hexadecimal(field(mac, "candidate_binding_sha256"), 32, "candidate binding SHA-256").hex()
     binding = load_candidate_binding(binding_path, binding_digest)
     validate_candidate_binding(binding, candidate_binding_payload(manifest["review"], mac))
+    return binding_path, binding_digest
+
+
+def start_installed(args, manifest):
+    mac = manifest["mac"]
+    binding_path, binding_digest = load_manifest_binding(args.candidate_manifest, manifest)
     helper = mac["review_helper"]
     app = installed_app(args.installed_mac)
     executable = retained_helper(app)
@@ -4468,6 +4527,113 @@ def fixture_grader_args(root, mac, manifest, report, phones, mac_samples, direct
 
 
 class TrialTests(unittest.TestCase):
+    def test_transferred_candidate_handoff(self):
+        with tempfile.TemporaryDirectory(prefix="w4-handoff-") as directory:
+            root = Path(directory).resolve()
+            checkout = root / "destination/review"
+            checkout.mkdir(parents=True)
+            source = root / "source.tar"
+            mac = root / "mac.zip"
+            phone = root / "phone.ipa"
+            source.write_bytes(b"source archive")
+            mac.write_bytes(b"signed Mac ZIP")
+            manifest, _, _ = evidence_fixture(mac, phone_candidate=phone)
+            review = manifest["review"]
+            review["archive_sha256"] = sha256(source)
+            context = {"worktree": str(checkout), "graph": str(checkout.parent / "graph"),
+                       "reviewer_id": 987, "tools": {"bin/gh": "a" * 64},
+                       "expected_verifier_install_sha256": "b" * 64}
+            manifest["installed_review_context"] = context
+            manifest["mac"]["candidate_binding_sha256"] = write_private(root / CANDIDATE_BINDING_FILE, {
+                "payload": base64.b64encode(candidate_binding_payload(review, manifest["mac"])).decode(),
+                "signature": base64.b64encode(bytes(64)).decode(),
+            })
+            path = root / "candidate.json"
+            digest = write_private(path, manifest)
+            manifest_bytes = path.read_bytes()
+            response = authorization_fixture(review, int(time.time()) + 600)
+            authority = RELEASE_KIT / "w4-release-authority"
+            argv = ["w4_wifi_trial.py", "--verify-handoff", "--candidate-manifest", str(path),
+                    "--release-worktree", str(checkout)]
+
+            def invoke(expected=digest, *, hold=None, command=argv):
+                args = command + (["--expected-candidate-manifest-sha256", expected] if expected else [])
+                with (patch.object(sys, "argv", args), patch.object(sys, "stderr", io.StringIO()) as errors,
+                      patch.object(sys, "stdout", io.StringIO()) as printed):
+                    self.assertEqual(main(), 2 if hold else 0, errors.getvalue())
+                    if hold:
+                        self.assertIn(hold, errors.getvalue())
+                        self.assertEqual(printed.getvalue(), "")
+                    else:
+                        self.assertIn("handoff: PASS", printed.getvalue())
+                        self.assertIn(f"W4_SOURCE_ARCHIVE_SHA256={review['archive_sha256']}", printed.getvalue())
+                        self.assertIn(f"W4_IPHONE_BUNDLE_VERSION={manifest['phone']['bundle_version']}",
+                                      printed.getvalue())
+
+            with (patch(f"{__name__}.retained_release_authority", return_value=authority) as retained,
+                  patch.object(subprocess, "run") as process,
+                  patch(f"{__name__}.validate_manifest", wraps=validate_manifest) as validate,
+                  patch(f"{__name__}.sha256", wraps=sha256) as hash_artifact):
+                invoke(None, hold="independently retained digest")
+                invoke("0" * 64, hold="retained manifest SHA-256 mismatch")
+                path.write_bytes(b"not JSON")
+                invoke(hold="retained manifest SHA-256 mismatch")
+                path.unlink()
+                invoke(hold="Evidence file unavailable")
+                path.write_bytes(manifest_bytes)
+                validate.assert_not_called()
+                hash_artifact.assert_not_called()
+
+                for artifact, mismatch in (
+                    (source, "reviewed source archive"), (mac, "staged Mac artifact"),
+                    (phone, "staged iPhone artifact"),
+                ):
+                    with self.subTest(artifact=artifact.name):
+                        original = artifact.read_bytes()
+                        artifact.unlink()
+                        invoke(hold="required artifact")
+                        artifact.write_bytes(b"changed")
+                        invoke(hold=mismatch)
+                        artifact.write_bytes(original)
+
+                moved_phone = phone.rename(root / "copied.ipa")
+                phone.symlink_to(moved_phone)
+                invoke(hold="Invalid received phone.ipa")
+                phone.unlink()
+                moved_phone.rename(phone)
+
+                other_checkout = root / "other/review"
+                other_checkout.mkdir(parents=True)
+                invoke(command=argv[:-1] + [str(other_checkout)], hold="Destination checkout differs")
+                retained.assert_not_called()
+                process.assert_not_called()
+
+                retained.side_effect = Hold("Release authority unavailable")
+                invoke(hold="Release authority unavailable")
+                process.assert_not_called()
+                retained.side_effect = None
+
+                process.return_value = subprocess.CompletedProcess([authority], 2, b"")
+                invoke(hold="External live review authority rejected")
+                for current_review in ({**review, "artifact_ref": "/other/sealed.json"},
+                                       {**review, "artifact_sha256": "0" * 64}):
+                    process.return_value = subprocess.CompletedProcess(
+                        [authority], 0, json.dumps({**response, "review": current_review}).encode())
+                    invoke(hold="review mismatch")
+                process.return_value = subprocess.CompletedProcess(
+                    [authority], 0, json.dumps({**response, "reviewer_id": 988}).encode())
+                invoke(hold="reviewer_id mismatch")
+                process.return_value = subprocess.CompletedProcess(
+                    [authority], 0, json.dumps({**response, "expires_at": int(time.time())}).encode())
+                invoke(hold="independent approval is stale")
+                process.return_value = subprocess.CompletedProcess([authority], 0, json.dumps(response).encode())
+                invoke()
+                self.assertEqual(process.call_args.args, ([authority],))
+                self.assertEqual(decode(process.call_args.kwargs["input"]), {
+                    **context, "source": {key: review[key] for key in SOURCE_KEYS}, "review": review,
+                    "team": manifest["mac"]["outer_app"]["team"],
+                })
+
     def test_retained_guard_outcomes(self):
         with tempfile.TemporaryDirectory(prefix="w4-retained-guard-") as scratch:
             root = Path(scratch).resolve()
@@ -5844,7 +6010,7 @@ class TrialTests(unittest.TestCase):
         attempt(b"{", hold="Invalid external live review authorization", expected=external)
         attempt(b'{"review": {}, "review": {}}', hold="Invalid external live review authorization", expected=external)
         attempt(b" " * (RELEASE_AUTHORIZATION_LIMIT + 1), hold="authorization exceeds its bound", expected=external)
-        attempt(status=2, hold="External live review authority rejected staging", expected=external)
+        attempt(status=2, hold="External live review authority rejected the request", expected=external)
         with self.assertRaisesRegex(Hold, "administrator's release kit"):
             retained_release_authority()
 
@@ -6284,7 +6450,13 @@ class TrialTests(unittest.TestCase):
                     record = load(candidate / "release-record.json")
                     self.assertEqual(record["iphone_build_number_reservation"],
                                      {"bundle_version": version, "ledger_sha256": sha256(ledger)})
-                    self.assertEqual(load(candidate / "candidate.json")["phone"]["bundle_version"], version)
+                    manifest = load(candidate / "candidate.json")
+                    self.assertEqual(manifest["phone"]["bundle_version"], version)
+                    self.assertEqual(manifest["installed_review_context"], {
+                        "worktree": str(worktree), "graph": str(root / "graph"), "reviewer_id": args.reviewer_id,
+                        "tools": tool_digests,
+                        "expected_verifier_install_sha256": args.expected_verifier_install_sha256,
+                    })
                     self.assertEqual((candidate / "phone.ipa").read_bytes(), b"fixture IPA")
                     self.assertEqual(record["live_review_authorization"], authorization)
                     self.assertEqual(record["source_custody"]["archive_sha256"], archive_sha256)
@@ -6323,6 +6495,25 @@ class TrialTests(unittest.TestCase):
             with self.assertRaisesRegex(Hold, "Retained build number ledger SHA-256 mismatch"):
                 reserve_build_number(ledger, expected)
             self.assertEqual(ledger.read_bytes(), b"1\n2\n3\n")
+
+            replacement = Path(directory) / "replacement" / BUILD_NUMBER_LEDGER
+            replacement.parent.mkdir(parents=True, mode=0o700)
+            with self.assertRaisesRegex(Hold, "Cannot open the retained build number ledger"):
+                reserve_build_number(replacement, digest)
+            shutil.copyfile(ledger, replacement)
+            replacement.chmod(0o600)
+            archived = ledger.rename(ledger.with_suffix(".retired"))
+            with self.assertRaisesRegex(Hold, "Invalid Retained build number ledger SHA-256"):
+                reserve_build_number(replacement, None)
+            with self.assertRaisesRegex(Hold, "Retained build number ledger SHA-256 mismatch"):
+                reserve_build_number(replacement, expected)
+            self.assertEqual(replacement.read_bytes(), archived.read_bytes())
+            version, next_digest = reserve_build_number(replacement, digest)
+            self.assertEqual(version, "1000.0.4")
+            self.assertEqual(replacement.read_bytes(), b"1\n2\n3\n4\n")
+            self.assertEqual(next_digest, sha256(replacement))
+            self.assertFalse(ledger.exists())
+            self.assertEqual(sha256(archived), digest)
 
     def test_release_staging(self):
         self_test()
@@ -6625,13 +6816,13 @@ class TrialTests(unittest.TestCase):
                     self.assertFalse(path.exists())
                 validate()
 
-    def candidate_probe(self, root, manifest, public_key, name):
+    def candidate_probe(self, root, manifest, public_key, name, **context):
         review = manifest["review"]
         return build_swift(ROOT, root, name, {
             "review": review, "source": {key: review[key] for key in SOURCE_KEYS},
             "team": manifest["mac"]["outer_app"]["team"], "candidate_binding_public_key": public_key,
             "reviewer_id": 1, "worktree": str(root), "graph": str(root), "tools": {},
-            "expected_verifier_install_sha256": "0" * 64,
+            "expected_verifier_install_sha256": "0" * 64, **context,
         }, mode="W4_BINDING_TEST")
 
     def test_authenticated_candidate_binding(self):
@@ -6708,6 +6899,18 @@ class TrialTests(unittest.TestCase):
     def test_authenticated_candidate_guard_refresh(self):
         with tempfile.TemporaryDirectory(prefix="w4-binding-refresh-") as directory:
             root = Path(directory).resolve()
+            origin_home = root / "origin"
+            destination_home = root / "destination"
+            destination_checkout = destination_home / "review-checkout"
+            destination_graph = destination_home / "review-graph"
+            for path in (origin_home, destination_checkout, destination_graph):
+                path.mkdir(parents=True)
+            origin_pin = origin_home / ".codex/agents/.shipyard-manifest.json"
+            destination_pin = destination_home / ".codex/agents/.shipyard-manifest.json"
+            for path, data in ((origin_pin, b"origin verifier manifest"), (destination_pin, b"destination verifier manifest")):
+                path.parent.mkdir(parents=True)
+                path.write_bytes(data)
+            destination_pin_bytes = destination_pin.read_bytes()
             archive = root / "mac.zip"
             archive.write_bytes(b"fixture signed Mac artifact")
             manifest, _, _ = evidence_fixture(archive)
@@ -6744,12 +6947,13 @@ class TrialTests(unittest.TestCase):
             with (patch.object(sys, "argv", cli(manifest_path, archive, digest)),
                   patch.multiple(sys.modules[__name__], installed_app=lambda path: path,
                                  retained_helper=lambda _: helper, sign_info=lambda _: signature,
-                                 home_directory=lambda: root),
+                                 home_directory=lambda: destination_home),
                   patch(f"{__name__}.verify_code") as verify,
                   patch.object(os, "execve") as launch):
                 self.assertEqual(main(), 0)
                 executable, argv, environment = launch.call_args.args
                 self.assertEqual((executable, argv), (helper, [str(helper)]))
+                self.assertEqual(environment["HOME"], str(destination_home))
                 verify.assert_any_call(app, deep=True, requirement=apple_requirement(BUNDLE, signature["team"]))
                 verify.assert_any_call(helper, requirement=apple_requirement(
                     HELPER, mac["review_helper"]["team"], mac["review_helper"]["cdhash"]))
@@ -6788,8 +6992,10 @@ class TrialTests(unittest.TestCase):
                     self.assertEqual(main(), 2)
                 launch.assert_not_called()
 
-            probe = self.candidate_probe(root, manifest, key, "refresh-probe")
-            startup = {"installed": mac["outer_app"], "live": review}
+            probe = self.candidate_probe(root, manifest, key, "refresh-probe",
+                                         worktree=str(destination_checkout), graph=str(destination_graph),
+                                         expected_verifier_install_sha256=sha256(destination_pin))
+            startup = {"installed": mac["outer_app"], "live": review, "review_home": str(destination_home)}
             challenge = {"op": "challenge", "nonce": list(range(32)), "review": review}
             refresh = {**startup, "challenge": challenge}
             startup_line = (json.dumps(startup) + "\n").encode()
@@ -6822,6 +7028,23 @@ class TrialTests(unittest.TestCase):
                     self.assertEqual(result.stdout, b"")
                     self.assertIn(reason, result.stderr.decode())
 
+            binding_path.write_bytes(binding_bytes)
+            result = subprocess.run(
+                [probe], env=environment, input=(json.dumps({**startup, "review_home": str(origin_home)}) + "\n").encode(),
+                capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 2, result.stderr.decode())
+            self.assertIn("Verifier installation differs", result.stderr.decode())
+            for path, reason in ((destination_pin, "Verifier input unavailable"),
+                                 (destination_checkout, "Signed review checkout unavailable"),
+                                 (destination_graph, "Signed review graph unavailable")):
+                with self.subTest(startup_missing=path.name):
+                    moved = path.rename(path.with_suffix(".missing"))
+                    result = subprocess.run([probe], env=environment, input=startup_line, capture_output=True, timeout=30)
+                    moved.rename(path)
+                    self.assertEqual(result.returncode, 2, result.stderr.decode())
+                    self.assertEqual(result.stdout, b"")
+                    self.assertIn(reason, result.stderr.decode())
+
             changed_identity = {**mac["outer_app"], "cdhash": "1" * 40}
             stale_review = {**review, "artifact_sha256": "1" * 64}
             for kind, observation, reason in (
@@ -6829,6 +7052,9 @@ class TrialTests(unittest.TestCase):
                 ("missing", refresh, "Verifier input unavailable"),
                 ("altered", refresh, "Retained candidate binding digest changed"),
                 ("symlink", refresh, "Verifier input unavailable"),
+                ("verifier manifest missing", refresh, "Verifier input unavailable"),
+                ("verifier manifest changed", refresh, "Verifier installation differs"),
+                ("checkout missing", refresh, "Signed review checkout unavailable"),
                 ("identity drift", {**refresh, "installed": changed_identity},
                  "Installed Mac app identity differs from the staged candidate"),
                 ("identity restored during review", {**refresh, "installed": changed_identity,
@@ -6843,6 +7069,7 @@ class TrialTests(unittest.TestCase):
                 with self.subTest(refresh=kind):
                     binding_path.unlink(missing_ok=True)
                     binding_path.write_bytes(binding_bytes)
+                    moved_checkout = destination_checkout.with_suffix(".missing")
                     with subprocess.Popen([probe], env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                           stderr=subprocess.PIPE) as child:
                         try:
@@ -6857,6 +7084,12 @@ class TrialTests(unittest.TestCase):
                             elif kind == "symlink":
                                 binding_path.unlink()
                                 binding_path.symlink_to(binding_copy)
+                            elif kind == "verifier manifest missing":
+                                destination_pin.unlink()
+                            elif kind == "verifier manifest changed":
+                                destination_pin.write_bytes(origin_pin.read_bytes())
+                            elif kind == "checkout missing":
+                                destination_checkout.rename(moved_checkout)
                             response, stderr = child.communicate(input=(json.dumps(observation) + "\n").encode(),
                                                                  timeout=30)
                             self.assertEqual(child.returncode, 0 if kind == "valid" else 2, stderr.decode())
@@ -6866,6 +7099,10 @@ class TrialTests(unittest.TestCase):
                         finally:
                             if child.poll() is None:
                                 child.kill()
+                            if kind in ("verifier manifest missing", "verifier manifest changed"):
+                                destination_pin.write_bytes(destination_pin_bytes)
+                            if moved_checkout.exists():
+                                moved_checkout.rename(destination_checkout)
 
     def test_exact_outer_app_identity(self):
         with tempfile.TemporaryDirectory(prefix="w4-outer-app-") as directory:
@@ -7089,6 +7326,7 @@ def main():
     mode.add_argument("--self-test", action="store_true")
     mode.add_argument("--self-test-evidence", action="store_true")
     mode.add_argument("--stage", action="store_true")
+    mode.add_argument("--verify-handoff", action="store_true")
     mode.add_argument("--validate-evidence", type=Path, metavar="REPORT")
     mode.add_argument("--capture-mac", choices=MAC_STAGES + BIND_STAGES)
     mode.add_argument("--capture-phone", choices=PHONE_STAGES)
@@ -7140,6 +7378,10 @@ def main():
                          args.expected_verifier_install_sha256, args.expected_build_number_ledger_sha256)),
                     "Incomplete release staging inputs")
             stage_release(args)
+        elif args.verify_handoff:
+            require(all((args.candidate_manifest, args.expected_candidate_manifest_sha256, args.release_worktree)),
+                    "Missing received manifest, independently retained digest or destination review checkout")
+            verify_handoff(args)
         else:
             require(all((args.candidate_manifest, args.expected_candidate_manifest_sha256, args.mac_candidate)),
                     "Missing retained release manifest, expected digest or signed Mac artifact")
