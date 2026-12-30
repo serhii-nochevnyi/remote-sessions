@@ -24,7 +24,7 @@ use std::{
     path::PathBuf,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context as TaskContext, Poll, Waker},
@@ -48,6 +48,7 @@ use wifi_control::{ControlAuthority, ControlPeer, Grant, PeerLifetime};
 const PTY_POLL: Duration = Duration::from_millis(5);
 const GRID_POLL: Duration = Duration::from_millis(500);
 const OBSERVER_REAP_BUDGET: Duration = Duration::from_millis(500);
+const OBSERVER_REAP_RECHECK: Duration = Duration::from_millis(100);
 const MAX_OBSERVER_CHILDREN: usize = 8;
 static OBSERVER_CLEANUP: ObserverCleanup = ObserverCleanup::new(MAX_OBSERVER_CHILDREN);
 
@@ -128,14 +129,60 @@ struct SpawnedObserver<T> {
 
 struct ObserverCleanup {
     slots: Semaphore,
-    unreaped: Mutex<Vec<UnreapedObserver>>,
+    state: Mutex<ObserverCleanupState>,
+    ready: Condvar,
+}
+
+struct ObserverCleanupState {
+    reaper_started: bool,
+    unreaped: Vec<UnreapedObserver>,
 }
 
 impl ObserverCleanup {
     const fn new(capacity: usize) -> Self {
         Self {
             slots: Semaphore::const_new(capacity),
-            unreaped: Mutex::new(Vec::new()),
+            state: Mutex::new(ObserverCleanupState {
+                reaper_started: false,
+                unreaped: Vec::new(),
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn ensure_reaper(&'static self) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if !state.reaper_started {
+            thread::Builder::new()
+                .name("observer-pty-reaper".into())
+                .spawn(|| self.reap_retained())?;
+            state.reaper_started = true;
+        }
+        Ok(())
+    }
+
+    fn retain(&self, observer: UnreapedObserver) {
+        self.state.lock().unwrap().unreaped.push(observer);
+        self.ready.notify_one();
+    }
+
+    fn reap_retained(&self) {
+        let mut retained = Vec::new();
+        loop {
+            {
+                let mut state = self.state.lock().unwrap();
+                if retained.is_empty() {
+                    state = self
+                        .ready
+                        .wait_while(state, |state| state.unreaped.is_empty())
+                        .unwrap();
+                }
+                retained.append(&mut state.unreaped);
+            }
+            retained.retain_mut(|observer| !matches!(observer.child.try_wait(), Ok(Some(_))));
+            if !retained.is_empty() {
+                thread::sleep(OBSERVER_REAP_RECHECK);
+            }
         }
     }
 }
@@ -177,7 +224,7 @@ impl ObserverRetirement {
 impl Drop for ObserverRetirement {
     fn drop(&mut self) {
         if let Some(child) = self.pending.take() {
-            self.cleanup.unreaped.lock().unwrap().push(child);
+            self.cleanup.retain(child);
         }
     }
 }
@@ -219,6 +266,9 @@ impl ObserverPty {
             .slots
             .try_acquire()
             .context("Observer PTY child capacity reached")?;
+        cleanup
+            .ensure_reaper()
+            .context("Start observer PTY reaper")?;
         let SpawnedObserver {
             reader,
             child,
@@ -2567,38 +2617,51 @@ pub(super) mod tests {
     struct RetirementProbe {
         signals: AtomicUsize,
         reap_errors: AtomicUsize,
+        rechecked: AtomicBool,
+        reap_ready: AtomicBool,
         dropped: AtomicBool,
     }
 
-    #[derive(Debug)]
-    struct RetirementChild(RetirementOutcome, Arc<RetirementProbe>);
+    #[derive(Clone, Debug)]
+    struct RetirementChild {
+        outcome: RetirementOutcome,
+        probe: Arc<RetirementProbe>,
+        first_poll: Option<thread::ThreadId>,
+    }
 
     impl portable_pty::ChildKiller for RetirementChild {
         fn kill(&mut self) -> io::Result<()> {
-            self.1.signals.fetch_add(1, Ordering::SeqCst);
-            match self.0 {
+            self.probe.signals.fetch_add(1, Ordering::SeqCst);
+            match self.outcome {
                 RetirementOutcome::SignalFailure => Err(ErrorKind::PermissionDenied.into()),
                 _ => Ok(()),
             }
         }
 
         fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
-            Box::new(Self(self.0, self.1.clone()))
+            Box::new(self.clone())
         }
     }
 
     impl portable_pty::Child for RetirementChild {
         fn try_wait(&mut self) -> io::Result<Option<portable_pty::ExitStatus>> {
-            if self.1.signals.load(Ordering::SeqCst) == 0 {
+            let current = thread::current().id();
+            if *self.first_poll.get_or_insert(current) != current {
+                self.probe.rechecked.store(true, Ordering::SeqCst);
+            }
+            if self.probe.signals.load(Ordering::SeqCst) == 0 {
                 return Ok(None);
             }
-            match self.0 {
+            if self.probe.reap_ready.load(Ordering::SeqCst) {
+                return Ok(Some(portable_pty::ExitStatus::with_exit_code(0)));
+            }
+            match self.outcome {
                 RetirementOutcome::NormalExit => {
                     Ok(Some(portable_pty::ExitStatus::with_exit_code(0)))
                 }
                 RetirementOutcome::SignalFailure => Ok(None),
                 RetirementOutcome::ReapFailure => {
-                    self.1.reap_errors.fetch_add(1, Ordering::SeqCst);
+                    self.probe.reap_errors.fetch_add(1, Ordering::SeqCst);
                     Err(io::Error::other("fixture reap failure"))
                 }
             }
@@ -2615,7 +2678,7 @@ pub(super) mod tests {
 
     impl Drop for RetirementChild {
         fn drop(&mut self) {
-            self.1.dropped.store(true, Ordering::SeqCst);
+            self.probe.dropped.store(true, Ordering::SeqCst);
         }
     }
 
@@ -2629,6 +2692,25 @@ pub(super) mod tests {
             let runtime = fixture.resolve(target).await.unwrap();
             let mac = fixture.mac_view(target);
             let (_live, retired) = watch::channel(());
+            let launch = |outcome, probe: &Arc<RetirementProbe>| {
+                let (pty, ()) = ObserverPty::launch_with(&CLEANUP, || {
+                    Ok(SpawnedObserver {
+                        reader: Box::new(fixture.phone_reader(None)),
+                        child: Box::new(RetirementChild {
+                            outcome,
+                            probe: probe.clone(),
+                            first_poll: None,
+                        }),
+                        client: (),
+                    })
+                })?;
+                Ok::<_, anyhow::Error>(GridStream::start(
+                    runtime.committed,
+                    Box::new(pty),
+                    retired.clone(),
+                    None,
+                ))
+            };
             let mut failures = Vec::new();
             for (index, outcome) in [
                 RetirementOutcome::NormalExit,
@@ -2639,16 +2721,8 @@ pub(super) mod tests {
             .enumerate()
             {
                 let probe = Arc::new(RetirementProbe::default());
-                let (pty, ()) = ObserverPty::launch_with(&CLEANUP, || {
-                    Ok(SpawnedObserver {
-                        reader: Box::new(fixture.phone_reader(None)),
-                        child: Box::new(RetirementChild(outcome, probe.clone())),
-                        client: (),
-                    })
-                })
-                .expect("retirement fixture should have an available observer slot");
-                let mut grid =
-                    GridStream::start(runtime.committed, Box::new(pty), retired.clone(), None);
+                let mut grid = launch(outcome, &probe)
+                    .expect("retirement fixture should have an available observer slot");
                 fixture.emit(target, b"Runtime redraw");
                 assert_eq!(
                     grid.output.recv().await.expect("observer redraw").bytes,
@@ -2661,7 +2735,7 @@ pub(super) mod tests {
                     wait_until(|| CLEANUP.slots.available_permits() == 2).await;
                     assert!(probe.dropped.load(Ordering::SeqCst));
                     assert_eq!(probe.signals.load(Ordering::SeqCst), 1);
-                    assert!(CLEANUP.unreaped.lock().unwrap().is_empty());
+                    assert!(!probe.rechecked.load(Ordering::SeqCst));
                 } else {
                     failures.push(probe);
                 }
@@ -2672,7 +2746,12 @@ pub(super) mod tests {
                     .err()
                     .expect("observer cap should reject launch");
             assert_eq!(error.to_string(), "Observer PTY child capacity reached");
-            wait_until(|| CLEANUP.unreaped.lock().unwrap().len() == 2).await;
+            wait_until(|| {
+                failures
+                    .iter()
+                    .all(|probe| probe.rechecked.load(Ordering::SeqCst))
+            })
+            .await;
             assert_eq!(CLEANUP.slots.available_permits(), 0);
             assert!(failures[0].signals.load(Ordering::SeqCst) > 0);
             assert_eq!(failures[1].signals.load(Ordering::SeqCst), 1);
@@ -2689,6 +2768,31 @@ pub(super) mod tests {
                 mac.1.try_recv().unwrap(),
                 b"Mac View still receives Runtime output"
             );
+
+            failures[0].reap_ready.store(true, Ordering::SeqCst);
+            wait_until(|| CLEANUP.slots.available_permits() == 1).await;
+            assert!(failures[0].dropped.load(Ordering::SeqCst));
+            assert!(!failures[1].dropped.load(Ordering::SeqCst));
+
+            failures[1].reap_ready.store(true, Ordering::SeqCst);
+            wait_until(|| CLEANUP.slots.available_permits() == 2).await;
+            assert!(failures[1].dropped.load(Ordering::SeqCst));
+
+            let recovered = Arc::new(RetirementProbe::default());
+            let mut grid = launch(RetirementOutcome::NormalExit, &recovered)
+                .expect("confirmed reap should restore observer capacity");
+            assert_eq!(CLEANUP.slots.available_permits(), 1);
+            assert!(fixture.resolve(target).await.unwrap().same_target(&runtime));
+            fixture.emit(target, b"Reattached observer redraw");
+            assert_eq!(
+                grid.output.recv().await.expect("observer redraw").bytes,
+                b"Reattached observer redraw"
+            );
+            assert_eq!(mac.1.try_recv().unwrap(), b"Reattached observer redraw");
+            drop(grid);
+            wait_until(|| fixture.cleanups() == [0, 1, 2, 3]).await;
+            wait_until(|| CLEANUP.slots.available_permits() == 2).await;
+            assert!(recovered.dropped.load(Ordering::SeqCst));
             assert_eq!(fixture.0.views.lock().unwrap().mac_cleanups, 0);
         })
         .await
