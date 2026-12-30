@@ -215,7 +215,7 @@ impl View {
     }
 
     fn require_attachment(&self, verified: bool) -> Result<()> {
-        if !verified || !self.grid.producer_live() {
+        if !verified {
             self.attachment_lost.store(true, Ordering::Release);
             anyhow::bail!("Wi-Fi writer attachment changed");
         }
@@ -235,7 +235,9 @@ impl View {
             },
         };
         self.require_attachment(
-            verified && self.client.verify_pty(self.proof.committed.size).is_ok(),
+            verified
+                && self.client.verify_pty(self.proof.committed.size).is_ok()
+                && self.grid.producer_live(),
         )?;
         admission.check()
     }
@@ -305,11 +307,8 @@ impl View {
                     revalidate_attachment: Box::new(move || {
                         authority.revalidate_writer_binding(&self.client, &self.proof)
                     }),
-                    probe_submission: Box::new(move || {
-                        let probe = admission.probe_submission(control)?;
-                        ensure!(self.grid.producer_live(), "Wi-Fi writer attachment changed");
-                        Ok(probe)
-                    }),
+                    probe_submission: Box::new(move || admission.probe_submission(control)),
+                    producer: &self.grid.producer,
                 })
             })
         }

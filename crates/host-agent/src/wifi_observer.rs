@@ -24,7 +24,7 @@ use std::{
     path::PathBuf,
     pin::Pin,
     sync::{
-        Arc, Condvar, Mutex, TryLockError,
+        Arc, Condvar, Mutex, MutexGuard, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context as TaskContext, Poll, Waker},
@@ -634,7 +634,7 @@ struct GridSource {
     committed: CommittedGeometry,
 }
 
-struct GridProducer {
+pub(crate) struct GridProducer {
     state: ProducerState,
     source: Option<GridSource>,
     overflowed: bool,
@@ -648,6 +648,23 @@ enum ProducerRead {
 }
 
 impl GridProducer {
+    fn new(source: GridSource) -> Self {
+        Self {
+            state: ProducerState::Starting(None),
+            source: Some(source),
+            overflowed: false,
+        }
+    }
+
+    pub(crate) fn lock_live(producer: &Mutex<Self>) -> Result<MutexGuard<'_, Self>> {
+        let producer = producer.lock().unwrap();
+        ensure!(
+            !matches!(producer.state, ProducerState::Retired),
+            "Wi-Fi writer attachment changed"
+        );
+        Ok(producer)
+    }
+
     fn read(&mut self, buffer: &mut [u8]) -> ProducerRead {
         if matches!(self.state, ProducerState::Retired) {
             return ProducerRead::Retired;
@@ -777,16 +794,12 @@ impl GridStream {
         let generation = Uuid::new_v4();
         let overflow = Arc::new(AtomicBool::new(false));
         let saturated = overflow.clone();
-        let producer = Arc::new(Mutex::new(GridProducer {
-            state: ProducerState::Starting(None),
-            source: Some(GridSource {
-                reader,
-                sender,
-                generation,
-                committed,
-            }),
-            overflowed: false,
-        }));
+        let producer = Arc::new(Mutex::new(GridProducer::new(GridSource {
+            reader,
+            sender,
+            generation,
+            committed,
+        })));
         let task_producer = producer.clone();
         let fence = submission.clone();
         let task = tokio::spawn(async move {
@@ -2004,6 +2017,16 @@ pub(super) mod tests {
         Eof,
         BufferedEof,
         Error,
+    }
+
+    pub(crate) fn writer_producer_fixture(committed: CommittedGeometry) -> Mutex<GridProducer> {
+        let (sender, _) = mpsc::channel(MAX_VIEW_OUTPUT_CHUNKS);
+        Mutex::new(GridProducer::new(GridSource {
+            reader: Box::new(io::empty()),
+            sender,
+            generation: Uuid::new_v4(),
+            committed,
+        }))
     }
 
     struct FixtureReader {
@@ -5480,7 +5503,7 @@ pub(super) mod tests {
                 requests,
                 probe: Box::new(move || {
                     assert!(reporting_fixture.0.listener.submission.try_lock().is_err());
-                    let mut producer = producer.lock().unwrap();
+                    let mut producer = producer.try_lock().unwrap();
                     let mut buffer = [0; MAX_OUTPUT_BYTES];
                     if let Some(read) = read {
                         *reporting_fixture.0.phone_read.lock().unwrap() = read;
@@ -5508,18 +5531,29 @@ pub(super) mod tests {
                 }
             );
             assert_eq!(submissions.load(Ordering::SeqCst), 1);
+            assert!(connection.view.as_ref().unwrap().grant.is_none());
             assert_eq!(
                 connection.retire_lost_attachment().unwrap(),
                 Some(status(Some(scope), status_reason))
             );
             drop(connection);
             fence_reader.await.unwrap();
+            timeout(
+                Duration::from_secs(2),
+                wait_until(|| fixture.cleanups() == [0]),
+            )
+            .await
+            .expect("retired producer was not cleaned up");
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn w4_control_overflow_waits_for_final_input_submission() {
-        timeout(Duration::from_secs(5), async {
+    #[tokio::test(flavor = "current_thread")]
+    async fn w4_control_producer_retirement_waits_for_final_input_submission() {
+        for (read, status_reason) in [
+            (Some(FixtureRead::Eof), ObserverStatus::Unavailable),
+            (Some(FixtureRead::Error), ObserverStatus::Unavailable),
+            (None, ObserverStatus::Overflow),
+        ] {
             let (submitting, submitted) = fixture_channel::channel();
             let (resume, wait) = fixture_channel::channel();
             let wait = Mutex::new(wait);
@@ -5532,7 +5566,7 @@ pub(super) mod tests {
             let (_lifetime, retired) = PeerLifetime::new(Some(&listener.submission));
             let target = fixture.0.target;
             let view = attach(&fixture, target, retired.clone()).await.unwrap();
-            let overflow = view.grid.overflow.clone();
+            let producer = view.grid.producer.clone();
             let scope = view.scope;
             let mut connection = Connection {
                 peer: ControlPeer {
@@ -5551,23 +5585,24 @@ pub(super) mod tests {
             else {
                 panic!("phone writer grant missing");
             };
-            let producer = fixture.clone();
+            let view = connection.view.as_ref().unwrap();
+            let grant_token = view.grant.as_ref().unwrap().token();
+            let engine = fixture.0.writer.as_ref().unwrap();
+            let runtime = Uuid::from_bytes(target.runtime_id);
+            assert!(engine.wifi_writer_deadline(runtime, grant_token).is_some());
+            let source = fixture.clone();
             let race = tokio::task::spawn_blocking(move || {
                 submitted.recv_timeout(Duration::from_secs(2)).unwrap();
-                for _ in 0..=MAX_VIEW_OUTPUT_CHUNKS {
-                    producer.emit(target, b"queued");
+                if let Some(read) = read {
+                    *source.0.phone_read.lock().unwrap() = read;
+                } else {
+                    for _ in 0..=MAX_VIEW_OUTPUT_CHUNKS {
+                        source.emit(target, b"queued");
+                    }
                 }
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while producer.0.reads.load(Ordering::SeqCst) <= MAX_VIEW_OUTPUT_CHUNKS {
-                    assert!(Instant::now() < deadline, "producer did not fill the queue");
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                std::thread::sleep(Duration::from_millis(50));
-                assert!(
-                    !overflow.load(Ordering::Acquire),
-                    "overflow crossed the writer submission guard"
-                );
+                let fenced = matches!(producer.try_lock(), Err(TryLockError::WouldBlock));
                 resume.send(()).unwrap();
+                assert!(fenced, "producer retirement crossed writer submission");
             });
 
             assert_eq!(
@@ -5581,15 +5616,30 @@ pub(super) mod tests {
                 }
             );
             race.await.unwrap();
-            wait_until(|| fixture.cleanups() == [0]).await;
-            assert_eq!(
+            timeout(
+                Duration::from_secs(2),
+                wait_until(|| fixture.cleanups() == [0]),
+            )
+            .await
+            .expect("submitted input did not release producer retirement");
+            let retired = if status_reason == ObserverStatus::Overflow {
                 connection
                     .reconcile_geometry_message(&fixture)
                     .await
-                    .unwrap(),
-                Some(status(Some(scope), ObserverStatus::Overflow))
-            );
+                    .unwrap()
+            } else {
+                let view = connection.view.as_mut().unwrap();
+                let output = view.grid.output.recv().await;
+                assert!(output.is_none());
+                connection
+                    .output_messages(&fixture, output)
+                    .await
+                    .unwrap()
+                    .0
+            };
+            assert_eq!(retired, Some(status(Some(scope), status_reason)));
             assert!(connection.view.is_none());
+            assert!(engine.wifi_writer_deadline(runtime, grant_token).is_none());
             assert_eq!(
                 connection
                     .terminal_input(&fixture, grant, 1, TerminalAction::Scalar('y'), deadline)
@@ -5600,9 +5650,7 @@ pub(super) mod tests {
                     disposition: InputDisposition::Rejected,
                 }
             );
-        })
-        .await
-        .expect("overflow race fixture timed out");
+        }
     }
 
     #[tokio::test]

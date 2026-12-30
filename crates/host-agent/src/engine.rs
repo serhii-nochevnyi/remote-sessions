@@ -17,6 +17,7 @@ use crate::{
     product_launch::{
         LAUNCH_COMMAND, LaunchGuard, NONCE_ENV, TICKET_ENV, read_setup_fault, workspace_locator,
     },
+    wifi_observer::GridProducer,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -121,6 +122,7 @@ pub(crate) struct WriterAdmission<'a> {
     pub observer: WifiWriterAttachment<'a>,
     pub revalidate_attachment: Box<dyn FnOnce() -> Result<()> + Send + 'a>,
     pub probe_submission: Box<dyn FnOnce() -> Result<WriterSubmissionProbe> + Send + 'a>,
+    pub producer: &'a Mutex<GridProducer>,
 }
 
 #[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code))]
@@ -129,23 +131,32 @@ pub(crate) enum WriterSubmissionProbe {
     FenceRead,
 }
 
+struct WriterSubmissionGuard<'a> {
+    _producer: MutexGuard<'a, GridProducer>,
+    _submission: MutexGuard<'a, ()>,
+}
+
 impl<'a> WriterAdmission<'a> {
-    fn into_submission_guard(self) -> Result<Option<MutexGuard<'a, ()>>> {
+    fn into_submission_guard(self) -> Result<Option<WriterSubmissionGuard<'a>>> {
         let Self {
             submission,
             observer,
             revalidate_attachment,
             probe_submission,
+            producer,
         } = self;
         // @contract: EOF during revalidation requires a second read fence before submission.
-        match revalidate_attachment().and_then(|()| probe_submission()) {
-            Ok(WriterSubmissionProbe::Ready) => Ok(Some(submission)),
-            Ok(WriterSubmissionProbe::FenceRead) => Ok(None),
-            Err(error) => {
-                observer.retire();
-                Err(error)
-            }
-        }
+        let producer = revalidate_attachment()
+            .and_then(|()| probe_submission())
+            .and_then(|probe| match probe {
+                WriterSubmissionProbe::Ready => GridProducer::lock_live(producer).map(Some),
+                WriterSubmissionProbe::FenceRead => Ok(None),
+            })
+            .inspect_err(|_| observer.retire())?;
+        Ok(producer.map(|producer| WriterSubmissionGuard {
+            _producer: producer,
+            _submission: submission,
+        }))
     }
 }
 
@@ -9158,7 +9169,7 @@ pub(super) mod tests {
         use crate::{
             catalog::WifiPeerStore,
             wifi_listener::{Connections, ListenerControl},
-            wifi_observer::{InstalledObserver, ProvenObserver},
+            wifi_observer::{InstalledObserver, ProvenObserver, tests::writer_producer_fixture},
             wifi_pairing::Pairing,
         };
         use std::sync::{
@@ -9228,6 +9239,7 @@ pub(super) mod tests {
         let checks = AtomicUsize::new(0);
         let retirement = Mutex::new(Some(retirement));
         let attachment_lost = AtomicBool::new(false);
+        let producer = &writer_producer_fixture(proof.committed);
         let observer = WifiWriterAttachment {
             pid: 24,
             tty: Path::new("/fixture/observer"),
@@ -9258,6 +9270,7 @@ pub(super) mod tests {
                         );
                         Ok(WriterSubmissionProbe::Ready)
                     }),
+                    producer,
                 })
             })
         };
