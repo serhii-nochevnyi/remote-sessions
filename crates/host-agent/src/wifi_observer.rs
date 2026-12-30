@@ -4143,9 +4143,7 @@ pub(super) mod tests {
                 resume.send(()).unwrap();
                 if matches!(change, ReviewChange::Current) {
                     let ObserverMessage::ViewAttached {
-                        target: attached,
-                        scope: _,
-                        ..
+                        target: attached, ..
                     } = phone.next_observer_message().await.unwrap()
                     else {
                         panic!("current review did not publish ViewAttached");
