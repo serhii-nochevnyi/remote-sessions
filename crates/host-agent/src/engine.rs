@@ -125,6 +125,10 @@ pub(crate) struct WriterAdmission<'a> {
     pub probe_submission: Box<dyn FnOnce() -> Result<WriterSubmissionProbe> + Send + 'a>,
     #[cfg(any(target_os = "macos", test))]
     pub producer: &'a Mutex<GridProducer>,
+    #[cfg(any(target_os = "macos", test))]
+    pub listener: &'a crate::wifi_listener::ListenerControl,
+    #[cfg(test)]
+    pub before_producer_lock: Box<dyn FnOnce() + Send + 'a>,
 }
 
 #[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code))]
@@ -135,6 +139,8 @@ pub(crate) enum WriterSubmissionProbe {
 }
 
 struct WriterSubmissionGuard<'a> {
+    #[cfg(any(target_os = "macos", test))]
+    _runtime: crate::wifi_listener::RuntimeSubmission<'a>,
     #[cfg(any(target_os = "macos", test))]
     _producer: MutexGuard<'a, GridProducer>,
     _submission: MutexGuard<'a, ()>,
@@ -149,17 +155,28 @@ impl<'a> WriterAdmission<'a> {
             probe_submission,
             #[cfg(any(target_os = "macos", test))]
             producer,
+            #[cfg(any(target_os = "macos", test))]
+            listener,
+            #[cfg(test)]
+            before_producer_lock,
         } = self;
+        revalidate_attachment().inspect_err(|_| observer.retire())?;
+        #[cfg(test)]
+        before_producer_lock();
+        #[cfg(any(target_os = "macos", test))]
+        let producer = GridProducer::lock_live(producer).inspect_err(|_| observer.retire())?;
         // @contract: EOF during revalidation requires a second read fence before submission.
-        let probe = revalidate_attachment()
-            .and_then(|()| probe_submission())
-            .inspect_err(|_| observer.retire())?;
+        let probe = probe_submission().inspect_err(|_| observer.retire())?;
         match probe {
             #[cfg(any(target_os = "macos", test))]
             WriterSubmissionProbe::Ready => {
-                let producer =
-                    GridProducer::lock_live(producer).inspect_err(|_| observer.retire())?;
+                let runtime = listener
+                    .listening
+                    .runtime_submission()
+                    .context("Wi-Fi listener is unavailable")
+                    .inspect_err(|_| observer.retire())?;
                 Ok(Some(WriterSubmissionGuard {
+                    _runtime: runtime,
                     _producer: producer,
                     _submission: submission,
                 }))
@@ -9228,7 +9245,6 @@ pub(super) mod tests {
             );
             submit.recv_timeout(Duration::from_secs(1)).unwrap();
             assert!(closing.submission.try_lock().is_err());
-            assert!(closing.listening.load(Ordering::Acquire));
             checked.send(()).unwrap();
             drop(connections);
             retired.send(()).unwrap();
@@ -9283,6 +9299,8 @@ pub(super) mod tests {
                         Ok(WriterSubmissionProbe::Ready)
                     }),
                     producer,
+                    listener,
+                    before_producer_lock: Box::new(|| {}),
                 })
             })
         };

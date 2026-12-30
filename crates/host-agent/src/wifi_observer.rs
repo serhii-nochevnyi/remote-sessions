@@ -354,6 +354,10 @@ pub(super) trait ObserverAuthority: Send + Sync + 'static {
         None
     }
 
+    fn runtime_listener(&self) -> Option<&Arc<crate::wifi_listener::ListenerControl>> {
+        None
+    }
+
     #[cfg(target_os = "macos")]
     fn attachment_listener_generation(&self) -> Option<Uuid> {
         None
@@ -487,6 +491,10 @@ impl ObserverAuthority for InstalledObserver {
 
     fn peer_revocation(&self) -> Option<&tokio::sync::RwLock<()>> {
         self.listener.as_ref().map(|listener| &listener.revocation)
+    }
+
+    fn runtime_listener(&self) -> Option<&Arc<crate::wifi_listener::ListenerControl>> {
+        self.listener.as_ref()
     }
 
     #[cfg(target_os = "macos")]
@@ -719,6 +727,8 @@ struct GridStream {
     producer: Arc<Mutex<GridProducer>>,
     output: mpsc::Receiver<GridOutput>,
     task: JoinHandle<()>,
+    #[cfg(test)]
+    before_writer_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 struct View {
@@ -827,6 +837,8 @@ impl GridStream {
             producer,
             output,
             task,
+            #[cfg(test)]
+            before_writer_lock: Mutex::new(None),
         }
     }
 
@@ -1223,6 +1235,7 @@ tokio::task_local! {
 struct ReplyWrite {
     fences: Vec<WifiReplyFence>,
     runtime: Option<Cell<RuntimeWrite>>,
+    listener: Option<Arc<crate::wifi_listener::ListenerControl>>,
     producer: Option<Arc<Mutex<GridProducer>>>,
     initial: Option<InitialReplyWrite>,
     #[cfg(test)]
@@ -1452,6 +1465,15 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
                 std::task::ready!(producer.poll_initial_liveness(cx))?;
             }
             check_frame_write_deadline()?;
+            let _runtime = match &reply.listener {
+                Some(listener) => Some(
+                    listener
+                        .listening
+                        .runtime_submission()
+                        .ok_or(ErrorKind::BrokenPipe)?,
+                ),
+                None => None,
+            };
             let result = Pin::new(&mut transport.stream).poll_write(cx, bytes);
             if let Some(ProducerState::Starting(writer) | ProducerState::Live(writer)) =
                 producer.as_mut().map(|producer| &mut producer.state)
@@ -1715,17 +1737,22 @@ pub(super) async fn serve<S: PeerStream>(
                     },
                 }
             });
+            let runtime = (replacing
+                || matches!(
+                    &message,
+                    ObserverMessage::SessionInventory { .. }
+                        | ObserverMessage::ViewAttached { .. }
+                        | ObserverMessage::TerminalOutput { .. }
+                        | ObserverMessage::ViewGeometry { .. }
+                ))
+            .then(|| Cell::new(RuntimeWrite::NeedsAuthority));
             let write = ReplyWrite {
                 fences,
-                runtime: (replacing
-                    || matches!(
-                        &message,
-                        ObserverMessage::SessionInventory { .. }
-                            | ObserverMessage::ViewAttached { .. }
-                            | ObserverMessage::TerminalOutput { .. }
-                            | ObserverMessage::ViewGeometry { .. }
-                    ))
-                .then(|| Cell::new(RuntimeWrite::NeedsAuthority)),
+                listener: runtime
+                    .as_ref()
+                    .and_then(|_| authority.runtime_listener())
+                    .cloned(),
+                runtime,
                 producer,
                 initial,
                 #[cfg(test)]
@@ -5676,6 +5703,116 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn w4_control_checks_peer_and_review_after_live_producer_contention() {
+        use crate::w4_review_gate::tests::expire_active_fixture;
+
+        for close_peer in [true, false] {
+            let submissions = Arc::new(AtomicUsize::new(0));
+            let submitted = submissions.clone();
+            let mut fixture = Fixture::new().with_writer(move |_| {
+                submitted.fetch_add(1, Ordering::SeqCst);
+                Ok("rs-input-accepted".into())
+            });
+            let gate = fixture_gate();
+            activate(&gate, Uuid::new_v4(), Instant::now());
+            Arc::get_mut(&mut fixture.0).unwrap().listener =
+                Arc::new(ListenerControl::new(Some(gate.clone())));
+            let (_lifetime, retired) = PeerLifetime::new(Some(&fixture.0.listener.submission));
+            let target = fixture.0.target;
+            let view = attach(&fixture, target, retired.clone()).await.unwrap();
+            let scope = view.scope;
+            let mut connection = publication_connection(retired);
+            connection.view = Some(view);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let ObserverMessage::ControlGranted { grant } = connection
+                .request_control(&fixture, target, scope, deadline)
+                .await
+            else {
+                panic!("phone writer grant missing");
+            };
+            let (phone, host) = duplex(64);
+            let mut transport = PeerTransport::new(host);
+            let probe = transport.admission_probe();
+            poll_fn(|cx| {
+                assert!(
+                    Pin::new(&mut transport)
+                        .poll_read(cx, &mut ReadBuf::new(&mut [0]))
+                        .is_pending()
+                );
+                Poll::Ready(())
+            })
+            .await;
+            let (requests, mut fences) = mpsc::channel::<oneshot::Sender<()>>(1);
+            let reader = tokio::spawn(async move {
+                while let Some(checked) = fences.recv().await {
+                    checked.send(()).unwrap();
+                }
+            });
+            connection.read_fence = Some(ReadFence {
+                requests,
+                probe: Box::new(probe),
+            });
+            assert_eq!(
+                connection
+                    .terminal_input(&fixture, grant, 0, TerminalAction::Scalar('x'), deadline)
+                    .await,
+                ObserverMessage::InputDisposition {
+                    grant,
+                    sequence: 0,
+                    disposition: InputDisposition::Accepted,
+                }
+            );
+
+            let grid = &connection.view.as_ref().unwrap().grid;
+            let producer = grid.producer.clone();
+            let held_producer = producer.clone();
+            let (start, started) = fixture_channel::channel();
+            let (held, holding) = fixture_channel::channel();
+            let (acquiring, acquire) = fixture_channel::channel();
+            let change = tokio::task::spawn_blocking(move || {
+                started.recv_timeout(Duration::from_secs(3)).unwrap();
+                let mut producer = GridProducer::lock_live(&held_producer).unwrap();
+                held.send(()).unwrap();
+                acquire.recv_timeout(Duration::from_secs(3)).unwrap();
+                let phone = if close_peer {
+                    drop(phone);
+                    None
+                } else {
+                    expire_active_fixture(&gate);
+                    Some(phone)
+                };
+                assert!(matches!(
+                    producer.read(&mut [0; MAX_OUTPUT_BYTES]),
+                    ProducerRead::Idle
+                ));
+                phone
+            });
+            *grid.before_writer_lock.lock().unwrap() = Some(Box::new(move || {
+                start.send(()).unwrap();
+                holding.recv_timeout(Duration::from_secs(3)).unwrap();
+                assert!(matches!(producer.try_lock(), Err(TryLockError::WouldBlock)));
+                acquiring.send(()).unwrap();
+            }));
+
+            assert_eq!(
+                connection
+                    .terminal_input(&fixture, grant, 1, TerminalAction::Scalar('y'), deadline)
+                    .await,
+                ObserverMessage::InputDisposition {
+                    grant,
+                    sequence: 1,
+                    disposition: InputDisposition::Rejected,
+                }
+            );
+            let _phone = change.await.unwrap();
+            assert!(connection.view.as_ref().unwrap().grid.producer_live());
+            assert_eq!(submissions.load(Ordering::SeqCst), 1);
+            drop(connection);
+            reader.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn w4_control_fences_retired_producer_before_input_submission() {
         for (read, status_reason) in [
             (Some(FixtureRead::Eof), ObserverStatus::Unavailable),
@@ -5713,33 +5850,30 @@ pub(super) mod tests {
                 }
             );
 
-            let (requests, mut fences) = mpsc::channel::<oneshot::Sender<()>>(1);
-            let fence_reader = tokio::spawn(async move {
-                while let Some(checked) = fences.recv().await {
-                    checked.send(()).unwrap();
-                }
-            });
             let reporting_fixture = fixture.clone();
-            connection.read_fence = Some(ReadFence {
-                requests,
-                probe: Box::new(move || {
-                    assert!(reporting_fixture.0.listener.submission.try_lock().is_err());
-                    let mut producer = producer.try_lock().unwrap();
-                    let mut buffer = [0; MAX_OUTPUT_BYTES];
-                    if let Some(read) = read {
-                        *reporting_fixture.0.phone_read.lock().unwrap() = read;
-                    } else {
-                        for _ in 0..MAX_VIEW_OUTPUT_CHUNKS {
-                            reporting_fixture.emit(target, b"queued");
-                            assert!(matches!(producer.read(&mut buffer), ProducerRead::Output));
-                        }
-                        reporting_fixture.emit(target, b"overflow");
+            *connection
+                .view
+                .as_ref()
+                .unwrap()
+                .grid
+                .before_writer_lock
+                .lock()
+                .unwrap() = Some(Box::new(move || {
+                assert!(reporting_fixture.0.listener.submission.try_lock().is_err());
+                let mut producer = producer.try_lock().unwrap();
+                let mut buffer = [0; MAX_OUTPUT_BYTES];
+                if let Some(read) = read {
+                    *reporting_fixture.0.phone_read.lock().unwrap() = read;
+                } else {
+                    for _ in 0..MAX_VIEW_OUTPUT_CHUNKS {
+                        reporting_fixture.emit(target, b"queued");
+                        assert!(matches!(producer.read(&mut buffer), ProducerRead::Output));
                     }
-                    assert!(matches!(producer.read(&mut buffer), ProducerRead::Retired));
-                    assert!(producer.source.is_some());
-                    ReadState::Idle
-                }),
-            });
+                    reporting_fixture.emit(target, b"overflow");
+                }
+                assert!(matches!(producer.read(&mut buffer), ProducerRead::Retired));
+                assert!(producer.source.is_some());
+            }));
 
             assert_eq!(
                 connection
@@ -5758,7 +5892,6 @@ pub(super) mod tests {
                 Some(status(Some(scope), status_reason))
             );
             drop(connection);
-            fence_reader.await.unwrap();
             timeout(
                 Duration::from_secs(2),
                 wait_until(|| fixture.cleanups() == [0]),
