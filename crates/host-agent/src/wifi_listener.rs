@@ -1,6 +1,6 @@
 use crate::{
     w4_review_gate::{Gate, RuntimeReview},
-    wifi_observer::{InstalledObserver, ObserverAuthority, PeerStream},
+    wifi_observer::{InstalledObserver, ObserverAuthority, PeerStream, ReadState},
     wifi_pairing::{Pairing, PairingCatalogStatus, PairingStatus, respond_observer},
 };
 use remote_sessions_protocol::wifi_keystore::StaticIdentity;
@@ -729,7 +729,7 @@ impl<P: Platform> Supervisor<P> {
                     run_pairing_blocking(worker, move || {
                         if control
                             .as_ref()
-                            .is_some_and(|control| !control.listening.load(Ordering::Acquire))
+                            .is_some_and(|control| !control.listening.current())
                         {
                             return Err(WifiListenerIssue::PairingNotPending);
                         }
@@ -961,7 +961,7 @@ impl PendingOwnerReply {
                 run_pairing_blocking(worker, move || {
                     control
                         .listening
-                        .load(Ordering::Acquire)
+                        .current()
                         .then(|| (control, pairing.status()))
                 })
                 .await
@@ -1410,7 +1410,7 @@ impl ListenerAdmission {
         }
     }
 
-    pub(super) fn review_state(&self, ordering: Ordering) -> RuntimeAdmission {
+    fn review_state(&self, ordering: Ordering) -> RuntimeAdmission {
         if !self.enabled.load(ordering) || self.disable_ingress.live().is_none() {
             return RuntimeAdmission::Closed;
         }
@@ -1428,16 +1428,49 @@ impl ListenerAdmission {
         }
     }
 
-    fn current(&self) -> bool {
+    pub(super) fn current(&self) -> bool {
         self.enabled.load(Ordering::Acquire)
-            && self.review.as_ref().is_none_or(|(gate, retirements)| {
-                gate.current_retirements(Instant::now()) == *retirements
-            })
-            && self.disable_ingress.live().is_some()
+            && self.review_current()
+            && self.runtime_submission().is_some()
+    }
+
+    fn review_current(&self) -> bool {
+        self.review.as_ref().is_none_or(|(gate, retirements)| {
+            gate.current_retirements(Instant::now()) == *retirements
+        })
     }
 
     pub(crate) fn runtime_submission(&self) -> Option<RuntimeSubmission<'_>> {
         self.admit_at_ingress(self.disable_ingress.checked_state())
+    }
+
+    pub(super) async fn verify_pairing(&self) -> bool {
+        if !self.current() {
+            return false;
+        }
+        if let Some((gate, _)) = &self.review {
+            gate.clone().verify_guest().await;
+        }
+        self.current()
+    }
+
+    pub(super) fn pairing_submission(
+        &self,
+        probe: impl FnOnce() -> ReadState,
+    ) -> Option<(RuntimeSubmission<'_>, ReadState)> {
+        if !self.review_current() {
+            return None;
+        }
+        let submission = self.admit_at_ingress(self.submission_endpoint())?;
+        let read = probe();
+        self.review_generation_matches()
+            .then_some((submission, read))
+    }
+
+    fn review_generation_matches(&self) -> bool {
+        self.review
+            .as_ref()
+            .is_none_or(|(gate, retirements)| gate.retirements() == *retirements)
     }
 
     fn admit_at_ingress<'a>(
@@ -1446,10 +1479,7 @@ impl ListenerAdmission {
     ) -> Option<RuntimeSubmission<'a>> {
         if !ingress.is_live()
             || !self.enabled.load(Ordering::Acquire)
-            || self
-                .review
-                .as_ref()
-                .is_some_and(|(gate, retirements)| gate.retirements() != *retirements)
+            || !self.review_generation_matches()
         {
             return None;
         }
@@ -1465,6 +1495,14 @@ impl ListenerAdmission {
             None if cfg!(test) && !require_review => None,
             None => return None,
         };
+        let submission = self.admit_at_ingress(self.submission_endpoint())?;
+        Some(RuntimeWriteAdmission {
+            _submission: submission,
+            review,
+        })
+    }
+
+    fn submission_endpoint(&self) -> MutexGuard<'_, DisableIngressState> {
         let ingress = self.disable_ingress.state.lock().unwrap();
         #[cfg(test)]
         if let Some(check) = self
@@ -1475,11 +1513,7 @@ impl ListenerAdmission {
         {
             check();
         }
-        let submission = self.admit_at_ingress(self.disable_ingress.check_endpoint(ingress))?;
-        Some(RuntimeWriteAdmission {
-            _submission: submission,
-            review,
-        })
+        self.disable_ingress.check_endpoint(ingress)
     }
 }
 
@@ -3443,6 +3477,17 @@ pub(crate) mod tests {
                     None
                 };
                 verifying.await.unwrap();
+
+                let pending = timeout(
+                    Duration::from_secs(2),
+                    wifi_owner_request(&directory, WifiOwnerRequest::Status {}, None),
+                )
+                .await
+                .expect("pairing Status must reply before verification resumes")
+                .unwrap();
+                assert_eq!(pending.endpoint, enabled.endpoint);
+                assert_eq!(pending.owner_generation, enabled.owner_generation);
+                assert!(pending.pairing_handle.is_some());
 
                 let mut fail = Some(fail);
                 let retire = async {
