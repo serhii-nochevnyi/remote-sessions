@@ -1783,6 +1783,7 @@ pub(super) async fn serve<S: PeerStream>(
                         | ObserverMessage::ViewAttached { .. }
                         | ObserverMessage::TerminalOutput { .. }
                         | ObserverMessage::ViewGeometry { .. }
+                        | ObserverMessage::ControlGranted { .. }
                 ))
             .then(|| Cell::new(RuntimeWrite::NeedsAuthority));
             let write = ReplyWrite {
@@ -4286,6 +4287,92 @@ pub(super) mod tests {
             })
             .await
             .expect("initial attach did not settle after the final review check");
+        }
+    }
+
+    #[tokio::test]
+    async fn w4_control_grant_rechecks_review_at_socket_write() {
+        use crate::w4_review_gate::tests::{assert_runtime_write_locked, expire_active_fixture};
+
+        for (renew, expire) in [(false, true), (true, true), (false, false), (true, false)] {
+            timeout(Duration::from_secs(8), async {
+                let (mut fixture, _temp) = Fixture::new()
+                    .with_writer(|_| panic!("control grant submitted input"))
+                    .with_observer_publication()
+                    .await;
+                let review = fixture_gate();
+                activate(&review, Uuid::new_v4(), Instant::now());
+                Arc::get_mut(&mut fixture.0).unwrap().listener =
+                    Arc::new(ListenerControl::new(Some(review.clone())));
+                let PausedObserver {
+                    mut phone,
+                    served,
+                    write,
+                    ..
+                } = paused_observer(&fixture).await;
+                let target = fixture.0.target;
+                let scope = attach_phone(&mut phone, target).await;
+                let request = ObserverMessage::RequestControl { target, scope };
+                let previous = if renew {
+                    let ObserverMessage::ControlGranted { grant } =
+                        exchange(&mut phone, request.clone()).await
+                    else {
+                        panic!("initial phone writer grant missing");
+                    };
+                    Some(grant)
+                } else {
+                    None
+                };
+
+                let (parked, resume) = pause_reply(&write, 3);
+                phone
+                    .send_observer(
+                        previous.map_or(request, |grant| ObserverMessage::RenewControl { grant }),
+                    )
+                    .await
+                    .unwrap();
+                let frame = parked.await.unwrap();
+                assert_eq!(frame.accepted, 3);
+                assert!(frame.accepted < frame.full_length);
+                {
+                    let mut write = write.lock().unwrap();
+                    let pause = write.as_mut().unwrap();
+                    if expire {
+                        pause.before_probe = Some(Box::new(move || expire_active_fixture(&review)));
+                    } else {
+                        pause.before_write =
+                            Some(Box::new(move || assert_runtime_write_locked(&review)));
+                    }
+                }
+                resume.send(()).unwrap();
+                let reply = phone.next_observer_message().await;
+                if expire {
+                    assert_eq!(reply, Err(WireError::Io));
+                    assert_eq!(served.await.unwrap(), Err(WireError::Io));
+                    let pause = write.lock().unwrap().take().unwrap();
+                    assert!(pause.before_probe.is_none());
+                    assert_eq!(pause.frame.accepted, frame.accepted);
+                } else {
+                    let Ok(ObserverMessage::ControlGranted { grant }) = reply else {
+                        panic!("current review did not publish the writer grant");
+                    };
+                    assert_eq!(grant.target, target);
+                    assert_eq!(grant.scope, scope);
+                    if let Some(previous) = previous {
+                        assert_eq!(grant, previous);
+                    }
+                    let pause = write.lock().unwrap().take().unwrap();
+                    assert!(pause.before_write.is_none());
+                    assert_eq!(pause.frame.accepted, frame.full_length);
+                    drop(phone);
+                    assert_eq!(served.await.unwrap(), Err(WireError::Closed));
+                }
+                wait_until(|| fixture.cleanups() == [0]).await;
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("control reply did not settle (renew={renew}, expire={expire})")
+            });
         }
     }
 
