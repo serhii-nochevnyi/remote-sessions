@@ -12,9 +12,10 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use remote_sessions_protocol::wifi_wire::{
-    Channel, InventoryCursor, MAX_INVENTORY_ROWS, MAX_OUTPUT_BYTES, MAX_VIEW_OUTPUT_CHUNKS,
-    ManagedSession, ManagedTarget, ObserverEvent, ObserverMessage, ObserverScope, ObserverStatus,
-    TrialConnectionId, WireError, check_frame_write_deadline,
+    CancelFrameBeforeWrite, Channel, FrameWriteOutcome, InventoryCursor, MAX_INVENTORY_ROWS,
+    MAX_OUTPUT_BYTES, MAX_VIEW_OUTPUT_CHUNKS, ManagedSession, ManagedTarget, ObserverEvent,
+    ObserverMessage, ObserverScope, ObserverStatus, TrialConnectionId, WireError,
+    check_frame_write_deadline,
 };
 use std::{
     cell::Cell,
@@ -705,7 +706,7 @@ impl GridProducer {
                     return Poll::Pending;
                 }
                 ProducerRead::Retired => {
-                    return Poll::Ready(Err(ErrorKind::BrokenPipe.into()));
+                    return Poll::Ready(Err(io::Error::other(CancelFrameBeforeWrite)));
                 }
             }
         }
@@ -1038,6 +1039,10 @@ impl Connection {
     }
 
     fn retire_view(&mut self) -> Result<ObserverMessage, WireError> {
+        self.retire_view_with_status(true)
+    }
+
+    fn retire_view_with_status(&mut self, published: bool) -> Result<ObserverMessage, WireError> {
         let submission = self
             .view
             .as_ref()
@@ -1049,7 +1054,7 @@ impl Connection {
         } else {
             ObserverStatus::Unavailable
         };
-        Ok(status(Some(view.scope), retired))
+        Ok(status(published.then_some(view.scope), retired))
     }
 
     fn retire_lost_attachment(&mut self) -> Result<Option<ObserverMessage>, WireError> {
@@ -1424,6 +1429,9 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
             else {
                 return Poll::Ready(Err(io::Error::from(ErrorKind::BrokenPipe)));
             };
+            if reply.runtime.is_some() && matches!(transport.probe(), ReadState::Closed) {
+                return Poll::Ready(Err(io::Error::from(ErrorKind::BrokenPipe)));
+            }
             let mut producer = reply
                 .producer
                 .as_ref()
@@ -1431,9 +1439,8 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
             if producer
                 .as_ref()
                 .is_some_and(|producer| matches!(producer.state, ProducerState::Retired))
-                || (reply.runtime.is_some() && matches!(transport.probe(), ReadState::Closed))
             {
-                return Poll::Ready(Err(io::Error::from(ErrorKind::BrokenPipe)));
+                return Poll::Ready(Err(io::Error::other(CancelFrameBeforeWrite)));
             }
             if reply.initial.is_some() {
                 let producer = producer.as_mut().ok_or(ErrorKind::BrokenPipe)?;
@@ -1661,15 +1668,30 @@ pub(super) async fn serve<S: PeerStream>(
                 continue;
             }
         };
-        for ObserverReply {
-            message,
-            fences,
-            producer,
-        } in preceding.into_iter().chain(reply)
-        {
+        let mut replies = preceding.into_iter().chain(reply);
+        let mut retirement = None;
+        loop {
+            let replacing = retirement.is_some();
+            let Some(ObserverReply {
+                message,
+                fences,
+                producer,
+            }) = retirement
+                .take()
+                .map(ObserverReply::from)
+                .or_else(|| replies.next())
+            else {
+                break;
+            };
             if !trusted() || admission() != RuntimeAdmission::Approved {
                 return Err(WireError::Closed);
             }
+            let view_scope = match &message {
+                ObserverMessage::ViewAttached { scope, .. }
+                | ObserverMessage::TerminalOutput { scope, .. }
+                | ObserverMessage::ViewGeometry { scope, .. } => Some(*scope),
+                _ => None,
+            };
             let initial = matches!(&message, ObserverMessage::ViewAttached { .. }).then(|| {
                 InitialReplyWrite {
                     remaining: Cell::new(None),
@@ -1690,24 +1712,25 @@ pub(super) async fn serve<S: PeerStream>(
             });
             let write = ReplyWrite {
                 fences,
-                runtime: matches!(
-                    &message,
-                    ObserverMessage::SessionInventory { .. }
-                        | ObserverMessage::ViewAttached { .. }
-                        | ObserverMessage::TerminalOutput { .. }
-                        | ObserverMessage::ViewGeometry { .. }
-                )
+                runtime: (replacing
+                    || matches!(
+                        &message,
+                        ObserverMessage::SessionInventory { .. }
+                            | ObserverMessage::ViewAttached { .. }
+                            | ObserverMessage::TerminalOutput { .. }
+                            | ObserverMessage::ViewGeometry { .. }
+                    ))
                 .then(|| Cell::new(RuntimeWrite::NeedsAuthority)),
                 producer,
                 initial,
                 #[cfg(test)]
                 kind: std::mem::discriminant(&message),
             };
-            REPLY_WRITE
+            retirement = REPLY_WRITE
                 .scope(write, async {
-                    let mut send = std::pin::pin!(channel.send_observer(message));
+                    let mut send = std::pin::pin!(channel.send_observer_cancellable(message));
                     let mut submission_retry = std::pin::pin!(sleep_until(Instant::now()));
-                    poll_fn(|cx| {
+                    let outcome = poll_fn(|cx| {
                         let needs_authority = REPLY_WRITE.with(|reply| {
                             reply
                                 .runtime
@@ -1772,6 +1795,18 @@ pub(super) async fn serve<S: PeerStream>(
                         send.as_mut().poll(cx)
                     })
                     .await?;
+                    if outcome == FrameWriteOutcome::Cancelled {
+                        let view = connection.view.as_ref().ok_or(WireError::Closed)?;
+                        let published = REPLY_WRITE.with(|reply| {
+                            (view_scope == Some(view.scope)
+                                && reply.producer.as_ref().is_some_and(|producer| {
+                                    Arc::ptr_eq(producer, &view.grid.producer)
+                                }))
+                            .then_some(reply.initial.is_none())
+                        });
+                        let published = published.ok_or(WireError::Closed)?;
+                        return Ok(Some(connection.retire_view_with_status(published)?));
+                    }
                     #[cfg(target_os = "macos")]
                     if let Some(view) = &mut connection.view
                         && let Some(witness) = REPLY_WRITE
@@ -1779,7 +1814,7 @@ pub(super) async fn serve<S: PeerStream>(
                     {
                         view._native_attachment = Some(witness);
                     }
-                    Ok::<_, WireError>(())
+                    Ok::<_, WireError>(None)
                 })
                 .await?;
         }
@@ -3008,11 +3043,14 @@ pub(super) mod tests {
             let Some(pause) = write.as_mut() else {
                 return Pin::new(&mut stream.stream).poll_write(cx, bytes);
             };
+            let kind = REPLY_WRITE.try_with(|reply| reply.kind).ok();
             if pause.frame.full_length == 0 {
                 assert_eq!(bytes.len(), 2);
                 pause.frame.full_length = 2 + usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
-                pause.frame.kind = REPLY_WRITE.try_with(|reply| reply.kind).ok();
-            } else if pause.frame.accepted == pause.frame.full_length {
+                pause.frame.kind = kind;
+            } else if pause.frame.accepted == pause.frame.full_length
+                || (pause.frame.accepted == 0 && pause.frame.kind != kind)
+            {
                 return Pin::new(&mut stream.stream).poll_write(cx, bytes);
             }
             let mut limit = bytes.len();
@@ -3535,12 +3573,29 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn w4_observer_output_producer_handoff() {
+        #[derive(Clone, Copy)]
+        enum Retirement {
+            Overflow,
+            Producer(FixtureRead),
+            Transport,
+        }
+
         for geometry in [false, true] {
-            for cutoff in [0, 3] {
-                for read in [None, Some(FixtureRead::Eof), Some(FixtureRead::Error)] {
+            for cutoff in [0, 1, 3] {
+                for retirement in [
+                    Retirement::Overflow,
+                    Retirement::Producer(FixtureRead::Eof),
+                    Retirement::Producer(FixtureRead::Error),
+                    Retirement::Transport,
+                ] {
                     timeout(Duration::from_secs(8), async {
-                        let (fixture, _temp) = Fixture::new().with_observer_publication().await;
+                        let (fixture, _temp) = Fixture::new()
+                            .with_writer(|_| panic!("retirement submitted input"))
+                            .with_observer_publication()
+                            .await;
                         let target = fixture.0.target;
+                        let runtime = Uuid::from_bytes(target.runtime_id);
+                        let writer = fixture.0.writer.as_ref().unwrap();
                         let mac_view = fixture.mac_view(target);
                         let PausedObserver {
                             mut phone,
@@ -3549,6 +3604,15 @@ pub(super) mod tests {
                             ..
                         } = paused_observer(&fixture).await;
                         let scope = attach_phone(&mut phone, target).await;
+                        let ObserverMessage::ControlGranted { grant } = exchange(
+                            &mut phone,
+                            ObserverMessage::RequestControl { target, scope },
+                        )
+                        .await
+                        else {
+                            panic!("phone writer grant missing");
+                        };
+                        assert!(!writer.wifi_writer_fixture_unowned(runtime));
                         let (parked, resume) = pause_reply(&write, cutoff);
                         let expected = if geometry {
                             let size = TerminalSize { cols: 90, rows: 27 };
@@ -3579,34 +3643,82 @@ pub(super) mod tests {
                         assert_eq!(frame.accepted, cutoff);
                         assert!(cutoff < frame.full_length);
 
-                        if let Some(read) = read {
-                            *fixture.0.phone_read.lock().unwrap() = read;
-                        } else {
-                            let views = fixture.0.views.lock().unwrap();
-                            let producer = &views.phone[&usize::from(geometry)];
-                            for _ in 0..=MAX_VIEW_OUTPUT_CHUNKS {
-                                producer.send(b"queued".to_vec()).unwrap();
+                        let mut resume = Some(resume);
+                        let reason = match retirement {
+                            Retirement::Overflow => {
+                                let views = fixture.0.views.lock().unwrap();
+                                let producer = &views.phone[&usize::from(geometry)];
+                                for _ in 0..=MAX_VIEW_OUTPUT_CHUNKS {
+                                    producer.send(b"queued".to_vec()).unwrap();
+                                }
+                                Some(ObserverStatus::Overflow)
                             }
-                        }
-                        assert_eq!(served.await.unwrap(), Err(WireError::Io));
-                        drop(resume);
-                        assert_eq!(
-                            write.lock().unwrap().as_ref().unwrap().frame.accepted,
-                            cutoff
-                        );
-                        let expected = if cutoff == 0 {
-                            WireError::Closed
-                        } else {
-                            WireError::Io
+                            Retirement::Producer(read) => {
+                                *fixture.0.phone_read.lock().unwrap() = read;
+                                Some(ObserverStatus::Unavailable)
+                            }
+                            Retirement::Transport => {
+                                drop(resume.take());
+                                None
+                            }
                         };
-                        assert_eq!(phone.next_observer_message().await, Err(expected));
                         let cleanups = if geometry { &[0, 1][..] } else { &[0][..] };
-                        wait_until(|| fixture.cleanups() == cleanups).await;
-                        fixture.emit(target, b"Mac continues");
-                        assert_eq!(mac_view.1.try_recv().unwrap(), b"Mac continues");
+                        if let Some(reason) = reason.filter(|_| cutoff == 0) {
+                            assert_eq!(
+                                phone.next_observer_message().await,
+                                Ok(status(Some(scope), reason))
+                            );
+                            assert!(!served.is_finished());
+                            assert_eq!(write.lock().unwrap().take().unwrap().frame.accepted, 0);
+                            assert!(writer.wifi_writer_fixture_unowned(runtime));
+                            wait_until(|| fixture.cleanups() == cleanups).await;
+                            *fixture.0.phone_read.lock().unwrap() = FixtureRead::Live;
+                            let ObserverMessage::ViewAttached {
+                                target: attached,
+                                scope: reattached,
+                                cols,
+                                rows,
+                            } = exchange(&mut phone, ObserverMessage::AttachObserver { target })
+                                .await
+                            else {
+                                panic!("phone could not reattach on the same connection");
+                            };
+                            assert_eq!(attached, target);
+                            assert_ne!(reattached, scope);
+                            assert_eq!(
+                                TerminalSize { cols, rows },
+                                fixture.0.committed_grid.lock().unwrap().size
+                            );
+                            assert_eq!(
+                                exchange(&mut phone, ObserverMessage::RenewControl { grant }).await,
+                                ObserverMessage::ControlDenied { target, scope }
+                            );
+                            fixture.emit(target, b"fresh redraw");
+                            expect_output(&mut phone, reattached, 1, b"fresh redraw").await;
+                            assert_eq!(mac_view.1.try_recv().unwrap(), b"fresh redraw");
+                            drop(phone);
+                            assert_eq!(served.await.unwrap(), Err(WireError::Closed));
+                        } else {
+                            assert_eq!(served.await.unwrap(), Err(WireError::Io));
+                            assert_eq!(
+                                write.lock().unwrap().as_ref().unwrap().frame.accepted,
+                                cutoff
+                            );
+                            let error = if cutoff == 0 {
+                                WireError::Closed
+                            } else {
+                                WireError::Io
+                            };
+                            assert_eq!(phone.next_observer_message().await, Err(error));
+                            assert!(writer.wifi_writer_fixture_unowned(runtime));
+                            wait_until(|| fixture.cleanups() == cleanups).await;
+                            fixture.emit(target, b"Mac continues");
+                            assert_eq!(mac_view.1.try_recv().unwrap(), b"Mac continues");
+                        }
+                        drop(resume);
                     })
                     .await
-                    .expect("retired observer producer did not close the pending frame");
+                    .expect("pending observer frame did not settle");
                 }
             }
         }
@@ -3677,23 +3789,35 @@ pub(super) mod tests {
                         }
                         Retirement::Revoking => resume.take().unwrap().send(()).unwrap(),
                     }
-                    let send_error = if matches!(retirement, Retirement::Revoking) {
-                        WireError::Closed
+                    let recovered = cutoff == 0
+                        && matches!(retirement, Retirement::Producer(_) | Retirement::Overflow);
+                    if recovered {
+                        let reason = if matches!(retirement, Retirement::Overflow) {
+                            ObserverStatus::Overflow
+                        } else {
+                            ObserverStatus::Unavailable
+                        };
+                        assert_eq!(
+                            phone.next_observer_message().await,
+                            Ok(status(None, reason))
+                        );
+                        assert!(!served.is_finished());
                     } else {
-                        WireError::Io
-                    };
-                    assert_eq!(served.await.unwrap(), Err(send_error));
+                        let send_error = if matches!(retirement, Retirement::Revoking) {
+                            WireError::Closed
+                        } else {
+                            WireError::Io
+                        };
+                        assert_eq!(served.await.unwrap(), Err(send_error));
+                        let expected = if cutoff == 0 {
+                            WireError::Closed
+                        } else {
+                            WireError::Io
+                        };
+                        assert_eq!(phone.next_observer_message().await, Err(expected));
+                    }
                     drop(resume);
-                    assert_eq!(
-                        write.lock().unwrap().as_ref().unwrap().frame.accepted,
-                        cutoff
-                    );
-                    let expected = if cutoff == 0 {
-                        WireError::Closed
-                    } else {
-                        WireError::Io
-                    };
-                    assert_eq!(phone.next_observer_message().await, Err(expected));
+                    assert_eq!(write.lock().unwrap().take().unwrap().frame.accepted, cutoff);
                     wait_until(|| fixture.cleanups() == [0]).await;
                     if matches!(retirement, Retirement::Overflow) {
                         assert_eq!(
@@ -3803,13 +3927,18 @@ pub(super) mod tests {
                     write.lock().unwrap().as_mut().unwrap().before_probe =
                         Some(Box::new(move || *pty.lock().unwrap() = read));
                     resume.send(()).unwrap();
-                    assert_eq!(served.await.unwrap(), Err(WireError::Io));
-                    let expected = if cutoff == 0 {
-                        WireError::Closed
+                    if cutoff == 0 {
+                        assert_eq!(
+                            phone.next_observer_message().await,
+                            Ok(status(None, ObserverStatus::Unavailable))
+                        );
+                        assert!(!served.is_finished());
+                        drop(phone);
+                        assert_eq!(served.await.unwrap(), Err(WireError::Closed));
                     } else {
-                        WireError::Io
-                    };
-                    assert_eq!(phone.next_observer_message().await, Err(expected));
+                        assert_eq!(served.await.unwrap(), Err(WireError::Io));
+                        assert_eq!(phone.next_observer_message().await, Err(WireError::Io));
+                    }
                     let paused = write.lock().unwrap().take().unwrap();
                     assert!(paused.before_probe.is_none());
                     assert_eq!(paused.frame.accepted, cutoff);
