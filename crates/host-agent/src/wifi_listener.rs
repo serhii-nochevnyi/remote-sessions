@@ -657,13 +657,13 @@ impl<P: Platform> Supervisor<P> {
                 return None;
             }
             // @invariant: Serialize the final bind and publication with loss of priority Disable.
-            let mut ingress = None;
-            match control.bind_if_current(now, || {
-                ingress = self.disable_ingress.live();
-                ingress.as_ref()?;
-                Some(self.platform.bind(interface))
-            }) {
-                Some(Some(Ok((listener, endpoint))))
+            let admission = &control.listening;
+            let ingress = admission.submission_endpoint(self.disable_ingress.state.lock().unwrap());
+            if !ingress.is_live() {
+                return None;
+            }
+            match admission.with_current_review(now, || self.platform.bind(interface)) {
+                Some(Ok((listener, endpoint)))
                     if *endpoint.ip() == selection.address && endpoint.port() != 0 =>
                 {
                     let control = Arc::new(control);
@@ -681,7 +681,6 @@ impl<P: Platform> Supervisor<P> {
                     self.disabled_listener = None;
                     self.issue = None;
                 }
-                Some(None) => return None,
                 None => request_issue = Some(WifiListenerIssue::PairingUnavailable),
                 _ => self.issue = Some(WifiListenerIssue::BindFailed),
             }
@@ -1357,13 +1356,6 @@ impl ListenerControl {
             .lock()
             .unwrap() = Some(Box::new(check));
     }
-
-    fn bind_if_current<T>(&self, now: Instant, bind: impl FnOnce() -> T) -> Option<T> {
-        match &self.listening.review {
-            Some((gate, retirements)) => gate.bind_if_current(*retirements, now, bind),
-            None => Some(bind()),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1393,8 +1385,8 @@ pub(crate) enum RuntimeWriteProof {
 }
 
 pub(super) struct RuntimeWriteAdmission<'a> {
-    _submission: RuntimeSubmission<'a>,
     review: Option<RuntimeReview<'a>>,
+    _submission: RuntimeSubmission<'a>,
 }
 
 impl RuntimeWriteAdmission<'_> {
@@ -1409,16 +1401,10 @@ impl ListenerAdmission {
     }
 
     fn state(&self, ordering: Ordering) -> RuntimeAdmission {
-        let review = self.review_state(ordering);
-        if review != RuntimeAdmission::Closed && self.runtime_submission().is_some() {
-            review
-        } else {
-            RuntimeAdmission::Closed
-        }
-    }
-
-    fn review_state(&self, ordering: Ordering) -> RuntimeAdmission {
-        if !self.enabled.load(ordering) || self.disable_ingress.live().is_none() {
+        let Some(_ingress) = self.disable_ingress.live() else {
+            return RuntimeAdmission::Closed;
+        };
+        if !self.enabled.load(ordering) {
             return RuntimeAdmission::Closed;
         }
         let Some((gate, retirements)) = &self.review else {
@@ -1436,19 +1422,19 @@ impl ListenerAdmission {
     }
 
     pub(super) fn current(&self) -> bool {
-        self.enabled.load(Ordering::Acquire)
-            && self.review_current()
-            && self.runtime_submission().is_some()
+        self.runtime_submission().is_some()
     }
 
-    fn review_current(&self) -> bool {
-        self.review.as_ref().is_none_or(|(gate, retirements)| {
-            gate.current_retirements(Instant::now()) == *retirements
-        })
+    fn with_current_review<T>(&self, now: Instant, admit: impl FnOnce() -> T) -> Option<T> {
+        match &self.review {
+            Some((gate, retirements)) => gate.with_current_generation(*retirements, now, admit),
+            None => Some(admit()),
+        }
     }
 
     pub(crate) fn runtime_submission(&self) -> Option<RuntimeSubmission<'_>> {
-        self.admit_at_ingress(self.disable_ingress.checked_state())
+        let submission = self.admit_at_ingress(self.disable_ingress.checked_state())?;
+        self.with_current_review(Instant::now(), || submission)
     }
 
     pub(super) fn retire_peer(&self, retire: impl FnOnce()) {
@@ -1466,33 +1452,22 @@ impl ListenerAdmission {
         self.current()
     }
 
-    pub(super) fn pairing_submission(
+    pub(super) fn pairing_submission<T>(
         &self,
         probe: impl FnOnce() -> ReadState,
-    ) -> Option<(RuntimeSubmission<'_>, ReadState)> {
-        if !self.review_current() {
-            return None;
-        }
-        let submission = self.admit_at_ingress(self.submission_endpoint())?;
+        admit: impl FnOnce(ReadState) -> T,
+    ) -> Option<T> {
+        let ingress = self.disable_ingress.state.lock().unwrap();
+        let _submission = self.admit_at_ingress(self.submission_endpoint(ingress))?;
         let read = probe();
-        self.review_generation_matches()
-            .then_some((submission, read))
-    }
-
-    fn review_generation_matches(&self) -> bool {
-        self.review
-            .as_ref()
-            .is_none_or(|(gate, retirements)| gate.retirements() == *retirements)
+        self.with_current_review(Instant::now(), || admit(read))
     }
 
     fn admit_at_ingress<'a>(
         &self,
         ingress: MutexGuard<'a, DisableIngressState>,
     ) -> Option<RuntimeSubmission<'a>> {
-        if !ingress.is_live()
-            || !self.enabled.load(Ordering::Acquire)
-            || !self.review_generation_matches()
-        {
+        if !ingress.is_live() || !self.enabled.load(Ordering::Acquire) {
             return None;
         }
         Some(RuntimeSubmission { _ingress: ingress })
@@ -1522,6 +1497,7 @@ impl ListenerAdmission {
         &self,
         proof: RuntimeWriteProof,
     ) -> Option<RuntimeWriteAdmission<'_>> {
+        let ingress = self.disable_ingress.state.lock().unwrap();
         let review = match (proof, &self.review) {
             (RuntimeWriteProof::Reviewed(verified), Some((gate, retirements))) => {
                 Some(gate.admit_runtime_write(*retirements, verified)?)
@@ -1530,15 +1506,17 @@ impl ListenerAdmission {
             (RuntimeWriteProof::Fixture, None) => None,
             _ => return None,
         };
-        let submission = self.admit_at_ingress(self.submission_endpoint())?;
+        let submission = self.admit_at_ingress(self.submission_endpoint(ingress))?;
         Some(RuntimeWriteAdmission {
-            _submission: submission,
             review,
+            _submission: submission,
         })
     }
 
-    fn submission_endpoint(&self) -> MutexGuard<'_, DisableIngressState> {
-        let ingress = self.disable_ingress.state.lock().unwrap();
+    fn submission_endpoint<'a>(
+        &self,
+        ingress: MutexGuard<'a, DisableIngressState>,
+    ) -> MutexGuard<'a, DisableIngressState> {
         #[cfg(test)]
         if let Some(check) = self
             .before_submission_endpoint_check
@@ -2260,6 +2238,50 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn w4_listener_accept_failure_invalidates_enable() {
         assert_retirement_invalidates_enable(WifiListenerIssue::ListenerFailed).await;
+    }
+
+    #[test]
+    fn w4_listener_rechecks_review_after_disable_endpoint_validation() {
+        use crate::w4_review_gate::tests::{activate, fixture_gate_with_clock};
+
+        static EXPIRED: AtomicBool = AtomicBool::new(false);
+
+        for expires_at_endpoint in [false, true] {
+            EXPIRED.store(false, Ordering::SeqCst);
+            let gate = fixture_gate_with_clock(|sample| {
+                if EXPIRED.load(Ordering::SeqCst) {
+                    sample + Duration::from_secs(31)
+                } else {
+                    sample
+                }
+            });
+            let now = Instant::now();
+            activate(&gate, Uuid::new_v4(), now);
+            let (mut supervisor, selection) = fixture();
+            supervisor.review = Some(gate.clone());
+            let control = ListenerControl::for_enable(
+                Some(gate.clone()),
+                0,
+                0,
+                supervisor.disable_ingress.clone(),
+            );
+            control.before_submission_endpoint_check(move || {
+                EXPIRED.store(expires_at_endpoint, Ordering::SeqCst);
+            });
+
+            let outcome = supervisor.enable(&selection, control, now).unwrap();
+
+            assert_eq!(supervisor.active.is_some(), !expires_at_endpoint);
+            assert_eq!(
+                supervisor.platform.observations.borrow().binds.len(),
+                usize::from(!expires_at_endpoint)
+            );
+            assert_eq!(
+                outcome.issue,
+                expires_at_endpoint.then_some(WifiListenerIssue::PairingUnavailable)
+            );
+            assert_eq!(gate.retirements(), u64::from(expires_at_endpoint));
+        }
     }
 
     #[cfg(target_os = "macos")]

@@ -346,21 +346,24 @@ impl Pairing {
                     }) else {
                         return Ok(None);
                     };
-                    let Some((_runtime, read)) =
-                        pending_generation.listening.pairing_submission(probe)
-                    else {
-                        return Ok(None);
-                    };
-                    if cancelled() || Instant::now() >= peer.expires {
-                        return Ok(None);
-                    }
+                    let read = pending_generation
+                        .listening
+                        .pairing_submission(probe, |read| {
+                            if cancelled() || Instant::now() >= peer.expires {
+                                return ReadState::Closed;
+                            }
+                            if matches!(read, ReadState::Idle) {
+                                peer.stage = Stage::Activating;
+                                pairing.catalog_revision.fetch_add(1, Ordering::AcqRel);
+                            }
+                            read
+                        })
+                        .unwrap_or(ReadState::Closed);
                     match read {
                         ReadState::Closed => return Ok(None),
                         ReadState::Data => return Ok(Some(Activation::ReadPending)),
                         ReadState::Idle => {}
                     }
-                    peer.stage = Stage::Activating;
-                    pairing.catalog_revision.fetch_add(1, Ordering::AcqRel);
                 }
                 #[cfg(all(test, target_os = "macos"))]
                 pairing.pause_activation(ActivationPoint::AfterAdmission);
@@ -593,11 +596,16 @@ pub(super) async fn respond_observer<S: PeerStream>(
                 let peer = current(&mut live, id, Stage::Checking)
                     .filter(|peer| Arc::ptr_eq(&peer.generation, &generation))
                     .ok_or(WireError::Closed)?;
-                let (_runtime, read) = generation.listening.pairing_submission(&*probe).ok_or(WireError::Closed)?;
-                if matches!(read, ReadState::Closed) || Instant::now() >= peer.expires {
-                    return Err(WireError::Closed);
-                }
-                peer.stage = stage;
+                generation
+                    .listening
+                    .pairing_submission(&*probe, |read| {
+                        if matches!(read, ReadState::Closed) || Instant::now() >= peer.expires {
+                            return Err(WireError::Closed);
+                        }
+                        peer.stage = stage;
+                        Ok(())
+                    })
+                    .ok_or(WireError::Closed)??;
             }
             channel.send(Message::HostHello).await?;
             let fresh_approval = stage != Stage::Authorized;
@@ -918,6 +926,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn w4_pairing_rechecks_peer_after_disable_endpoint_validation() {
+        use crate::w4_review_gate::tests::{activate, expire_active_fixture, fixture_gate};
         use std::{
             pin::Pin,
             task::{Context, Poll, Waker},
@@ -987,6 +996,49 @@ pub(super) mod tests {
                 None
             );
         }
+
+        let review = fixture_gate();
+        activate(&review, Uuid::new_v4(), Instant::now());
+        let generation = Arc::new(ListenerControl::new(Some(review.clone())));
+        assert!(generation.runtime_live());
+        generation.before_submission_endpoint_check({
+            let review = review.clone();
+            move || expire_active_fixture(&review)
+        });
+        let (id, mut retired) = pending_peer(&pairing, &generation, PENDING_KEY, expires);
+        assert_eq!(
+            pairing.finish(id, &generation, || ReadState::Idle).await,
+            Err(WireError::Closed)
+        );
+        assert_eq!(review.retirements(), 1);
+        assert_eq!(
+            retired.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        assert_eq!(pairing.paired_phone().await.unwrap(), Some(approved));
+        assert_eq!(
+            pairing
+                .store
+                .run(|db, _| wifi_peers::record(db, &PENDING_KEY))
+                .await
+                .unwrap(),
+            None
+        );
+
+        activate(&review, Uuid::new_v4(), Instant::now());
+        let generation = Arc::new(ListenerControl::new(Some(review)));
+        assert!(generation.runtime_live());
+        let (id, _retired) = pending_peer(&pairing, &generation, PENDING_KEY, expires);
+        let Activation::Applied(Some(replacement)) = pairing
+            .finish(id, &generation, || ReadState::Idle)
+            .await
+            .unwrap()
+        else {
+            panic!("reviewed approval did not settle");
+        };
+        assert_ne!(replacement, approved);
+        assert_eq!(pairing.peer_key(id, Stage::Authorized), Some(PENDING_KEY));
+        assert_eq!(pairing.paired_phone().await.unwrap(), Some(replacement));
     }
 
     #[cfg(target_os = "macos")]
