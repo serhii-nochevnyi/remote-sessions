@@ -1154,7 +1154,7 @@ def stage_release(args):
             release_source = ReleaseSource(scratch, archive, review["archive_sha256"])
             build = reserve_build_number(ledger)
             release_source.configure_phone(build, team)
-            preflight_tools = scratch / "W4Verifier"
+            preflight_tools = release_source.outputs.with_name("W4Verifier")
             shutil.copytree(tools, preflight_tools)
             require({path.relative_to(preflight_tools).as_posix(): sha256(path)
                      for path, mode in reviewed_entries(preflight_tools) if stat.S_ISREG(mode)} == tool_digests,
@@ -3441,7 +3441,7 @@ def authorization_fixture(review, expiry):
             "approval_id": 456, "approval_body_sha256": "f" * 64, "expires_at": expiry}
 
 
-def source_archive_fixture():
+def source_archive_fixture(*, helper_source=b"fixture helper source"):
     contents = io.BytesIO()
     with tarfile.open(fileobj=contents, mode="w") as archive:
         for directory in ("apps", "apps/client", str(TAURI_SOURCE), "config", "scripts"):
@@ -3453,7 +3453,7 @@ def source_archive_fixture():
                                "NSLocalNetworkUsageDescription": PURPOSE})),
                            (Path("config/tmux.conf"), b"fixture tmux configuration"),
                            (Path("apps/client/vite.config.ts"), b"fixture frontend configuration"),
-                           (Path("scripts/w4_review_helper.swift"), b"fixture helper source")):
+                           (Path("scripts/w4_review_helper.swift"), helper_source)):
             entry = tarfile.TarInfo(str(name))
             entry.size = len(data)
             archive.addfile(entry, io.BytesIO(data))
@@ -5865,7 +5865,7 @@ class TrialTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(os, "chflags"), "release input protection uses macOS file flags")
     def test_release_source_snapshot_custody(self):
-        archive = source_archive_fixture()
+        archive = source_archive_fixture(helper_source=(ROOT / "scripts/w4_review_helper.swift").read_bytes())
         archive_sha256 = hashlib.sha256(archive).hexdigest()
         source, review = ({**item, "archive_sha256": archive_sha256} for item in staging_fixture())
         authorization = authorization_fixture(review, int(time.time()) + 600)
@@ -5876,6 +5876,7 @@ class TrialTests(unittest.TestCase):
         }
         cases = (
             (None, None, [HELPER, AGENT, APP, "iOS"]),
+            ("preflight tool after verification", "Build input custody changed", []),
             ("helper source", "Staged source changed", []),
             ("helper source deletion", r"Staged source missing: scripts/w4_review_helper\.swift", []),
             ("helper code during signing", "Mac executable payload changed", [HELPER]),
@@ -5904,8 +5905,15 @@ class TrialTests(unittest.TestCase):
                 worktree = root / "checkout"
                 staging = root / "staging"
                 kit = root / "kit"
-                for directory in (worktree, staging, kit / "W4Verifier", root / "Library/Application Support"):
+                tools = kit / "W4Verifier"
+                for directory in (worktree, staging, root / "Library/Application Support"):
                     directory.mkdir(mode=0o700, parents=True)
+                tool_digests = {}
+                for name in ("bin/gh", "bin/node", "scripts/gate-trailer.cjs", "scripts/phase-code-review.cjs"):
+                    path = tools / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(name.encode())
+                    tool_digests[name] = sha256(path)
                 args = argparse.Namespace(
                     release_worktree=worktree, staging_dir=staging, team=team, reviewer_id=authorization["reviewer_id"],
                     expected_verifier_install_sha256="0" * 64, mac_signing_identity="fixture identity",
@@ -5916,6 +5924,10 @@ class TrialTests(unittest.TestCase):
                 compiled = []
                 archived_phone = []
                 exported_phone = []
+                preflight_runs = []
+                real_preflight = mutation in (None, "preflight tool after verification")
+                native_build_swift, native_run, native_output = build_swift, run, output
+                native_process = subprocess.run
 
                 def rewrite(path, payload):
                     flags = path.lstat().st_flags
@@ -5930,6 +5942,9 @@ class TrialTests(unittest.TestCase):
                         self.assertEqual(settings["source"], source)
                         self.assertEqual(settings["review"], review)
                     compiled.append(name)
+                    if name == "preflight" and real_preflight:
+                        self.assertEqual(mode, "W4_PREFLIGHT")
+                        return native_build_swift(extracted, scratch, name, settings, mode=mode, inputs=inputs)
                     if name == "w4-review-helper":
                         helper_source = extracted / "scripts/w4_review_helper.swift"
                         if mutation == "helper source":
@@ -5960,7 +5975,9 @@ class TrialTests(unittest.TestCase):
                                         "artifact_sha256": sha256(path)}
 
                 def run_tool(*argv, cwd=None, env=None):
-                    if argv[0] == "/usr/bin/codesign_allocate":
+                    if argv[:2] == ("/usr/bin/xcrun", "swiftc"):
+                        native_run(*argv, "-D", "W4_PREFLIGHT_TEST", cwd=cwd, env=env)
+                    elif argv[0] == "/usr/bin/codesign_allocate":
                         fixture_mac_allocate(argv)
                     elif argv[:2] == ("npm", "ci"):
                         tool = cwd / NPM_INPUTS[0] / "@tauri-apps/cli/tauri.js"
@@ -6073,11 +6090,17 @@ class TrialTests(unittest.TestCase):
                     if tool == "/usr/libexec/PlistBuddy":
                         return PURPOSE.encode()
                     self.assertEqual(tool.name, "preflight")
+                    if real_preflight:
+                        result = native_output(tool, *argv, **kwargs)
+                        preflight_runs.append(decode(result))
+                        return result
                     return json.dumps(review).encode()
 
                 def authorize(_authority, settings):
                     self.assertEqual(settings["source"], source)
                     for extracted in staging.glob("w4-release-*/source"):
+                        if mutation == "preflight tool after verification" and preflight_runs:
+                            rewrite(extracted.parent / "W4Verifier/bin/node", b"replaced verifier tool")
                         project_file = extracted / IOS_PROJECT / "phone.xcodeproj/project.pbxproj"
                         if project_file.is_file():
                             if mutation == "iOS project after init":
@@ -6092,8 +6115,14 @@ class TrialTests(unittest.TestCase):
                                 (pending / "phone.ipa").write_bytes(b"changed signed artifact")
                     return authorization
 
-                def codesign(argv, **kwargs):
+                def release_process(argv, **kwargs):
+                    if argv[:2] == ("/usr/bin/xcrun", "swiftc") or (
+                        isinstance(argv[0], Path) and argv[0].name == "preflight"
+                    ):
+                        return native_process(argv, **kwargs)
                     self.assertEqual(argv[0], "/usr/bin/codesign")
+                    if real_preflight:
+                        self.assertEqual(preflight_runs, [review])
                     path = argv[-1]
                     target = APP if path.name == APP else signatures[path.name]["identifier"]
                     signed.append(target)
@@ -6112,10 +6141,10 @@ class TrialTests(unittest.TestCase):
 
                 with (patch.object(sys, "platform", "darwin"),
                       patch.object(os, "uname", return_value=argparse.Namespace(machine="arm64")),
-                      patch.object(subprocess, "run", side_effect=codesign),
+                      patch.object(subprocess, "run", side_effect=release_process),
                       patch.multiple(sys.modules[__name__], home_directory=lambda: root,
                                      retained_release_authority=lambda: kit / "w4-release-authority",
-                                     retained_release_tools=lambda *_: {},
+                                     retained_release_tools=lambda *_: tool_digests,
                                      live_source=lambda *_: (source, root / "graph", archive, "5" * 40),
                                      validated_w3=lambda *_: w3, git=lambda *_: w3["tree"].encode(),
                                      authorize_live_review=authorize, build_swift=compile_swift, output=tool_output,
@@ -6131,7 +6160,13 @@ class TrialTests(unittest.TestCase):
                             stage_release(args)
                     else:
                         stage_release(args)
-                self.assertEqual(compiled, ["preflight", "candidate-signer", "w4-review-helper"])
+                if mutation == "preflight tool after verification":
+                    self.assertEqual(compiled, ["preflight"])
+                    self.assertEqual(preflight_runs, [review])
+                else:
+                    self.assertEqual(compiled, ["preflight", "candidate-signer", "w4-review-helper"])
+                if mutation is None:
+                    self.assertEqual(preflight_runs, [review, review])
                 self.assertEqual(signed, expected_signatures)
                 self.assertEqual(bool(archived_phone), "iOS" in expected_signatures)
                 self.assertEqual(bool(exported_phone), "iOS" in expected_signatures and "during archive" not in (mutation or ""))
