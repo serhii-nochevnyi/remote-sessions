@@ -633,13 +633,81 @@ impl ProducerState {
     }
 }
 
+struct GridSource {
+    reader: Box<dyn Read + Send>,
+    sender: mpsc::Sender<GridOutput>,
+    generation: Uuid,
+    committed: CommittedGeometry,
+}
+
+struct GridProducer {
+    state: ProducerState,
+    source: Option<GridSource>,
+    overflowed: bool,
+}
+
+enum ProducerRead {
+    Output,
+    Idle,
+    Interrupted,
+    Retired,
+}
+
+impl GridProducer {
+    fn read(&mut self, buffer: &mut [u8]) -> ProducerRead {
+        if matches!(self.state, ProducerState::Retired) {
+            return ProducerRead::Retired;
+        }
+        let source = self.source.as_mut().unwrap();
+        match source.reader.read(buffer) {
+            Ok(0) => {}
+            Ok(count) => match source.sender.try_send(GridOutput {
+                generation: source.generation,
+                committed: source.committed,
+                bytes: buffer[..count].to_vec(),
+            }) {
+                Ok(()) => return ProducerRead::Output,
+                Err(mpsc::error::TrySendError::Full(_)) => self.overflowed = true,
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            },
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                self.state.mark_ready();
+                return ProducerRead::Idle;
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {
+                return ProducerRead::Interrupted;
+            }
+            Err(_) => {}
+        }
+        self.state.retire();
+        ProducerRead::Retired
+    }
+
+    fn poll_initial_liveness(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let mut buffer = [0; MAX_OUTPUT_BYTES];
+        loop {
+            match self.read(&mut buffer) {
+                ProducerRead::Output => {}
+                ProducerRead::Idle => return Poll::Ready(Ok(())),
+                ProducerRead::Interrupted => {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                ProducerRead::Retired => {
+                    return Poll::Ready(Err(ErrorKind::BrokenPipe.into()));
+                }
+            }
+        }
+    }
+}
+
 struct GridStream {
     generation: Uuid,
     submission: Option<Arc<Mutex<()>>>,
     overflow: Arc<AtomicBool>,
-    liveness: Arc<Mutex<ProducerState>>,
+    producer: Arc<Mutex<GridProducer>>,
     output: mpsc::Receiver<GridOutput>,
-    producer: JoinHandle<()>,
+    task: JoinHandle<()>,
 }
 
 struct View {
@@ -707,7 +775,7 @@ impl View {
 impl GridStream {
     fn start(
         committed: CommittedGeometry,
-        mut reader: Box<dyn Read + Send>,
+        reader: Box<dyn Read + Send>,
         retired: watch::Receiver<()>,
         submission: Option<Arc<Mutex<()>>>,
     ) -> Self {
@@ -715,77 +783,54 @@ impl GridStream {
         let generation = Uuid::new_v4();
         let overflow = Arc::new(AtomicBool::new(false));
         let saturated = overflow.clone();
-        let liveness = Arc::new(Mutex::new(ProducerState::Starting(None)));
-        let live = liveness.clone();
+        let producer = Arc::new(Mutex::new(GridProducer {
+            state: ProducerState::Starting(None),
+            source: Some(GridSource {
+                reader,
+                sender,
+                generation,
+                committed,
+            }),
+            overflowed: false,
+        }));
+        let task_producer = producer.clone();
         let fence = submission.clone();
-        let producer = tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let mut buffer = [0; MAX_OUTPUT_BYTES];
-            let mut overflowed = false;
             while retired.has_changed().is_ok() {
-                let idle = {
-                    let mut state = live.lock().unwrap();
-                    match reader.read(&mut buffer) {
-                        Ok(0) => {
-                            state.retire();
-                            break;
-                        }
-                        Ok(count) => {
-                            let output = GridOutput {
-                                generation,
-                                committed,
-                                bytes: buffer[..count].to_vec(),
-                            };
-                            match sender.try_send(output) {
-                                Ok(()) => continue,
-                                Err(mpsc::error::TrySendError::Full(_)) => {
-                                    state.retire();
-                                    overflowed = true;
-                                    break;
-                                }
-                                Err(mpsc::error::TrySendError::Closed(_)) => break,
-                            }
-                        }
-                        Err(error) => match error.kind() {
-                            ErrorKind::WouldBlock => {
-                                state.mark_ready();
-                                true
-                            }
-                            ErrorKind::Interrupted => false,
-                            _ => {
-                                state.retire();
-                                break;
-                            }
-                        },
-                    }
-                };
-                if idle {
-                    tokio::time::sleep(PTY_POLL).await;
-                } else {
-                    tokio::task::yield_now().await;
+                let read = task_producer.lock().unwrap().read(&mut buffer);
+                match read {
+                    ProducerRead::Output => {}
+                    ProducerRead::Idle => tokio::time::sleep(PTY_POLL).await,
+                    ProducerRead::Interrupted => tokio::task::yield_now().await,
+                    ProducerRead::Retired => break,
                 }
             }
-            {
+            let reader = {
                 let _submission = fence.as_ref().map(|lock| lock.lock().unwrap());
-                if overflowed {
+                let mut producer = task_producer.lock().unwrap();
+                if producer.overflowed {
                     saturated.store(true, Ordering::Release);
                 }
-                live.lock().unwrap().retire();
+                producer.state.retire();
+                let GridSource { reader, sender, .. } = producer.source.take().unwrap();
                 drop(sender);
-            }
+                reader
+            };
             drop(reader);
         });
         Self {
             generation,
             submission,
             overflow,
-            liveness,
-            output,
             producer,
+            output,
+            task,
         }
     }
 
     async fn wait_ready(&self) -> Result<()> {
-        poll_fn(|cx| match &mut *self.liveness.lock().unwrap() {
+        poll_fn(|cx| match &mut self.producer.lock().unwrap().state {
             ProducerState::Starting(waiter) => {
                 *waiter = Some(cx.waker().clone());
                 Poll::Pending
@@ -799,8 +844,8 @@ impl GridStream {
 
 impl Drop for GridStream {
     fn drop(&mut self) {
-        self.liveness.lock().unwrap().retire();
-        self.producer.abort();
+        self.producer.lock().unwrap().state.retire();
+        self.task.abort();
     }
 }
 
@@ -815,7 +860,7 @@ struct Connection {
 struct ObserverReply {
     message: ObserverMessage,
     fences: Vec<WifiReplyFence>,
-    producer: Option<Arc<Mutex<ProducerState>>>,
+    producer: Option<Arc<Mutex<GridProducer>>>,
 }
 
 impl ObserverReply {
@@ -837,7 +882,7 @@ impl ObserverReply {
     }
 
     fn with_producer(mut self, grid: &GridStream) -> Self {
-        self.producer = Some(grid.liveness.clone());
+        self.producer = Some(grid.producer.clone());
         self
     }
 }
@@ -1157,7 +1202,7 @@ tokio::task_local! {
 struct ReplyWrite {
     fences: Vec<WifiReplyFence>,
     runtime: Option<Cell<RuntimeWrite>>,
-    producer: Option<Arc<Mutex<ProducerState>>>,
+    producer: Option<Arc<Mutex<GridProducer>>>,
     initial: Option<InitialReplyWrite>,
     #[cfg(test)]
     kind: std::mem::Discriminant<ObserverMessage>,
@@ -1372,15 +1417,21 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
                 .producer
                 .as_ref()
                 .map(|producer| producer.lock().unwrap());
-            if matches!(producer.as_deref(), Some(ProducerState::Retired))
+            if producer
+                .as_ref()
+                .is_some_and(|producer| matches!(producer.state, ProducerState::Retired))
                 || (reply.runtime.is_some() && matches!(transport.probe(), ReadState::Closed))
             {
                 return Poll::Ready(Err(io::Error::from(ErrorKind::BrokenPipe)));
             }
+            if reply.initial.is_some() {
+                let producer = producer.as_mut().ok_or(ErrorKind::BrokenPipe)?;
+                std::task::ready!(producer.poll_initial_liveness(cx))?;
+            }
             check_frame_write_deadline()?;
             let result = Pin::new(&mut transport.stream).poll_write(cx, bytes);
             if let Some(ProducerState::Starting(writer) | ProducerState::Live(writer)) =
-                producer.as_deref_mut()
+                producer.as_mut().map(|producer| &mut producer.state)
             {
                 *writer = result.is_pending().then(|| cx.waker().clone());
             }
@@ -2853,6 +2904,7 @@ pub(super) mod tests {
         frame: PausedFrame,
         peer_eof: bool,
         expire_during_probe: bool,
+        before_probe: Option<Box<dyn FnOnce() + Send>>,
         reached: Option<oneshot::Sender<PausedFrame>>,
         resume: Option<oneshot::Receiver<()>>,
         submission_wait: Option<oneshot::Sender<()>>,
@@ -2875,6 +2927,7 @@ pub(super) mod tests {
             },
             peer_eof: false,
             expire_during_probe: false,
+            before_probe: None,
             reached: Some(reached),
             resume: Some(release),
             submission_wait: None,
@@ -2912,6 +2965,8 @@ pub(super) mod tests {
                 assert_eq!(bytes.len(), 2);
                 pause.frame.full_length = 2 + usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
                 pause.frame.kind = REPLY_WRITE.try_with(|reply| reply.kind).ok();
+            } else if pause.frame.accepted == pause.frame.full_length {
+                return Pin::new(&mut stream.stream).poll_write(cx, bytes);
             }
             let mut limit = bytes.len();
             if let Some(release) = pause.resume.as_mut() {
@@ -2973,6 +3028,9 @@ pub(super) mod tests {
 
         fn probe_read(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<Option<u8>>> {
             if let Some(pause) = self.write.lock().unwrap().as_mut() {
+                if let Some(before_probe) = pause.before_probe.take() {
+                    before_probe();
+                }
                 if pause.peer_eof {
                     return Poll::Ready(Ok(None));
                 }
@@ -3633,6 +3691,9 @@ pub(super) mod tests {
             assert!(accepted > 2 && accepted < full_length);
             #[cfg(target_os = "macos")]
             assert!(witnesses.lock().unwrap().is_empty());
+            let redraw = fixture.clone();
+            write.lock().unwrap().as_mut().unwrap().before_probe =
+                Some(Box::new(move || redraw.emit(target, b"read-only redraw")));
             resume.send(()).unwrap();
             let ObserverMessage::ViewAttached {
                 target: attached,
@@ -3652,7 +3713,6 @@ pub(super) mod tests {
             #[cfg(target_os = "macos")]
             assert_eq!(*witnesses.lock().unwrap(), [scope]);
             assert!(engine.wifi_writer_fixture_unowned(runtime));
-            fixture.emit(target, b"read-only redraw");
             expect_output(&mut phone, scope, 1, b"read-only redraw").await;
             #[cfg(target_os = "macos")]
             assert_eq!(*witnesses.lock().unwrap(), [scope]);
@@ -3662,6 +3722,58 @@ pub(super) mod tests {
         })
         .await
         .expect("live initial View or its redraw did not publish");
+    }
+
+    #[tokio::test]
+    async fn w4_observer_initial_attach_checks_pty_on_resumed_write() {
+        for cutoff in [0, 3] {
+            for read in [
+                FixtureRead::Eof,
+                FixtureRead::BufferedEof,
+                FixtureRead::Error,
+            ] {
+                timeout(Duration::from_secs(8), async {
+                    let (fixture, _temp) = Fixture::new().with_observer_publication().await;
+                    let target = fixture.0.target;
+                    let PausedObserver {
+                        mut phone,
+                        served,
+                        write,
+                        #[cfg(target_os = "macos")]
+                        witnesses,
+                        ..
+                    } = paused_observer(&fixture).await;
+                    let (parked, resume) = pause_reply(&write, cutoff);
+                    phone
+                        .send_observer(ObserverMessage::AttachObserver { target })
+                        .await
+                        .unwrap();
+                    let frame = parked.await.unwrap();
+                    assert_eq!(frame.accepted, cutoff);
+                    assert!(cutoff < frame.full_length);
+
+                    let pty = fixture.0.phone_read.clone();
+                    write.lock().unwrap().as_mut().unwrap().before_probe =
+                        Some(Box::new(move || *pty.lock().unwrap() = read));
+                    resume.send(()).unwrap();
+                    assert_eq!(served.await.unwrap(), Err(WireError::Io));
+                    let expected = if cutoff == 0 {
+                        WireError::Closed
+                    } else {
+                        WireError::Io
+                    };
+                    assert_eq!(phone.next_observer_message().await, Err(expected));
+                    let paused = write.lock().unwrap().take().unwrap();
+                    assert!(paused.before_probe.is_none());
+                    assert_eq!(paused.frame.accepted, cutoff);
+                    #[cfg(target_os = "macos")]
+                    assert!(witnesses.lock().unwrap().is_empty());
+                    wait_until(|| fixture.cleanups() == [0]).await;
+                })
+                .await
+                .expect("initial attach wrote after its PTY stopped");
+            }
+        }
     }
 
     #[tokio::test]
