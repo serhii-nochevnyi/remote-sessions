@@ -517,7 +517,7 @@ pub mod wifi {
     enum PendingRequest {
         Inventory(Reply<PhoneInventory>),
         Attach(ManagedTarget, Reply<PhoneAttachment>),
-        Detach(ObserverScope, Reply<()>),
+        Detach(ObserverScope, Option<Reply<()>>),
     }
 
     struct CurrentView {
@@ -1120,7 +1120,18 @@ pub mod wifi {
         let mut pending = None;
         let mut pending_control: Option<PendingControl> = None;
         let mut view: Option<CurrentView> = None;
+        let mut scheduled_detach = None;
         loop {
+            if pending.is_none()
+                && let Some((scope, reply)) = scheduled_detach.take()
+            {
+                channel
+                    .send_observer(ObserverMessage::DetachView { scope })
+                    .await?;
+                pending = Some(PendingRequest::Detach(scope, reply));
+            }
+            let retiring = scheduled_detach.is_some()
+                || matches!(pending, Some(PendingRequest::Detach(_, None)));
             let deadline = pending_control
                 .as_ref()
                 .map(|control| control.deadline)
@@ -1129,7 +1140,7 @@ pub mod wifi {
                 tokio::select! {
                     biased;
                     () = wait_for_control(deadline) => ObserverWork::Timer,
-                    request = requests.recv() => ObserverWork::Request(request),
+                    request = requests.recv(), if !retiring => ObserverWork::Request(request),
                 }
             };
             let request = match channel.next_observer_event(work).await? {
@@ -1160,7 +1171,11 @@ pub mod wifi {
                     continue;
                 }
                 ObserverEvent::Message(message) => {
-                    receive_observer(message, &mut pending, &mut view, &observe_attachment)?;
+                    if let Some(scope) =
+                        receive_observer(message, &mut pending, &mut view, &observe_attachment)?
+                    {
+                        scheduled_detach = Some((scope, None));
+                    }
                     continue;
                 }
             };
@@ -1207,10 +1222,7 @@ pub mod wifi {
                         continue;
                     }
                     view = None;
-                    channel
-                        .send_observer(ObserverMessage::DetachView { scope })
-                        .await?;
-                    pending = Some(PendingRequest::Detach(scope, reply));
+                    scheduled_detach = Some((scope, Some(reply)));
                 }
                 ObserverRequest::Control(scope, request) => {
                     if request.is_closed() {
@@ -1410,7 +1422,7 @@ pub mod wifi {
         pending: &mut Option<PendingRequest>,
         view: &mut Option<CurrentView>,
         observe_attachment: &impl Fn(ManagedTarget, ObserverScope),
-    ) -> Result<(), WireError> {
+    ) -> Result<Option<ObserverScope>, WireError> {
         match message {
             ObserverMessage::SessionInventory { rows, next_cursor } => {
                 let Some(PendingRequest::Inventory(reply)) = pending.take() else {
@@ -1462,13 +1474,14 @@ pub mod wifi {
                 scope, sequence, ..
             }) => {
                 let Some(current) = view.as_mut().filter(|current| current.scope == scope) else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 if current.sequence.checked_add(1) != Some(sequence) {
                     return Err(WireError::Message);
                 }
                 if current.chunks.len() == MAX_VIEW_OUTPUT_CHUNKS {
-                    return Err(WireError::Closed);
+                    *view = None;
+                    return Ok(Some(scope));
                 }
                 current.sequence = sequence;
                 current.chunks.push(match message {
@@ -1489,7 +1502,7 @@ pub mod wifi {
                 if matches!(pending, Some(PendingRequest::Detach(expected, _)) if *expected == scope)
                     && matches!(status, ObserverStatus::Detached | ObserverStatus::StaleView)
                 {
-                    if let Some(PendingRequest::Detach(_, reply)) = pending.take() {
+                    if let Some(PendingRequest::Detach(_, Some(reply))) = pending.take() {
                         let _ = reply.send(Ok(()));
                     }
                 } else if view.as_ref().is_some_and(|current| current.scope == scope) {
@@ -1526,7 +1539,7 @@ pub mod wifi {
             }
             _ => return Err(WireError::Message),
         }
-        Ok(())
+        Ok(None)
     }
 
     async fn compare_fingerprint<S: AsyncRead + AsyncWrite + Unpin>(
@@ -2196,6 +2209,196 @@ pub mod wifi {
             ));
             phone.disconnect().await;
             host.await.unwrap();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn phone_receive_overflow_detaches_only_the_full_view() {
+            let phone_identity = load_or_create_identity(&FixtureKeys, Slot::PhoneStatic).unwrap();
+            let host_identity = load_or_create_identity(&FixtureKeys, Slot::HostStatic).unwrap();
+            let (phone_stream, host_stream) = duplex(8192);
+            let target = ManagedTarget {
+                session_id: [1; 16],
+                runtime_id: [2; 16],
+            };
+            let scope = ObserverScope {
+                view_id: [3; 16],
+                epoch: [4; 16],
+            };
+            let fresh = ObserverScope {
+                view_id: [5; 16],
+                epoch: [6; 16],
+            };
+            let grant = ControlGrant {
+                target,
+                scope,
+                id: [7; 16],
+            };
+            let (input_received, wait_for_input) = oneshot::channel();
+            let (redrawn, redraw_ready) = oneshot::channel();
+            let (close, wait_to_close) = oneshot::channel();
+            let host = tokio::spawn(async move {
+                let mut host = Channel::handshake(host_stream, Role::Host, &host_identity)
+                    .await
+                    .unwrap();
+                expect(&mut host, Message::PhoneHello(PinStatus::PinnedMatch))
+                    .await
+                    .unwrap();
+                host.send(Message::HostHello).await.unwrap();
+                host.send_authorized_hello(fixture_trial_connection_id())
+                    .await
+                    .unwrap();
+                let list = ObserverMessage::ListManagedSessions { cursor: None };
+                let inventory = ObserverMessage::SessionInventory {
+                    rows: vec![ManagedSession {
+                        session_id: target.session_id,
+                        runtime_id: Some(target.runtime_id),
+                        provider: ManagedProvider::Codex,
+                        state: ManagedState::Running,
+                    }],
+                    next_cursor: None,
+                };
+                let attach = async |host: &mut Channel<DuplexStream>, scope| {
+                    assert_eq!(
+                        host.next_observer_message().await,
+                        Ok(ObserverMessage::AttachObserver { target })
+                    );
+                    host.send_observer(ObserverMessage::ViewAttached {
+                        target,
+                        scope,
+                        cols: 80,
+                        rows: 24,
+                    })
+                    .await
+                    .unwrap();
+                };
+                attach(&mut host, scope).await;
+                assert_eq!(
+                    host.next_observer_message().await,
+                    Ok(ObserverMessage::RequestControl { target, scope })
+                );
+                host.send_observer(ObserverMessage::ControlGranted { grant })
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    host.next_observer_message().await,
+                    Ok(ObserverMessage::TerminalInput {
+                        grant,
+                        sequence: 0,
+                        action: TerminalAction::Scalar('x'),
+                    })
+                );
+                input_received.send(()).unwrap();
+                assert_eq!(host.next_observer_message().await, Ok(list.clone()));
+                for sequence in 1..=MAX_VIEW_OUTPUT_CHUNKS as u64 {
+                    host.send_observer(ObserverMessage::TerminalOutput {
+                        scope,
+                        sequence,
+                        bytes: vec![b'x'],
+                    })
+                    .await
+                    .unwrap();
+                }
+                host.send_observer(ObserverMessage::ViewGeometry {
+                    scope,
+                    sequence: MAX_VIEW_OUTPUT_CHUNKS as u64 + 1,
+                    cols: 100,
+                    rows: 30,
+                })
+                .await
+                .unwrap();
+                host.send_observer(inventory.clone()).await.unwrap();
+                assert_eq!(
+                    host.next_observer_message().await,
+                    Ok(ObserverMessage::DetachView { scope })
+                );
+                host.send_observer(ObserverMessage::Status {
+                    scope: Some(scope),
+                    status: ObserverStatus::Detached,
+                })
+                .await
+                .unwrap();
+                host.send_observer(ObserverMessage::InputDisposition {
+                    grant,
+                    sequence: 0,
+                    disposition: InputDisposition::Accepted,
+                })
+                .await
+                .unwrap();
+                assert_eq!(host.next_observer_message().await, Ok(list));
+                host.send_observer(inventory).await.unwrap();
+                attach(&mut host, fresh).await;
+                for (scope, bytes) in [(scope, vec![b'x']), (fresh, vec![b'y'])] {
+                    host.send_observer(ObserverMessage::TerminalOutput {
+                        scope,
+                        sequence: 1,
+                        bytes,
+                    })
+                    .await
+                    .unwrap();
+                }
+                redrawn.send(()).unwrap();
+                wait_to_close.await.unwrap();
+            });
+            let phone = PhoneConnection::start(AttemptId::reserve(), None, move |task| {
+                drive(
+                    phone_stream,
+                    phone_identity,
+                    task,
+                    true,
+                    |_, _| async { Ok(PinStatus::PinnedMatch) },
+                    |_, _| async { unreachable!() },
+                )
+            });
+            let mut status = phone.subscribe();
+            status
+                .wait_for(|state| *state == ConnectionState::Connected)
+                .await
+                .unwrap();
+            let target = PhoneTarget {
+                session_id: encode_hex(target.session_id),
+                runtime_id: encode_hex(target.runtime_id),
+            };
+            let attached = phone.attach(target.clone()).await.unwrap();
+            assert_eq!(attached.scope.decode().unwrap(), scope);
+            assert!(phone.request_control(scope.into()).await.unwrap());
+            let input = phone.type_action(scope.into(), PhoneTypedAction::Scalar('x'));
+            wait_for_input.await.unwrap();
+            assert_eq!(phone.inventory(None).await.unwrap().rows.len(), 1);
+            assert!(matches!(
+                phone.read(scope.into()).await,
+                Err(PhoneCommandError::ViewRetired)
+            ));
+            assert_eq!(input.await, Ok(PhoneInputReceipt::Accepted));
+            assert_eq!(
+                phone
+                    .type_action(scope.into(), PhoneTypedAction::Scalar('x'))
+                    .await,
+                Ok(PhoneInputReceipt::Rejected)
+            );
+            let page = phone.inventory(None).await.unwrap();
+            assert_eq!(page.rows.len(), 1);
+            assert_eq!(page.rows[0].session_id, target.session_id);
+            assert_eq!(
+                page.rows[0].runtime_id.as_deref(),
+                Some(target.runtime_id.as_str())
+            );
+            let attached = phone.attach(target).await.unwrap();
+            assert!(attached.read_only);
+            redraw_ready.await.unwrap();
+            let output = phone.read(attached.scope).await.unwrap();
+            assert_eq!(output.scope.decode().unwrap(), fresh);
+            assert!(!output.control_granted);
+            assert!(matches!(
+                output.chunks.as_slice(),
+                [OutputChunk::Bytes { sequence: 1, bytes }] if bytes.as_slice() == b"y"
+            ));
+            assert_eq!(phone.status(), ConnectionState::Connected);
+            close.send(()).unwrap();
+            host.await.unwrap();
+            assert_eq!(
+                *status.wait_for(|state| !state.is_active()).await.unwrap(),
+                ConnectionState::Reconnect
+            );
         }
 
         #[tokio::test(start_paused = true)]
