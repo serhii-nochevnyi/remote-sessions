@@ -1,7 +1,7 @@
 use crate::{
     w4_review_gate::{Gate, RuntimeReview},
     wifi_observer::{InstalledObserver, ObserverAuthority, PeerStream},
-    wifi_pairing::{Pairing, PairingCatalogStatus, respond_observer},
+    wifi_pairing::{Pairing, PairingCatalogStatus, PairingStatus, respond_observer},
 };
 use remote_sessions_protocol::wifi_keystore::StaticIdentity;
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,7 @@ use std::{
 };
 use tokio::{
     sync::{Notify, Semaphore, mpsc, oneshot},
-    task::JoinSet,
+    task::{JoinHandle, JoinSet},
     time::{Instant, sleep_until},
 };
 use uuid::Uuid;
@@ -263,6 +263,8 @@ struct Supervisor<P: Platform> {
     disabled_listener: Option<DisabledListener>,
     disable_ingress: Arc<DisableIngress>,
     listener_retirements: Arc<AtomicU64>,
+    pairing_worker: Arc<tokio::sync::Mutex<()>>,
+    pairing_cleanup: Option<JoinHandle<()>>,
     #[cfg(all(test, target_os = "macos"))]
     revocation_observations: Option<mpsc::UnboundedSender<RevocationObservation>>,
 }
@@ -476,6 +478,8 @@ impl<P: Platform> Supervisor<P> {
             disabled_listener: None,
             disable_ingress: Arc::default(),
             listener_retirements: Arc::new(AtomicU64::new(0)),
+            pairing_worker: Arc::default(),
+            pairing_cleanup: None,
             #[cfg(all(test, target_os = "macos"))]
             revocation_observations: None,
         }
@@ -500,9 +504,9 @@ impl<P: Platform> Supervisor<P> {
 
     fn retire_review(&mut self) {
         if let Some(active) = &self.active
-            && !active.connections.control.listening.load(Ordering::Acquire)
+            && !active.connections.control.listening.current()
         {
-            self.active = None;
+            self.close_active();
             // @invariant: Preserve a previously recorded interface retirement reason through
             // delayed owner settlement; pairing review must not downgrade InterfaceLost.
             if self.issue != Some(WifiListenerIssue::InterfaceLost) {
@@ -515,10 +519,29 @@ impl<P: Platform> Supervisor<P> {
         }
     }
 
+    fn close_active(&mut self) {
+        if let Some(Generation {
+            mut connections,
+            listener,
+            ..
+        }) = self.active.take()
+        {
+            connections.stop();
+            drop(listener);
+            let pairing = connections.pairing.clone();
+            let control = connections.control.clone();
+            let worker = self.pairing_worker.clone();
+            self.pairing_cleanup = Some(tokio::spawn(async move {
+                let _ =
+                    run_pairing_blocking(worker, move || pairing.close_generation(&control)).await;
+            }));
+        }
+    }
+
     fn retire_listener(&mut self, issue: WifiListenerIssue) {
         if self.active.is_some() {
             self.listener_retirements.fetch_add(1, Ordering::Release);
-            self.active = None;
+            self.close_active();
         }
         self.issue = Some(issue);
     }
@@ -563,7 +586,7 @@ impl<P: Platform> Supervisor<P> {
                 active.connections.control.guard_retirements_at_enable(),
             )
         });
-        self.active = None;
+        self.close_active();
         let ingress = self.disable_ingress.checked_state();
         self.issue = matches!(*ingress, DisableIngressState::Failed)
             .then_some(WifiListenerIssue::ListenerFailed);
@@ -675,21 +698,40 @@ impl<P: Platform> Supervisor<P> {
         let had_listener = self.active.is_some();
         self.refresh(now);
         let pairing = self.pairing.clone();
+        let worker = self.pairing_worker.clone();
+        let review = self
+            .review
+            .clone()
+            .filter(|_| self.listener_closure().is_some());
         let control = self
             .active
             .as_ref()
             .map(|active| active.connections.control.clone());
         async move {
             let mut revocation = None;
+            let approve = matches!(request, WifiOwnerRequest::Approve { .. });
             let outcome = match request {
                 WifiOwnerRequest::Approve {
                     handle,
                     fingerprint,
-                } => pairing.decide(handle, &fingerprint, true),
-                WifiOwnerRequest::Deny {
+                }
+                | WifiOwnerRequest::Deny {
                     handle,
                     fingerprint,
-                } => pairing.decide(handle, &fingerprint, false),
+                } => {
+                    let pairing = pairing.clone();
+                    run_pairing_blocking(worker, move || {
+                        if control
+                            .as_ref()
+                            .is_some_and(|control| !control.listening.load(Ordering::Acquire))
+                        {
+                            return Err(WifiListenerIssue::PairingNotPending);
+                        }
+                        pairing.decide(handle, &fingerprint, approve)
+                    })
+                    .await
+                    .unwrap_or(Err(WifiListenerIssue::PairingUnavailable))
+                }
                 WifiOwnerRequest::Revoke { device_id } => {
                     let _fence = match &control {
                         Some(control) => Some(control.revocation.write().await),
@@ -700,13 +742,19 @@ impl<P: Platform> Supervisor<P> {
                 }
                 _ => unreachable!("only pairing actions use the catalog work path"),
             };
+            let catalog = pairing.catalog_status().await;
+            if revocation.is_some()
+                && let Some(review) = review
+            {
+                review.verify_guest().await;
+            }
             (
                 OwnerOutcome {
                     issue: outcome.err(),
                     revocation,
                     had_listener,
                 },
-                pairing.catalog_status().await,
+                catalog,
             )
         }
     }
@@ -715,19 +763,24 @@ impl<P: Platform> Supervisor<P> {
         &mut self,
         outcome: OwnerOutcome,
         pairing_catalog: Option<PairingCatalogStatus>,
+        pairing: Option<(Arc<ListenerControl>, PairingStatus)>,
         now: Instant,
     ) -> OwnerEnvelope<WifiOwnerReply> {
         self.retire_review();
         self.refresh(now);
-        let pairing = self.active.as_ref().map(|_| self.pairing.status());
         if let Some(review) = &self.review
             && self.listener_closure().is_some()
         {
-            review.snapshot(now);
+            review.current_retirements(now);
         }
         let ingress = self.disable_ingress.checked_state();
         let active = self.active.as_ref().filter(|_| ingress.is_live());
-        let pairing = pairing.filter(|_| active.is_some()).unwrap_or_default();
+        let pairing = pairing
+            .filter(|(control, _)| {
+                active.is_some_and(|active| Arc::ptr_eq(control, &active.connections.control))
+            })
+            .map(|(_, pairing)| pairing)
+            .unwrap_or_default();
         let listener_issue = if matches!(*ingress, DisableIngressState::Failed) {
             Some(WifiListenerIssue::ListenerFailed)
         } else if outcome.had_listener && self.issue == Some(WifiListenerIssue::InterfaceLost) {
@@ -798,15 +851,20 @@ impl<P: Platform> Supervisor<P> {
 
     fn reply_at_revision(
         &mut self,
-        revision: u64,
-        reply: OwnerReply,
-        outcome: OwnerOutcome,
+        pending: PendingOwnerReply,
         pairing_catalog: Option<PairingCatalogStatus>,
-        revocation_closure: Option<ListenerClosure>,
+        pairing: Option<(Arc<ListenerControl>, PairingStatus)>,
         now: Instant,
     ) {
+        let PendingOwnerReply {
+            revision,
+            reply,
+            outcome,
+            revocation_closure,
+            ..
+        } = pending;
         let confirmed = outcome.revocation.and_then(Result::ok);
-        let response = self.finish_owner(outcome, pairing_catalog, now);
+        let response = self.finish_owner(outcome, pairing_catalog, pairing, now);
         let _ingress = self.disable_ingress.checked_state();
         if revision == self.disable_ingress.revision() {
             if !reply.is_closed()
@@ -849,9 +907,94 @@ impl<P: Platform> Supervisor<P> {
     }
 }
 
+impl<P: Platform> Drop for Supervisor<P> {
+    fn drop(&mut self) {
+        self.close_active();
+    }
+}
+
+async fn run_pairing_blocking<T: Send + 'static>(
+    worker: Arc<tokio::sync::Mutex<()>>,
+    operation: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let permit = worker.lock_owned().await;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        operation()
+    })
+    .await
+    .ok()
+}
+
+type PairingRead =
+    Pin<Box<dyn Future<Output = Option<(Arc<ListenerControl>, PairingStatus)>> + Send>>;
+
+struct PendingOwnerReply {
+    revision: u64,
+    reply: OwnerReply,
+    outcome: OwnerOutcome,
+    revocation_closure: Option<ListenerClosure>,
+    pairing: Option<PairingRead>,
+    refresh_catalog: bool,
+}
+
+impl PendingOwnerReply {
+    fn new<P: Platform>(
+        supervisor: &Supervisor<P>,
+        revision: u64,
+        reply: OwnerReply,
+        outcome: OwnerOutcome,
+        revocation_closure: Option<ListenerClosure>,
+        refresh_catalog: bool,
+    ) -> Self {
+        let pairing = supervisor.active.as_ref().map(|active| {
+            let control = active.connections.control.clone();
+            let pairing = supervisor.pairing.clone();
+            let worker = supervisor.pairing_worker.clone();
+            let work: PairingRead = Box::pin(async move {
+                run_pairing_blocking(worker, move || {
+                    control
+                        .listening
+                        .load(Ordering::Acquire)
+                        .then(|| (control, pairing.status()))
+                })
+                .await
+                .flatten()
+            });
+            work
+        });
+        Self {
+            revision,
+            reply,
+            outcome,
+            revocation_closure,
+            pairing,
+            refresh_catalog,
+        }
+    }
+}
+
+async fn wait_reply_pairing(
+    reply: &mut Option<PendingOwnerReply>,
+    active: bool,
+) -> Option<(Arc<ListenerControl>, PairingStatus)> {
+    let Some(reply) = reply else {
+        return pending().await;
+    };
+    match &mut reply.pairing {
+        Some(pairing) if active => pairing.await,
+        _ => None,
+    }
+}
+
 enum OwnerProgress {
-    Identity(WifiAddress, ListenerControl, Option<Arc<StaticIdentity>>),
+    Enable(WifiAddress, ListenerControl, EnableIdentity),
     Settled(OwnerOutcome, PairingCatalogStatus),
+}
+
+enum EnableIdentity {
+    Existing,
+    Loaded(Option<Arc<StaticIdentity>>),
 }
 
 type OwnerWork = Pin<Box<dyn Future<Output = OwnerProgress> + Send>>;
@@ -889,7 +1032,10 @@ async fn supervise<
     let mut identity: Option<Arc<StaticIdentity>> = None;
     let mut guest_watch = tokio::time::interval(Duration::from_millis(100));
     guest_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut guest_check: Option<Pin<Box<dyn Future<Output = ()> + Send>>> = None;
     let mut in_flight: Option<InFlightOwner> = None;
+    let mut owner_reply: Option<PendingOwnerReply> = None;
+    let mut status_reply = None;
     let pairing = supervisor.pairing.clone();
     let read_pairing_catalog = || {
         let pairing = pairing.clone();
@@ -899,13 +1045,16 @@ async fn supervise<
     let mut pairing_catalog = None;
     loop {
         let active = supervisor.active.as_ref();
+        let pairing_ready = supervisor.pairing_cleanup.is_none();
         tokio::select! {
             biased;
             _ = disable_ingress.lost.notified() => {
-                supervisor.active = None;
+                supervisor.close_active();
                 supervisor.disabled_listener = None;
                 supervisor.issue = Some(WifiListenerIssue::ListenerFailed);
                 in_flight = None;
+                owner_reply = None;
+                status_reply = None;
                 pairing_read = None;
                 pairing_catalog = None;
             }
@@ -913,28 +1062,38 @@ async fn supervise<
                 let Some(reply) = reply else { break };
                 let disabled = supervisor.disable();
                 let ingress = disable_ingress.checked_state();
+                let keep_revocation = |closure: Option<ListenerClosure>| {
+                    ingress.is_live() && closure.is_some() && disabled.wifi_owner.listener_closure == closure
+                };
                 if let Some(action) = &mut in_flight
-                    && ingress.is_live()
-                    && let Some(closure) = action.revocation_closure
-                    && disabled.wifi_owner.listener_closure == Some(closure)
+                    && keep_revocation(action.revocation_closure)
                 {
                     action.disable_revision = disable_ingress.revision();
                 } else {
                     in_flight = None;
                 }
+                if let Some(action) = &mut owner_reply
+                    && keep_revocation(action.revocation_closure)
+                {
+                    action.revision = disable_ingress.revision();
+                } else {
+                    owner_reply = None;
+                }
+                status_reply = None;
                 pairing_read = None;
                 pairing_catalog = None;
                 let _ = reply.send(disabled);
             }
             _ = async {
-                #[cfg(target_os = "macos")]
                 if let Some(review) = &review {
                     return review.retired().await;
                 }
                 pending::<()>().await
             } => supervisor.retire_review(),
-            _ = guest_watch.tick(), if active.is_some() && review.as_ref().is_some_and(|gate| gate.reviewed_build()) => {
+            _ = guest_watch.tick(), if (active.is_some() || supervisor.listener_closure().is_some())
+                && review.as_ref().is_some_and(|gate| gate.reviewed_build()) => {
                 supervisor.retire_review();
+                guest_check.get_or_insert_with(|| Box::pin(review.as_ref().unwrap().clone().verify_guest()));
             }
             _ = async {
                 match active {
@@ -942,9 +1101,35 @@ async fn supervise<
                     None => pending().await,
                 }
             } => supervisor.revalidate(Instant::now()),
+            _ = async {
+                match &mut guest_check {
+                    Some(check) => check.await,
+                    None => pending().await,
+                }
+            } => {
+                guest_check = None;
+                supervisor.retire_review();
+            }
+            _ = async {
+                match &mut supervisor.pairing_cleanup {
+                    Some(cleanup) => { let _ = cleanup.await; }
+                    None => pending().await,
+                }
+            } => supervisor.pairing_cleanup = None,
+            pairing = wait_reply_pairing(&mut owner_reply, active.is_some()) => {
+                let reply = owner_reply.take().unwrap();
+                if reply.refresh_catalog {
+                    pairing_read.get_or_insert_with(&read_pairing_catalog);
+                }
+                supervisor.reply_at_revision(reply, pairing_catalog, pairing, Instant::now());
+            }
+            pairing = wait_reply_pairing(&mut status_reply, active.is_some()) => {
+                supervisor.reply_at_revision(status_reply.take().unwrap(), pairing_catalog, pairing, Instant::now());
+                pairing_read.get_or_insert_with(&read_pairing_catalog);
+            }
             progress = async {
                 match &mut in_flight {
-                    Some(action) if action.disable_revision == disable_ingress.revision() => {
+                    Some(action) if action.disable_revision == disable_ingress.revision() && pairing_ready => {
                         action.work.as_mut().await
                     }
                     _ => pending().await,
@@ -956,31 +1141,34 @@ async fn supervise<
                     continue;
                 }
                 match progress {
-                    OwnerProgress::Identity(selection, listener, loaded) => {
+                    OwnerProgress::Enable(selection, listener, loaded) => {
                         if reply.is_closed() {
                             continue;
                         }
-                        identity = loaded;
                         let now = Instant::now();
-                        let outcome = if identity.is_some() {
-                            supervisor.enable(&selection, listener, now)
-                        } else {
-                            pairing_read = None;
-                            pairing_catalog = None;
-                            supervisor.issue = Some(WifiListenerIssue::KeyStoreUnavailable);
-                            Some(OwnerOutcome::default())
+                        let outcome = match loaded {
+                            EnableIdentity::Existing => supervisor.enable(&selection, listener, now),
+                            EnableIdentity::Loaded(Some(loaded)) => {
+                                identity = Some(loaded);
+                                supervisor.enable(&selection, listener, now)
+                            }
+                            EnableIdentity::Loaded(None) => {
+                                pairing_read = None;
+                                pairing_catalog = None;
+                                supervisor.issue = Some(WifiListenerIssue::KeyStoreUnavailable);
+                                Some(OwnerOutcome::default())
+                            }
                         };
                         if let Some(outcome) = outcome {
-                            supervisor.reply_at_revision(revision, reply, outcome, pairing_catalog, None, now);
-                            pairing_read.get_or_insert_with(&read_pairing_catalog);
+                            owner_reply = Some(PendingOwnerReply::new(&supervisor, revision, reply, outcome, None, true));
                         }
                     }
                     OwnerProgress::Settled(outcome, catalog) => {
                         pairing_read = None;
                         pairing_catalog = Some(catalog);
-                        supervisor.reply_at_revision(
-                            revision, reply, outcome, pairing_catalog, revocation_closure, Instant::now(),
-                        );
+                        owner_reply = Some(PendingOwnerReply::new(
+                            &supervisor, revision, reply, outcome, revocation_closure, false,
+                        ));
                     }
                 }
             }
@@ -993,17 +1181,16 @@ async fn supervise<
                 pairing_read = None;
                 pairing_catalog = Some(catalog);
             }
-            call = requests.status.recv() => {
+            call = requests.status.recv(), if status_reply.is_none() => {
                 let Some(call) = call else { break };
                 if call.disable_revision != disable_ingress.revision() {
                     continue;
                 }
-                supervisor.reply_at_revision(
-                    call.disable_revision, call.reply, OwnerOutcome::default(), pairing_catalog, None, Instant::now(),
-                );
-                pairing_read.get_or_insert_with(&read_pairing_catalog);
+                status_reply = Some(PendingOwnerReply::new(
+                    &supervisor, call.disable_revision, call.reply, OwnerOutcome::default(), None, false,
+                ));
             }
-            call = requests.ordinary.recv(), if in_flight.is_none() => {
+            call = requests.ordinary.recv(), if in_flight.is_none() && owner_reply.is_none() => {
                 let Some(call) = call else { break };
                 if call.disable_revision != disable_ingress.revision() {
                     continue;
@@ -1019,32 +1206,37 @@ async fn supervise<
                         {
                             continue;
                         }
-                        let outcome = if supervisor.active.is_some() {
-                            supervisor.enable(&selection, listener, now)
-                        } else {
+                        let load = if supervisor.active.is_none() {
                             let eligible = supervisor.refresh(now);
-                            if selected_interface(&eligible, &selection).is_some() {
-                                let load = load_identity();
-                                let work = Box::pin(async move { OwnerProgress::Identity(selection, listener, load.await) });
-                                in_flight = Some(InFlightOwner {
-                                    disable_revision: call.disable_revision,
-                                    reply: call.reply,
-                                    work,
-                                    revocation_closure: None,
-                                });
+                            if selected_interface(&eligible, &selection).is_none() {
+                                let outcome = OwnerOutcome {
+                                    issue: Some(WifiListenerIssue::AddressUnavailable),
+                                    ..OwnerOutcome::default()
+                                };
+                                owner_reply = Some(PendingOwnerReply::new(
+                                    &supervisor, call.disable_revision, call.reply, outcome, None, true,
+                                ));
                                 continue;
                             }
-                            Some(OwnerOutcome {
-                                issue: Some(WifiListenerIssue::AddressUnavailable),
-                                ..OwnerOutcome::default()
-                            })
-                        };
-                        if let Some(outcome) = outcome {
-                            supervisor.reply_at_revision(
-                                call.disable_revision, call.reply, outcome, pairing_catalog, None, now,
-                            );
-                            pairing_read.get_or_insert_with(&read_pairing_catalog);
-                        }
+                            Some(load_identity())
+                        } else { None };
+                        let review = review.clone();
+                        let work = Box::pin(async move {
+                            let loaded = match load {
+                                Some(load) => EnableIdentity::Loaded(load.await),
+                                None => EnableIdentity::Existing,
+                            };
+                            if let Some(review) = review {
+                                review.verify_guest().await;
+                            }
+                            OwnerProgress::Enable(selection, listener, loaded)
+                        });
+                        in_flight = Some(InFlightOwner {
+                            disable_revision: call.disable_revision,
+                            reply: call.reply,
+                            work,
+                            revocation_closure: None,
+                        });
                     }
                     request => {
                         let revocation_closure = if matches!(request, WifiOwnerRequest::Revoke { .. }) {
@@ -1211,6 +1403,14 @@ impl ListenerAdmission {
         }
     }
 
+    fn current(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+            && self.review.as_ref().is_none_or(|(gate, retirements)| {
+                gate.current_retirements(Instant::now()) == *retirements
+            })
+            && self.disable_ingress.live().is_some()
+    }
+
     pub(crate) fn runtime_submission(&self) -> Option<RuntimeSubmission<'_>> {
         let ingress = self.disable_ingress.live()?;
         if !self.enabled.load(Ordering::Acquire)
@@ -1258,11 +1458,11 @@ impl<A: ObserverAuthority + Clone> Connections<A> {
 
     pub(super) fn start<S: PeerStream>(&mut self, stream: S, identity: Arc<StaticIdentity>) {
         while self.tasks.try_join_next().is_some() {}
-        if self.tasks.len() >= 2 || !self.control.listening.load(Ordering::Acquire) {
+        if self.tasks.len() >= 2 || !self.control.listening.current() {
             return;
         }
         // @invariant: Serialize peer admission with loss of priority Disable.
-        let Some(_ingress) = self.control.listening.disable_ingress.live() else {
+        let Some(_ingress) = self.control.listening.runtime_submission() else {
             return;
         };
         let pairing = self.pairing.clone();
@@ -1276,13 +1476,19 @@ impl<A: ObserverAuthority + Clone> Connections<A> {
 
 impl<A> Drop for Connections<A> {
     fn drop(&mut self) {
-        let _submission = self.control.submission.lock().unwrap();
-        self.control
-            .listening
-            .enabled
-            .store(false, Ordering::Release);
-        self.pairing.close_generation(&self.control);
+        if self.stop() {
+            self.pairing.close_generation(&self.control);
+        }
+    }
+}
+
+impl<A> Connections<A> {
+    fn stop(&mut self) -> bool {
+        let listening = &self.control.listening;
+        let _ingress = listening.disable_ingress.state.lock().unwrap();
+        let was_enabled = listening.enabled.swap(false, Ordering::AcqRel);
         self.tasks.abort_all();
+        was_enabled
     }
 }
 
@@ -1817,8 +2023,14 @@ pub(crate) mod tests {
             }
             action => supervisor.pairing_work(action, now).await,
         };
+        let pairing = supervisor.active.as_ref().map(|active| {
+            (
+                active.connections.control.clone(),
+                supervisor.pairing.status(),
+            )
+        });
         supervisor
-            .finish_owner(outcome, Some(pairing_catalog), now)
+            .finish_owner(outcome, Some(pairing_catalog), pairing, now)
             .wifi_owner
     }
 
@@ -1983,11 +2195,17 @@ pub(crate) mod tests {
 
         timeout(Duration::from_secs(8), async {
             let catalog = CatalogFixture::new().await;
-            let (fixture, selection) = fixture();
+            let (mut fixture, selection) = fixture();
             let observations = fixture.platform.observations.clone();
             let bound_endpoint = Rc::new(Cell::new(None));
             let platform = LoopbackPlatform {
-                interface: fixture.platform,
+                interface: FakePlatform {
+                    interfaces: std::mem::take(&mut fixture.platform.interfaces),
+                    interface_lost: fixture.platform.interface_lost.clone(),
+                    observations: observations.clone(),
+                    fail_bind: false,
+                    peers: None,
+                },
                 bound_endpoint: bound_endpoint.clone(),
             };
             let supervisor = Supervisor::new(platform, catalog.pairing.clone());
@@ -3027,6 +3245,243 @@ pub(crate) mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    async fn w4_listener_retires_before_slow_guest_verification_finishes() {
+        use crate::{
+            AgentLock, WIFI_DISABLE_SOCKET,
+            engine::Engine,
+            model::{Request, Response},
+            request, serve_local_with_check_in,
+            w4_review_gate::tests::{activate_with_verification, fixture_gate},
+            wifi_observer::tests::fixture_host_identity,
+            wifi_owner_request,
+            wifi_pairing::tests::CatalogFixture,
+        };
+        use remote_sessions_protocol::wifi_wire::{Channel, Message, PinStatus, Role, WireError};
+        use std::{fs, os::unix::fs::PermissionsExt, sync::mpsc as fixture_channel};
+        use tokio::{
+            net::{TcpListener, TcpSocket, TcpStream},
+            time::timeout,
+        };
+
+        struct Loopback(InterfaceAddress);
+
+        impl Platform for Loopback {
+            type Listener = TcpListener;
+            type Stream = TcpStream;
+
+            fn interfaces(&mut self) -> Vec<InterfaceAddress> {
+                vec![self.0.clone()]
+            }
+
+            fn bind(
+                &mut self,
+                interface: &InterfaceAddress,
+            ) -> io::Result<(TcpListener, SocketAddrV4)> {
+                let socket = TcpSocket::new_v4()?;
+                socket.bind((Ipv4Addr::LOCALHOST, 0).into())?;
+                let listener = socket.listen(8)?;
+                let endpoint =
+                    SocketAddrV4::new(interface.selection.address, listener.local_addr()?.port());
+                Ok((listener, endpoint))
+            }
+
+            async fn accept(listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
+                let (stream, peer) = listener.accept().await?;
+                Ok((stream, SocketAddr::from(([192, 168, 42, 19], peer.port()))))
+            }
+        }
+
+        for (lose_ingress, hold_submission) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let exercise = async {
+                let run = tempfile::tempdir_in("/tmp").unwrap();
+                let directory = run.path().canonicalize().unwrap();
+                fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+                let guard = Arc::new(AgentLock::acquire(&directory).unwrap());
+                let (fail, failed) = oneshot::channel();
+                *guard.wifi_disable_accept_failure.lock().unwrap() = Some(failed);
+                let catalog = CatalogFixture::new().await;
+                let gate = fixture_gate();
+                let guard_id = Uuid::new_v4();
+                let pause = Arc::new(Mutex::new(
+                    None::<(oneshot::Sender<()>, fixture_channel::Receiver<()>)>,
+                ));
+                activate_with_verification(&gate, guard_id, Instant::now(), {
+                    let pause = pause.clone();
+                    move || {
+                        let pause = pause.lock().unwrap().take();
+                        if let Some((started, resumed)) = pause {
+                            started.send(()).unwrap();
+                            resumed.recv_timeout(Duration::from_secs(5)).unwrap();
+                        }
+                    }
+                });
+                let (fixture, selection) = closed_ingress_fixture();
+                let platform = Loopback(fixture.platform.interfaces[0].clone());
+                let mut supervisor = Supervisor::new(platform, catalog.pairing.clone());
+                supervisor.review = Some(gate.clone());
+                let control = ListenerControl::for_enable(
+                    Some(gate.clone()),
+                    0,
+                    0,
+                    supervisor.disable_ingress.clone(),
+                );
+                let submission = control.submission.clone();
+                let (handle, receiver) = owner_channel(4, &supervisor);
+                let host = fixture_host_identity();
+                let task = tokio::spawn(supervise(supervisor, receiver, move || {
+                    std::future::ready(Some(host.clone()))
+                }));
+                let wifi = OwnerListener::for_fixture(handle.clone(), task, gate.clone());
+                let engine = Engine::new("unused-tmux".into(), directory.join("tmux.sock"));
+                let server = tokio::spawn(serve_local_with_check_in(
+                    engine,
+                    guard,
+                    Some(catalog.lane.clone()),
+                    None,
+                    Some(wifi),
+                ));
+                while !directory.join("agent.sock").exists() {
+                    tokio::task::yield_now().await;
+                }
+                let (reply, enabled) = oneshot::channel();
+                assert!(
+                    handle
+                        .ordinary
+                        .send(OwnerCall {
+                            request: WifiOwnerRequest::Enable {
+                                selection: selection.clone()
+                            },
+                            listener: Some(control),
+                            disable_revision: handle.disable_revision(),
+                            reply,
+                        })
+                        .await
+                        .is_ok()
+                );
+                let enabled = enabled.await.unwrap().wifi_owner;
+                let loopback = (Ipv4Addr::LOCALHOST, enabled.endpoint.unwrap().port());
+                let peer = TcpStream::connect(loopback).await.unwrap();
+                let phone_identity = load_or_create_identity(
+                    &FixtureIdentity(Slot::PhoneStatic, 2),
+                    Slot::PhoneStatic,
+                )
+                .unwrap();
+                let mut phone = Channel::handshake(peer, Role::Phone, &phone_identity)
+                    .await
+                    .unwrap();
+                phone
+                    .send(Message::PhoneHello(PinStatus::NeedsHostPin))
+                    .await
+                    .unwrap();
+                assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
+                assert_eq!(
+                    phone.next_pairing_message().await,
+                    Ok(Message::PairingPending)
+                );
+
+                let (started, verifying) = oneshot::channel();
+                let (resume, resumed) = fixture_channel::channel();
+                let submission_check = if hold_submission {
+                    let gate = gate.clone();
+                    Some(tokio::task::spawn_blocking(move || {
+                        let _submission = submission.lock().unwrap();
+                        *pause.lock().unwrap() = Some((started, resumed));
+                        gate.snapshot(Instant::now()).active
+                    }))
+                } else {
+                    *pause.lock().unwrap() = Some((started, resumed));
+                    None
+                };
+                verifying.await.unwrap();
+
+                let mut fail = Some(fail);
+                let retire = async {
+                    if lose_ingress {
+                        fail.take().unwrap().send(()).unwrap();
+                        while directory.join(WIFI_DISABLE_SOCKET).exists() {
+                            tokio::task::yield_now().await;
+                        }
+                    } else {
+                        let disabled =
+                            wifi_owner_request(&directory, WifiOwnerRequest::Disable {}, None)
+                                .await
+                                .unwrap();
+                        assert_eq!(disabled.endpoint, None);
+                        assert_eq!(disabled.issue, None);
+                        assert_eq!(
+                            disabled.listener_closure.unwrap().listener_generation,
+                            enabled.owner_generation
+                        );
+                    }
+                    let status = wifi_owner_request(&directory, WifiOwnerRequest::Status {}, None)
+                        .await
+                        .unwrap();
+                    assert_eq!(status.endpoint, None);
+                    assert_eq!(
+                        status.issue,
+                        lose_ingress.then_some(WifiListenerIssue::ListenerFailed)
+                    );
+                    assert_eq!(
+                        status.owner_generation.revision,
+                        enabled.owner_generation.revision + 1
+                    );
+                    assert_eq!(
+                        TcpStream::connect(loopback).await.unwrap_err().kind(),
+                        io::ErrorKind::ConnectionRefused
+                    );
+                    assert_eq!(phone.next_pairing_message().await, Err(WireError::Closed));
+                    assert!(matches!(
+                        request(&directory, &Request::Health {}).await.unwrap(),
+                        Response::Health {
+                            remote_execution_enabled: false,
+                            ..
+                        }
+                    ));
+                    status
+                };
+                let status = timeout(Duration::from_secs(2), retire)
+                    .await
+                    .expect("listener retirement must settle before verification resumes");
+
+                drop(fail);
+                resume.send(()).unwrap();
+                if let Some(check) = submission_check {
+                    assert_eq!(check.await.unwrap(), Some(guard_id));
+                }
+                assert_eq!(gate.snapshot(Instant::now()).active, Some(guard_id));
+                let settled = wifi_owner_request(&directory, WifiOwnerRequest::Status {}, None)
+                    .await
+                    .unwrap();
+                assert_eq!(settled.endpoint, None);
+                assert_eq!(settled.owner_generation, status.owner_generation);
+                assert_eq!(settled.issue, status.issue);
+                assert_eq!(settled.listener_closure, status.listener_closure);
+                let reopen = wifi_owner_request(
+                    &directory,
+                    WifiOwnerRequest::Enable { selection },
+                    Some(settled.owner_generation),
+                )
+                .await;
+                if lose_ingress {
+                    assert!(reopen.is_err());
+                } else {
+                    let reopened = reopen.unwrap();
+                    assert!(reopened.endpoint.is_some());
+                    assert_eq!(reopened.issue, None);
+                }
+                server.abort();
+                assert!(server.await.unwrap_err().is_cancelled());
+            };
+            timeout(Duration::from_secs(8), exercise).await.unwrap_or_else(|_| {
+                panic!("retirement timed out with ingress loss {lose_ingress} and submission held {hold_submission}")
+            });
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn w4_owner_disable_ingress_post_bind() {
         exercise_disable_ingress_loss(DisableIngressLoss::Unlink).await;
         exercise_disable_ingress_loss(DisableIngressLoss::Replace).await;
@@ -3369,8 +3824,8 @@ pub(crate) mod tests {
                     io::ErrorKind::WouldBlock
                 );
             }
-            assert!(catalog.pairing.status().handle.is_none());
             assert_eq!(phone.next_pairing_message().await, Err(WireError::Closed));
+            assert!(catalog.pairing.status().handle.is_none());
             assert!(catalog.lane.fixture_queue_full());
             assert_eq!(
                 product.try_read(&mut [0]).unwrap_err().kind(),
@@ -3569,8 +4024,8 @@ pub(crate) mod tests {
                     assert_eq!(observations.borrow().interface_reads_after_close, 0);
                     assert!(!control.listening.load(Ordering::Acquire));
                     assert!(authority.control().is_none());
-                    assert!(pairing.status().handle.is_none());
                     assert_eq!(phone.next_pairing_message().await, Err(WireError::Closed));
+                    assert!(pairing.status().handle.is_none());
                     for old in queued {
                         assert!(old.await.is_err());
                     }
@@ -3697,8 +4152,8 @@ pub(crate) mod tests {
             );
             assert!(!control.listening.load(Ordering::Acquire));
             assert!(!control.runtime_live());
-            assert!(pairing.status().handle.is_none());
             assert_eq!(phone.next_pairing_message().await, Err(WireError::Closed));
+            assert!(pairing.status().handle.is_none());
             assert_eq!(other_phone.read(&mut [0]).await.unwrap(), 0);
             let denied = authority
                 .inventory(None)
@@ -4263,7 +4718,7 @@ pub(crate) mod tests {
                 .await;
             let confirmed = outcome.revocation.and_then(Result::ok);
             let reply = supervisor
-                .finish_owner(outcome, Some(paired), now)
+                .finish_owner(outcome, Some(paired), None, now)
                 .wifi_owner;
             let observation = supervisor.revocation_observation(confirmed, &reply);
             (reply, observation)
