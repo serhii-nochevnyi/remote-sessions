@@ -34,6 +34,10 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
+tokio::task_local! {
+    static FRAME_WRITE_DEADLINE: Instant;
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WireError {
     Closed,
@@ -852,9 +856,21 @@ async fn poll_io_before<T>(
         if Instant::now() >= deadline {
             return Poll::Ready(Err(WireError::Timeout));
         }
-        poll_io(cx).map(|result| result.map_err(WireError::from))
+        FRAME_WRITE_DEADLINE.sync_scope(deadline, || {
+            poll_io(cx).map(|result| result.map_err(WireError::from))
+        })
     })
     .await
+}
+
+pub fn check_frame_write_deadline() -> io::Result<()> {
+    if FRAME_WRITE_DEADLINE
+        .try_with(|deadline| Instant::now() >= *deadline)
+        .unwrap_or(false)
+    {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(())
 }
 
 async fn read_handshake(
@@ -1476,6 +1492,7 @@ mod tests {
     struct GatedWriter<'a> {
         capacity: &'a Cell<usize>,
         accepted: &'a RefCell<Vec<u8>>,
+        before_write: Option<&'a dyn Fn()>,
     }
 
     impl AsyncRead for GatedWriter<'_> {
@@ -1498,6 +1515,10 @@ mod tests {
             let count = buffer.len().min(self.capacity.get() - accepted.len());
             if count == 0 {
                 return Poll::Pending;
+            }
+            if let Some(admit) = self.before_write {
+                admit();
+                check_frame_write_deadline()?;
             }
             accepted.extend_from_slice(&buffer[..count]);
             Poll::Ready(Ok(count))
@@ -1522,6 +1543,7 @@ mod tests {
                 stream: Some(GatedWriter {
                     capacity: &capacity,
                     accepted: &accepted,
+                    before_write: None,
                 }),
                 codec: phone.codec,
                 established: phone.established - (APPROVAL_TIMEOUT - approval_remaining),
@@ -1548,6 +1570,59 @@ mod tests {
             assert!(phone.stream.is_none());
             assert_eq!(phone.send(Message::Ping).await, Err(WireError::Closed));
             assert_eq!(*accepted.borrow(), prefix);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn w4_observer_frame_deadline_at_underlying_write_poll() {
+        for requested_budget in [FRAME_TIMEOUT * 2, FRAME_TIMEOUT / 2] {
+            let (phone, _host) = pair().await;
+            let capacity = Cell::new(3);
+            let accepted = RefCell::new(Vec::new());
+            let started = Instant::now();
+            let elapsed_before_resume = Duration::from_secs(1);
+            let admit = || {
+                if capacity.get() != usize::MAX {
+                    return;
+                }
+                assert!(check_frame_write_deadline().is_ok());
+                let remaining = requested_budget.min(FRAME_TIMEOUT) - elapsed_before_resume;
+                let mut advance = std::pin::pin!(tokio::time::advance(remaining));
+                let _ = advance
+                    .as_mut()
+                    .poll(&mut Context::from_waker(std::task::Waker::noop()));
+            };
+            let mut phone = Channel {
+                stream: Some(GatedWriter {
+                    capacity: &capacity,
+                    accepted: &accepted,
+                    before_write: Some(&admit),
+                }),
+                codec: phone.codec,
+                established: phone.established,
+                last_received: phone.last_received,
+                next_ping: phone.next_ping,
+            };
+            let message = ObserverMessage::ListManagedSessions { cursor: None };
+            let prefix = {
+                let mut send = std::pin::pin!(
+                    phone.send_observer_before(message.clone(), started + requested_budget)
+                );
+                let mut cx = Context::from_waker(std::task::Waker::noop());
+                assert!(send.as_mut().poll(&mut cx).is_pending());
+                let prefix = accepted.borrow().clone();
+                assert_eq!(prefix.len(), 3);
+
+                tokio::time::advance(elapsed_before_resume).await;
+                capacity.set(usize::MAX);
+                assert_eq!(
+                    send.as_mut().poll(&mut cx),
+                    Poll::Ready(Err(WireError::Timeout))
+                );
+                prefix
+            };
+            assert_eq!(*accepted.borrow(), prefix);
+            assert_eq!(phone.send_observer(message).await, Err(WireError::Closed));
         }
     }
 

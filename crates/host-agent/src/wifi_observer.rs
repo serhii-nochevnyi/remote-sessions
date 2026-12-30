@@ -14,7 +14,7 @@ use anyhow::{Context, Result, ensure};
 use remote_sessions_protocol::wifi_wire::{
     Channel, InventoryCursor, MAX_INVENTORY_ROWS, MAX_OUTPUT_BYTES, MAX_VIEW_OUTPUT_CHUNKS,
     ManagedSession, ManagedTarget, ObserverEvent, ObserverMessage, ObserverScope, ObserverStatus,
-    WireError,
+    WireError, check_frame_write_deadline,
 };
 use std::{
     cell::Cell,
@@ -1377,6 +1377,7 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
             {
                 return Poll::Ready(Err(io::Error::from(ErrorKind::BrokenPipe)));
             }
+            check_frame_write_deadline()?;
             let result = Pin::new(&mut transport.stream).poll_write(cx, bytes);
             if let Some(ProducerState::Starting(writer) | ProducerState::Live(writer)) =
                 producer.as_deref_mut()
@@ -1406,7 +1407,11 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
             result
         }) {
             Ok(result) => result,
-            Err(_) => Pin::new(&mut self.0.lock().unwrap().stream).poll_write(cx, bytes),
+            Err(_) => {
+                let mut transport = self.0.lock().unwrap();
+                check_frame_write_deadline()?;
+                Pin::new(&mut transport.stream).poll_write(cx, bytes)
+            }
         }
     }
 
@@ -1422,7 +1427,9 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
-        Pin::new(&mut self.0.lock().unwrap().stream).poll_flush(cx)
+        let mut transport = self.0.lock().unwrap();
+        check_frame_write_deadline()?;
+        Pin::new(&mut transport.stream).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
@@ -2845,6 +2852,7 @@ pub(super) mod tests {
         pause_after: usize,
         frame: PausedFrame,
         peer_eof: bool,
+        expire_during_probe: bool,
         reached: Option<oneshot::Sender<PausedFrame>>,
         resume: Option<oneshot::Receiver<()>>,
         submission_wait: Option<oneshot::Sender<()>>,
@@ -2866,6 +2874,7 @@ pub(super) mod tests {
                 kind: None,
             },
             peer_eof: false,
+            expire_during_probe: false,
             reached: Some(reached),
             resume: Some(release),
             submission_wait: None,
@@ -2963,14 +2972,15 @@ pub(super) mod tests {
         }
 
         fn probe_read(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<Option<u8>>> {
-            if self
-                .write
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|pause| pause.peer_eof)
-            {
-                return Poll::Ready(Ok(None));
+            if let Some(pause) = self.write.lock().unwrap().as_mut() {
+                if pause.peer_eof {
+                    return Poll::Ready(Ok(None));
+                }
+                if std::mem::take(&mut pause.expire_during_probe) {
+                    assert!(check_frame_write_deadline().is_ok());
+                    thread::sleep(Duration::from_secs(5));
+                    assert!(check_frame_write_deadline().is_err());
+                }
             }
             self.stream.probe_read(cx)
         }
@@ -3652,6 +3662,42 @@ pub(super) mod tests {
         })
         .await
         .expect("live initial View or its redraw did not publish");
+    }
+
+    #[tokio::test]
+    async fn w4_observer_initial_attach_expires_during_write_admission() {
+        timeout(Duration::from_secs(8), async {
+            let (fixture, _temp) = Fixture::new().with_observer_publication().await;
+            let target = fixture.0.target;
+            let PausedObserver {
+                mut phone,
+                served,
+                write,
+                #[cfg(target_os = "macos")]
+                witnesses,
+                ..
+            } = paused_observer(&fixture).await;
+            let (parked, resume) = pause_reply(&write, 3);
+            phone
+                .send_observer(ObserverMessage::AttachObserver { target })
+                .await
+                .unwrap();
+            let frame = parked.await.unwrap();
+            assert_eq!(frame.accepted, 3);
+            assert!(frame.accepted < frame.full_length);
+
+            write.lock().unwrap().as_mut().unwrap().expire_during_probe = true;
+            resume.send(()).unwrap();
+            assert_eq!(served.await.unwrap(), Err(WireError::Timeout));
+            assert_eq!(phone.next_observer_message().await, Err(WireError::Io));
+            let paused = write.lock().unwrap().take().unwrap();
+            assert!(!paused.expire_during_probe);
+            assert_eq!(paused.frame.accepted, frame.accepted);
+            #[cfg(target_os = "macos")]
+            assert!(witnesses.lock().unwrap().is_empty());
+        })
+        .await
+        .expect("initial attach did not close after expiring during write admission");
     }
 
     #[tokio::test]
