@@ -310,8 +310,12 @@ impl Pairing {
     ) -> Result<Activation, WireError> {
         #[cfg(all(test, target_os = "macos"))]
         if let Some(pause) = self.take_activation_pause(ActivationPoint::BeforeAdmission) {
-            let _ = pause.entered.send(());
-            let _ = pause.release.await;
+            tokio::spawn(async move {
+                let _ = pause.entered.send(());
+                let _ = pause.release.await;
+            })
+            .await
+            .map_err(|_| WireError::Closed)?;
         }
         if !generation.listening.verify_pairing().await {
             self.retire(id, generation);
@@ -915,7 +919,11 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn w4_pairing_rechecks_peer_after_disable_endpoint_validation() {
-        use tokio::io::{AsyncReadExt, duplex};
+        use std::{
+            pin::Pin,
+            task::{Context, Poll, Waker},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWrite, duplex};
 
         const PREVIOUS_KEY: [u8; 32] = [1; 32];
         const PENDING_KEY: [u8; 32] = [2; 32];
@@ -932,37 +940,54 @@ pub(super) mod tests {
         };
         pairing.retire(previous, &generation);
 
-        let (id, mut retired) = pending_peer(&pairing, &generation, PENDING_KEY, expires);
-        let (phone, socket) = duplex(16);
-        let mut transport = wifi_observer::PeerTransport::new(socket);
-        tokio::select! {
-            biased;
-            _ = transport.read_u8() => panic!("fixture stream must start idle"),
-            _ = std::future::ready(()) => {}
-        }
-        let probe = transport.admission_probe();
-        assert!(matches!(probe(), ReadState::Idle));
-        let mut phone = Some(phone);
-        generation.before_submission_endpoint_check(move || drop(phone.take().unwrap()));
+        for buffered in [false, true] {
+            let (id, mut retired) = pending_peer(&pairing, &generation, PENDING_KEY, expires);
+            let (phone, socket) = duplex(16);
+            let mut transport = wifi_observer::PeerTransport::new(socket);
+            tokio::select! {
+                biased;
+                _ = transport.read_u8() => panic!("fixture stream must start idle"),
+                _ = std::future::ready(()) => {}
+            }
+            let probe = transport.admission_probe();
+            assert!(matches!(probe(), ReadState::Idle));
+            let mut phone = Some(phone);
+            generation.before_submission_endpoint_check(move || {
+                let mut phone = phone.take().unwrap();
+                if buffered {
+                    let mut cx = Context::from_waker(Waker::noop());
+                    assert!(matches!(
+                        Pin::new(&mut phone).poll_write(&mut cx, &[17]),
+                        Poll::Ready(Ok(1))
+                    ));
+                }
+            });
 
-        assert_eq!(
-            pairing.finish(id, &generation, probe).await,
-            Err(WireError::Closed)
-        );
-        assert_eq!(
-            retired.try_recv(),
-            Err(oneshot::error::TryRecvError::Closed)
-        );
-        assert_eq!(pairing.status().handle, None);
-        assert_eq!(pairing.paired_phone().await.unwrap(), Some(approved));
-        assert_eq!(
-            pairing
-                .store
-                .run(|db, _| wifi_peers::record(db, &PENDING_KEY))
-                .await
-                .unwrap(),
-            None
-        );
+            let result = pairing.finish(id, &generation, probe).await;
+            if buffered {
+                assert_eq!(result, Ok(Activation::ReadPending));
+                assert_eq!(pairing.status().handle, Some(id));
+                assert_eq!(transport.read_u8().await.unwrap(), 17);
+                assert_eq!(transport.read(&mut [0]).await.unwrap(), 0);
+                pairing.retire(id, &generation);
+            } else {
+                assert_eq!(result, Err(WireError::Closed));
+            }
+            assert_eq!(
+                retired.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            );
+            assert_eq!(pairing.status().handle, None);
+            assert_eq!(pairing.paired_phone().await.unwrap(), Some(approved));
+            assert_eq!(
+                pairing
+                    .store
+                    .run(|db, _| wifi_peers::record(db, &PENDING_KEY))
+                    .await
+                    .unwrap(),
+                None
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]
