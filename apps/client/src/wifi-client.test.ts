@@ -769,15 +769,19 @@ test("W4 deliberate input rejects stale or untrusted actions", async () => {
   assert.equal(sends().length, 0);
   assert.equal(view().control.phase, "held");
 
+  assert.equal(view().canType, true);
   const accepted = flow.typeText(first, text("🙂"));
   assert.equal(view().control.phase, "sending");
+  assert.equal(view().canType, false);
   await flow.typeText(first, text("b"));
   assert.deepEqual(sends(), [{
     command: "wifi_phone_type", args: { connectionId: "1", scope: first.scope, action: { kind: "scalar", value: "🙂" } },
   }]);
   receipt.resolve("accepted");
   await accepted;
+  assert.equal(sends().length, 1);
   assert.equal(view().control.phase, "held");
+  assert.equal(view().canType, true);
   assert.equal(view().inputReceipt, "accepted");
 
   receipt = deferred();

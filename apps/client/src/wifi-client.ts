@@ -373,6 +373,7 @@ export type WifiPhoneView = {
   readonly observer: ObserverView;
   readonly control: WifiControlView;
   readonly inputReceipt: WifiInputReceipt | null;
+  readonly canType: boolean;
   readonly canReconnect: boolean;
 };
 
@@ -403,7 +404,8 @@ function statusEpoch(status: PhoneViewStatus) {
 export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: WifiPhoneView) => void,
   client = wifiPhoneClient, initialRendererEpoch: number | null = null) {
   let view: WifiPhoneView = {
-    status: initial, action: null, observer: emptyObserver, control: readOnlyControl, inputReceipt: null, canReconnect: false,
+    status: initial, action: null, observer: emptyObserver, control: readOnlyControl, inputReceipt: null,
+    canType: false, canReconnect: false,
   };
   let remembered: WifiTarget | null = null;
   let epoch = statusEpoch(initial);
@@ -432,7 +434,11 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
       retireTerminal();
       control = readOnlyControl;
     }
-    view = { status, action, observer, control, inputReceipt, canReconnect: remembered !== null && !action && !phoneActive(status) };
+    const attachment = observer.attachment;
+    const canType = rendererActive && status.state === "connected" && !action &&
+      control.phase === "held" && attachment !== null && !pendingInputs.has(attachment);
+    view = { status, action, observer, control, inputReceipt, canType,
+      canReconnect: remembered !== null && !action && !phoneActive(status) };
     onChange(view);
     return view;
   }
@@ -452,7 +458,7 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
 
   async function type(attachment: WifiAttachment, action: WifiTypedAction) {
     const id = controlConnection(attachment);
-    if (!id || view.control.phase !== "held" || pendingInputs.has(attachment)) return;
+    if (!id || !view.canType || pendingInputs.has(attachment)) return;
     const attempt = ++latestInput;
     pendingInputs.add(attachment);
     const request = client.type(id, attachment.scope, action);
