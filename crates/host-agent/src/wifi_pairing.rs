@@ -186,6 +186,13 @@ impl Pairing {
         (status.revision == self.catalog_revision.load(Ordering::Acquire)).then_some(status.phone)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn catalog_phone_present(&self, status: PairingCatalogStatus) -> Option<bool> {
+        self.current_catalog_phone(status)?
+            .ok()
+            .map(|phone| phone.is_some())
+    }
+
     #[cfg(test)]
     pub(super) async fn paired_phone(self: &Arc<Self>) -> Result<Option<Uuid>, WifiListenerIssue> {
         self.catalog_status().await.phone

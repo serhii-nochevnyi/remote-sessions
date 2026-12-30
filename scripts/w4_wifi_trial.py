@@ -1546,7 +1546,8 @@ GUARD_DENIAL_REPLY = {"result": "error", "message": "Review helper denied"}
 GUARD_REFRESH_PREFIX = "Wi-Fi trial review guard refreshed for host PID "
 KEYCHAIN_OBSERVATION_FILE = "keychain-denial.json"
 KEYCHAIN_SOURCE = "installed_mac_native_host_static"
-KEYCHAIN_EVENT = "Wi-Fi trial host-static native Keychain read: AccessDenied"
+KEYCHAIN_EVENT_PREFIX = "Wi-Fi trial host-static native Keychain read: AccessDenied"
+KEYCHAIN_EVENT = f"{KEYCHAIN_EVENT_PREFIX} (catalog=no_approved_phone)"
 
 
 def endpoint(value):
@@ -2647,30 +2648,31 @@ def collect_guard_refresh(sample, previous, app):
 
 def collect_keychain_observation(bind, previous, executable):
     lower, upper = keychain_event_window(bind, previous)
-    start, end = (datetime.fromtimestamp(second, timezone.utc).strftime("%Y-%m-%d %H:%M:%S%z")
-                  for second in (lower // 1_000_000, upper // 1_000_000 + 1))
-    predicate = f'eventType == "logEvent" AND eventMessage == "{KEYCHAIN_EVENT}"'
+    predicate = f'eventType == "logEvent" AND eventMessage BEGINSWITH "{KEYCHAIN_EVENT_PREFIX}"'
     data = output("/usr/bin/log", "show", "--style", "json", "--no-pager", "--process", str(bind["pid"]),
-                  "--start", start, "--end", end, "--predicate", predicate)
+                  "--start", log_time(lower // 1_000_000), "--end", log_time(upper // 1_000_000 + 1),
+                  "--predicate", predicate)
     observed_ns = time.monotonic_ns()
     events = decode(data)
     require(type(events) is list, "Invalid native Keychain log output")
-    times = []
+    candidates = []
     for event in events:
+        event_us = log_event_time(event)
+        if not lower < event_us < upper:
+            continue
         exact(event, "eventType", "logEvent")
-        exact(event, "eventMessage", KEYCHAIN_EVENT)
         exact(event, "processID", bind["pid"])
         exact(event, "processImagePath", str(executable))
         require(uuid.UUID(field(event, "bootUUID")).hex == bind["boot_session"],
                 "Native Keychain event belongs to a different Mac boot")
-        timestamp = datetime.strptime(field(event, "timestamp"), "%Y-%m-%d %H:%M:%S.%f%z")
-        event_us = (timestamp - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1)
-        if lower < event_us < upper:
-            times.append(event_us)
-    require(len(times) == 1, "Missing or ambiguous native Keychain AccessDenied event in the denial transition")
+        candidates.append((event_us, event))
+    require(len(candidates) == 1, "Missing or ambiguous native Keychain AccessDenied event in the denial transition")
+    event_us, event = candidates[0]
+    require(field(event, "eventMessage") == KEYCHAIN_EVENT,
+            "Native Keychain event did not confirm an empty approved-phone catalog at denial")
     return {"source": KEYCHAIN_SOURCE, "native_error": "AccessDenied", "event_message": KEYCHAIN_EVENT,
             "pid": bind["pid"], "process_start": bind["process_start"], "boot_session": bind["boot_session"],
-            "capture_id": bind["capture_id"], "event_unix_us": times[0], "observed_ns": observed_ns}
+            "capture_id": bind["capture_id"], "event_unix_us": event_us, "observed_ns": observed_ns}
 
 
 def collect_final_revocation(sample, executable, attachments):
@@ -5477,7 +5479,7 @@ class TrialTests(unittest.TestCase):
                     self.assertEqual(argv, (
                         "/usr/bin/log", "show", "--style", "json", "--no-pager", "--process", str(pid),
                         "--start", "1970-01-01 00:00:00+0000", "--end", "1970-01-01 00:00:01+0000",
-                        "--predicate", f'eventType == "logEvent" AND eventMessage == "{KEYCHAIN_EVENT}"',
+                        "--predicate", f'eventType == "logEvent" AND eventMessage BEGINSWITH "{KEYCHAIN_EVENT_PREFIX}"',
                     ))
                     return json.dumps(events).encode()
 
@@ -5511,6 +5513,27 @@ class TrialTests(unittest.TestCase):
                 "pid": pid, "process_start": start, "boot_session": sample["boot_session"],
                 "capture_id": macs["keychain_denied"][0]["capture_id"], "event_unix_us": 2008, "observed_ns": observed,
             })
+
+            approved = native | {"eventMessage": f"{KEYCHAIN_EVENT_PREFIX} (catalog=approved_phone_present)"}
+            unconfirmed = native | {"eventMessage": f"{KEYCHAIN_EVENT_PREFIX} (catalog=unconfirmed)"}
+            legacy = native | {"eventMessage": KEYCHAIN_EVENT_PREFIX}
+            for name, event in (("revoked-before-sampling", approved), ("unconfirmed-at-denial", unconfirmed),
+                                ("legacy-denial", legacy)):
+                with self.subTest(catalog_at_denial=name):
+                    failed = root / name
+                    with self.assertRaisesRegex(Hold, "catalog at denial"):
+                        capture(failed, [event])
+                    self.assertFalse((failed / KEYCHAIN_OBSERVATION_FILE).exists())
+                    retained = load(mac_capture_path(failed, "keychain_denied"))
+                    validate_keychain_preapproval(retained)
+                    replacement = json.dumps(receipt | {"event_message": event["eventMessage"]}).encode()
+                    with replace_fixture_evidence(path, replacement):
+                        digest = sha256(path)
+                        changed = deepcopy(macs)
+                        changed["keychain_denied"][0].update(
+                            keychain_observation_sha256=digest, keychain_observation_file=keychain_receipt_identity(path))
+                        with self.assertRaisesRegex(Hold, "event_message mismatch"):
+                            validate_keychain_denial(denial | {"log_sha256": digest}, path, changed, directory)
 
             for status_key in status_keys:
                 for name, key, value in (
@@ -5552,6 +5575,7 @@ class TrialTests(unittest.TestCase):
                 ("wrong-image", [{**native, "processImagePath": "/other/agent"}]),
                 ("wrong-boot", [{**native, "bootUUID": str(uuid.UUID(hex="a" * 32))}]),
                 ("ambiguous", [native, native]),
+                ("mixed-catalog-results", [approved, native]),
             ):
                 failed = root / name
                 with self.subTest(collector=name):
