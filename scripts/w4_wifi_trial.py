@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
 from copy import deepcopy
 import ctypes
@@ -950,20 +951,33 @@ def verify_mac_signing_payload(unsigned, signed, inputs):
     with tempfile.TemporaryDirectory(prefix="w4-mac-signing-payload-") as directory, ExitStack() as cleanup:
         comparison = ReleaseInputs(cleanup)
         original = Path(directory) / "original"
+        channel = Path(directory) / "producer" / "output"
         allocated = Path(directory) / "allocated"
         original.write_bytes(unsigned)
         comparison.seal(original)
+        channel.parent.mkdir(mode=0o700)
+        os.mkfifo(channel, 0o600)
+        comparison.retain(channel.parent, channel.parent.lstat())
         require(comparison.use(original.read_bytes) == unsigned, "Mac allocator input differs from verified executable")
 
         def allocate_and_retain():
-            run("/usr/bin/codesign_allocate", "-i", original, "-a", "arm64", str(length), "-o", allocated)
-            with os.fdopen(os.open(allocated, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as produced:
-                metadata = os.fstat(produced.fileno())
+            flags = os.O_NOFOLLOW | os.O_NONBLOCK
+            with (os.fdopen(os.open(channel, os.O_RDONLY | flags), "rb") as reader,
+                  ThreadPoolExecutor(max_workers=1) as drain):
+                os.set_blocking(reader.fileno(), True)
+                with os.fdopen(os.open(channel, os.O_WRONLY | flags), "wb"):
+                    captured = drain.submit(reader.read)
+                    run("/usr/bin/codesign_allocate", "-i", original, "-a", "arm64", str(length), "-o", channel)
+                produced = captured.result()
+            digest = hashlib.sha256(produced).digest()
+            with allocated.open("xb") as retained:
+                retained.write(produced)
+                retained.flush()
+                metadata = os.fstat(retained.fileno())
                 require(single_regular_file(metadata) and metadata.st_uid == os.geteuid(),
                         f"Invalid Mac allocator output: {allocated}")
-                digest = hashlib.file_digest(produced, "sha256").digest()
                 comparison.retain(allocated, metadata)
-                return digest
+            return digest
 
         produced_digest = inputs.use(comparison.use, allocate_and_retain)
         expected = comparison.use(allocated.read_bytes)
@@ -3536,11 +3550,12 @@ def fixture_mac_bundle(app):
 
 
 def fixture_mac_allocate(argv):
-    _, input_flag, original, arch_flag, arch, size, output_flag, allocated = argv
+    _, input_flag, original, arch_flag, arch, size, output_flag, channel = argv
     assert (input_flag, arch_flag, arch, output_flag) == ("-i", "-a", "arm64", "-o")
+    assert stat.S_ISFIFO(channel.lstat().st_mode)
     signed = original.read_bytes()
     start = struct.unpack_from("<I", signed, 40)[0]
-    allocated.write_bytes(signed[:44] + struct.pack("<I", int(size)) + signed[48:start] + bytes(int(size)))
+    channel.write_bytes(signed[:44] + struct.pack("<I", int(size)) + signed[48:start] + bytes(int(size)))
 
 
 def fixture_mac_sign(path, *, change_payload=False):
@@ -6191,9 +6206,11 @@ class TrialTests(unittest.TestCase):
     @unittest.skipUnless(hasattr(os, "chflags"), "release input protection uses macOS file flags")
     def test_mac_allocator_output_handoff(self):
         unsigned = fixture_mac_executable(b"original")
+        fstat = os.fstat
         verify = ReleaseInputs.verify
         set_flags = set_input_flags
-        cases = (("allocator input", "replacement"), ("allocator input", "mutation"),
+        cases = (("before registration", "replacement"), ("before registration", "mutation"),
+                 ("allocator input", "replacement"), ("allocator input", "mutation"),
                  ("release inputs", "replacement"), ("release inputs", "mutation"), ("sealing", "mutation"))
         for checkpoint, change in cases:
             with self.subTest(checkpoint=checkpoint, change=change), ExitStack() as cleanup:
@@ -6203,8 +6220,10 @@ class TrialTests(unittest.TestCase):
                 output_paths = []
 
                 def allocate(*argv):
+                    allocated = argv[2].with_name("allocated")
+                    self.assertFalse(allocated.exists())
+                    output_paths.append(allocated)
                     fixture_mac_allocate(argv)
-                    output_paths.append(argv[-1])
 
                 def change_output():
                     allocated = output_paths.pop()
@@ -6219,6 +6238,14 @@ class TrialTests(unittest.TestCase):
                         allocated.write_bytes(fixture_mac_executable(payload, bytes(32)))
                         os.utime(allocated, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
 
+                def stat_with_change(descriptor):
+                    metadata = fstat(descriptor)
+                    if (checkpoint == "before registration" and output_paths
+                            and os.path.samestat(metadata, output_paths[0].lstat())):
+                        change_output()
+                        return fstat(descriptor)
+                    return metadata
+
                 def verify_with_change(custody):
                     role = "release inputs" if custody is inputs else "allocator input"
                     if output_paths and checkpoint == role:
@@ -6230,10 +6257,13 @@ class TrialTests(unittest.TestCase):
                         change_output()
                     set_flags(path, flags)
 
+                error = ("Invalid Mac allocator output" if (checkpoint, change) == ("before registration", "replacement")
+                         else "Build input custody changed")
                 with (patch(f"{__name__}.run", side_effect=allocate) as allocator,
+                      patch.object(os, "fstat", side_effect=stat_with_change),
                       patch.object(ReleaseInputs, "verify", verify_with_change),
                       patch(f"{__name__}.set_input_flags", side_effect=seal_with_change),
-                      self.assertRaisesRegex(Hold, "Build input custody changed: .*/allocated")):
+                      self.assertRaisesRegex(Hold, f"{error}: .*/allocated")):
                     verify_mac_signing_payload(unsigned, signed, inputs)
                 allocator.assert_called_once()
                 self.assertFalse(output_paths)
