@@ -879,16 +879,25 @@ pub mod wifi {
                     if self.status() != ConnectionState::Connected {
                         return Err(PhoneCommandError::Unavailable);
                     }
-                    self.observer
-                        .try_send(request)
-                        .map_err(|error| match error {
-                            mpsc::error::TrySendError::Full(_) => PhoneCommandError::Busy,
-                            mpsc::error::TrySendError::Closed(_) => PhoneCommandError::Unavailable,
-                        })
+                    match self.observer.try_send(request) {
+                        Ok(()) => Ok(None),
+                        Err(mpsc::error::TrySendError::Full(
+                            request @ ObserverRequest::Detach(..),
+                        )) => Ok(Some((self.observer.clone(), request))),
+                        Err(mpsc::error::TrySendError::Full(_)) => Err(PhoneCommandError::Busy),
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            Err(PhoneCommandError::Unavailable)
+                        }
+                    }
                 })
             };
             async move {
-                queued?;
+                if let Some((observer, request)) = queued? {
+                    observer
+                        .send(request)
+                        .await
+                        .map_err(|_| PhoneCommandError::Unavailable)?;
+                }
                 response.await.map_err(|_| PhoneCommandError::Unavailable)?
             }
         }
@@ -1218,10 +1227,6 @@ pub mod wifi {
                     let _ = reply.send(result);
                 }
                 ObserverRequest::Detach(scope, reply) => {
-                    if pending.is_some() {
-                        let _ = reply.send(Err(PhoneCommandError::Busy));
-                        continue;
-                    }
                     if !view.as_ref().is_some_and(|current| current.scope == scope) {
                         let _ = reply.send(Err(PhoneCommandError::ViewRetired));
                         continue;
@@ -2239,6 +2244,8 @@ pub mod wifi {
                 id: [7; 16],
             };
             let (input_received, wait_for_input) = oneshot::channel();
+            let (detaching, detach_sent) = oneshot::channel();
+            let (settle_detach, wait_to_settle) = oneshot::channel();
             let (redrawn, redraw_ready) = oneshot::channel();
             let (close, wait_to_close) = oneshot::channel();
             let host = tokio::spawn(async move {
@@ -2316,9 +2323,11 @@ pub mod wifi {
                     host.next_observer_message().await,
                     Ok(ObserverMessage::DetachView { scope })
                 );
+                detaching.send(()).unwrap();
+                wait_to_settle.await.unwrap();
                 host.send_observer(ObserverMessage::Status {
                     scope: Some(scope),
-                    status: ObserverStatus::Detached,
+                    status: ObserverStatus::StaleView,
                 })
                 .await
                 .unwrap();
@@ -2369,10 +2378,18 @@ pub mod wifi {
             let input = phone.type_action(scope.into(), PhoneTypedAction::Scalar('x'));
             wait_for_input.await.unwrap();
             assert_eq!(phone.inventory(None).await.unwrap().rows.len(), 1);
-            assert!(matches!(
-                phone.read(scope.into()).await,
-                Err(PhoneCommandError::ViewRetired)
-            ));
+            detach_sent.await.unwrap();
+            let read = phone.read(scope.into());
+            let close_view = phone.detach(scope.into());
+            tokio::pin!(close_view);
+            tokio::select! {
+                biased;
+                result = &mut close_view => panic!("Close View settled before overflow cleanup: {result:?}"),
+                result = phone.inventory(None) => assert!(matches!(result, Err(PhoneCommandError::Busy))),
+            }
+            settle_detach.send(()).unwrap();
+            assert!(matches!(read.await, Err(PhoneCommandError::ViewRetired)));
+            assert_eq!(close_view.await, Err(PhoneCommandError::ViewRetired));
             assert_eq!(input.await, Ok(PhoneInputReceipt::Accepted));
             assert_eq!(
                 phone
@@ -2390,6 +2407,10 @@ pub mod wifi {
             let attached = phone.attach(target).await.unwrap();
             assert!(attached.read_only);
             redraw_ready.await.unwrap();
+            assert_eq!(
+                phone.detach(scope.into()).await,
+                Err(PhoneCommandError::ViewRetired)
+            );
             let output = phone.read(attached.scope).await.unwrap();
             assert_eq!(output.scope.decode().unwrap(), fresh);
             assert!(!output.control_granted);
