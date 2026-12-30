@@ -1144,14 +1144,12 @@ def mac_listener_state(record, mac):
     require(len(sockets) <= 1 and listeners_from_capture(listener_recheck, pid) == sockets,
             "Installed listener generation changed during capture")
     listener = sockets[0] if sockets else None
-    expected = ({listener["descriptor"]: (int(listener["generation"], 16), listener["endpoint"])}
-                if listener else {})
     tcp_generations = set()
     for key in ("tcp_output", "tcp_recheck"):
-        tcp = sockets_from_capture(field(record, key), (pid,), tcp_state=True).get(pid, {})
-        listening = {fd: (device, name) for fd, (device, name, state) in tcp.items() if state == "LISTEN"}
-        require(listening == expected, f"Installed TCP listening state does not match the filtered listener ({key})")
-        tcp_generations.update(f"{device:016x}" for device, _, _ in tcp.values())
+        tcp = tcp_sockets_from_capture(field(record, key), pid)
+        require(tcp_listeners(tcp) == sockets,
+                f"Installed TCP listening state does not match the filtered listener ({key})")
+        tcp_generations.update(item["generation"] for item in tcp)
     exact(record, "listeners", [listener["endpoint"]] if listener else [])
     before, after = (field(record, key) for key in ("owner_status", "owner_status_recheck"))
     owner_socket = string(field(before, "socket_path"), "installed owner socket path")
@@ -1519,10 +1517,10 @@ def validate_native_attachment(record, bind, lower, earlier):
     socket_generation = string(field(connection, "socket_generation"), "TCP connection generation", r"[0-9a-f]{16}")
     exact(native, "socket_generation", socket_generation)
     pid = bind["pid"]
-    bind_samples = (sockets_from_capture(bind[key], (pid,), tcp_state=True).get(pid, {})
+    bind_samples = (tcp_sockets_from_capture(bind[key], pid)
                     for key in ("tcp_output", "tcp_recheck"))
-    bind_generations = {device for sample in bind_samples for device, _, _ in sample.values()}
-    require(int(socket_generation, 16) not in {0, *bind_generations},
+    bind_generations = {item["generation"] for sample in bind_samples for item in sample}
+    require(socket_generation not in {"0" * 16, *bind_generations},
             "Invalid TCP connection generation")
     for key in ("socket_descriptor", "peer_port"):
         exact(native, key, positive(field(connection, key), key))
@@ -1721,20 +1719,19 @@ def validate_final_revocation(observation, final, enabled, attachments):
 
 def codex_peer_retirement(final, attachments):
     pid = final["pid"]
-    samples = {key: sockets_from_capture(field(final, key), (pid,), tcp_state=True).get(pid, {})
+    samples = {key: tcp_sockets_from_capture(field(final, key), pid)
                for key in ("tcp_output", "tcp_recheck")}
     retirement = {}
     for stage in ATTACHMENT_SEALS["codex_disabled"]:
         receipt, _ = field(attachments, stage)
         connection = field(receipt, "tcp_connection")
-        generation = int(connection["socket_generation"], 16)
         for key, sockets in samples.items():
-            for fd, (device, name, state) in sockets.items():
-                if device != generation:
+            for item in sockets:
+                if item["generation"] != connection["socket_generation"]:
                     continue
-                local, separator, peer = name.partition("->")
-                require(fd == connection["socket_descriptor"] and separator and local == receipt["endpoint"]
-                        and int(endpoint(peer).rsplit(":", 1)[1]) == connection["peer_port"] and state != "LISTEN",
+                require(item["descriptor"] == connection["socket_descriptor"]
+                        and item["local_endpoint"] == receipt["endpoint"]
+                        and item["peer_port"] == connection["peer_port"] and item["state"] != "LISTEN",
                         f"Contradictory Codex TCP socket identity for {stage} in {key}")
                 raise Hold(f"Codex TCP peer still present for {stage} in {key}")
         retirement[stage] = {"tcp_connection": connection, "samples": dict.fromkeys(samples, "absent")}
@@ -1917,10 +1914,72 @@ def sockets_from_capture(capture, pids, *, tcp_state=False):
     return sockets
 
 
+def observed_trial_endpoint(value):
+    try:
+        return endpoint(value)
+    except ValueError:
+        return None
+
+
+def collect_tcp_sockets(pid, *, listeners_only=False):
+    if listeners_only:
+        raw = collect_sockets((pid,), "-iTCP", "-sTCP:LISTEN")
+    else:
+        raw = collect_sockets((pid,), "-iTCP", tcp_state=True)
+    sockets = sockets_from_capture(raw, (pid,), tcp_state=not listeners_only).get(pid, {})
+    redacted = []
+    for descriptor, (device, name, state) in sockets.items():
+        state = state or "LISTEN"
+        # A listener's name must be a lone endpoint. Other TCP names may include a peer.
+        local, peer_port = name, None
+        if state != "LISTEN":
+            local, _, peer = name.partition("->")
+            peer_endpoint = observed_trial_endpoint(peer)
+            if peer_endpoint is not None:
+                peer_port = int(peer_endpoint.rsplit(":", 1)[1])
+        redacted.append({"descriptor": descriptor, "generation": f"{device:016x}", "state": state,
+                         "local_endpoint": observed_trial_endpoint(local), "peer_port": peer_port})
+    return {"pid": pid, "observed_ns": raw["observed_ns"], "sockets": redacted}
+
+
+def tcp_sockets_from_capture(capture, pid):
+    require(type(capture) is dict and capture.keys() == {"pid", "observed_ns", "sockets"},
+            "Invalid retained TCP observation fields")
+    exact(capture, "pid", pid)
+    positive(capture["observed_ns"], "TCP observation time")
+    sockets = capture["sockets"]
+    require(type(sockets) is list, "Invalid retained TCP socket list")
+    descriptors = set()
+    for item in sockets:
+        require(type(item) is dict and item.keys() == {"descriptor", "generation", "state",
+                                                       "local_endpoint", "peer_port"},
+                "Invalid retained TCP socket fields")
+        descriptor = item["descriptor"]
+        require(type(descriptor) is int and 0 <= descriptor <= 9_999_999_999 and descriptor not in descriptors,
+                "Invalid or duplicate retained TCP descriptor")
+        descriptors.add(descriptor)
+        require(string(item["generation"], "retained TCP generation", r"[0-9a-f]{16}") != "0" * 16,
+                "Invalid retained TCP generation")
+        state, local, port = (item[key] for key in ("state", "local_endpoint", "peer_port"))
+        require(type(state) is str and state in TCP_STATES, "Invalid retained TCP state")
+        require(local is None or (type(local) is str and observed_trial_endpoint(local) == local),
+                "Invalid retained TCP local endpoint")
+        require(port is None or (state != "LISTEN" and type(port) is int and 0 < port <= 65535),
+                "Invalid retained TCP peer port")
+    return sorted(sockets, key=lambda item: item["descriptor"])
+
+
+def tcp_listeners(sockets):
+    return [{"endpoint": item["local_endpoint"], "generation": item["generation"], "descriptor": item["descriptor"]}
+            for item in sockets if item["state"] == "LISTEN"]
+
+
 def listeners_from_capture(capture, pid):
-    sockets = sockets_from_capture(capture, (pid,)).get(pid, {})
-    return [{"endpoint": endpoint(name), "generation": f"{device:016x}", "descriptor": fd}
-            for fd, (device, name, _) in sorted(sockets.items())]
+    sockets = tcp_sockets_from_capture(capture, pid)
+    listeners = tcp_listeners(sockets)
+    require(len(listeners) == len(sockets) and all(item["endpoint"] is not None for item in listeners),
+            "Invalid filtered TCP listener observation")
+    return listeners
 
 
 def review_channel_from_capture(capture, pid, helper, owner_socket):
@@ -2134,8 +2193,8 @@ def collect_mac(args, manifest):
         guard_pids = (pid, sample["helper_process"]["pid"]) if sample["helper_process"] else (pid,)
         sample["owner_status"] = collect_owner_status(pid)
         sample["guard_output"] = collect_sockets(guard_pids, "-U")
-        sample["tcp_output"] = collect_sockets((pid,), "-iTCP", tcp_state=True)
-        sample["collector_output"] = collect_sockets((pid,), "-iTCP", "-sTCP:LISTEN")
+        sample["tcp_output"] = collect_tcp_sockets(pid)
+        sample["collector_output"] = collect_tcp_sockets(pid, listeners_only=True)
         if stage == "keychain_denied":
             observation = collect_keychain_observation(sample, previous, executable)
         if stage == "codex_disabled":
@@ -2149,8 +2208,8 @@ def collect_mac(args, manifest):
                 capture_path.parent, ATTACHMENT_SEALS[stage], {"codex": phone}, {"codex_enabled": captures[-1]},
                 attachments, attachment_cutoff(sample))
             revocation = collect_final_revocation(sample, executable, attachments)
-        sample["collector_recheck"] = collect_sockets((pid,), "-iTCP", "-sTCP:LISTEN")
-        sample["tcp_recheck"] = collect_sockets((pid,), "-iTCP", tcp_state=True)
+        sample["collector_recheck"] = collect_tcp_sockets(pid, listeners_only=True)
+        sample["tcp_recheck"] = collect_tcp_sockets(pid)
         sample["guard_recheck"] = collect_sockets(guard_pids, "-U")
         sample["owner_status_recheck"] = collect_owner_status(pid)
         sample["helper_recheck"] = collect_helper_process(app)
@@ -2577,20 +2636,16 @@ def observe_attachment_phone(directory, stage, phone):
 
 
 def sample_attachment_tcp(pid, listener):
-    observed = collect_sockets((pid,), "-iTCP", tcp_state=True)
-    sockets = sockets_from_capture(observed, (pid,), tcp_state=True).get(pid, {})
-    local = listener["endpoint"]
-    require({fd: (device, name) for fd, (device, name, state) in sockets.items() if state == "LISTEN"}
-            == {listener["descriptor"]: (int(listener["generation"], 16), local)},
+    sockets = tcp_sockets_from_capture(collect_tcp_sockets(pid), pid)
+    require(tcp_listeners(sockets) == [listener],
             "Installed listener generation changed during attachment capture")
-    peers = []
-    for fd, (device, name, state) in sockets.items():
-        address, separator, peer = name.partition("->")
-        if state == "ESTABLISHED" and separator and address == local:
-            peer_port = int(endpoint(peer).rsplit(":", 1)[1])
-            peers.append({"socket_descriptor": fd, "peer_port": peer_port, "socket_generation": f"{device:016x}"})
-    require(len(peers) == 1, "Missing or ambiguous live TCP connection to the captured listener")
-    return peers[0]
+    peers = [item for item in sockets if item["state"] == "ESTABLISHED"
+             and item["local_endpoint"] == listener["endpoint"]]
+    require(len(peers) == 1 and peers[0]["peer_port"] is not None,
+            "Missing or ambiguous live TCP connection to the captured listener")
+    peer = peers[0]
+    return {"socket_descriptor": peer["descriptor"], "peer_port": peer["peer_port"],
+            "socket_generation": peer["generation"]}
 
 
 def log_time(second):
@@ -2965,12 +3020,10 @@ def evidence_fixture(artifact, *, phone_candidate=None):
         if name == "codex_disabled":
             wall_begin += 20
         wall_end = wall_begin + (1 if pid == 20 else 10)
-        collector = {"stderr": "", "exit": 1, "stdout": ""}
-        if name in ENABLED:
-            collector.update(exit=0, stdout=f"p{pid}\nf11\nd0x{sequence:016x}\nn{binds[name]}\n")
-        tcp = collector.copy()
-        if tcp["stdout"]:
-            tcp["stdout"] += "TST=LISTEN\n"
+        tcp = {"pid": pid, "sockets": [
+            {"descriptor": 11, "generation": f"{sequence:016x}", "state": "LISTEN",
+             "local_endpoint": binds[name], "peer_port": None}
+        ] if name in ENABLED else []}
         issue = {"helper_terminated": "pairing_unavailable", "keychain_denied": "key_store_unavailable",
                  "claude_before": "key_store_unavailable"}.get(name)
         path = "/Users/fixture" + OWNER_SOCKET_SUFFIX
@@ -3007,10 +3060,10 @@ def evidence_fixture(artifact, *, phone_candidate=None):
                 "agent_signature_verified": True, "stable_process": True,
                 "capture_id": f"{sequence:032x}", "boot_session": "b" * 32,
                 "collector_sequence": sequence,
-                "tcp_output": {**tcp, "observed_ns": begin * 1000 + 250},
-                "collector_output": {**collector, "observed_ns": begin * 1000 + 300},
-                "collector_recheck": {**collector, "observed_ns": begin * 1000 + 500},
-                "tcp_recheck": {**tcp, "observed_ns": begin * 1000 + 600},
+                "tcp_output": {**deepcopy(tcp), "observed_ns": begin * 1000 + 250},
+                "collector_output": {**deepcopy(tcp), "observed_ns": begin * 1000 + 300},
+                "collector_recheck": {**deepcopy(tcp), "observed_ns": begin * 1000 + 500},
+                "tcp_recheck": {**deepcopy(tcp), "observed_ns": begin * 1000 + 600},
                 "guard_output": {**guard, "observed_ns": begin * 1000 + 200},
                 "guard_recheck": {**guard, "observed_ns": begin * 1000 + 700},
                 "owner_status": owner, "owner_status_recheck": {**deepcopy(owner), "observed_ns": begin * 1000 + 900},
@@ -3104,6 +3157,24 @@ def retain_fixture_mac_captures(directory, observations, stages=MAC_CAPTURE_ORDE
 
 
 FIXTURE_PHONE_DEVICE = "12345678-9ABC-0123-4567-89ABCDEF0123"
+FIXTURE_PHONE_ADDRESS = "192.168.42.9"
+
+
+def fixture_socket_probe(sample, key):
+    observed = sample[key]
+    if key in ("guard_output", "guard_recheck"):
+        return observed
+    sockets = observed["sockets"]
+    lines = [f'p{observed["pid"]}\n'] if sockets else []
+    for item in sockets:
+        name = item["local_endpoint"] or "*:*"
+        if item["peer_port"] is not None:
+            name += f'->{FIXTURE_PHONE_ADDRESS}:{item["peer_port"]}'
+        lines.append(f'f{item["descriptor"]}\nd0x{item["generation"]}\nn{name}\n')
+        if key in ("tcp_output", "tcp_recheck"):
+            lines.append(f'TST={item["state"]}\n')
+    return {"exit": 0 if sockets else 1, "stdout": "".join(lines), "stderr": "",
+            "observed_ns": observed["observed_ns"]}
 
 
 def collect_fixture_phone(directory, stage, manifest, previous_digest, *, lldb=False, candidate=None, pid=None):
@@ -3216,7 +3287,7 @@ def collect_fixture_final_disable(directory, manifest, sample, *, edit_events=No
                          launchd_pid=lambda: pid, process_identity=lambda _: process,
                          installed_mac_identity=lambda *_: identity, home_directory=lambda: Path("/Users/fixture"),
                          collect_helper_process=lambda _: sample["helper_process"], owner_socket_request=owner_request,
-                         collect_sockets=lambda *_args, **_kwargs: sample[next(samples)]),
+                         collect_sockets=lambda *_args, **_kwargs: fixture_socket_probe(sample, next(samples))),
           patch.object(uuid, "uuid4", return_value=uuid.UUID(sample["capture_id"])),
           patch.object(time, "monotonic_ns", side_effect=ticks),
           patch.object(time, "time_ns", side_effect=(
@@ -3317,8 +3388,10 @@ def retain_fixture_attachment_trial(directory, manifest, report, mac_samples, *,
         phone_event = {**event, "processID": phone["launch_pid"], "processImagePath": str(phone_executable),
                        "eventMessage": PHONE_TRUST_PREFIX + json.dumps(phone_trust)}
         tcp = deepcopy(bind["tcp_output"])
-        tcp["stdout"] += (f'f12\nd0x{0x80 + connection:x}\nn{bind["listeners"][0]}->192.168.42.9:49153\n'
-                          "TST=ESTABLISHED\n")
+        tcp["sockets"].append({"descriptor": native["socket_descriptor"], "generation": native["socket_generation"],
+                               "state": "ESTABLISHED", "local_endpoint": native["endpoint"],
+                               "peer_port": native["peer_port"]})
+        raw_tcp = fixture_socket_probe({"tcp_output": tcp}, "tcp_output")
 
         def capture_log(*argv, **kwargs):
             udid = "00008003-012301230123ABCD"
@@ -3363,7 +3436,7 @@ def retain_fixture_attachment_trial(directory, manifest, report, mac_samples, *,
         with (patch("builtins.input", side_effect=[*(ids[key] for key in ATTACHMENT_IDS), bind["listeners"][0]]),
               patch(f"{__name__}.launchd_pid", return_value=bind["pid"]),
               patch(f"{__name__}.process_identity", return_value=process),
-              patch(f"{__name__}.collect_sockets", return_value=tcp),
+              patch(f"{__name__}.collect_sockets", return_value=raw_tcp),
               patch(f"{__name__}.owner_socket_request", side_effect=capture_inventory),
               patch(f"{__name__}.output", side_effect=capture_log),
               patch(f"{__name__}.run_phone_command", side_effect=capture_processes),
@@ -3439,6 +3512,8 @@ def self_test_evidence():
         assert_holds(lambda: validate(report, retained, devices, reversed_binds))
         # A malformed collector output still holds if the same bytes appear in
         # the aggregate and the subsequent capture receipts use its new digest.
+        claude_enabled_listener = next(entry["collector_output"] for entry in mac_samples["binds"]
+                                       if entry["stage"] == "claude_enabled")
         bad_cases = (
             ("before_restart", {"outer_app": {}}),
             ("helper_enabled", {"outer_app": {**retained["mac"]["outer_app"], "cdhash": "0" * 40}}),
@@ -3448,9 +3523,8 @@ def self_test_evidence():
             ("keychain_denied", {"event_anchor": {**mac_samples["binds"][2]["event_anchor"],
                                                   "event": MAC_EVENTS["helper_terminated"]}}),
             ("claude_before", {"capture_begin_ns": mac_samples["binds"][2]["capture_begin_ns"]}),
-            ("claude_enabled", {"collector_output": {"stderr": "", "exit": 0,
-                                                    "stdout": "p21\nf11\nd0x4\nn192.168.42.8:49152\n"}}),
-            ("claude_enabled", {"collector_output": {"stderr": "", "exit": 1, "stdout": ""}}),
+            ("claude_enabled", {"collector_output": {**claude_enabled_listener, "pid": 21}}),
+            ("claude_enabled", {"collector_output": {**claude_enabled_listener, "sockets": []}}),
             ("helper_terminated", {"transition_error": "fixture collector failure"}),
             ("claude_enabled", {"capture_end_unix_us": 2101}),
             ("after_restart", {"boot_session": "c" * 32}),
@@ -3557,7 +3631,7 @@ def self_test_evidence():
 
         mixed = deepcopy(mac_samples)
         resumed, codex_enabled = mixed["binds"][5], mixed["binds"][8]
-        codex_enabled["collector_recheck"]["stdout"] = resumed["collector_recheck"]["stdout"]
+        codex_enabled["collector_recheck"]["sockets"] = resumed["collector_recheck"]["sockets"]
         directory = root / "mixed-listener-generations"
         retain_fixture_mac_captures(directory, mixed)
         with unittest.TestCase().assertRaisesRegex(Hold, "Installed listener generation changed"):
@@ -3565,20 +3639,21 @@ def self_test_evidence():
 
         mixed = deepcopy(mac_samples)
         resumed, codex_enabled = mixed["binds"][5], mixed["binds"][8]
-        codex_enabled["tcp_recheck"]["stdout"] = resumed["tcp_recheck"]["stdout"]
+        codex_enabled["tcp_recheck"]["sockets"] = resumed["tcp_recheck"]["sockets"]
         directory = root / "mixed-tcp-generations"
         retain_fixture_mac_captures(directory, mixed)
         with unittest.TestCase().assertRaisesRegex(Hold, "TCP listening state does not match"):
             validate(report, retained, devices, mixed, directory=directory)
 
-        for stage, probe, bad_tcp in (
-            ("helper_enabled", "tcp_output", "p20\nf11\nd0x2\nn192.168.42.8:49152\nTST=CLOSED\n"),
-            ("claude_disabled", "tcp_recheck", "p21\nf11\nd0xaa\nn192.168.42.8:49152\nTST=LISTEN\n"),
-            ("helper_terminated", "tcp_output", "p20\nf11\nd0xbb\nn192.168.42.8:49152\nTST=LISTEN\n"),
+        for stage, probe, generation, state in (
+            ("helper_enabled", "tcp_output", 2, "CLOSED"),
+            ("claude_disabled", "tcp_recheck", 0xaa, "LISTEN"),
+            ("helper_terminated", "tcp_output", 0xbb, "LISTEN"),
         ):
             changed = deepcopy(mac_samples)
             bind = next(item for item in changed["binds"] if item["stage"] == stage)
-            bind[probe].update(exit=0, stdout=bad_tcp)
+            bind[probe]["sockets"] = [{"descriptor": 11, "generation": f"{generation:016x}", "state": state,
+                                       "local_endpoint": "192.168.42.8:49152", "peer_port": None}]
             directory = root / f"contradictory-tcp-{stage}"
             retain_fixture_mac_captures(directory, changed)
             with unittest.TestCase().assertRaisesRegex(Hold, "TCP listening state does not match"):
@@ -3586,17 +3661,16 @@ def self_test_evidence():
 
         missing_state = deepcopy(mac_samples)
         tcp = missing_state["binds"][0]["tcp_output"]
-        tcp["stdout"] = tcp["stdout"].removesuffix("TST=LISTEN\n")
+        del tcp["sockets"][0]["state"]
         directory = root / "missing-tcp-state"
         retain_fixture_mac_captures(directory, missing_state)
-        with unittest.TestCase().assertRaisesRegex(Hold, "Incomplete retained lsof socket record"):
+        with unittest.TestCase().assertRaisesRegex(Hold, "Invalid retained TCP socket fields"):
             validate(report, retained, devices, missing_state, directory=directory)
 
         changed = deepcopy(mac_samples)
         before, enabled = changed["binds"][7:9]
-        existing_socket = enabled["tcp_recheck"]["stdout"].replace(
-            "49152\nTST=LISTEN\n", "49152->192.168.42.9:49153\nTST=ESTABLISHED\n")
-        before["tcp_recheck"].update(exit=0, stdout=existing_socket)
+        existing_socket = {**enabled["tcp_recheck"]["sockets"][0], "state": "ESTABLISHED", "peer_port": 49153}
+        before["tcp_recheck"]["sockets"] = [existing_socket]
         directory = root / "preexisting-listener-generation"
         retain_fixture_mac_captures(directory, changed)
         with unittest.TestCase().assertRaisesRegex(Hold, "already owned the enabled listener generation"):
@@ -3605,9 +3679,9 @@ def self_test_evidence():
         for before_index, after_index, probe in ((0, 1, "tcp_output"), (5, 6, "tcp_recheck")):
             changed = deepcopy(mac_samples)
             enabled, retired = changed["binds"][before_index], changed["binds"][after_index]
-            old_socket = enabled["collector_output"]["stdout"].replace("f11\n", "f12\n").replace(
-                "49152\n", "49152->192.168.42.9:49153\nTST=ESTABLISHED\n")
-            retired[probe].update(exit=0, stdout=old_socket)
+            old_socket = {**enabled["collector_output"]["sockets"][0], "descriptor": 12,
+                          "state": "ESTABLISHED", "peer_port": 49153}
+            retired[probe]["sockets"] = [old_socket]
             directory = root / f"unretired-listener-{after_index}"
             retain_fixture_mac_captures(directory, changed)
             with unittest.TestCase().assertRaisesRegex(Hold, "still owns the preceding listener generation"):
@@ -3616,7 +3690,7 @@ def self_test_evidence():
         reused = deepcopy(mac_samples)
         entries = {item["stage"]: item for item in reused["services"] + reused["binds"]}
         for key in ("tcp_output", "collector_output", "collector_recheck", "tcp_recheck"):
-            entries["codex_enabled"][key]["stdout"] = entries["claude_resumed"][key]["stdout"]
+            entries["codex_enabled"][key]["sockets"] = entries["claude_resumed"][key]["sockets"]
         previous = None
         for stage in MAC_CAPTURE_ORDER:
             entry = entries[stage]
@@ -4078,7 +4152,7 @@ class TrialTests(unittest.TestCase):
             lingering = deepcopy(final)
             enabled = mac_samples["binds"][-2]
             for key in ("collector_output", "collector_recheck", "tcp_output", "tcp_recheck"):
-                lingering[key].update(stdout=enabled[key]["stdout"], exit=0)
+                lingering[key]["sockets"] = deepcopy(enabled[key]["sockets"])
             for key in ("owner_status", "owner_status_recheck"):
                 lingering[key]["endpoint"] = enabled[key]["endpoint"]
             unconfirmed = deepcopy(final)
@@ -4124,9 +4198,10 @@ class TrialTests(unittest.TestCase):
                                   final_mac_capture_digest=digest, **lifecycle)
 
             def tcp(receipt, *, change=None, state="ESTABLISHED"):
-                connection = {**receipt["tcp_connection"], **(change or {})}
-                return (f'p{final["pid"]}\nf{connection["socket_descriptor"]}\nd0x{connection["socket_generation"]}\n'
-                        f'n{receipt["endpoint"]}->192.168.42.9:{connection["peer_port"]}\nTST={state}\n')
+                connection = receipt["tcp_connection"]
+                return {"descriptor": connection["socket_descriptor"], "generation": connection["socket_generation"],
+                        "local_endpoint": receipt["endpoint"], "peer_port": connection["peer_port"],
+                        "state": state, **(change or {})}
 
             grade()
             self.assertEqual(final_digest, sha256(final_path))
@@ -4138,10 +4213,14 @@ class TrialTests(unittest.TestCase):
             reused = deepcopy(final)
             for key, receipt in zip(sample_keys, receipts.values()):
                 unrelated = {**receipt, "endpoint": "192.168.42.8:49154"}
-                reused[key].update(exit=0, stdout=tcp(unrelated, change={"socket_generation": "f" * 16}))
+                reused[key]["sockets"] = [tcp(unrelated, change={"generation": "f" * 16})]
             with replace_fixture_evidence(final_path, None):
                 digest = collect_fixture_final_disable(directory, manifest, reused)
-                grade(load(final_path), digest)
+                self.assertNotIn(FIXTURE_PHONE_ADDRESS.encode(), final_path.read_bytes())
+                healthy = load(final_path)
+                for key in sample_keys:
+                    self.assertEqual(healthy[key], reused[key])
+                grade(healthy, digest)
 
             for stage, receipt in receipts.items():
                 for key in sample_keys:
@@ -4149,15 +4228,19 @@ class TrialTests(unittest.TestCase):
                         ("live peer", None, "ESTABLISHED", "Codex TCP peer still present"),
                         ("closing peer", None, "CLOSE_WAIT", "Codex TCP peer still present"),
                         ("conflicting port", {"peer_port": 49154}, "ESTABLISHED", "Contradictory Codex TCP"),
-                        ("conflicting descriptor", {"socket_descriptor": 13}, "ESTABLISHED", "Contradictory Codex TCP"),
+                        ("conflicting descriptor", {"descriptor": 13}, "ESTABLISHED", "Contradictory Codex TCP"),
+                        ("conflicting endpoint", {"local_endpoint": "192.168.42.8:49154"},
+                         "ESTABLISHED", "Contradictory Codex TCP"),
+                        ("missing peer port", {"peer_port": None}, "ESTABLISHED", "Contradictory Codex TCP"),
                     ):
                         sample = deepcopy(final)
-                        sample[key].update(exit=0, stdout=tcp(receipt, change=change, state=state))
+                        sample[key]["sockets"] = [tcp(receipt, change=change, state=state)]
                         expected = f"{message}.*{stage} in {key}"
                         with self.subTest(stage=stage, sample=key, case=label):
                             with replace_fixture_evidence(final_path, None):
                                 with self.assertRaisesRegex(Hold, expected):
                                     collect_fixture_final_disable(directory, manifest, sample)
+                                self.assertNotIn(FIXTURE_PHONE_ADDRESS.encode(), final_path.read_bytes())
                                 failed = load(final_path)
                                 self.assertEqual(failed[key], sample[key])
                                 self.assertEqual(failed["attachment_sha256"], final["attachment_sha256"])
@@ -4184,6 +4267,14 @@ class TrialTests(unittest.TestCase):
                                      "Missing codex_peer_retirement")):
                 data = json.dumps(sample).encode()
                 with replace_fixture_evidence(final_path, data), self.assertRaisesRegex(Hold, message):
+                    grade(sample, hashlib.sha256(data).hexdigest())
+
+            for key in (*sample_keys, "collector_output", "collector_recheck"):
+                sample = deepcopy(final)
+                sample[key]["stdout"] = FIXTURE_PHONE_ADDRESS
+                data = json.dumps(sample).encode()
+                with (self.subTest(legacy_tcp_field=key), replace_fixture_evidence(final_path, data),
+                      self.assertRaisesRegex(Hold, "Invalid retained TCP observation fields")):
                     grade(sample, hashlib.sha256(data).hexdigest())
 
     def test_listener_closure_identity_after_disable_retry(self):
@@ -4346,7 +4437,7 @@ class TrialTests(unittest.TestCase):
                 def collect_fixture_sockets(*_args, **_kwargs):
                     key = next(sockets)
                     socket_samples.append(key)
-                    return sample[key]
+                    return fixture_socket_probe(sample, key)
 
                 def tool(*argv):
                     if argv[0] == "/usr/sbin/sysctl":
@@ -5748,10 +5839,15 @@ class TrialTests(unittest.TestCase):
         self.check_retained_termination("codex_before")
 
     def test_collector_keeps_contradictory_socket_observation(self):
-        unexpected_listener = "p20\nf11\nd0xbb\nn192.168.42.8:49152\nTST=LISTEN\n"
-        self.check_retained_termination("helper_terminated", unexpected_listener=unexpected_listener)
+        unexpected_sockets = [
+            {"descriptor": 11, "generation": "00000000000000bb", "local_endpoint": "192.168.42.8:49152",
+             "state": "LISTEN", "peer_port": None},
+            {"descriptor": 12, "generation": "00000000000000bc", "local_endpoint": "192.168.42.8:49152",
+             "state": "ESTABLISHED", "peer_port": 49153},
+        ]
+        self.check_retained_termination("helper_terminated", unexpected_sockets=unexpected_sockets)
 
-    def check_retained_termination(self, stage, *, unexpected_listener=None):
+    def check_retained_termination(self, stage, *, unexpected_sockets=None):
         with tempfile.TemporaryDirectory(prefix="w4-observed-transition-") as directory:
             root = Path(directory).resolve()
             artifact = root / "mac.zip"
@@ -5761,8 +5857,8 @@ class TrialTests(unittest.TestCase):
             retain_fixture_mac_captures(captures, observations, MAC_CAPTURE_ORDER[:2])
             _, previous_digest = retained_mac_capture(captures, "helper_enabled")
             sample = observations["binds"][1]  # @invariant: native state after helper termination.
-            if unexpected_listener is not None:
-                sample["tcp_recheck"].update(exit=0, stdout=unexpected_listener)
+            if unexpected_sockets is not None:
+                sample["tcp_recheck"]["sockets"] = unexpected_sockets
                 expected_error = "TCP listening state does not match"
             else:
                 expected_error = "Observed helper_termination at helper_terminated"
@@ -5774,7 +5870,7 @@ class TrialTests(unittest.TestCase):
                         "bundle_signature_verified", "agent_signature_verified")}
             process = (sample["pid"], sample["process_start"], root / "agent", sample["kernel_cdhash"])
             statuses = iter(sample[key] for key in ("owner_status", "owner_status_recheck"))
-            sockets = iter(sample[key] for key in MAC_SAMPLE_ORDER[1:-1])
+            sockets = (fixture_socket_probe(sample, key) for key in MAC_SAMPLE_ORDER[1:-1])
             ticks = (sample["capture_begin_ns"], sample["helper_exit"]["observed_ns"], sample["capture_end_ns"])
             wall = (sample["capture_begin_unix_us"] * 1000, sample["capture_end_unix_us"] * 1000)
             with (patch.multiple(
@@ -5799,8 +5895,9 @@ class TrialTests(unittest.TestCase):
             retained, _ = retained_mac_capture(captures, stage)
             self.assertEqual(retained["collector_sequence"], 3)
             self.assertIn(expected_error, retained["transition_error"])
-            if unexpected_listener is not None:
-                self.assertEqual(retained["tcp_recheck"]["stdout"], unexpected_listener)
+            if unexpected_sockets is not None:
+                self.assertEqual(retained["tcp_recheck"], sample["tcp_recheck"])
+                self.assertNotIn(FIXTURE_PHONE_ADDRESS.encode(), args.observation_output.read_bytes())
                 self.assertNotIn("event_anchor", retained)
             else:
                 self.assertEqual(retained["event_anchor"]["event"], "helper_termination")
