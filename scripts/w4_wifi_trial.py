@@ -997,7 +997,7 @@ def sign_mac_release(path, signing_identity, inputs, recheck, *, identifier=None
     return after
 
 
-def phone_signing_project(generated, project, library, info_override, version, inputs):
+def phone_signing_project(generated, project, info_override, version, inputs):
     require(not any(project.iterdir()), "Expected a fresh iOS signing project")
     for path, mode in reviewed_entries(generated):
         destination = project / path.relative_to(generated)
@@ -1030,9 +1030,6 @@ def phone_signing_project(generated, project, library, info_override, version, i
     info.update(plistlib.loads(info_override.read_bytes()))
     info["CFBundleVersion"] = version
     info_path.write_bytes(plistlib.dumps(info))
-    staged_library = project / "Externals/arm64/release/libapp.a"
-    staged_library.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(library, staged_library)
     return xcodeproj, scheme
 
 
@@ -1062,10 +1059,23 @@ def build_phone(source, inputs, version, team, tools, custody, recheck):
     inputs.use(run, "cargo", "build", "--locked", "--release", "--lib", "-p", "remote-sessions-client",
                "--target", "aarch64-apple-ios", "--features", ",".join(features), cwd=ios, env=env)
     library = target / "aarch64-apple-ios/release/libremote_sessions_client.a"
-    inputs.seal(library)
     signing_project = source.root / IOS_SIGNING_PROJECT
-    xcodeproj, scheme = phone_signing_project(project, signing_project, library, ios / "Info.ios.plist", version, inputs)
+    staged_library = signing_project / "Externals/arm64/release/libapp.a"
+    with os.fdopen(os.open(library, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as built:
+        metadata = os.fstat(built.fileno())
+        require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.geteuid() and metadata.st_size > 0,
+                "Invalid iOS static library build output")
+        print(f"W4_IPHONE_CARGO_ARCHIVE_LINK_COUNT={metadata.st_nlink}", flush=True)
+        print(f"W4_IPHONE_CARGO_ARCHIVE_SIZE_BYTES={metadata.st_size}", flush=True)
+        library_digest = hashlib.file_digest(built, "sha256").hexdigest()
+        built.seek(0)
+        xcodeproj, scheme = phone_signing_project(project, signing_project, ios / "Info.ios.plist", version, inputs)
+        staged_library.parent.mkdir(parents=True, exist_ok=True)
+        with os.fdopen(os.open(staged_library, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as staged:
+            shutil.copyfileobj(built, staged)
+        require(input_identity(library.lstat()) == input_identity(metadata), "iOS static library build output changed")
     custody["ios_signing_project_sha256"] = inputs.seal(signing_project)
+    match_hash(sha256(staged_library), library_digest, 32, "Staged iOS static library SHA-256")
 
     xcode = inputs.use(output, "/usr/bin/xcodebuild", "-version").decode()
     release = re.match(r"Xcode (\d+)\.(\d+)", xcode)
@@ -6180,6 +6190,7 @@ class TrialTests(unittest.TestCase):
         }
         cases = (
             (None, None, [HELPER, AGENT, APP, "iOS"]),
+            ("hard-linked iOS Cargo output", None, [HELPER, AGENT, APP, "iOS"]),
             ("fresh IPA in replacement environment", None, [HELPER, AGENT, APP, "iOS"]),
             ("preflight tool after verification", "Build input custody changed", []),
             ("helper source", "Staged source changed", []),
@@ -6333,6 +6344,10 @@ class TrialTests(unittest.TestCase):
                         binary.chmod(0o700)
                         if not phone:
                             os.link(binary, binary.with_name("linked-host-agent"))
+                        elif mutation == "hard-linked iOS Cargo output":
+                            deps = binary.parent / "deps"
+                            deps.mkdir()
+                            os.link(binary, deps / "libremote_sessions_client-fixture.a")
                     elif argv[0] == "node" and argv[2:4] == ("ios", "init"):
                         extracted = cwd.parents[2]
                         self.assertEqual(argv[1], extracted / "node_modules/@tauri-apps/cli/tauri.js")
@@ -6381,8 +6396,23 @@ class TrialTests(unittest.TestCase):
                         project_file = cwd / "phone.xcodeproj/project.pbxproj"
                         self.assertIn("/usr/bin/test", project_file.read_text(encoding="utf-8"))
                         self.assertEqual(plistlib.loads(info.read_bytes())["CFBundleVersion"], version)
-                        self.assertEqual((cwd / "Externals/arm64/release/libapp.a").read_bytes(),
-                                         b"fixture Cargo output")
+                        staged_library = cwd / "Externals/arm64/release/libapp.a"
+                        cargo_library = (Path(env["CARGO_TARGET_DIR"])
+                                         / "aarch64-apple-ios/release/libremote_sessions_client.a")
+                        cargo_metadata = cargo_library.lstat()
+                        staged_metadata = staged_library.lstat()
+                        self.assertEqual(cargo_metadata.st_nlink, 2 if mutation == "hard-linked iOS Cargo output" else 1)
+                        self.assertEqual(cargo_metadata.st_size, len(b"fixture Cargo output"))
+                        staging_output.assert_any_call(f"W4_IPHONE_CARGO_ARCHIVE_LINK_COUNT={cargo_metadata.st_nlink}",
+                                                       flush=True)
+                        staging_output.assert_any_call(f"W4_IPHONE_CARGO_ARCHIVE_SIZE_BYTES={cargo_metadata.st_size}",
+                                                       flush=True)
+                        self.assertFalse(cargo_metadata.st_flags & stat.UF_IMMUTABLE)
+                        self.assertTrue(single_regular_file(staged_metadata))
+                        self.assertEqual(stat.S_IMODE(staged_metadata.st_mode), 0o600)
+                        self.assertTrue(staged_metadata.st_flags & stat.UF_IMMUTABLE)
+                        self.assertFalse(staged_library.samefile(cargo_library))
+                        self.assertEqual(staged_library.read_bytes(), cargo_library.read_bytes())
                         with self.assertRaises(PermissionError):
                             project_file.write_bytes(b"changed")
                         xcarchive = argv[argv.index("-archivePath") + 1]
