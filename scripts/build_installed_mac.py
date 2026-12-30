@@ -319,6 +319,41 @@ def test_reviewed_assets(app, directory):
     assert tree_digest(private) == before
 
 
+def test_ordinary_build(app, directory):
+    target = directory / "target"
+    installed = target / "release/bundle/macos" / APP
+    resources = app / "Contents/Resources"
+    shutil.copytree(app, installed)
+    shutil.copy2(resources / "host-agent", target / "release/host-agent")
+    (directory / "config").mkdir()
+    shutil.copy2(resources / "tmux.conf", directory / "config/tmux.conf")
+
+    review_env = {"RS_W4_REVIEW_STAMP": "inherited stamp", "RS_W4_HELPER_REQUIREMENT": "inherited requirement"}
+    with (patch(__name__ + ".ROOT", directory), patch.object(sys, "platform", "darwin"),
+          patch.dict(os.environ, review_env), patch.object(subprocess, "run") as run,
+          patch("builtins.print") as output):
+        try:
+            build(reviewed={})
+        except TypeError as error:
+            assert "unexpected keyword argument 'reviewed'" in str(error)
+        else:
+            raise AssertionError("The ordinary builder accepted reviewed signing input")
+        run.assert_not_called()
+
+        result = build()
+        assert result == installed
+        output.assert_called_once_with(installed)
+        cargo, bundler = run.call_args_list
+        assert cargo.args[0] == [
+            "cargo", "build", "--locked", "--release", "-p", "remote-sessions-host", "--bin", "host-agent",
+        ]
+        assert bundler.args[0][:8] == ["npm", "run", "tauri", "--", "build", "--bundles", "app", "--config"]
+        for invocation in (cargo, bundler):
+            env = invocation.kwargs["env"]
+            assert env["CARGO_TARGET_DIR"] == str(target)
+            assert review_env.keys().isdisjoint(env)
+
+
 def self_test() -> None:
     with tempfile.TemporaryDirectory(prefix="rs-installed-self-test-") as scratch:
         directory = Path(scratch).resolve(strict=True)
@@ -382,15 +417,14 @@ def self_test() -> None:
                                 "symbols_sha256": sha256(dwarf)}
             assert observed == observer_identity(binary, private_path(retained, existing=True),
                                                  binary_digest=after["binary_sha256"])
+        test_ordinary_build(app, directory / "ordinary")
         test_reviewed_assets(app, directory)
     print("W3 installed builder self-test: PASS")
 
 
-def build(record_path=None, w1_debug_app=None, *, reviewed=None) -> Path:
+def build(record_path=None, w1_debug_app=None) -> Path:
     if sys.platform != "darwin":
         raise ValueError("The installed macOS build requires a Mac")
-    if reviewed is not None and record_path is not None:
-        raise ValueError("Reviewed trials use their own staging record")
     if record_path is not None:
         record_path = private_path(record_path)
         source = source_identity()
@@ -404,22 +438,12 @@ def build(record_path=None, w1_debug_app=None, *, reviewed=None) -> Path:
     env = {**os.environ, "CARGO_TARGET_DIR": str(target)}
     for key in ("RS_W4_REVIEW_STAMP", "RS_W4_HELPER_REQUIREMENT"):
         env.pop(key, None)
-    if reviewed is not None:
-        for key in ("APPLE_SIGNING_IDENTITY", "APPLE_CERTIFICATE", "APPLE_CERTIFICATE_PASSWORD"):
-            env.pop(key, None)
-    host_env = env if reviewed is None else {
-        **env,
-        "RS_W4_REVIEW_STAMP": json.dumps(reviewed["review"], separators=(",", ":"), sort_keys=True),
-        "RS_W4_HELPER_REQUIREMENT": reviewed["requirement"],
-    }
-    host_target = ["--target", "aarch64-apple-darwin"] if reviewed is not None else []
-    host_profile = target / "aarch64-apple-darwin/release" if reviewed is not None else target / "release"
     with tempfile.TemporaryDirectory(prefix="build-", dir=build_root) as scratch:
         subprocess.run(
-            ["cargo", "build", "--locked", "--release", "-p", "remote-sessions-host", "--bin", "host-agent", *host_target],
-            cwd=ROOT, env=host_env, check=True,
+            ["cargo", "build", "--locked", "--release", "-p", "remote-sessions-host", "--bin", "host-agent"],
+            cwd=ROOT, env=env, check=True,
         )
-        overlay = stage(Path(scratch), host_profile / "host-agent", ROOT / "config/tmux.conf")
+        overlay = stage(Path(scratch), target / "release/host-agent", ROOT / "config/tmux.conf")
         app_env = env if record_path is None else {
             **env, "CARGO_PROFILE_RELEASE_DEBUG": "2", "CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO": "packed",
             "CARGO_PROFILE_RELEASE_STRIP": "none", "RS_INSTALLED_VIEW_WITNESS": "1",
@@ -430,21 +454,6 @@ def build(record_path=None, w1_debug_app=None, *, reviewed=None) -> Path:
         )
         app = target / "release/bundle/macos" / APP
         validate_bundle(app, overlay)
-        if reviewed is not None:
-            contents = app / "Contents"
-            helper = contents / "Helpers/w4-review-helper"
-            package_reviewed_assets(app, reviewed["helper"], reviewed["verifier"])
-            agent = contents / "Resources/host-agent"
-            sign = ["/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp",
-                    "--sign", reviewed["signing_identity"]]
-            # Signature files are created inside the app, even with a private release umask.
-            subprocess.run([*sign, "--identifier", "dev.remotesessions.w4-host-agent", agent],
-                           check=True, umask=0o022)
-            subprocess.run([*sign, app], check=True, umask=0o022)
-            subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app], check=True)
-            subprocess.run(["/usr/bin/codesign", "--verify", "--strict", agent], check=True)
-            subprocess.run(["/usr/bin/codesign", "--verify", "--strict",
-                            f"-R={reviewed['requirement']}", helper], check=True)
         if record_path is not None:
             if source_identity() != source:
                 raise ValueError("Product source changed during the build")
