@@ -78,6 +78,8 @@ mod w4_review_gate {
     pub(super) struct Gate {
         review: Option<Review>,
         state: Mutex<GuardState>,
+        verification: Mutex<()>,
+        worker: Arc<tokio::sync::Mutex<()>>,
         retirements: AtomicU64,
         retired: Notify,
         clock: fn(Instant) -> Instant,
@@ -110,6 +112,8 @@ mod w4_review_gate {
             Self {
                 review,
                 state: Mutex::new(GuardState::default()),
+                verification: Mutex::new(()),
+                worker: Arc::default(),
                 retirements: AtomicU64::new(0),
                 retired: Notify::new(),
                 clock: |_| Instant::now(),
@@ -118,43 +122,82 @@ mod w4_review_gate {
 
         fn connect(&self, id: Uuid, verify: Verify) -> Option<()> {
             self.review.as_ref()?;
-            let mut state = self.state.lock().unwrap();
-            if state.connection.is_some() {
-                return None;
+            Self::with_native_verification(|| {
+                let _verification = self.verification.lock().unwrap();
+                if self.state.lock().unwrap().connection.is_some() {
+                    return None;
+                }
+                let guest = verify()?;
+                self.state.lock().unwrap().connection = Some(Connection {
+                    id,
+                    guest,
+                    verify,
+                    pending: None,
+                    active: None,
+                });
+                Some(())
+            })
+        }
+
+        fn with_native_verification<T>(operation: impl FnOnce() -> T) -> T {
+            if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+                handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+            }) {
+                tokio::task::block_in_place(operation)
+            } else {
+                operation()
             }
-            let guest = verify()?;
-            state.connection = Some(Connection {
-                id,
-                guest,
-                verify,
-                pending: None,
-                active: None,
-            });
-            Some(())
+        }
+
+        fn verified_state(
+            &self,
+            expected_id: Option<Uuid>,
+            sample: Instant,
+        ) -> Option<(MutexGuard<'_, GuardState>, Instant)> {
+            Self::with_native_verification(|| self.check_guest(expected_id, sample))
+        }
+
+        fn check_guest(
+            &self,
+            expected_id: Option<Uuid>,
+            sample: Instant,
+        ) -> Option<(MutexGuard<'_, GuardState>, Instant)> {
+            let _verification = self.verification.lock().unwrap();
+            let (id, guest, verify) = {
+                let state = self.state.lock().unwrap();
+                let connection = state
+                    .connection
+                    .as_ref()
+                    .filter(|connection| expected_id.is_none_or(|id| connection.id == id))?;
+                (connection.id, connection.guest, connection.verify.clone())
+            };
+            let same_guest = verify() == Some(guest);
+            let mut state = self.state.lock().unwrap();
+            let connection = state
+                .connection
+                .as_ref()
+                .filter(|connection| connection.id == id)?;
+            // @invariant: Sample after locking and guest verification so both delays count toward expiry.
+            let now = (self.clock)(sample);
+            if same_guest && connection.active.is_none_or(|(expiry, _)| now < expiry) {
+                return Some((state, now));
+            }
+            self.retire(&mut state);
+            None
         }
 
         fn update<T>(
             &self,
-            state: &mut GuardState,
-            expected_id: Option<Uuid>,
+            id: Uuid,
             sample: Instant,
             operation: impl FnOnce(&mut Connection, Instant) -> Option<T>,
         ) -> Option<T> {
-            let connection = state
-                .connection
-                .as_mut()
-                .filter(|connection| expected_id.is_none_or(|id| connection.id == id))?;
-            let same_guest = (connection.verify)() == Some(connection.guest);
-            // @invariant: Sample after locking and guest verification so both delays count toward expiry.
-            let now = (self.clock)(sample);
-            if same_guest
-                && connection.active.is_none_or(|(expiry, _)| now < expiry)
-                && let Some(result) = operation(connection, now)
-            {
-                return Some(result);
+            let (mut state, now) = self.verified_state(Some(id), sample)?;
+            let result = operation(state.connection.as_mut().unwrap(), now);
+            if result.is_none() {
+                self.retire(&mut state);
             }
-            self.retire(state);
-            None
+            result
         }
 
         fn retire(&self, state: &mut GuardState) {
@@ -175,8 +218,7 @@ mod w4_review_gate {
             now: Instant,
             random: impl FnOnce() -> [u8; 32],
         ) -> Option<Challenge> {
-            let mut state = self.state.lock().unwrap();
-            self.update(&mut state, Some(id), now, |connection, now| {
+            self.update(id, now, |connection, now| {
                 if connection.pending.is_some()
                     || connection.active.is_some_and(|(_, latest)| now >= latest)
                 {
@@ -195,8 +237,7 @@ mod w4_review_gate {
         }
 
         fn admit(&self, id: Uuid, now: Instant, response: Challenge) -> Option<()> {
-            let mut state = self.state.lock().unwrap();
-            self.update(&mut state, Some(id), now, |connection, now| {
+            self.update(id, now, |connection, now| {
                 let pending = connection.pending.take()?;
                 if now >= pending.deadline || response != pending.challenge {
                     return None;
@@ -215,19 +256,44 @@ mod w4_review_gate {
         }
 
         pub(super) fn snapshot(&self, now: Instant) -> GuardSnapshot {
-            let mut state = self.state.lock().unwrap();
-            self.snapshot_locked(&mut state, now)
+            let verified = self.verified_state(None, now);
+            GuardSnapshot {
+                active: verified.as_ref().and_then(|(state, _)| Self::active(state)),
+                retirements: self.retirements(),
+            }
         }
 
-        fn snapshot_locked(&self, state: &mut GuardState, now: Instant) -> GuardSnapshot {
-            let active = self
-                .update(state, None, now, |connection, _| {
-                    Some(connection.active.map(|_| connection.id))
+        fn active(state: &GuardState) -> Option<Uuid> {
+            let connection = state.connection.as_ref()?;
+            connection.active.map(|_| connection.id)
+        }
+
+        fn expire(&self, state: &mut GuardState, sample: Instant) {
+            if state
+                .connection
+                .as_ref()
+                .and_then(|connection| connection.active)
+                .is_some_and(|(expiry, _)| (self.clock)(sample) >= expiry)
+            {
+                self.retire(state);
+            }
+        }
+
+        pub(super) fn current_retirements(&self, now: Instant) -> u64 {
+            self.expire(&mut self.state.lock().unwrap(), now);
+            self.retirements()
+        }
+
+        pub(super) async fn verify_guest(self: Arc<Self>) {
+            if self.reviewed_build() {
+                let permit = self.worker.clone().lock_owned().await;
+                let gate = self.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let _ = gate.check_guest(None, Instant::now());
                 })
-                .flatten();
-            GuardSnapshot {
-                active,
-                retirements: self.retirements(),
+                .await
+                .inspect_err(|_| self.retire(&mut self.state.lock().unwrap()));
             }
         }
 
@@ -239,13 +305,13 @@ mod w4_review_gate {
         ) -> Option<T> {
             let mut state = self.state.lock().unwrap();
             // @invariant: Serialize bind with guard activation and retirement.
-            (self.snapshot_locked(&mut state, now).retirements == retirements).then(bind)
+            self.expire(&mut state, now);
+            (self.retirements() == retirements).then(bind)
         }
 
         pub(super) fn admit_runtime_write(&self, retirements: u64) -> Option<RuntimeReview<'_>> {
-            let mut state = self.state.lock().unwrap();
-            let snapshot = self.snapshot_locked(&mut state, Instant::now());
-            (snapshot.retirements == retirements && snapshot.active.is_some())
+            let (state, _) = self.verified_state(None, Instant::now())?;
+            (self.retirements() == retirements && Self::active(&state).is_some())
                 .then_some(RuntimeReview { gate: self, state })
         }
 
@@ -254,7 +320,6 @@ mod w4_review_gate {
             self.snapshot(now).active
         }
 
-        #[cfg(target_os = "macos")]
         pub(super) async fn retired(&self) {
             self.retired.notified().await;
         }
