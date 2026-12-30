@@ -4515,11 +4515,14 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn w4_observer_initial_attach_rechecks_review_at_socket_write() {
-        use crate::w4_review_gate::tests::{assert_runtime_write_locked, expire_active_fixture};
+        use crate::w4_review_gate::tests::{
+            assert_runtime_write_locked, expire_active_fixture, renew,
+        };
 
         enum ReviewChange {
             Retire,
             Expire,
+            Renew,
             Current,
         }
 
@@ -4527,13 +4530,16 @@ pub(super) mod tests {
             (0, ReviewChange::Retire),
             (3, ReviewChange::Retire),
             (3, ReviewChange::Expire),
+            (0, ReviewChange::Renew),
+            (3, ReviewChange::Renew),
             (3, ReviewChange::Current),
         ] {
             timeout(Duration::from_secs(8), async {
                 let (mut fixture, _temp) = Fixture::new().with_observer_publication().await;
                 let review = fixture_gate();
                 let review_id = Uuid::new_v4();
-                activate(&review, review_id, Instant::now());
+                let activated = Instant::now();
+                activate(&review, review_id, activated);
                 Arc::get_mut(&mut fixture.0).unwrap().listener =
                     Arc::new(ListenerControl::new(Some(review.clone())));
                 let target = fixture.0.target;
@@ -4565,6 +4571,11 @@ pub(super) mod tests {
                             pause.before_probe =
                                 Some(Box::new(move || expire_active_fixture(&review)));
                         }
+                        ReviewChange::Renew => {
+                            pause.before_probe = Some(Box::new(move || {
+                                renew(&review, review_id, activated + Duration::from_secs(1));
+                            }));
+                        }
                         ReviewChange::Current => {
                             pause.before_write =
                                 Some(Box::new(move || assert_runtime_write_locked(&review)));
@@ -4572,9 +4583,11 @@ pub(super) mod tests {
                     }
                 }
                 resume.send(()).unwrap();
-                if matches!(change, ReviewChange::Current) {
+                if matches!(change, ReviewChange::Renew | ReviewChange::Current) {
                     let ObserverMessage::ViewAttached {
-                        target: attached, ..
+                        target: attached,
+                        scope,
+                        ..
                     } = phone.next_observer_message().await.unwrap()
                     else {
                         panic!("current review did not publish ViewAttached");
@@ -4582,9 +4595,12 @@ pub(super) mod tests {
                     assert_eq!(attached, target);
                     let pause = write.lock().unwrap().take().unwrap();
                     assert!(pause.before_write.is_none());
+                    assert!(pause.before_probe.is_none());
                     assert_eq!(pause.frame.accepted, frame.full_length);
                     #[cfg(target_os = "macos")]
-                    assert_eq!(witnesses.lock().unwrap().len(), 1);
+                    assert_eq!(*witnesses.lock().unwrap(), [scope]);
+                    fixture.emit(target, b"live redraw");
+                    expect_output(&mut phone, scope, 1, b"live redraw").await;
                     drop(phone);
                     assert_eq!(served.await.unwrap(), Err(WireError::Closed));
                 } else {

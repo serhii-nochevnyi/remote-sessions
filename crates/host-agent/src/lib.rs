@@ -103,14 +103,13 @@ mod w4_review_gate {
 
     impl RuntimeReview<'_> {
         pub(super) fn current(&mut self) -> bool {
-            self.gate.expire(&mut self.state, Instant::now());
-            self.gate.retirements() == self.verified.retirements
+            let now = self.gate.expire(&mut self.state, Instant::now());
+            now < self.verified.expiry
+                && self.gate.retirements() == self.verified.retirements
                 && self.state.connection.as_ref().is_some_and(|connection| {
                     connection.id == self.verified.id
                         && connection.guest == self.verified.guest
-                        && connection
-                            .active
-                            .is_some_and(|(expiry, _)| expiry == self.verified.expiry)
+                        && connection.active.is_some()
                 })
         }
     }
@@ -290,15 +289,17 @@ mod w4_review_gate {
             connection.active.map(|_| connection.id)
         }
 
-        fn expire(&self, state: &mut GuardState, sample: Instant) {
+        fn expire(&self, state: &mut GuardState, sample: Instant) -> Instant {
+            let now = (self.clock)(sample);
             if state
                 .connection
                 .as_ref()
                 .and_then(|connection| connection.active)
-                .is_some_and(|(expiry, _)| (self.clock)(sample) >= expiry)
+                .is_some_and(|(expiry, _)| now >= expiry)
             {
                 self.retire(state);
             }
+            now
         }
 
         pub(super) fn current_retirements(&self, now: Instant) -> u64 {
@@ -447,6 +448,11 @@ mod w4_review_gate {
             gate.admit(id, now, challenge).unwrap();
         }
 
+        pub(crate) fn renew(gate: &Gate, id: Uuid, now: Instant) {
+            let challenge = gate.challenge(id, now, || [4; 32]).unwrap();
+            gate.admit(id, now, challenge).unwrap();
+        }
+
         pub(crate) fn expire_active_fixture(gate: &Gate) {
             let mut state = gate.state.lock().unwrap();
             state
@@ -468,19 +474,31 @@ mod w4_review_gate {
 
         #[tokio::test]
         async fn w4_review_write_proof_is_bound_to_guest_generation_and_expiry() {
-            let gate = fixture_gate();
+            static CLOCK: Mutex<Option<Instant>> = Mutex::new(None);
+
+            let gate = fixture_gate_with_clock(|sample| CLOCK.lock().unwrap().unwrap_or(sample));
             let id = Uuid::new_v4();
             let now = Instant::now();
             activate(&gate, id, now);
             let verified = gate.verify_runtime_guest().await.unwrap();
             assert!(gate.admit_runtime_write(0, verified).is_some());
+            let wrong_guest = VerifiedGuest {
+                guest: [2; 8],
+                ..verified
+            };
+            assert!(gate.admit_runtime_write(0, wrong_guest).is_none());
 
-            let refresh = now + Duration::from_secs(1);
-            let challenge = gate.challenge(id, refresh, || [3; 32]).unwrap();
-            gate.admit(id, refresh, challenge).unwrap();
+            renew(&gate, id, now + Duration::from_secs(1));
+            let mut admission = gate.admit_runtime_write(0, verified).unwrap();
+            assert!(admission.current());
+            *CLOCK.lock().unwrap() = Some(verified.expiry);
+            assert!(!admission.current());
+            drop(admission);
             assert!(gate.admit_runtime_write(0, verified).is_none());
+            assert_eq!(gate.retirements(), 0);
             let refreshed = gate.verify_runtime_guest().await.unwrap();
             assert!(gate.admit_runtime_write(0, refreshed).is_some());
+            *CLOCK.lock().unwrap() = None;
 
             gate.close(id);
             activate(&gate, Uuid::new_v4(), Instant::now());
