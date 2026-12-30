@@ -6,7 +6,7 @@ use crate::{
 };
 use remote_sessions_protocol::{
     wifi_keystore::StaticIdentity,
-    wifi_wire::{Channel, Message, ObserverEvent, PinStatus, Role, WireError},
+    wifi_wire::{Channel, Message, ObserverEvent, PinStatus, Role, TrialConnectionId, WireError},
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::sync::{
@@ -547,7 +547,7 @@ pub(super) async fn respond_observer<S: PeerStream>(
         });
     }
     let _retire = Retire(&pairing, id, &generation);
-    let (fresh_approval, approved_peer) = tokio::select! {
+    let (connection, fresh_approval, approved_peer) = tokio::select! {
         biased;
         _ = &mut retired => return Err(WireError::Closed),
         _ = sleep_until(expires) => return Err(WireError::Timeout),
@@ -601,8 +601,9 @@ pub(super) async fn respond_observer<S: PeerStream>(
             if generation.admission() == RuntimeAdmission::Closed {
                 return Err(WireError::Closed);
             }
-            channel.send(Message::HostHello).await?;
-            Ok::<_, WireError>((fresh_approval, approved_peer))
+            let connection = TrialConnectionId::from_bytes(Uuid::new_v4().into_bytes())?;
+            channel.send_authorized_hello(connection).await?;
+            Ok::<_, WireError>((connection, fresh_approval, approved_peer))
         } => result?,
     };
     let deadline = channel.lifetime_deadline();
@@ -611,38 +612,28 @@ pub(super) async fn respond_observer<S: PeerStream>(
         let peer = current(&mut live, id, Stage::Authorized).ok_or(WireError::Closed)?;
         peer.expires = deadline;
     }
-    observe_host_trust(
-        channel.connection_epoch(),
-        approved_peer,
-        pin,
-        fresh_approval,
-    );
+    observe_host_trust(connection, approved_peer, pin, fresh_approval);
     let admission = || generation.admission();
     tokio::select! {
         biased;
         _ = retired => Err(WireError::Closed),
         _ = sleep_until(deadline) => Err(WireError::Timeout),
-        result = wifi_observer::serve(channel, move || probe(), authority, admission, || {
+        result = wifi_observer::serve(channel, connection, move || probe(), authority, admission, || {
             pairing.peer_key(id, Stage::Authorized).is_some()
         }) => result,
     }
 }
 
 fn observe_host_trust(
-    connection: [u8; 32],
+    connection: TrialConnectionId,
     approved_peer: Option<Uuid>,
     pin: PinStatus,
     fresh_approval: bool,
 ) {
     #[cfg(target_os = "macos")]
     if let Some(peer) = approved_peer {
-        let connection_id = format!(
-            "{}{}",
-            Uuid::from_slice(&connection[..16]).unwrap().simple(),
-            Uuid::from_slice(&connection[16..]).unwrap().simple(),
-        );
         let event = serde_json::json!({
-            "connection_id": connection_id,
+            "trial_connection_id": Uuid::from_bytes(connection.bytes()).simple().to_string(),
             "approved_phone_id": peer.simple().to_string(),
             "pin_status": match pin {
                 PinStatus::PinnedMatch => "pinned_match",

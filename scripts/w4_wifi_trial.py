@@ -75,12 +75,12 @@ ATTACHMENT_SEALS = {
 }
 ATTACHMENT_IDS = ("session_id", "runtime_id", "view_id", "attachment_epoch")
 ATTACHMENT_EVENT_PREFIX = "Wi-Fi trial native View "
-ATTACHMENT_NATIVE_FIELDS = {*ATTACHMENT_IDS, "connection_id", "native_listener_generation",
+ATTACHMENT_NATIVE_FIELDS = {*ATTACHMENT_IDS, "trial_connection_id", "native_listener_generation",
                             "endpoint", "socket_descriptor", "peer_port", "socket_generation"}
 HOST_TRUST_PREFIX = "Wi-Fi trial native host trust "
 PHONE_TRUST_PREFIX = "Wi-Fi trial native phone trust "
-HOST_TRUST_FIELDS = {"connection_id", "approved_phone_id", "pin_status", "decision"}
-PHONE_TRUST_FIELDS = {*ATTACHMENT_IDS, "connection_id", "host_pin_sha256", "pin_status", "decision"}
+HOST_TRUST_FIELDS = {"trial_connection_id", "approved_phone_id", "pin_status", "decision"}
+PHONE_TRUST_FIELDS = {*ATTACHMENT_IDS, "trial_connection_id", "host_pin_sha256", "pin_status", "decision"}
 REVOCATION_PREFIX = "Wi-Fi trial native revocation "
 REVOCATION_SOURCE = "installed_mac_native_peer_revocation"
 REVOCATION_FIELDS = {"approved_phone_id", "disposition", "owner_generation", "listener_closure"}
@@ -1784,6 +1784,11 @@ def attachment_window(phone_time, bind, earlier):
     return max(phone_time, bind["capture_end_unix_us"], *(written for _, written in earlier))
 
 
+def native_trial_connection_id(record):
+    return string(field(record, "trial_connection_id"), "native trial connection ID",
+                  r"[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}")
+
+
 def validate_native_attachment(record, bind, lower, earlier):
     native = field(record, "native_attachment")
     connection = field(record, "tcp_connection")
@@ -1806,8 +1811,7 @@ def validate_native_attachment(record, bind, lower, earlier):
         exact(native, key, positive(field(connection, key), key))
     require(native["socket_descriptor"] != bind["event_anchor"]["after"]["listener"]["descriptor"]
             and native["peer_port"] <= 65535, "Native View does not belong to an accepted TCP connection")
-    connection_id = hexadecimal(field(native, "connection_id"), 32, "native connection ID")
-    require(any(connection_id), "Invalid native connection ID")
+    native_trial_connection_id(native)
     observer_id(native, "native_listener_generation")
     require(lower < positive(field(native, "event_unix_us"), "native View event time") <= record["observed_unix_us"],
             "Native View event is out of order with the signed launch, listener or attachment observations")
@@ -1818,7 +1822,7 @@ def validate_attachment_connections(record, earlier):
     native = record["native_attachment"]
     for previous, _ in earlier:
         old_native = previous["native_attachment"]
-        require(native["connection_id"].lower() != old_native["connection_id"].lower(),
+        require(native["trial_connection_id"] != old_native["trial_connection_id"],
                 "Attachment reused the native connection")
         same_listener = previous["mac_capture_sha256"] == record["mac_capture_sha256"]
         require((native["native_listener_generation"] == old_native["native_listener_generation"]) == same_listener,
@@ -1838,7 +1842,7 @@ def validate_attachment_trust(record, lower, earlier):
     view = record["native_attachment"]
     for event, pid, upper in ((host, record["mac_pid"], view["event_unix_us"]),
                               (phone, record["phone_launch_pid"], record["observed_unix_us"])):
-        exact(event, "connection_id", view["connection_id"])
+        exact(event, "trial_connection_id", view["trial_connection_id"])
         exact(event, "pid", pid)
         require(lower < positive(field(event, "event_unix_us"), "native trust event time") <= upper,
                 "Native trust event is outside its connection window")
@@ -3110,20 +3114,20 @@ def collect_native_attachment(bind, executable, lower, upper):
             candidates.append((event_us, action, native))
     live = {}
     for event_us, action, native in sorted(candidates, key=lambda event: event[0]):
-        connection_id = hexadecimal(native["connection_id"], 32, "native connection ID")
+        trial_connection_id = native_trial_connection_id(native)
         if action == "attached":
-            require(connection_id not in live, "Conflicting native View observations on one connection")
-            live[connection_id] = (native, event_us)
-        elif connection_id in live:
-            require(live[connection_id][0] == native and live[connection_id][1] < event_us,
+            require(trial_connection_id not in live, "Conflicting native View observations on one connection")
+            live[trial_connection_id] = (native, event_us)
+        elif trial_connection_id in live:
+            require(live[trial_connection_id][0] == native and live[trial_connection_id][1] < event_us,
                     "Conflicting native View retirement")
-            del live[connection_id]
+            del live[trial_connection_id]
     require(len(live) == 1, "Missing or conflicting live native View observations")
     native, event_us = next(iter(live.values()))
     return {**native, "pid": bind["pid"], "boot_session": bind["boot_session"], "event_unix_us": event_us}
 
 
-def matching_native_trust(data, prefix, fields, connection_id, pid, executable, lower, *, boot_session=None):
+def matching_native_trust(data, prefix, fields, trial_connection_id, pid, executable, lower, *, boot_session=None):
     events = decode(data)
     require(type(events) is list, "Invalid native trust log output")
     candidates = []
@@ -3141,7 +3145,7 @@ def matching_native_trust(data, prefix, fields, connection_id, pid, executable, 
         require(message.startswith(prefix), "Invalid native trust event prefix")
         trust = decode(message[len(prefix):])
         require(type(trust) is dict and set(trust) == fields, "Invalid native trust event fields")
-        if trust["connection_id"] == connection_id:
+        if native_trial_connection_id(trust) == trial_connection_id:
             observation = {**trust, "pid": pid, "event_unix_us": event_us}
             if boot_session is not None:
                 require(uuid.UUID(field(event, "bootUUID")).hex == boot_session,
@@ -3157,7 +3161,7 @@ def collect_host_trust(bind, executable, attachment, lower):
     data = output("/usr/bin/log", "show", "--style", "json", "--no-pager", "--process", str(bind["pid"]),
                   "--start", log_time(lower // 1_000_000),
                   "--end", log_time(attachment["event_unix_us"] // 1_000_000 + 1), "--predicate", predicate)
-    return matching_native_trust(data, HOST_TRUST_PREFIX, HOST_TRUST_FIELDS, attachment["connection_id"],
+    return matching_native_trust(data, HOST_TRUST_PREFIX, HOST_TRUST_FIELDS, attachment["trial_connection_id"],
                                  bind["pid"], executable, lower, boot_session=bind["boot_session"])
 
 
@@ -3193,7 +3197,7 @@ def collect_phone_trust(directory, phone, attachment, lower):
                "--output", str(archive), timeout=90)
         data = output("/usr/bin/log", "show", "--style", "json", "--no-pager", "--archive", str(archive),
                       "--process", str(pid), "--start", start, "--predicate", predicate)
-    return matching_native_trust(data, PHONE_TRUST_PREFIX, PHONE_TRUST_FIELDS, attachment["connection_id"],
+    return matching_native_trust(data, PHONE_TRUST_PREFIX, PHONE_TRUST_FIELDS, attachment["trial_connection_id"],
                                  pid, executable, lower)
 
 
@@ -3780,6 +3784,10 @@ def collect_fixture_disable(directory, manifest, sample, *, edit_events=None):
         return collect_mac(args, manifest)
 
 
+def fixture_trial_connection_id(connection):
+    return f"00000000000040008000{connection:012x}"
+
+
 def retain_fixture_attachment_trial(directory, manifest, report, mac_samples, *, lldb_stages=(), candidate=None,
                                     edit_native_events=None, edit_trust_events=None, edit_inventory=None):
     directory = directory.resolve()
@@ -3851,7 +3859,7 @@ def retain_fixture_attachment_trial(directory, manifest, report, mac_samples, *,
         connection = tuple(ATTACHMENT_STAGES).index(stage) + 1
         generation = {"claude_enabled": 1, "claude_resumed": 2, "codex_enabled": 3}[bind_stage]
         native = {key: ids[key] for key in ATTACHMENT_IDS}
-        native.update(connection_id=f"{connection:064x}",
+        native.update(trial_connection_id=fixture_trial_connection_id(connection),
                       native_listener_generation=f"{generation:032x}",
                       endpoint=bind["listeners"][0], socket_descriptor=12, peer_port=49153,
                       socket_generation=f"{0x80 + connection:016x}")
@@ -3863,9 +3871,9 @@ def retain_fixture_attachment_trial(directory, manifest, report, mac_samples, *,
         _, phone_executable = phone_launch_target(directory, phone)
         initial = prefix == "initial"
         pin = "needs_host_pin" if initial else "pinned_match"
-        host_trust = {"connection_id": native["connection_id"], "approved_phone_id": "a" * 32,
+        host_trust = {"trial_connection_id": native["trial_connection_id"], "approved_phone_id": "a" * 32,
                       "pin_status": pin, "decision": "fresh_approval" if initial else "existing_approval"}
-        phone_trust = {**{key: ids[key] for key in ATTACHMENT_IDS}, "connection_id": native["connection_id"],
+        phone_trust = {**{key: ids[key] for key in ATTACHMENT_IDS}, "trial_connection_id": native["trial_connection_id"],
                        "host_pin_sha256": "b" * 64, "pin_status": pin,
                        "decision": "fresh_pairing" if initial else "existing_pin"}
         host_event = {**event, "timestamp": f"1970-01-01 00:00:00.{observed - 2:06d}+0000",
@@ -4555,10 +4563,12 @@ class TrialTests(unittest.TestCase):
                 ({"mac_capture_sha256": claude["mac_capture_sha256"]}, "mac_capture_sha256 mismatch"),
                 ({"listener_generation": claude["listener_generation"]}, "listener_generation mismatch"),
                 ({"observed_unix_us": initial["observed_unix_us"]}, "out of order"),
+                ({"native_attachment": {**reconnect["native_attachment"], "trial_connection_id": "a" * 64}},
+                 "Invalid native trial connection ID"),
             ]
             for section, key, message in (
                 ("native_attachment", "native_listener_generation", "different listener generation"),
-                ("native_attachment", "connection_id", "reused the native connection"),
+                ("native_attachment", "trial_connection_id", "reused the native connection"),
                 ("tcp_connection", "socket_generation", "reused the accepted TCP socket generation"),
                 (None, "view_id", "reused view_id"),
                 (None, "attachment_epoch", "reused attachment_epoch"),
@@ -5267,7 +5277,8 @@ class TrialTests(unittest.TestCase):
                 ("host", "approved_phone_id", "c" * 32, "approved_phone_id mismatch"),
                 ("phone", "decision", "fresh_pairing", "decision mismatch"),
                 ("phone", "host_pin_sha256", "c" * 64, "host_pin_sha256 mismatch"),
-                ("phone", "connection_id", original["native_attachment"]["connection_id"], "connection_id mismatch"),
+                ("phone", "trial_connection_id", original["native_attachment"]["trial_connection_id"],
+                 "trial_connection_id mismatch"),
             ):
                 changed = deepcopy(before)
                 changed["native_trust"][role][key] = value
@@ -5290,8 +5301,14 @@ class TrialTests(unittest.TestCase):
                 ("claude_resumed", "phone", {"pin_status": "needs_host_pin"}, "pin_status mismatch"),
                 ("claude_resumed", "host", {"approved_phone_id": "c" * 32}, "approved_phone_id mismatch"),
                 ("claude_resumed", "phone", {"host_pin_sha256": "c" * 64}, "host_pin_sha256 mismatch"),
-                ("claude_resumed", "phone", {"connection_id": f"{2:064x}"}, "Missing or conflicting"),
-                ("claude_resumed", "host", {"connection_id": f"{2:064x}"}, "Missing or conflicting"),
+                ("claude_resumed", "phone", {"trial_connection_id": fixture_trial_connection_id(2)},
+                 "Missing or conflicting"),
+                ("claude_resumed", "host", {"trial_connection_id": fixture_trial_connection_id(2)},
+                 "Missing or conflicting"),
+                ("claude_resumed", "phone", {"trial_connection_id": "a" * 64}, "Invalid native trial connection ID"),
+                ("claude_resumed", "host", {"trial_connection_id": "0" * 32}, "Invalid native trial connection ID"),
+                ("claude_resumed", "phone", {"connection_id": "a" * 64}, "Invalid native trust event fields"),
+                ("claude_resumed", "host", {"connection_id": "a" * 64}, "Invalid native trust event fields"),
                 ("claude_resumed", "phone", {"attachment_epoch": "f" * 32}, "attachment_epoch mismatch"),
                 ("claude_resumed", "host", {"terminal_output": "fixture"}, "Invalid native trust event fields"),
                 ("claude_resumed", "phone", {"conflict": True}, "Missing or conflicting"),
@@ -5477,15 +5494,23 @@ class TrialTests(unittest.TestCase):
             "missing_socket": (lambda event, native: [
                 native_event(event, {key: value for key, value in native.items() if key != "socket_generation"}),
             ], "Invalid native View event"),
-            "reused_connection": (lambda event, native: [native_event(event, native, connection_id=f"{2:064x}")],
-                                  "reused the native connection"),
+            "legacy_connection": (lambda event, native: [native_event(event, {
+                key: value for key, value in native.items() if key != "trial_connection_id"
+            }, connection_id="a" * 64)], "Invalid native View event"),
+            "transcript_as_connection": (lambda event, native: [
+                native_event(event, native, trial_connection_id="a" * 64),
+            ], "Invalid native trial connection ID"),
+            "reused_connection": (lambda event, native: [
+                native_event(event, native, trial_connection_id=fixture_trial_connection_id(2)),
+            ], "reused the native connection"),
             "wrong_generation": (lambda event, native: [
                 native_event(event, native, native_listener_generation=f"{1:032x}")], "different listener generation"),
             "retired": (lambda event, native: [event, {
                 **native_event(event, native, action="retired"), "timestamp": "1970-01-01 00:00:00.002274+0000",
             }], "Missing or conflicting live native View"),
-            "ambiguous": (lambda event, native: [event, native_event(event, native, connection_id="f" * 64)],
-                          "Missing or conflicting live native View"),
+            "ambiguous": (lambda event, native: [
+                event, native_event(event, native, trial_connection_id=fixture_trial_connection_id(15)),
+            ], "Missing or conflicting live native View"),
         })
         for case, (edit_event, message) in stage_drops.items():
             with self.subTest(case=case), tempfile.TemporaryDirectory(prefix="w4-attachments-hold-") as scratch:

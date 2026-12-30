@@ -91,6 +91,22 @@ pub type ObserverId = [u8; 16];
 pub type InventoryCursor = [u8; 32];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TrialConnectionId([u8; 16]);
+
+impl TrialConnectionId {
+    pub fn from_bytes(bytes: [u8; 16]) -> Result<Self, WireError> {
+        if bytes[6] >> 4 != 4 || bytes[8] >> 6 != 2 {
+            return Err(WireError::Message);
+        }
+        Ok(Self(bytes))
+    }
+
+    pub fn bytes(self) -> [u8; 16] {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ManagedTarget {
     pub session_id: ObserverId,
     pub runtime_id: ObserverId,
@@ -647,6 +663,7 @@ struct Codec {
     noise: TransportState,
     transcript: [u8; 32],
     peer_static: [u8; 32],
+    trial_connection_id: Option<TrialConnectionId>,
 }
 
 impl Codec {
@@ -670,6 +687,7 @@ impl Codec {
             noise,
             transcript,
             peer_static,
+            trial_connection_id: None,
         })
     }
 
@@ -733,13 +751,18 @@ impl Codec {
         Ok(plain)
     }
 
-    fn decode_pairing(&self, plain: &[u8]) -> Result<Message, WireError> {
+    fn decode_pairing(&mut self, plain: &[u8]) -> Result<Message, WireError> {
         match (plain, self.role.peer()) {
             ([VERSION, 1, 1, 0, 0], Role::Phone) => Ok(Message::PhoneHello(PinStatus::PinnedMatch)),
             ([VERSION, 1, 2, 0, 0], Role::Phone) => {
                 Ok(Message::PhoneHello(PinStatus::NeedsHostPin))
             }
             ([VERSION, 2, 0, 0], Role::Host) => Ok(Message::HostHello),
+            ([VERSION, 2, 0, 0, id @ ..], Role::Host) if self.trial_connection_id.is_none() => {
+                let bytes = id.try_into().map_err(|_| WireError::Message)?;
+                self.trial_connection_id = Some(TrialConnectionId::from_bytes(bytes)?);
+                Ok(Message::HostHello)
+            }
             ([VERSION, 3, id @ ..], Role::Host) if id == self.pairing_id() => {
                 Ok(Message::PairingPending)
             }
@@ -952,8 +975,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
         &self.codec.peer_static
     }
 
-    pub fn connection_epoch(&self) -> [u8; 32] {
+    pub fn control_epoch(&self) -> [u8; 32] {
         self.codec.transcript
+    }
+
+    pub fn trial_connection_id(&self) -> Option<TrialConnectionId> {
+        self.codec.trial_connection_id
     }
 
     pub fn fingerprint(&self) -> String {
@@ -984,6 +1011,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
 
     pub async fn send(&mut self, message: Message) -> Result<(), WireError> {
         self.send_encrypted(self.pairing_deadline(), |codec| codec.seal(message))
+            .await
+    }
+
+    pub async fn send_authorized_hello(&mut self, id: TrialConnectionId) -> Result<(), WireError> {
+        if self.codec.role != Role::Host {
+            return Err(WireError::Message);
+        }
+        let mut plain = [0; 20];
+        plain[..4].copy_from_slice(&[VERSION, 2, 0, 0]);
+        plain[4..].copy_from_slice(&id.bytes());
+        self.send_encrypted(self.pairing_deadline(), |codec| codec.encrypt(&plain))
             .await
     }
 
@@ -1661,6 +1699,36 @@ mod tests {
             result.unwrap(),
             (Ok(Message::PhoneHello(PinStatus::PinnedMatch)), Ok(()))
         );
+    }
+
+    #[tokio::test]
+    async fn trial_connection_id_is_authenticated_and_separate_from_pairing() {
+        let (mut phone, mut host) = pair().await;
+        let fingerprint = phone.fingerprint();
+        let id = TrialConnectionId::from_bytes([
+            1, 2, 3, 4, 5, 6, 0x47, 8, 0x89, 10, 11, 12, 13, 14, 15, 16,
+        ])
+        .unwrap();
+        assert_eq!(
+            phone.send_authorized_hello(id).await,
+            Err(WireError::Message)
+        );
+        host.send(Message::HostHello).await.unwrap();
+        assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
+        assert_eq!(phone.trial_connection_id(), None);
+        for bytes in [&[0; 15][..], &[0; 16], &[0; 17]] {
+            let mut plain = vec![VERSION, 2, 0, 0];
+            plain.extend_from_slice(bytes);
+            assert_eq!(phone.codec.decode_pairing(&plain), Err(WireError::Message));
+            assert_eq!(phone.trial_connection_id(), None);
+        }
+        host.send_authorized_hello(id).await.unwrap();
+        assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
+        assert_eq!(phone.trial_connection_id(), Some(id));
+        assert_eq!(phone.fingerprint(), fingerprint);
+        assert_eq!(host.fingerprint(), fingerprint);
+        host.send_authorized_hello(id).await.unwrap();
+        assert_eq!(phone.next_pairing_message().await, Err(WireError::Message));
     }
 
     #[tokio::test]
