@@ -954,10 +954,20 @@ def verify_mac_signing_payload(unsigned, signed, inputs):
         original.write_bytes(unsigned)
         comparison.seal(original)
         require(comparison.use(original.read_bytes) == unsigned, "Mac allocator input differs from verified executable")
-        inputs.use(comparison.use, run, "/usr/bin/codesign_allocate", "-i", original, "-a", "arm64", str(length),
-                   "-o", allocated)
-        comparison.seal(allocated)
+
+        def allocate_and_retain():
+            run("/usr/bin/codesign_allocate", "-i", original, "-a", "arm64", str(length), "-o", allocated)
+            with os.fdopen(os.open(allocated, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as produced:
+                metadata = os.fstat(produced.fileno())
+                require(single_regular_file(metadata) and metadata.st_uid == os.geteuid(),
+                        f"Invalid Mac allocator output: {allocated}")
+                digest = hashlib.file_digest(produced, "sha256").digest()
+                comparison.retain(allocated, metadata)
+                return digest
+
+        produced_digest = inputs.use(comparison.use, allocate_and_retain)
         expected = comparison.use(allocated.read_bytes)
+        require(hashlib.sha256(expected).digest() == produced_digest, f"Build input custody changed: {allocated}")
     require(mac_signature_extent(expected) == (start, length) and expected[:start] == signed[:start],
             "Mac executable payload changed during signing")
 
@@ -6173,9 +6183,60 @@ class TrialTests(unittest.TestCase):
                     unsigned = executable.read_bytes()
                     run("/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp=none",
                         "--identifier", HELPER, "--sign", "-", executable)
+                    verify_code(executable)
                     signed = executable.read_bytes()
                     self.assertNotEqual(unsigned, signed)
                     verify_mac_signing_payload(unsigned, signed, inputs)
+
+    @unittest.skipUnless(hasattr(os, "chflags"), "release input protection uses macOS file flags")
+    def test_mac_allocator_output_handoff(self):
+        unsigned = fixture_mac_executable(b"original")
+        verify = ReleaseInputs.verify
+        set_flags = set_input_flags
+        cases = (("allocator input", "replacement"), ("allocator input", "mutation"),
+                 ("release inputs", "replacement"), ("release inputs", "mutation"), ("sealing", "mutation"))
+        for checkpoint, change in cases:
+            with self.subTest(checkpoint=checkpoint, change=change), ExitStack() as cleanup:
+                inputs = ReleaseInputs(cleanup)
+                payload = b"original" if change == "replacement" else b"modified"
+                signed = fixture_mac_executable(payload, b"S" * 32)
+                output_paths = []
+
+                def allocate(*argv):
+                    fixture_mac_allocate(argv)
+                    output_paths.append(argv[-1])
+
+                def change_output():
+                    allocated = output_paths.pop()
+                    metadata = allocated.lstat()
+                    if metadata.st_flags & stat.UF_IMMUTABLE:
+                        set_flags(allocated, metadata.st_flags & ~stat.UF_IMMUTABLE)
+                    if change == "replacement":
+                        replacement = allocated.with_name("replacement")
+                        replacement.write_bytes(allocated.read_bytes())
+                        replacement.replace(allocated)
+                    else:
+                        allocated.write_bytes(fixture_mac_executable(payload, bytes(32)))
+                        os.utime(allocated, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+
+                def verify_with_change(custody):
+                    role = "release inputs" if custody is inputs else "allocator input"
+                    if output_paths and checkpoint == role:
+                        change_output()
+                    verify(custody)
+
+                def seal_with_change(path, flags):
+                    if checkpoint == "sealing" and output_paths == [path]:
+                        change_output()
+                    set_flags(path, flags)
+
+                with (patch(f"{__name__}.run", side_effect=allocate) as allocator,
+                      patch.object(ReleaseInputs, "verify", verify_with_change),
+                      patch(f"{__name__}.set_input_flags", side_effect=seal_with_change),
+                      self.assertRaisesRegex(Hold, "Build input custody changed: .*/allocated")):
+                    verify_mac_signing_payload(unsigned, signed, inputs)
+                allocator.assert_called_once()
+                self.assertFalse(output_paths)
 
     @unittest.skipUnless(hasattr(os, "chflags"), "release input protection uses macOS file flags")
     def test_release_source_snapshot_custody(self):
