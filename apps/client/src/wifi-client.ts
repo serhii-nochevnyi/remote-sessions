@@ -512,11 +512,19 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
       await client.detach(id, attachment.scope);
     } catch (error) {
       if (connection() !== id) return;
-      await retire(error === "busy" ? disconnected : { state: "reconnect" },
-        { issue: "runtime_unavailable" });
-      return;
+      if (error !== "view_retired") {
+        await retire(error === "busy" ? disconnected : { state: "reconnect" },
+          { issue: "runtime_unavailable" });
+        return;
+      }
     }
     if (connection() === id) updateObserver({ busy: false });
+  }
+
+  function viewRetired(id: string, attachment: WifiAttachment) {
+    if (connection() === id && view.observer.attachment === attachment) {
+      updateObserver({ attachment: null, issue: "runtime_unavailable" });
+    }
   }
 
   async function terminalUnavailable(attachment: WifiAttachment) {
@@ -609,6 +617,8 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
         if (controlConnection(attachment) !== id || view.control !== requesting) return;
         if (error === "busy") {
           updateControl({ phase: "read_only", notice: "busy" });
+        } else if (error === "view_retired") {
+          viewRetired(id, attachment);
         } else {
           await disconnect();
         }
@@ -626,6 +636,8 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
         if (controlConnection(attachment) !== id || view.control !== releasing) return;
         if (error === "busy") {
           updateControl({ phase: "held", notice: "busy" });
+        } else if (error === "view_retired") {
+          viewRetired(id, attachment);
         } else {
           await disconnect();
         }
@@ -788,7 +800,9 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
               binding.sequence = sequence;
             }
           } catch (error) {
-            if (stream === binding && error !== "busy") await detachView(id, attachment);
+            if (stream !== binding) return;
+            if (error === "view_retired") viewRetired(id, attachment);
+            else if (error !== "busy") await detachView(id, attachment);
           } finally {
             binding.reading = false;
           }

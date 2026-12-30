@@ -130,6 +130,7 @@ pub mod wifi {
         StaleAttempt,
         InvalidCursor,
         Unavailable,
+        ViewRetired,
         Busy,
         PendingReview,
         InvalidInput,
@@ -830,9 +831,15 @@ pub mod wifi {
                 PhoneTypedAction::Scalar(_) => Err(PhoneCommandError::InvalidInput),
                 PhoneTypedAction::Key(key) => Ok(TerminalAction::Key(key.into())),
             };
-            self.submit_control(scope, move |reply| {
+            let response = self.submit_control(scope, move |reply| {
                 Ok(ControlRequest::Input(action?, reply))
-            })
+            });
+            async move {
+                match response.await {
+                    Err(PhoneCommandError::ViewRetired) => Ok(PhoneInputReceipt::Rejected),
+                    result => result,
+                }
+            }
         }
 
         fn submit_control<T, F>(
@@ -1184,7 +1191,7 @@ pub mod wifi {
                             chunks: std::mem::take(&mut current.chunks),
                             control_granted: current.writer.is_some(),
                         })
-                        .ok_or(PhoneCommandError::Unavailable);
+                        .ok_or(PhoneCommandError::ViewRetired);
                     let _ = reply.send(result);
                 }
                 ObserverRequest::Detach(scope, reply) => {
@@ -1193,7 +1200,7 @@ pub mod wifi {
                         continue;
                     }
                     if !view.as_ref().is_some_and(|current| current.scope == scope) {
-                        let _ = reply.send(Err(PhoneCommandError::Unavailable));
+                        let _ = reply.send(Err(PhoneCommandError::ViewRetired));
                         continue;
                     }
                     view = None;
@@ -1206,17 +1213,16 @@ pub mod wifi {
                     if request.is_closed() {
                         continue;
                     }
+                    let Some(current) = view.as_mut().filter(|current| current.scope == scope)
+                    else {
+                        request.reject(PhoneCommandError::ViewRetired);
+                        continue;
+                    };
                     if pending_control.is_some() {
                         request.reject(PhoneCommandError::Busy);
-                    } else if let Some(current) =
-                        view.as_mut().filter(|current| current.scope == scope)
-                    {
-                        if let Some((message, mut control)) = current.prepare_control(request)? {
-                            control.send(channel, writes, message).await?;
-                            pending_control = Some(control);
-                        }
-                    } else {
-                        request.reject(PhoneCommandError::Unavailable);
+                    } else if let Some((message, mut control)) = current.prepare_control(request)? {
+                        control.send(channel, writes, message).await?;
+                        pending_control = Some(control);
                     }
                 }
             }
@@ -1362,7 +1368,7 @@ pub mod wifi {
                     if grant.target == self.target && grant.scope == self.scope =>
                 {
                     let Some(view) = view else {
-                        return reply.send(Err(PhoneCommandError::Unavailable));
+                        return reply.send(Err(PhoneCommandError::ViewRetired));
                     };
                     view.writer = Some(PhoneWriter {
                         grant,
@@ -1992,7 +1998,7 @@ pub mod wifi {
                 assert_eq!(attached.scope.decode().unwrap(), successor.scope);
                 assert_eq!(
                     next.detach(old.scope.into()).await,
-                    Err(PhoneCommandError::Unavailable)
+                    Err(PhoneCommandError::ViewRetired)
                 );
                 assert!(next.request_control(successor.scope.into()).await.unwrap());
                 redraw_ready.await.unwrap();
@@ -2073,6 +2079,12 @@ pub mod wifi {
                 })
                 .await
                 .unwrap();
+                host.send_observer(ObserverMessage::Status {
+                    scope: Some(stale),
+                    status: ObserverStatus::Unavailable,
+                })
+                .await
+                .unwrap();
                 for sequence in 1..=MAX_VIEW_OUTPUT_CHUNKS as u64 {
                     let output = if sequence == 2 {
                         ObserverMessage::ViewGeometry {
@@ -2144,7 +2156,7 @@ pub mod wifi {
             output_ready.await.unwrap();
             assert!(matches!(
                 phone.read(stale.into()).await,
-                Err(PhoneCommandError::Unavailable)
+                Err(PhoneCommandError::ViewRetired)
             ));
             let output = phone.read(scope.into()).await.unwrap();
             assert_eq!(output.chunks.len(), MAX_VIEW_OUTPUT_CHUNKS);
@@ -2166,7 +2178,7 @@ pub mod wifi {
             phone.detach(scope.into()).await.unwrap();
             assert!(matches!(
                 phone.read(scope.into()).await,
-                Err(PhoneCommandError::Unavailable)
+                Err(PhoneCommandError::ViewRetired)
             ));
             phone.disconnect().await;
             host.await.unwrap();
@@ -2629,7 +2641,7 @@ pub mod wifi {
         }
 
         #[tokio::test(start_paused = true)]
-        async fn phone_input_disposition_survives_detach() {
+        async fn phone_input_disposition_survives_view_retirement() {
             let phone_identity = load_or_create_identity(&FixtureKeys, Slot::PhoneStatic).unwrap();
             let host_identity = load_or_create_identity(&FixtureKeys, Slot::HostStatic).unwrap();
             let (phone_stream, host_stream) = duplex(8192);
@@ -2639,14 +2651,21 @@ pub mod wifi {
             };
             let cases = [
                 (
+                    ObserverStatus::Overflow,
                     Some(InputDisposition::Accepted),
                     PhoneInputReceipt::Accepted,
                 ),
                 (
+                    ObserverStatus::Detached,
+                    Some(InputDisposition::Accepted),
+                    PhoneInputReceipt::Accepted,
+                ),
+                (
+                    ObserverStatus::Detached,
                     Some(InputDisposition::Rejected),
                     PhoneInputReceipt::Rejected,
                 ),
-                (None, PhoneInputReceipt::Unknown),
+                (ObserverStatus::Detached, None, PhoneInputReceipt::Unknown),
             ];
             let scope = |index: usize| ObserverScope {
                 view_id: [3 + index as u8; 16],
@@ -2657,7 +2676,7 @@ pub mod wifi {
                 let mut host = Channel::handshake(host_stream, Role::Host, &host_identity)
                     .await
                     .unwrap();
-                for (index, (disposition, _)) in cases.into_iter().enumerate() {
+                for (index, (status, disposition, _)) in cases.into_iter().enumerate() {
                     let scope = scope(index);
                     let grant = ControlGrant {
                         target,
@@ -2692,13 +2711,15 @@ pub mod wifi {
                         })
                     );
                     input_received.try_send(()).unwrap();
-                    assert_eq!(
-                        host.next_observer_message().await,
-                        Ok(ObserverMessage::DetachView { scope })
-                    );
+                    if status == ObserverStatus::Detached {
+                        assert_eq!(
+                            host.next_observer_message().await,
+                            Ok(ObserverMessage::DetachView { scope })
+                        );
+                    }
                     host.send_observer(ObserverMessage::Status {
                         scope: Some(scope),
-                        status: ObserverStatus::Detached,
+                        status,
                     })
                     .await
                     .unwrap();
@@ -2722,19 +2743,20 @@ pub mod wifi {
                         .await
                         .unwrap();
                     task.updates.send_replace(ConnectionState::Connected);
-                    run_observer(&mut channel, &writes, task.observer, |target, scope| {
-                        attached.send((target, scope)).unwrap();
-                    })
-                    .await
-                    .unwrap_err();
-                    ConnectionState::Reconnect
+                    let error =
+                        run_observer(&mut channel, &writes, task.observer, |target, scope| {
+                            attached.send((target, scope)).unwrap();
+                        })
+                        .await
+                        .unwrap_err();
+                    transport_state(error)
                 });
             phone
                 .subscribe()
                 .wait_for(|state| *state == ConnectionState::Connected)
                 .await
                 .unwrap();
-            for (index, (_, receipt)) in cases.into_iter().enumerate() {
+            for (index, (status, _, receipt)) in cases.into_iter().enumerate() {
                 let scope = scope(index);
                 phone
                     .attach(PhoneTarget {
@@ -2744,13 +2766,45 @@ pub mod wifi {
                     .await
                     .unwrap();
                 assert_eq!(observations.try_recv(), Ok((target, scope)));
+                assert!(!phone.read(scope.into()).await.unwrap().control_granted);
                 assert!(phone.request_control(scope.into()).await.unwrap());
                 let input = phone.type_action(scope.into(), PhoneTypedAction::Scalar('x'));
                 assert_eq!(wait_for_input.recv().await, Some(()));
-                phone.detach(scope.into()).await.unwrap();
+                if status == ObserverStatus::Detached {
+                    phone.detach(scope.into()).await.unwrap();
+                }
                 assert_eq!(input.await, Ok(receipt));
+                if status == ObserverStatus::Overflow {
+                    assert!(matches!(
+                        phone.read(scope.into()).await,
+                        Err(PhoneCommandError::ViewRetired)
+                    ));
+                    assert_eq!(
+                        phone.detach(scope.into()).await,
+                        Err(PhoneCommandError::ViewRetired)
+                    );
+                    assert_eq!(
+                        phone.release_control(scope.into()).await,
+                        Err(PhoneCommandError::ViewRetired)
+                    );
+                    assert_eq!(
+                        phone
+                            .type_action(scope.into(), PhoneTypedAction::Scalar('x'))
+                            .await,
+                        Ok(PhoneInputReceipt::Rejected)
+                    );
+                    assert_eq!(phone.status(), ConnectionState::Connected);
+                }
             }
             host.await.unwrap();
+            assert_eq!(
+                *phone
+                    .subscribe()
+                    .wait_for(|state| !state.is_active())
+                    .await
+                    .unwrap(),
+                ConnectionState::Reconnect
+            );
         }
 
         #[tokio::test(start_paused = true)]
