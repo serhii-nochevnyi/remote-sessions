@@ -350,16 +350,15 @@ mod w4_review_gate {
             .ok()?
         }
 
-        pub(super) fn bind_if_current<T>(
+        pub(super) fn with_current_generation<T>(
             &self,
             retirements: u64,
             now: Instant,
-            bind: impl FnOnce() -> T,
+            admit: impl FnOnce() -> T,
         ) -> Option<T> {
             let mut state = self.state.lock().unwrap();
-            // @invariant: Serialize bind with guard activation and retirement.
             self.expire(&mut state, now);
-            (self.retirements() == retirements).then(bind)
+            (self.retirements() == retirements).then(admit)
         }
 
         pub(super) fn admit_runtime_write(
