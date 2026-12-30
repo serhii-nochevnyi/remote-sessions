@@ -8,7 +8,7 @@ use crate::{
     },
     model::{CommittedGeometry, TerminalSize, TerminalTarget},
     terminal_attachment::{AttachmentSpec, LaunchedAttachment, pty_size},
-    wifi_listener::{RuntimeAdmission, RuntimeWriteProof},
+    wifi_listener::{ListenerControl, RuntimeAdmission, RuntimeWriteProof},
 };
 use anyhow::{Context, Result, ensure};
 use remote_sessions_protocol::wifi_wire::{
@@ -388,6 +388,8 @@ pub(super) struct InstalledObserver {
     listener: Option<Arc<crate::wifi_listener::ListenerControl>>,
     #[cfg(target_os = "macos")]
     attachment_listener_generation: Uuid,
+    #[cfg(all(test, target_os = "macos"))]
+    fixture: Option<tests::Fixture>,
 }
 
 impl InstalledObserver {
@@ -398,6 +400,8 @@ impl InstalledObserver {
             catalog,
             listener: None,
             attachment_listener_generation: Uuid::nil(),
+            #[cfg(test)]
+            fixture: None,
         }
     }
 
@@ -428,6 +432,10 @@ impl ObserverAuthority for InstalledObserver {
 
     async fn open(&self, target: ManagedTarget) -> Result<OpenObserver> {
         ensure!(self.listener_live(), "Reviewed Wi-Fi listener unavailable");
+        #[cfg(all(test, target_os = "macos"))]
+        if let Some(fixture) = &self.fixture {
+            return fixture.open(target).await;
+        }
         self.engine.wifi_open_observer(&self.catalog, target).await
     }
 
@@ -449,6 +457,12 @@ impl ObserverAuthority for InstalledObserver {
         publication: WifiPublication<'_>,
     ) -> Result<(ProvenObserver, Option<WifiPublicationFence>)> {
         ensure!(self.listener_live(), "Reviewed Wi-Fi listener unavailable");
+        #[cfg(all(test, target_os = "macos"))]
+        if let Some(fixture) = &self.fixture {
+            return fixture
+                .publication_attachment(target, client, publication)
+                .await;
+        }
         self.engine
             .wifi_observer_publication(&self.catalog, target, client, publication)
             .await
@@ -1584,6 +1598,32 @@ struct ReadFence {
     probe: Box<dyn Fn() -> ReadState + Send + Sync>,
 }
 
+struct ObserverLifetime<'a> {
+    lifetime: Option<PeerLifetime<'static>>,
+    listener: &'a ListenerControl,
+}
+
+impl<'a> ObserverLifetime<'a> {
+    fn new(listener: &'a ListenerControl) -> (Self, watch::Receiver<()>) {
+        let (lifetime, retired) = PeerLifetime::new(None);
+        (
+            Self {
+                lifetime: Some(lifetime),
+                listener,
+            },
+            retired,
+        )
+    }
+}
+
+impl Drop for ObserverLifetime<'_> {
+    fn drop(&mut self) {
+        self.listener
+            .listening
+            .retire_peer(|| drop(self.lifetime.take()));
+    }
+}
+
 pub(super) enum ReadState {
     Idle,
     Data,
@@ -1596,16 +1636,11 @@ pub(super) async fn serve<S: PeerStream>(
     trial_connection: TrialConnectionId,
     probe: impl Fn() -> ReadState + Send + Sync + 'static,
     authority: Option<impl ObserverAuthority>,
-    admission: impl Fn() -> RuntimeAdmission + Send,
+    listener: &ListenerControl,
     trusted: impl Fn() -> bool + Send,
 ) -> Result<(), WireError> {
     let authority = authority.map(Arc::new);
-    let (_lifetime, retired) = PeerLifetime::new(
-        authority
-            .as_deref()
-            .and_then(ObserverAuthority::writer_submission)
-            .map(Arc::as_ref),
-    );
+    let (_lifetime, retired) = ObserverLifetime::new(listener);
     let (requests, mut fence_requests) = mpsc::channel(1);
     let mut connection = Connection {
         peer: ControlPeer {
@@ -1654,7 +1689,7 @@ pub(super) async fn serve<S: PeerStream>(
         if !trusted() {
             return Err(WireError::Closed);
         }
-        let authority = match admission() {
+        let authority = match listener.admission() {
             RuntimeAdmission::ReviewHold => {
                 // @contract: A held peer has no View and can only receive this metadata-free response.
                 if !matches!(event, ObserverEvent::Message(_)) || connection.view.is_some() {
@@ -1756,7 +1791,7 @@ pub(super) async fn serve<S: PeerStream>(
             else {
                 break;
             };
-            if !trusted() || admission() != RuntimeAdmission::Approved {
+            if !trusted() || listener.admission() != RuntimeAdmission::Approved {
                 return Err(WireError::Closed);
             }
             let view_scope = match &message {
@@ -1793,22 +1828,22 @@ pub(super) async fn serve<S: PeerStream>(
                         | ObserverMessage::ControlGranted { .. }
                 ))
             .then(|| Cell::new(RuntimeWrite::NeedsAuthority));
-            let listener = authority.runtime_listener();
+            let runtime_listener = authority.runtime_listener();
             if runtime.is_none()
-                && let Some(listener) = listener
-                && (listener
+                && let Some(runtime_listener) = runtime_listener
+                && (runtime_listener
                     .listening
                     .verify_runtime_write(true)
                     .await
                     .is_none()
                     || !trusted()
-                    || admission() != RuntimeAdmission::Approved)
+                    || listener.admission() != RuntimeAdmission::Approved)
             {
                 return Err(WireError::Closed);
             }
             let write = ReplyWrite {
                 fences,
-                listener: runtime.as_ref().and(listener).cloned(),
+                listener: runtime.as_ref().and(runtime_listener).cloned(),
                 runtime,
                 producer,
                 initial,
@@ -1829,9 +1864,9 @@ pub(super) async fn serve<S: PeerStream>(
                         if !needs_authority {
                             return send.as_mut().poll(cx);
                         }
-                        let verified = if let Some(listener) = listener {
+                        let verified = if let Some(runtime_listener) = runtime_listener {
                             let verify = verification.get_or_insert_with(|| {
-                                Box::pin(listener.listening.verify_runtime_write(true))
+                                Box::pin(runtime_listener.listening.verify_runtime_write(true))
                             });
                             match verify.as_mut().poll(cx) {
                                 Poll::Ready(Some(verified)) => {
@@ -1882,7 +1917,7 @@ pub(super) async fn serve<S: PeerStream>(
                                 return Poll::Ready(Err(WireError::Io));
                             }
                         };
-                        if !trusted() || admission() != RuntimeAdmission::Approved {
+                        if !trusted() || listener.admission() != RuntimeAdmission::Approved {
                             return Poll::Ready(Err(WireError::Closed));
                         }
                         #[cfg(target_os = "macos")]
@@ -2066,7 +2101,20 @@ pub(super) mod tests {
     }
 
     #[derive(Clone)]
-    struct Fixture(Arc<FixtureState>);
+    pub(super) struct Fixture(Arc<FixtureState>);
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn listener_retirement_fixture(
+        engine: Arc<Engine>,
+        catalog: CatalogLane,
+    ) -> (InstalledObserver, ManagedTarget, impl Future<Output = ()>) {
+        let fixture = Fixture::new();
+        let target = fixture.0.target;
+        let mut observer = InstalledObserver::for_listener(engine, catalog);
+        observer.fixture = Some(fixture.clone());
+        let retired = async move { wait_until(|| fixture.cleanups() == [0]).await };
+        (observer, target, retired)
+    }
 
     pub(crate) struct PasteControlObserver {
         fixture: Fixture,
@@ -2717,7 +2765,10 @@ pub(super) mod tests {
         assert_eq!(served.await.unwrap(), Err(WireError::Closed));
     }
 
-    pub(crate) async fn prepare_fixture_pin(phone: &mut Channel<DuplexStream>, pairing: &Pairing) {
+    pub(crate) async fn prepare_fixture_pin(
+        phone: &mut Channel<impl AsyncRead + AsyncWrite + Unpin>,
+        pairing: &Pairing,
+    ) {
         assert_eq!(
             phone.next_pairing_message().await,
             Ok(Message::PairingPending)
@@ -5711,6 +5762,8 @@ pub(super) mod tests {
             listener: Some(state.listener.clone()),
             #[cfg(target_os = "macos")]
             attachment_listener_generation: Uuid::new_v4(),
+            #[cfg(target_os = "macos")]
+            fixture: None,
         });
         state.writer = Some(engine.clone());
 
@@ -6029,10 +6082,14 @@ pub(super) mod tests {
         timeout(Duration::from_secs(8), async {
             let effects = Arc::new(AtomicUsize::new(0));
             let sends = effects.clone();
-            let fixture = Fixture::new().with_writer(move |_| {
+            let mut fixture = Fixture::new().with_writer(move |_| {
                 sends.fetch_add(1, Ordering::SeqCst);
                 Ok("rs-input-accepted".into())
             });
+            let gate = fixture_gate();
+            activate(&gate, Uuid::new_v4(), Instant::now());
+            let listener = Arc::new(ListenerControl::new(Some(gate)));
+            Arc::get_mut(&mut fixture.0).unwrap().listener = listener.clone();
             let host =
                 load_or_create_identity(&Identity(Slot::HostStatic, 1), Slot::HostStatic).unwrap();
             let (pause_reader, pause) = oneshot::channel();
@@ -6049,7 +6106,7 @@ pub(super) mod tests {
                     TrialConnectionId::from_bytes(Uuid::new_v4().into_bytes()).unwrap(),
                     probe,
                     Some(authority),
-                    || RuntimeAdmission::Approved,
+                    &listener,
                     || true,
                 );
                 tokio::pin!(serve);
@@ -6124,7 +6181,7 @@ pub(super) mod tests {
             let (close_peer, close) = fixture_channel::channel();
             let (checked, check) = fixture_channel::channel();
             let retirement = tokio::task::spawn_blocking(move || {
-                let (lifetime, retired) = PeerLifetime::new(Some(&listener.submission));
+                let (lifetime, retired) = ObserverLifetime::new(&listener);
                 watched.send(retired.clone()).unwrap();
                 close.recv_timeout(Duration::from_secs(1)).unwrap();
                 assert!(listener.submission.try_lock().is_err());

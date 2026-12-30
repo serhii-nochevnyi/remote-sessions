@@ -1451,6 +1451,11 @@ impl ListenerAdmission {
         self.admit_at_ingress(self.disable_ingress.checked_state())
     }
 
+    pub(super) fn retire_peer(&self, retire: impl FnOnce()) {
+        let _ingress = self.disable_ingress.state.lock().unwrap();
+        retire();
+    }
+
     pub(super) async fn verify_pairing(&self) -> bool {
         if !self.current() {
             return false;
@@ -3365,11 +3370,15 @@ pub(crate) mod tests {
             model::{Request, Response},
             request, serve_local_with_check_in,
             w4_review_gate::tests::{activate_with_verification, fixture_gate},
-            wifi_observer::tests::fixture_host_identity,
+            wifi_observer::tests::{
+                fixture_host_identity, listener_retirement_fixture, prepare_fixture_pin,
+            },
             wifi_owner_request,
             wifi_pairing::tests::CatalogFixture,
         };
-        use remote_sessions_protocol::wifi_wire::{Channel, Message, PinStatus, Role, WireError};
+        use remote_sessions_protocol::wifi_wire::{
+            Channel, Message, ObserverMessage, PinStatus, Role, WireError,
+        };
         use std::{fs, os::unix::fs::PermissionsExt, sync::mpsc as fixture_channel};
         use tokio::{
             net::{TcpListener, TcpSocket, TcpStream},
@@ -3404,9 +3413,14 @@ pub(crate) mod tests {
             }
         }
 
-        for (lose_ingress, hold_submission) in
-            [(false, false), (true, false), (false, true), (true, true)]
-        {
+        for (lose_ingress, active_observer, hold_submission) in [
+            (false, false, false),
+            (true, false, false),
+            (false, false, true),
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+        ] {
             let exercise = async {
                 let run = tempfile::tempdir_in("/tmp").unwrap();
                 let directory = run.path().canonicalize().unwrap();
@@ -3434,6 +3448,16 @@ pub(crate) mod tests {
                 let platform = Loopback(fixture.platform.interfaces[0].clone());
                 let mut supervisor = Supervisor::new(platform, catalog.pairing.clone());
                 supervisor.review = Some(gate.clone());
+                let engine = Arc::new(Engine::new(
+                    "unused-tmux".into(),
+                    directory.join("tmux.sock"),
+                ));
+                let observer_case = active_observer.then(|| {
+                    let (observer, target, retired) =
+                        listener_retirement_fixture(engine.clone(), catalog.lane.clone());
+                    supervisor.observer = Some(observer);
+                    (target, retired)
+                });
                 let control = ListenerControl::for_enable(
                     Some(gate.clone()),
                     0,
@@ -3447,7 +3471,6 @@ pub(crate) mod tests {
                     std::future::ready(Some(host.clone()))
                 }));
                 let wifi = OwnerListener::for_fixture(handle.clone(), task, gate.clone());
-                let engine = Engine::new("unused-tmux".into(), directory.join("tmux.sock"));
                 let server = tokio::spawn(serve_local_with_check_in(
                     engine,
                     guard,
@@ -3489,14 +3512,40 @@ pub(crate) mod tests {
                     .await
                     .unwrap();
                 assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
-                assert_eq!(
-                    phone.next_pairing_message().await,
-                    Ok(Message::PairingPending)
-                );
+                if let Some((target, _)) = &observer_case {
+                    prepare_fixture_pin(&mut phone, &catalog.pairing).await;
+                    phone.send(Message::PinStored).await.unwrap();
+                    assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
+                    assert!(phone.trial_connection_id().is_some());
+                    phone
+                        .send_observer(ObserverMessage::AttachObserver { target: *target })
+                        .await
+                        .unwrap();
+                    assert!(matches!(
+                        phone.next_observer_message().await,
+                        Ok(ObserverMessage::ViewAttached { target: attached, .. }) if attached == *target
+                    ));
+                } else {
+                    assert_eq!(
+                        phone.next_pairing_message().await,
+                        Ok(Message::PairingPending)
+                    );
+                }
 
                 let (started, verifying) = oneshot::channel();
                 let (resume, resumed) = fixture_channel::channel();
-                let submission_check = if hold_submission {
+                let submission_check = if active_observer {
+                    gate.before_runtime_verification(move || {
+                        let _submission = hold_submission.then(|| submission.lock().unwrap());
+                        started.send(()).unwrap();
+                        let _ = resumed.recv_timeout(Duration::from_secs(5));
+                    });
+                    phone
+                        .send_observer(ObserverMessage::ListManagedSessions { cursor: None })
+                        .await
+                        .unwrap();
+                    None
+                } else if hold_submission {
                     let gate = gate.clone();
                     Some(tokio::task::spawn_blocking(move || {
                         let _submission = submission.lock().unwrap();
@@ -3514,11 +3563,11 @@ pub(crate) mod tests {
                     wifi_owner_request(&directory, WifiOwnerRequest::Status {}, None),
                 )
                 .await
-                .expect("pairing Status must reply before verification resumes")
+                .expect("Status must reply before verification resumes")
                 .unwrap();
                 assert_eq!(pending.endpoint, enabled.endpoint);
                 assert_eq!(pending.owner_generation, enabled.owner_generation);
-                assert!(pending.pairing_handle.is_some());
+                assert_eq!(pending.pairing_handle.is_some(), !active_observer);
 
                 let mut fail = Some(fail);
                 let retire = async {
@@ -3555,7 +3604,12 @@ pub(crate) mod tests {
                         TcpStream::connect(loopback).await.unwrap_err().kind(),
                         io::ErrorKind::ConnectionRefused
                     );
-                    assert_eq!(phone.next_pairing_message().await, Err(WireError::Closed));
+                    if let Some((_, retired)) = observer_case {
+                        assert_eq!(phone.next_observer_message().await, Err(WireError::Closed));
+                        retired.await;
+                    } else {
+                        assert_eq!(phone.next_pairing_message().await, Err(WireError::Closed));
+                    }
                     assert!(matches!(
                         request(&directory, &Request::Health {}).await.unwrap(),
                         Response::Health {
@@ -3599,7 +3653,7 @@ pub(crate) mod tests {
                 assert!(server.await.unwrap_err().is_cancelled());
             };
             timeout(Duration::from_secs(8), exercise).await.unwrap_or_else(|_| {
-                panic!("retirement timed out with ingress loss {lose_ingress} and submission held {hold_submission}")
+                panic!("retirement timed out with ingress loss {lose_ingress}, active observer {active_observer}, and submission held {hold_submission}")
             });
         }
     }
