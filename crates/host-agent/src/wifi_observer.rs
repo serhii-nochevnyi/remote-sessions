@@ -4282,11 +4282,14 @@ pub(super) mod tests {
                     load_or_create_identity(&Identity(Slot::HostStatic, 1), Slot::HostStatic)
                         .unwrap();
                 connections.start(PausedReplyStream { stream, write: write.clone() }, Arc::new(identity));
+                let mut connections = Some(connections);
                 let mut phone = fixture_phone(phone_stream, PinStatus::NeedsHostPin).await;
                 approve_fixture_phone(&mut phone, &pairing).await;
                 let (parked, resume) = pause_reply(&write, 3);
                 phone.send_observer(ObserverMessage::AttachObserver { target }).await.unwrap();
-                assert_eq!(parked.await.unwrap().accepted, 3);
+                let frame = parked.await.unwrap();
+                assert_eq!(frame.accepted, 3);
+                assert!(frame.accepted < frame.full_length);
                 let (started, verifying) = oneshot::channel();
                 let (release, released) = fixture_channel::channel();
                 *pause.lock().unwrap() = Some((started, released));
@@ -4311,7 +4314,7 @@ pub(super) mod tests {
                                 ResizeResult::Committed { .. }));
                         }
                         DuringVerification::Retire => {
-                            drop(connections);
+                            drop(connections.take().unwrap());
                             assert_eq!(phone.next_observer_message().await, Err(WireError::Io));
                             wait_until(|| fixture.cleanups() == [0]).await;
                         }
@@ -4320,17 +4323,19 @@ pub(super) mod tests {
                 }).await.expect("Mac mutation or listener retirement waited for phone verification");
                 release.send(()).unwrap();
 
-                match action {
+                let accepted = match action {
                     DuringVerification::Stop | DuringVerification::Resize => {
                         assert_eq!(phone.next_observer_message().await, Err(WireError::Io));
-                        assert_eq!(write.lock().unwrap().as_ref().unwrap().frame.accepted, 3);
+                        frame.accepted
                     }
                     DuringVerification::Continue => {
                         assert!(matches!(phone.next_observer_message().await.unwrap(),
                             ObserverMessage::ViewAttached { target: attached, .. } if attached == target));
+                        frame.full_length
                     }
-                    DuringVerification::Retire => {}
-                }
+                    DuringVerification::Retire => frame.accepted,
+                };
+                assert_eq!(write.lock().unwrap().as_ref().unwrap().frame.accepted, accepted);
             })
             .await
             .expect("phone write did not settle after verification");
