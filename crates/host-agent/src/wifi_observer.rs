@@ -5844,11 +5844,11 @@ pub(super) mod tests {
                 };
                 assert!(matches!(
                     phone.read(PhoneViewScope::from(scope)).await,
-                    Err(PhoneCommandError::Unavailable)
+                    Err(PhoneCommandError::ViewRetired)
                 ));
                 assert_eq!(
                     phone.request_control(scope.into()).await,
-                    Err(PhoneCommandError::Unavailable)
+                    Err(PhoneCommandError::ViewRetired)
                 );
                 assert!(matches!(
                     phone.inventory(None).await,

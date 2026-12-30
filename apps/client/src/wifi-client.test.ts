@@ -711,6 +711,85 @@ test("W4 observer reset discards stale View output", async () => {
   assert.equal(flow.bindTerminal(closingAttachment, terminal("remount")), undefined);
 });
 
+test("W4 a retired View returns to session selection on the same connection", async () => {
+  const status = { state: "connected", connectionId: "1" } as const;
+  const target = { sessionId: "1".repeat(32), runtimeId: "2".repeat(32) };
+  const firstScope = { viewId: "3".repeat(32), epoch: "4".repeat(32) };
+  const secondScope = { ...firstScope, epoch: "5".repeat(32) };
+  const calls: { command: string; args: Record<string, unknown> | undefined }[] = [];
+  let scope = firstScope;
+  const client = fixturePhoneClient(async (command, args) => {
+    calls.push({ command, args });
+    switch (command) {
+      case "wifi_phone_inventory": return { rows: [{ ...target, provider: "codex", state: "running" }] };
+      case "wifi_phone_attach": return { target, scope, cols: 80, rows: 24, readOnly: true };
+      case "wifi_phone_request_control": return true;
+      case "wifi_phone_read":
+        assert.deepEqual(args, { connectionId: "1", scope });
+        if (scope === firstScope) throw "view_retired";
+        return { scope, controlGranted: false, chunks: [{ sequence: 1, bytes: [65] }] };
+      case "wifi_phone_detach": throw "view_retired";
+      default: throw new Error(command);
+    }
+  });
+  const flow = createWifiPhoneFlow(status, () => {}, client, 1);
+  const rendered: unknown[] = [];
+  const terminal = {
+    reset(attachment: WifiAttachment) { rendered.push(attachment.scope); },
+    resize() {},
+    async write(bytes: Uint8Array) { rendered.push(bytes); },
+    dispose() { rendered.push("dispose"); },
+  };
+
+  await flow.firstPage();
+  const page = flow.view.observer.page;
+  const row = page?.rows[0];
+  assert.ok(row);
+  await flow.select(row);
+  const first = flow.view.observer.attachment;
+  assert.ok(first);
+  await flow.requestControl(first, trustedGesture);
+  assert.equal(flow.view.canType, true);
+  const retired = flow.bindTerminal(first, terminal);
+  assert.ok(retired);
+  await retired.pull();
+
+  assert.deepEqual(flow.view.status, status);
+  assert.equal(flow.view.observer.page, page);
+  assert.equal(flow.view.observer.attachment, null);
+  assert.equal(flow.view.observer.issue, "runtime_unavailable");
+  assert.equal(flow.view.control.phase, "read_only");
+  assert.equal(flow.view.canType, false);
+  assert.equal(flow.view.canReconnect, false);
+  assert.deepEqual(rendered, [firstScope, "dispose"]);
+  assert.deepEqual(calls.map(({ command }) => command), [
+    "wifi_phone_inventory", "wifi_phone_attach", "wifi_phone_request_control", "wifi_phone_read",
+  ]);
+
+  scope = secondScope;
+  await flow.select(row);
+  assert.deepEqual(calls[calls.length - 1], { command: "wifi_phone_attach", args: { connectionId: "1", target } });
+  const second = flow.view.observer.attachment;
+  assert.ok(second);
+  assert.equal(flow.view.observer.issue, null);
+  assert.equal(flow.view.control.phase, "read_only");
+  const current = flow.bindTerminal(second, terminal);
+  assert.ok(current);
+  await retired.pull();
+  retired.dispose();
+  await current.pull();
+  assert.equal(flow.view.observer.attachment, second);
+  assert.deepEqual(rendered, [firstScope, "dispose", secondScope, Uint8Array.of(65)]);
+
+  await flow.detach();
+  assert.deepEqual(flow.view.status, status);
+  assert.equal(flow.view.observer.attachment, null);
+  assert.equal(flow.view.observer.busy, false);
+  assert.deepEqual(calls[calls.length - 1], {
+    command: "wifi_phone_detach", args: { connectionId: "1", scope: secondScope },
+  });
+});
+
 test("W4 deliberate input rejects stale or untrusted actions", async () => {
   const hexId = (id: number) => id.toString(16).padStart(32, "0");
   const target = { sessionId: hexId(1), runtimeId: hexId(2) };
