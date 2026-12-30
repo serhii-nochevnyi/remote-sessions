@@ -1298,7 +1298,6 @@ pub mod wifi {
             writes: &Arc<Mutex<WriteProgress>>,
             message: ObserverMessage,
         ) -> Result<(), WireError> {
-            let deadline = self.deadline;
             let input = match &mut self.operation {
                 ControlOperation::Input(_, _, input) => {
                     *writes.lock().unwrap() = WriteProgress::NotStarted;
@@ -1307,14 +1306,7 @@ pub mod wifi {
                 }
                 _ => None,
             };
-            let result = timeout_at(deadline, async {
-                if Instant::now() >= deadline {
-                    return Err(WireError::Timeout);
-                }
-                channel.send_observer(message).await
-            })
-            .await
-            .unwrap_or(Err(WireError::Timeout));
+            let result = channel.send_observer_before(message, self.deadline).await;
             if let Some(input) = input {
                 input.send = if input.send.possible() {
                     InputSend::Possible
@@ -2435,10 +2427,11 @@ pub mod wifi {
                 } else {
                     CONTROL_RENEW_INTERVAL / 2
                 };
+                let deadline = Instant::now() + send_window;
                 let mut control = PendingControl {
                     target: grant.target,
                     scope: grant.scope,
-                    deadline: Instant::now() + send_window,
+                    deadline,
                     operation: ControlOperation::Input(
                         grant,
                         0,
@@ -2448,29 +2441,54 @@ pub mod wifi {
                         }),
                     ),
                 };
-                assert_eq!(
-                    control
-                        .send(
-                            &mut phone,
-                            &writes,
-                            ObserverMessage::TerminalInput {
-                                grant,
-                                sequence: 0,
-                                action: TerminalAction::Scalar('x'),
-                            },
-                        )
-                        .await,
-                    Err(error),
-                    "{case:?}"
+                let send = control.send(
+                    &mut phone,
+                    &writes,
+                    ObserverMessage::TerminalInput {
+                        grant,
+                        sequence: 0,
+                        action: TerminalAction::Scalar('x'),
+                    },
                 );
+                let at_deadline = matches!(case, SendCase::Blocked | SendCase::Partial);
+                let result = if at_deadline {
+                    let mut send = std::pin::pin!(send);
+                    let mut cx = Context::from_waker(std::task::Waker::noop());
+                    assert!(send.as_mut().poll(&mut cx).is_pending(), "{case:?}");
+                    assert_eq!(*gate.lock().unwrap(), WriteGate::PolledPending, "{case:?}");
+                    assert_eq!(*writes.lock().unwrap(), progress, "{case:?}");
+
+                    tokio::time::advance(send_window).await;
+                    assert_eq!(Instant::now(), deadline, "{case:?}");
+                    // The writer can now accept a byte, which would change the gate to Fail.
+                    *gate.lock().unwrap() = WriteGate::AllowPrefix { fail_next: true };
+                    let Poll::Ready(result) = send.as_mut().poll(&mut cx) else {
+                        panic!("send remained pending at deadline for {case:?}");
+                    };
+                    result
+                } else {
+                    send.await
+                };
+                assert_eq!(result, Err(error), "{case:?}");
                 let expected_gate = match case {
                     SendCase::Expired => WriteGate::Blocked,
                     SendCase::Closed => WriteGate::Open,
                     SendCase::Zero => WriteGate::ReturnZero,
-                    SendCase::Blocked | SendCase::Partial => WriteGate::PolledPending,
+                    SendCase::Blocked | SendCase::Partial => {
+                        WriteGate::AllowPrefix { fail_next: true }
+                    }
                     SendCase::PartialThenError => WriteGate::Fail,
                 };
                 assert_eq!(*gate.lock().unwrap(), expected_gate, "{case:?}");
+                if at_deadline {
+                    assert_eq!(
+                        phone
+                            .send_observer(ObserverMessage::ListManagedSessions { cursor: None })
+                            .await,
+                        Err(WireError::Closed),
+                        "{case:?}"
+                    );
+                }
                 assert_eq!(
                     response.try_recv(),
                     Err(oneshot::error::TryRecvError::Empty)
