@@ -599,7 +599,10 @@ mod w4_review_gate {
 
         impl OwnedCf {
             fn new(value: Cf) -> Option<Self> {
-                (!value.is_null()).then_some(Self(value))
+                if value.is_null() {
+                    return None;
+                }
+                Some(Self(value))
             }
         }
 
@@ -694,6 +697,45 @@ mod w4_review_gate {
                 }
             }
             Some(token)
+        }
+
+        #[cfg(test)]
+        #[test]
+        fn w4_review_guard_denies_null_native_result() {
+            use std::sync::atomic::AtomicBool;
+
+            let gate = super::tests::fixture_gate();
+            let id = Uuid::from_u128(1);
+            let now = Instant::now();
+            let return_null = Arc::new(AtomicBool::new(true));
+            let verify: Verify = {
+                let return_null = return_null.clone();
+                Arc::new(move || {
+                    let value = if return_null.load(Ordering::Relaxed) {
+                        ptr::null()
+                    } else {
+                        unsafe { CFDataCreate(ptr::null(), [1u8].as_ptr(), 1) }
+                    };
+                    OwnedCf::new(value).map(|_| [1; 8])
+                })
+            };
+
+            assert_eq!(gate.connect(id, verify.clone()), None);
+            assert_eq!(gate.current(now), None);
+            assert_eq!(gate.retirements(), 0);
+
+            return_null.store(false, Ordering::Relaxed);
+            gate.connect(id, verify).unwrap();
+            let initial = gate.challenge(id, now, || [1; 32]).unwrap();
+            gate.admit(id, now, initial).unwrap();
+            assert_eq!(gate.current(now), Some(id));
+
+            let refresh_time = now + Duration::from_secs(8);
+            let refresh = gate.challenge(id, refresh_time, || [2; 32]).unwrap();
+            return_null.store(true, Ordering::Relaxed);
+            assert_eq!(gate.admit(id, refresh_time, refresh), None);
+            assert_eq!(gate.current(refresh_time), None);
+            assert_eq!(gate.retirements(), 1);
         }
 
         #[derive(Deserialize)]
