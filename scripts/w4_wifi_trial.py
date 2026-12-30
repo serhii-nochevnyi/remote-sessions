@@ -1504,6 +1504,8 @@ def validate_mac_capture(record, stage, index, previous, previous_digest, mac):
             "Retained Mac event anchor mismatch")
     require(anchor["event"] == MAC_EVENTS[stage], f"Observed {anchor['event']} for {stage}")
     require(field(record, "stage") == stage, f"Observed {anchor['event']} at {stage}, received a different stage")
+    if stage == "claude_disabled":
+        validate_listener_closure(record, previous, "Claude")
     return capture, anchor["after"]
 
 
@@ -1907,6 +1909,28 @@ def listener_closure(record):
     return closure
 
 
+def validate_listener_closure(disabled, enabled, provider):
+    prior_generation = owner_generation(enabled["owner_status"])
+    require(owner_generation(enabled["owner_status_recheck"]) == prior_generation,
+            "Enabled owner generation changed during capture")
+    before, after = disabled["owner_status"], disabled["owner_status_recheck"]
+    closure = listener_closure(before)
+    require(closure["listener_generation"] == prior_generation,
+            f"Listener closure does not match the enabled {provider} listener generation")
+    closed_generation = closure["closed_generation"]
+    exact(closed_generation, "instance", prior_generation["instance"])
+    exact(closed_generation, "revision", prior_generation["revision"] + 1)
+    current_generation = owner_generation(before)
+    exact(current_generation, "instance", closed_generation["instance"])
+    require(current_generation["revision"] >= closed_generation["revision"],
+            "Closed owner revision predates the listener closure")
+    require(owner_generation(after) == current_generation, "Closed owner generation changed during capture")
+    require(listener_closure(after) == closure, "Listener closure changed during capture")
+    for status in (before, after):
+        exact(status, "endpoint", None)
+    return closure
+
+
 def validate_final_revocation(observation, final, enabled, attachments):
     require(type(observation) is dict and set(observation) == REVOCATION_FIELDS | {
         "source", "pid", "process_start", "boot_session", "capture_id", "event_unix_us", "observed_ns",
@@ -1919,25 +1943,10 @@ def validate_final_revocation(observation, final, enabled, attachments):
         exact(observation, key, final[key])
     exact(final["event_anchor"], "event", "disable")
     exact(final["event_anchor"]["after"], "listener", None)
-    prior_generation = owner_generation(enabled["owner_status"])
-    require(owner_generation(enabled["owner_status_recheck"]) == prior_generation,
-            "Enabled owner generation changed during capture")
-    closure = listener_closure(final["owner_status"])
-    require(closure["listener_generation"] == prior_generation,
-            "Listener closure does not match the enabled Codex listener generation")
-    closed_generation = closure["closed_generation"]
-    exact(closed_generation, "instance", prior_generation["instance"])
-    exact(closed_generation, "revision", prior_generation["revision"] + 1)
-    require(owner_generation(observation) == closed_generation, "Revocation owner_generation mismatch")
+    closure = validate_listener_closure(final, enabled, "Codex")
+    require(owner_generation(observation) == closure["closed_generation"], "Revocation owner_generation mismatch")
     require(listener_closure(observation) == closure, "Revocation listener closure mismatch")
-    current_generation = owner_generation(final["owner_status"])
-    exact(current_generation, "instance", closed_generation["instance"])
-    require(current_generation["revision"] >= closed_generation["revision"],
-            "Closed owner revision predates the listener closure")
     for status in (final["owner_status"], final["owner_status_recheck"]):
-        require(owner_generation(status) == current_generation, "Closed owner generation changed during capture")
-        require(listener_closure(status) == closure, "Listener closure changed during capture")
-        exact(status, "endpoint", None)
         exact(status, "pairing_unconfirmed", False)
         exact(status, "paired_phone_present", False)
     event_time = positive(field(observation, "event_unix_us"), "native revocation event time")
@@ -3261,14 +3270,14 @@ def evidence_fixture(artifact, *, phone_candidate=None):
         issue = {"helper_terminated": "pairing_unavailable", "keychain_denied": "key_store_unavailable",
                  "claude_before": "key_store_unavailable"}.get(name)
         path = "/Users/fixture" + OWNER_SOCKET_SUFFIX
+        revision = {"claude_disabled": 3, "codex_before": 3, "codex_enabled": 4, "codex_disabled": 5}.get(name, 2)
         owner = {"peer_pid": pid, "socket_path": path, "endpoint": binds.get(name), "issue": issue,
-                 "owner_generation": {"instance": str(uuid.UUID(int=pid)),
-                                      "revision": 3 if name == "codex_disabled" else 2},
-                 "pairing_unconfirmed": False, "paired_phone_present": False,
+                 "owner_generation": {"instance": str(uuid.UUID(int=pid)), "revision": revision},
+                 "pairing_unconfirmed": False, "paired_phone_present": name == "claude_disabled",
                  "pairing_catalog_confirmed": name == "keychain_denied",
                  "observed_ns": begin * 1000 + 100}
-        if name == "codex_disabled":
-            owner["listener_closure"] = {"listener_generation": owner["owner_generation"] | {"revision": 2},
+        if name in ("claude_disabled", "codex_disabled"):
+            owner["listener_closure"] = {"listener_generation": owner["owner_generation"] | {"revision": revision - 1},
                                          "closed_generation": owner["owner_generation"].copy()}
         terminating = {"pid": 30, "process_start": 2005, "kernel_cdhash": mac["review_helper"]["cdhash"]}
         next_helper = {"pid": 31, "process_start": 2007, "kernel_cdhash": mac["review_helper"]["cdhash"]}
@@ -3470,24 +3479,14 @@ def collect_fixture_phone(directory, stage, manifest, previous_digest, *, lldb=F
     return load(receipt), digest
 
 
-def collect_fixture_final_disable(directory, manifest, sample, *, edit_events=None):
-    final = mac_capture_path(directory, "codex_disabled")
-    args = argparse.Namespace(capture_mac="codex_disabled", installed_mac=directory / "fixture.app",
-                              mac_candidate=directory / "mac.zip", observation_output=final)
+def collect_fixture_disable(directory, manifest, sample, *, edit_events=None):
+    stage = sample["stage"]
+    args = argparse.Namespace(capture_mac=stage, installed_mac=directory / "fixture.app",
+                              mac_candidate=directory / "mac.zip", observation_output=mac_capture_path(directory, stage))
     pid, start = process_key(sample)
     executable = directory / "agent"
     process = (pid, start, executable, sample["kernel_cdhash"])
     boot = str(uuid.UUID(sample["boot_session"]))
-    if "revocation" in sample:
-        native = {key: value for key, value in sample["revocation"].items() if key in REVOCATION_FIELDS}
-    else:
-        closure = sample["owner_status"]["listener_closure"]
-        native = {"approved_phone_id": "a" * 32, "disposition": "revoked",
-                  "owner_generation": closure["closed_generation"], "listener_closure": closure}
-    event_time = sample["capture_begin_unix_us"] - 8
-    event = {"eventType": "logEvent", "processID": pid, "processImagePath": str(executable), "bootUUID": boot,
-             "timestamp": f"1970-01-01 00:00:00.{event_time:06d}+0000",
-             "eventMessage": REVOCATION_PREFIX + json.dumps(native), "formatString": "private fixture data"}
     samples = iter(MAC_SAMPLE_ORDER[1:-1])
     statuses = iter(sample[key] for key in ("owner_status", "owner_status_recheck"))
 
@@ -3505,18 +3504,29 @@ def collect_fixture_final_disable(directory, manifest, sample, *, edit_events=No
     def tool(*argv):
         if argv == ("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"):
             return boot.encode()
-        assert argv[:3] == ("/usr/bin/log", "show", "--style")
+        assert stage == "codex_disabled" and argv[:3] == ("/usr/bin/log", "show", "--style")
         assert argv[argv.index("--process") + 1] == str(pid)
         assert REVOCATION_PREFIX in argv[argv.index("--predicate") + 1]
+        if "revocation" in sample:
+            native = {key: value for key, value in sample["revocation"].items() if key in REVOCATION_FIELDS}
+        else:
+            closure = sample["owner_status"]["listener_closure"]
+            native = {"approved_phone_id": "a" * 32, "disposition": "revoked",
+                      "owner_generation": closure["closed_generation"], "listener_closure": closure}
+        event_time = sample["capture_begin_unix_us"] - 8
+        event = {"eventType": "logEvent", "processID": pid, "processImagePath": str(executable), "bootUUID": boot,
+                 "timestamp": f"1970-01-01 00:00:00.{event_time:06d}+0000",
+                 "eventMessage": REVOCATION_PREFIX + json.dumps(native), "formatString": "private fixture data"}
         return json.dumps(edit_events(event, native) if edit_events else [event]).encode()
 
     identity = {key: sample[key] for key in (*APP_FIELDS, "outer_app", "identifier", "pid", "process_start",
                 "kernel_cdhash", "service_label", "architecture", "executable_locator", "provenance",
                 "executable_sha256", "packaged_executable_sha256", "mac_artifact_sha256",
                 "bundle_signature_verified", "agent_signature_verified")}
-    ticks = (sample["capture_begin_ns"], sample["owner_status"]["observed_ns"],
-             sample["collector_output"]["observed_ns"] + 1, sample["owner_status_recheck"]["observed_ns"],
-             sample["capture_end_ns"])
+    ticks = [sample["capture_begin_ns"], sample["owner_status"]["observed_ns"]]
+    if stage == "codex_disabled":
+        ticks.append(sample["collector_output"]["observed_ns"] + 1)
+    ticks.extend((sample["owner_status_recheck"]["observed_ns"], sample["capture_end_ns"]))
     with (patch.multiple(sys.modules[__name__], output=tool, installed_app=lambda path: path,
                          launchd_pid=lambda: pid, process_identity=lambda _: process,
                          installed_mac_identity=lambda *_: identity, home_directory=lambda: Path("/Users/fixture"),
@@ -3682,7 +3692,7 @@ def retain_fixture_attachment_trial(directory, manifest, report, mac_samples, *,
                                 before_capture=collect_mac_phone, after_capture=collect_phone_at)
     for stage in ATTACHMENT_SEALS["codex_disabled"]:
         collect(stage)
-    final_mac_digest = collect_fixture_final_disable(directory, manifest, mac_samples["binds"][-1])
+    final_mac_digest = collect_fixture_disable(directory, manifest, mac_samples["binds"][-1])
     mac_samples["binds"][-1], _ = retained_mac_capture(directory, "codex_disabled")
     first, after, _ = phones
     report["phone"]["device"] = first["device"]
@@ -4343,7 +4353,8 @@ class TrialTests(unittest.TestCase):
                 ({"process_start": final["process_start"] + 1}, "process_start mismatch"),
                 ({"boot_session": "c" * 32}, "boot_session mismatch"),
                 ({"capture_id": mac_samples["binds"][-2]["capture_id"]}, "capture_id mismatch"),
-                ({"owner_generation": final["owner_status"]["owner_generation"] | {"revision": 4}},
+                ({"owner_generation": revocation["owner_generation"] | {
+                    "revision": revocation["owner_generation"]["revision"] + 1}},
                  "owner_generation mismatch"),
                 ({"event_unix_us": reconnect["observed_unix_us"]}, "outside the final Disable transition"),
                 ({"event_unix_us": final["capture_begin_unix_us"]}, "outside the final Disable transition"),
@@ -4381,7 +4392,7 @@ class TrialTests(unittest.TestCase):
 
                 with (self.subTest(native_log=changes), replace_fixture_evidence(final_path, None),
                       self.assertRaisesRegex(Hold, message)):
-                    collect_fixture_final_disable(directory, manifest, final, edit_events=edit_events)
+                    collect_fixture_disable(directory, manifest, final, edit_events=edit_events)
 
             lingering = deepcopy(final)
             enabled = mac_samples["binds"][-2]
@@ -4402,7 +4413,7 @@ class TrialTests(unittest.TestCase):
                 (advanced, "owner_generation mismatch", "owner_generation mismatch"),
             ):
                 with replace_fixture_evidence(final_path, None), self.assertRaisesRegex(Hold, collector_message):
-                    collect_fixture_final_disable(directory, manifest, sample)
+                    collect_fixture_disable(directory, manifest, sample)
                 samples = deepcopy(mac_samples)
                 samples["binds"][-1] = sample
                 replacement = json.dumps(sample).encode()
@@ -4449,7 +4460,7 @@ class TrialTests(unittest.TestCase):
                 unrelated = {**receipt, "endpoint": "192.168.42.8:49154"}
                 reused[key]["sockets"] = [tcp(unrelated, change={"generation": "f" * 16})]
             with replace_fixture_evidence(final_path, None):
-                digest = collect_fixture_final_disable(directory, manifest, reused)
+                digest = collect_fixture_disable(directory, manifest, reused)
                 self.assertNotIn(FIXTURE_PHONE_ADDRESS.encode(), final_path.read_bytes())
                 healthy = load(final_path)
                 for key in sample_keys:
@@ -4473,7 +4484,7 @@ class TrialTests(unittest.TestCase):
                         with self.subTest(stage=stage, sample=key, case=label):
                             with replace_fixture_evidence(final_path, None):
                                 with self.assertRaisesRegex(Hold, expected):
-                                    collect_fixture_final_disable(directory, manifest, sample)
+                                    collect_fixture_disable(directory, manifest, sample)
                                 self.assertNotIn(FIXTURE_PHONE_ADDRESS.encode(), final_path.read_bytes())
                                 failed = load(final_path)
                                 self.assertEqual(failed[key], sample[key])
@@ -4490,7 +4501,7 @@ class TrialTests(unittest.TestCase):
                     with (self.subTest(stage=stage, missing_receipt=replacement is None),
                           replace_fixture_evidence(path, replacement)):
                         with replace_fixture_evidence(final_path, None), self.assertRaisesRegex(Hold, message):
-                            collect_fixture_final_disable(directory, manifest, final)
+                            collect_fixture_disable(directory, manifest, final)
                         with self.assertRaisesRegex(Hold, message):
                             grade()
 
@@ -4510,6 +4521,59 @@ class TrialTests(unittest.TestCase):
                 with (self.subTest(legacy_tcp_field=key), replace_fixture_evidence(final_path, data),
                       self.assertRaisesRegex(Hold, "Invalid retained TCP observation fields")):
                     grade(sample, hashlib.sha256(data).hexdigest())
+
+    def test_claude_disable_requires_native_listener_closure(self):
+        with tempfile.TemporaryDirectory(prefix="w4-claude-closure-") as scratch:
+            root = Path(scratch).resolve()
+            artifact = root / "mac.zip"
+            artifact.write_bytes(b"fixture Mac candidate")
+            manifest, report, mac_samples = evidence_fixture(artifact)
+            trial = root / "trial"
+            retain_fixture_attachment_trial(trial, manifest, report, mac_samples)
+            directory = root / "captures"
+            directory.mkdir(mode=0o700)
+            stage = "claude_disabled"
+            for name in MAC_CAPTURE_ORDER[:MAC_CAPTURE_ORDER.index(stage)]:
+                shutil.copy2(mac_capture_path(trial, name), directory)
+            shutil.copy2(attachment_path(trial, "claude_resumed"), directory)
+            path = mac_capture_path(directory, stage)
+            sample = load(mac_capture_path(trial, stage))
+            status_keys = ("owner_status", "owner_status_recheck")
+            closure = sample["owner_status"]["listener_closure"]
+
+            collect_fixture_disable(directory, manifest, sample)
+            validate_mac_capture_chain(retained_mac_prefix(directory), manifest["mac"])
+
+            retried = deepcopy(sample)
+            for key in status_keys:
+                retried[key]["owner_generation"]["revision"] += 1
+            with replace_fixture_evidence(path, None):
+                collect_fixture_disable(directory, manifest, retried)
+                retained = load(path)
+                for key in status_keys:
+                    self.assertEqual(retained[key]["listener_closure"], closure)
+                    self.assertEqual(retained[key]["owner_generation"], retried[key]["owner_generation"])
+                validate_mac_capture_chain(retained_mac_prefix(directory), manifest["mac"])
+
+            interface_lost = deepcopy(retried)
+            crossed = deepcopy(retried)
+            changed = deepcopy(retried)
+            for key in status_keys:
+                del interface_lost[key]["listener_closure"]
+                crossed[key]["listener_closure"] = deepcopy(mac_samples["binds"][-1][key]["listener_closure"])
+            changed["owner_status_recheck"]["listener_closure"]["closed_generation"]["revision"] += 1
+            for name, invalid, message in (
+                ("interface loss followed by Disable", interface_lost, "Missing listener_closure"),
+                ("different listener", crossed, "does not match the enabled Claude listener generation"),
+                ("changed witness", changed, "Listener closure changed during capture"),
+            ):
+                with self.subTest(case=name):
+                    with replace_fixture_evidence(path, None), self.assertRaisesRegex(Hold, message):
+                        collect_fixture_disable(directory, manifest, invalid)
+                    with replace_fixture_evidence(path, None):
+                        write_private(path, invalid)
+                        with self.assertRaisesRegex(Hold, message):
+                            validate_mac_capture_chain(retained_mac_prefix(directory), manifest["mac"])
 
     def test_listener_closure_identity_after_disable_retry(self):
         with tempfile.TemporaryDirectory(prefix="w4-listener-closure-") as scratch:
@@ -4534,7 +4598,7 @@ class TrialTests(unittest.TestCase):
                                   final_mac_capture_digest=digest, **lifecycle)
 
             with replace_fixture_evidence(final_path, None):
-                digest = collect_fixture_final_disable(directory, manifest, retried)
+                digest = collect_fixture_disable(directory, manifest, retried)
                 retained = load(final_path)
                 self.assertEqual(retained["revocation"], retried["revocation"])
                 for key in status_keys:
@@ -4573,7 +4637,7 @@ class TrialTests(unittest.TestCase):
             ):
                 with self.subTest(case=name):
                     with replace_fixture_evidence(final_path, None), self.assertRaisesRegex(Hold, collector_message):
-                        collect_fixture_final_disable(directory, manifest, sample)
+                        collect_fixture_disable(directory, manifest, sample)
                     data = json.dumps(sample).encode()
                     with replace_fixture_evidence(final_path, data), self.assertRaisesRegex(Hold, grader_message):
                         grade(sample, hashlib.sha256(data).hexdigest())
