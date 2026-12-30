@@ -657,7 +657,7 @@ pub mod wifi {
                 let deadline = Instant::now() + CONNECT_TIMEOUT;
                 let identity = timeout_at(
                     deadline,
-                    ios_keys::access(running.clone(), deadline, move || {
+                    keychain_access(running.clone(), deadline, move || {
                         if reset_pin {
                             ios_keys::clear_host_pin()?;
                         }
@@ -679,12 +679,12 @@ pub mod wifi {
                     task,
                     pinned_only,
                     move |host, deadline| {
-                        ios_keys::access(checking, deadline, move || {
+                        keychain_access(checking, deadline, move || {
                             host_pin_status(&AppleKeyStore::new(), &host)
                         })
                     },
                     move |host, deadline| {
-                        ios_keys::access(running, deadline, move || {
+                        keychain_access(running, deadline, move || {
                             store_host_pin(&AppleKeyStore::new(), &host)
                         })
                     },
@@ -1585,16 +1585,36 @@ pub mod wifi {
         }
     }
 
+    #[cfg(any(target_os = "ios", test))]
+    async fn keychain_access<T: Send + 'static>(
+        renderer: RendererLifetime,
+        deadline: Instant,
+        operation: impl FnOnce() -> Result<T, KeyStoreError> + Send + 'static,
+    ) -> Result<T, KeyStoreError> {
+        static SLOT: Semaphore = Semaphore::const_new(1);
+        let slot = SLOT
+            .acquire()
+            .await
+            .map_err(|_| KeyStoreError::Unavailable)?;
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            if !renderer.is_live() || Instant::now() >= deadline {
+                return Err(KeyStoreError::Unavailable);
+            }
+            operation()
+        })
+        .await
+        .map_err(|_| KeyStoreError::Unavailable)?
+    }
+
     #[cfg(target_os = "ios")]
     mod ios_keys {
-        use super::{Instant, KeyStoreError, RendererLifetime};
+        use super::KeyStoreError;
         use std::{
             ffi::{c_char, c_void},
             ptr,
-            sync::Mutex,
         };
 
-        static KEYCHAIN: Mutex<()> = Mutex::new(());
         type CfRef = *const c_void;
 
         #[link(name = "Security", kind = "framework")]
@@ -1645,23 +1665,6 @@ pub mod wifi {
             fn drop(&mut self) {
                 unsafe { CFRelease(self.0) };
             }
-        }
-
-        pub(super) async fn access<T: Send + 'static>(
-            renderer: RendererLifetime,
-            deadline: Instant,
-            operation: impl FnOnce() -> Result<T, KeyStoreError> + Send + 'static,
-        ) -> Result<T, KeyStoreError> {
-            tokio::task::spawn_blocking(move || {
-                let _guard = KEYCHAIN.lock().map_err(|_| KeyStoreError::Unavailable)?;
-                // @invariant: A blocking job can acquire the Keychain lock after its caller times out.
-                if !renderer.is_live() || Instant::now() >= deadline {
-                    return Err(KeyStoreError::Unavailable);
-                }
-                operation()
-            })
-            .await
-            .map_err(|_| KeyStoreError::Unavailable)?
         }
 
         pub(super) fn clear_host_pin() -> Result<(), KeyStoreError> {
@@ -1736,6 +1739,45 @@ pub mod wifi {
             fn add(&self, _: Slot, _: &KeyValue) -> Result<Add, KeyStoreError> {
                 panic!("fixture identities are preloaded")
             }
+        }
+
+        #[test]
+        fn timed_out_keychain_retries_leave_the_blocking_pool_available() {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .max_blocking_threads(2)
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let (started, running) = oneshot::channel();
+                    let (release, stalled) = std::sync::mpsc::channel();
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let first = tokio::spawn(timeout_at(
+                        deadline,
+                        keychain_access(RendererLifetime::new(), deadline, move || {
+                            started.send(()).map_err(|_| KeyStoreError::Unavailable)?;
+                            stalled.recv().map_err(|_| KeyStoreError::Unavailable)
+                        }),
+                    ));
+                    running.await.unwrap();
+                    assert!(first.await.unwrap().is_err());
+
+                    for _ in 0..3 {
+                        let deadline = Instant::now() + Duration::from_millis(20);
+                        let retry = keychain_access(RendererLifetime::new(), deadline, || Ok(()));
+                        assert!(timeout_at(deadline, retry).await.is_err());
+                    }
+
+                    timeout(Duration::from_secs(1), tokio::task::spawn_blocking(|| ()))
+                        .await
+                        .expect("a Keychain retry occupied the spare blocking thread")
+                        .unwrap();
+                    release.send(()).unwrap();
+
+                    let deadline = Instant::now() + Duration::from_secs(1);
+                    let fresh = keychain_access(RendererLifetime::new(), deadline, || Ok(42));
+                    assert_eq!(timeout_at(deadline, fresh).await.unwrap(), Ok(42));
+                });
         }
 
         #[tokio::test(start_paused = true)]
