@@ -2128,9 +2128,7 @@ pub(crate) mod tests {
         let mut reader = rusqlite::Connection::open(&catalog.db_path).unwrap();
         let read = reader.transaction().unwrap();
         assert_eq!(wifi_peers::active(&read).unwrap(), Some(device_id));
-        let active = supervisor.active.as_mut().unwrap();
-        active.revalidate_at = Instant::now() + REVALIDATE_INTERVAL / 2;
-        let connections = &mut active.connections;
+        let connections = &mut supervisor.active.as_mut().unwrap().connections;
         let control = connections.control.clone();
         let (view, view_retired) = oneshot::channel::<()>();
         connections.tasks.spawn(async move {
@@ -2149,12 +2147,15 @@ pub(crate) mod tests {
                 .unwrap()
                 .unwrap();
             interface_lost.set(true);
-            assert!(
-                tokio::time::timeout(REVALIDATE_INTERVAL + Duration::from_secs(1), view_retired)
-                    .await
-                    .expect("View retired while the commit was blocked")
-                    .is_err()
-            );
+            tokio::time::timeout(Duration::from_secs(1), async {
+                let status = requests.submit(WifiOwnerRequest::Status {}).await.unwrap();
+                let status = status.await.unwrap().wifi_owner;
+                assert_eq!(status.endpoint, None);
+                assert_eq!(status.issue, Some(WifiListenerIssue::InterfaceLost));
+                assert!(view_retired.await.is_err());
+            })
+            .await
+            .expect("listener and View retired while the commit was blocked");
             assert!(!control.listening.load(Ordering::Acquire));
             assert!(matches!(
                 result.try_recv(),
@@ -2171,7 +2172,8 @@ pub(crate) mod tests {
             assert_eq!(reply.endpoint, None);
             assert_eq!(reply.issue, Some(WifiListenerIssue::InterfaceLost));
             assert_eq!(reply.paired_phone, None);
-            assert!(reply.pairing_unconfirmed);
+            assert!(!reply.pairing_unconfirmed);
+            assert!(reply.pairing_catalog_confirmed);
             drop(requests);
         };
         tokio::join!(
