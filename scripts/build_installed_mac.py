@@ -328,9 +328,18 @@ def test_ordinary_build(app, directory):
     (directory / "config").mkdir()
     shutil.copy2(resources / "tmux.conf", directory / "config/tmux.conf")
 
+    stage_resources = stage
+    staged_overlays = []
+
+    def record_overlay(scratch, helper, config):
+        overlay = stage_resources(scratch, helper, config)
+        staged_overlays.append(overlay)
+        return overlay
+
     review_env = {"RS_W4_REVIEW_STAMP": "inherited stamp", "RS_W4_HELPER_REQUIREMENT": "inherited requirement"}
     with (patch(__name__ + ".ROOT", directory), patch.object(sys, "platform", "darwin"),
           patch.dict(os.environ, review_env), patch.object(subprocess, "run") as run,
+          patch(__name__ + ".stage", side_effect=record_overlay) as staging,
           patch("builtins.print") as output):
         try:
             build(reviewed={})
@@ -347,8 +356,14 @@ def test_ordinary_build(app, directory):
         assert cargo.args[0] == [
             "cargo", "build", "--locked", "--release", "-p", "remote-sessions-host", "--bin", "host-agent",
         ]
-        assert bundler.args[0][:8] == ["npm", "run", "tauri", "--", "build", "--bundles", "app", "--config"]
+        overlay, = staged_overlays
+        staging.assert_called_once_with(overlay.parent, target / "release/host-agent", directory / "config/tmux.conf")
+        assert overlay.parent.parent == directory / ".cache/installed-mac"
+        assert bundler.args[0] == [
+            "npm", "run", "tauri", "--", "build", "--bundles", "app", "--config", str(overlay), "--", "--locked",
+        ]
         for invocation in (cargo, bundler):
+            assert invocation.kwargs["cwd"] == directory
             env = invocation.kwargs["env"]
             assert env["CARGO_TARGET_DIR"] == str(target)
             assert review_env.keys().isdisjoint(env)
