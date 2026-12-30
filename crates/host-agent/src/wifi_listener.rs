@@ -2617,17 +2617,25 @@ pub(crate) mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn w4_owner_disable_ingress_saturation_retires_wifi() {
+        exercise_disable_ingress_loss(DisableIngressLoss::Saturation).await;
+    }
+
+    #[cfg(target_os = "macos")]
     #[derive(Debug)]
     enum DisableIngressLoss {
         AcceptFailure,
         Unlink,
         Replace,
+        Saturation,
     }
 
     #[cfg(target_os = "macos")]
     async fn exercise_disable_ingress_loss(loss: DisableIngressLoss) {
         use crate::{
-            AgentLock, LOCAL_REQUEST_SLOTS, RESPONSE_LIMIT, WIFI_DISABLE_SOCKET, connect_agent,
+            AgentLock, LOCAL_REQUEST_SLOTS, RESPONSE_LIMIT, WIFI_DISABLE_REQUEST_SLOTS,
+            WIFI_DISABLE_SOCKET, connect_agent, connect_agent_socket,
             installed::file_identity,
             model::{Request, Response},
             read_frame, request,
@@ -2701,6 +2709,7 @@ pub(crate) mod tests {
             }
 
             let disable_path = directory.join(WIFI_DISABLE_SOCKET);
+            let mut partial_disable = Vec::new();
             let replacement = match loss {
                 DisableIngressLoss::AcceptFailure => {
                     fail.unwrap().send(()).unwrap();
@@ -2716,6 +2725,29 @@ pub(crate) mod tests {
                     fs::set_permissions(&disable_path, fs::Permissions::from_mode(0o600)).unwrap();
                     let identity = file_identity(&fs::symlink_metadata(&disable_path).unwrap());
                     Some((replacement, identity))
+                }
+                DisableIngressLoss::Saturation => {
+                    let revision = fixture.handle.disable_revision();
+                    for _ in 0..WIFI_DISABLE_REQUEST_SLOTS {
+                        let mut stream = connect_agent_socket(&directory, WIFI_DISABLE_SOCKET)
+                            .await
+                            .unwrap();
+                        stream
+                            .write_all(br#"{"wifi_owner":{"op":"disable"}}"#)
+                            .await
+                            .unwrap();
+                        partial_disable.push(stream);
+                    }
+                    let disable =
+                        wifi_owner_request(&directory, WifiOwnerRequest::Disable {}, None);
+                    assert!(
+                        timeout(Duration::from_secs(2), disable)
+                            .await
+                            .expect("Disable must settle before incomplete frames time out")
+                            .is_err()
+                    );
+                    assert_eq!(fixture.handle.disable_revision(), revision + 1);
+                    None
                 }
             };
             for mut stream in [revoke, queued] {
@@ -2742,6 +2774,7 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(status.endpoint, None);
             assert_eq!(status.issue, Some(WifiListenerIssue::ListenerFailed));
+            assert_eq!(status.listener_closure, None);
             assert_eq!(
                 status.owner_generation,
                 WifiOwnerGeneration {
@@ -2764,6 +2797,7 @@ pub(crate) mod tests {
                     ..
                 }
             ));
+            drop(partial_disable);
             release.send(()).unwrap();
             while catalog.lane.fixture_queue_full() {
                 yield_now().await;
@@ -2881,9 +2915,21 @@ pub(crate) mod tests {
                 assert_closed_without_reply(excess).await;
             }
 
-            let disabled = wifi_owner_request(&directory, WifiOwnerRequest::Disable {}, None)
-                .await
-                .unwrap();
+            let mut partial_disable = Vec::new();
+            for frame in [b"{".as_slice(), br#"{"wifi_owner":{"op":"disable"}}"#] {
+                let mut stream = connect_agent_socket(&directory, WIFI_DISABLE_SOCKET)
+                    .await
+                    .unwrap();
+                stream.write_all(frame).await.unwrap();
+                partial_disable.push(stream);
+            }
+            let disabled = timeout(
+                Duration::from_secs(2),
+                wifi_owner_request(&directory, WifiOwnerRequest::Disable {}, None),
+            )
+            .await
+            .expect("Disable must settle before incomplete frames time out")
+            .unwrap();
             assert_eq!(disabled.endpoint, None);
             assert_eq!(disabled.issue, None);
             assert_eq!(
@@ -2894,6 +2940,19 @@ pub(crate) mod tests {
                 }
             );
             assert_eq!(fixture.observations.borrow().closes, ["listener"]);
+            assert_eq!(
+                disabled.listener_closure,
+                Some(ListenerClosure {
+                    listener_generation: opened.owner_generation,
+                    closed_generation: disabled.owner_generation,
+                })
+            );
+            for stream in partial_disable {
+                assert_eq!(
+                    stream.try_read(&mut [0]).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+            }
             assert!(catalog.pairing.status().handle.is_none());
             assert_eq!(phone.next_pairing_message().await, Err(WireError::Closed));
             assert!(catalog.lane.fixture_queue_full());

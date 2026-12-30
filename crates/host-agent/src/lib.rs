@@ -5032,6 +5032,10 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCAL_REQUEST_SLOTS: usize = 16;
 #[cfg(target_os = "macos")]
 const WIFI_DISABLE_SOCKET: &str = "wifi.sock";
+#[cfg(target_os = "macos")]
+const WIFI_DISABLE_REQUEST_SLOTS: usize = 4;
+#[cfg(target_os = "macos")]
+const WIFI_DISABLE_SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub fn validate_directory(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path).context("create a private state directory first")?;
@@ -6963,6 +6967,7 @@ impl WifiDisableSocket {
         owner: &wifi_listener::OwnerHandle,
         #[cfg(test)] mut fail_accept: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> std::io::Error {
+        let mut jobs = JoinSet::new();
         loop {
             let accept = self.listener.accept();
             #[cfg(test)]
@@ -6977,28 +6982,56 @@ impl WifiDisableSocket {
                     accept.await
                 }
             };
-            let (mut stream, _) = match accept.await {
-                Ok(connection) => connection,
-                Err(error) => return error,
+            let (stream, _) = tokio::select! {
+                biased;
+                Some(result) = jobs.join_next() => {
+                    match result {
+                        Ok(Ok(())) => continue,
+                        Ok(Err(error)) => return error,
+                        Err(error) => return std::io::Error::other(error),
+                    }
+                }
+                result = accept => match result {
+                    Ok(connection) => connection,
+                    Err(error) => return error,
+                },
             };
             if !is_same_uid(&stream) {
                 continue;
             }
-            let Ok(bytes) = read_frame(&mut stream, REQUEST_LIMIT).await else {
-                continue;
-            };
-            let Ok(
-                request @ wifi_listener::OwnerRequestEnvelope {
-                    wifi_owner: WifiOwnerRequest::Disable {},
-                    ..
-                },
-            ) = serde_json::from_slice(&bytes)
-            else {
-                continue;
-            };
-            let result = owner.call(request, owner.disable_revision()).await;
-            write_local_reply(&mut stream, result).await;
+            if jobs.len() >= WIFI_DISABLE_REQUEST_SLOTS {
+                owner.lose_disable_ingress();
+                return std::io::Error::other("Wi-Fi Disable ingress is saturated");
+            }
+            jobs.spawn(Self::respond(stream, owner.clone()));
         }
+    }
+
+    async fn respond(
+        mut stream: UnixStream,
+        owner: wifi_listener::OwnerHandle,
+    ) -> std::io::Result<()> {
+        let Ok(bytes) = read_frame(&mut stream, REQUEST_LIMIT).await else {
+            return Ok(());
+        };
+        let Ok(
+            request @ wifi_listener::OwnerRequestEnvelope {
+                wifi_owner: WifiOwnerRequest::Disable {},
+                ..
+            },
+        ) = serde_json::from_slice(&bytes)
+        else {
+            return Ok(());
+        };
+        let deadline = tokio::time::Instant::now() + WIFI_DISABLE_SETTLEMENT_TIMEOUT;
+        let reply =
+            tokio::time::timeout_at(deadline, owner.call(request, owner.disable_revision()))
+                .await
+                .map_err(|_| std::io::Error::other("Wi-Fi Disable settlement timed out"))
+                .and_then(|result| result.map_err(std::io::Error::other))
+                .inspect_err(|_| owner.lose_disable_ingress())?;
+        let _ = tokio::time::timeout_at(deadline, write_local_reply(&mut stream, Ok(reply))).await;
+        Ok(())
     }
 }
 
