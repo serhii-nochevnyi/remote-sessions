@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "macos", test))]
+use crate::wifi_observer::GridProducer;
 use crate::{
     StopGuard,
     catalog::{
@@ -17,7 +19,6 @@ use crate::{
     product_launch::{
         LAUNCH_COMMAND, LaunchGuard, NONCE_ENV, TICKET_ENV, read_setup_fault, workspace_locator,
     },
-    wifi_observer::GridProducer,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -122,16 +123,19 @@ pub(crate) struct WriterAdmission<'a> {
     pub observer: WifiWriterAttachment<'a>,
     pub revalidate_attachment: Box<dyn FnOnce() -> Result<()> + Send + 'a>,
     pub probe_submission: Box<dyn FnOnce() -> Result<WriterSubmissionProbe> + Send + 'a>,
+    #[cfg(any(target_os = "macos", test))]
     pub producer: &'a Mutex<GridProducer>,
 }
 
 #[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code))]
 pub(crate) enum WriterSubmissionProbe {
+    #[cfg(any(target_os = "macos", test))]
     Ready,
     FenceRead,
 }
 
 struct WriterSubmissionGuard<'a> {
+    #[cfg(any(target_os = "macos", test))]
     _producer: MutexGuard<'a, GridProducer>,
     _submission: MutexGuard<'a, ()>,
 }
@@ -143,20 +147,28 @@ impl<'a> WriterAdmission<'a> {
             observer,
             revalidate_attachment,
             probe_submission,
+            #[cfg(any(target_os = "macos", test))]
             producer,
         } = self;
         // @contract: EOF during revalidation requires a second read fence before submission.
-        let producer = revalidate_attachment()
+        let probe = revalidate_attachment()
             .and_then(|()| probe_submission())
-            .and_then(|probe| match probe {
-                WriterSubmissionProbe::Ready => GridProducer::lock_live(producer).map(Some),
-                WriterSubmissionProbe::FenceRead => Ok(None),
-            })
             .inspect_err(|_| observer.retire())?;
-        Ok(producer.map(|producer| WriterSubmissionGuard {
-            _producer: producer,
-            _submission: submission,
-        }))
+        match probe {
+            #[cfg(any(target_os = "macos", test))]
+            WriterSubmissionProbe::Ready => {
+                let producer =
+                    GridProducer::lock_live(producer).inspect_err(|_| observer.retire())?;
+                Ok(Some(WriterSubmissionGuard {
+                    _producer: producer,
+                    _submission: submission,
+                }))
+            }
+            WriterSubmissionProbe::FenceRead => {
+                drop(submission);
+                Ok(None)
+            }
+        }
     }
 }
 
