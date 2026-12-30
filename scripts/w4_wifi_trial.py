@@ -45,6 +45,7 @@ else:
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE_KIT = Path("/Library/RemoteSessionsW4ReleaseKit")
+BUILD_NUMBER_LEDGER = Path("Library/Application Support/Remote Sessions W4 Release/iphone-build-numbers")
 REPO = "serhii-nochevnyi/remote-sessions"
 EPIC = "feat/direct-wi-fi-session-trial"
 W3_EPIC = "feat/reliable-local-mac-product-release-clean"
@@ -678,24 +679,35 @@ class ReleaseSource:
         self.verify()
 
 
-def reserve_build_number(ledger):
-    """One durable ledger for this bundle across all release staging runs."""
-    path = ledger / "iphone-build-numbers"
-    with os.fdopen(os.open(path, os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600), "r+") as stream:
+def reserve_build_number(path, expected_digest):
+    require(path.parent.is_dir() and not path.parent.is_symlink(), "Missing or invalid build number ledger directory")
+    path = private_directory(path.parent) / path.name
+    try:
+        descriptor = os.open(path, os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDWR)
+    except OSError as error:
+        raise Hold("Cannot open the retained build number ledger") from error
+    with os.fdopen(descriptor, "r+b") as stream:
         metadata = os.fstat(stream.fileno())
-        require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.geteuid()
-                and stat.S_IMODE(metadata.st_mode) == 0o600 and metadata.st_nlink == 1,
+        require(single_regular_file(metadata) and metadata.st_uid == os.geteuid()
+                and stat.S_IMODE(metadata.st_mode) == 0o600,
                 "Invalid exclusive build number ledger")
         fcntl.flock(stream, fcntl.LOCK_EX)
-        entries = stream.read().splitlines()
-        require(all(entry == str(index) for index, entry in enumerate(entries, start=1)),
+        require(os.path.samestat(path.lstat(), os.fstat(stream.fileno())), "Build number ledger was replaced")
+        data = stream.read()
+        digest = hashlib.sha256(data)
+        match_hash(digest.hexdigest(), expected_digest, 32, "Retained build number ledger SHA-256")
+        entries = data.split(b"\n")
+        require(entries.pop() == b"" and all(entry == str(index).encode("ascii")
+                                             for index, entry in enumerate(entries, start=1)),
                 "Damaged build number ledger")
         number = len(entries) + 1
         require(number < 90000000, "Build number ledger exhausted")
-        stream.write(f"{number}\n")
+        entry = f"{number}\n".encode("ascii")
+        stream.write(entry)
         stream.flush()
         os.fsync(stream.fileno())
-    return f"{1000 + number // 10000}.{number // 100 % 100}.{number % 100}"
+        digest.update(entry)
+    return f"{1000 + number // 10000}.{number // 100 % 100}.{number % 100}", digest.hexdigest()
 
 
 def build_swift(source, scratch, name, settings=None, *, mode=None, inputs=None):
@@ -1108,12 +1120,11 @@ def stage_release(args):
     team = string(args.team, "release team", r"[A-Z0-9]{10}")
     verifier_install_sha256 = hexadecimal(args.expected_verifier_install_sha256, 32,
                                           "release-authorized verifier installation SHA-256").hex()
+    expected_ledger_digest = hexadecimal(args.expected_build_number_ledger_sha256, 32,
+                                         "release-authorized build number ledger SHA-256").hex()
     positive(args.reviewer_id, "authorized independent reviewer user ID")
     staging = private_directory(args.staging_dir)
-    ledger = home_directory() / "Library/Application Support/Remote Sessions W4 Release"
-    ledger.mkdir(mode=0o700, exist_ok=True)
-    require(not ledger.is_symlink(), "Invalid release build number ledger path")
-    ledger = private_directory(ledger)
+    ledger = home_directory() / BUILD_NUMBER_LEDGER
     worktree = args.release_worktree.resolve(strict=True)
     require(staging != worktree and worktree not in staging.parents,
             "Use a private staging directory outside the candidate checkout")
@@ -1132,6 +1143,7 @@ def stage_release(args):
 
         release_source = None
         build = None
+        ledger_digest = None
         custody = {}
         settings = {"source": source, "review": None, "team": team, "reviewer_id": args.reviewer_id,
                     "worktree": str(worktree), "graph": str(graph), "tools": tool_digests,
@@ -1150,9 +1162,11 @@ def stage_release(args):
             return authorize_live_review(authority, settings)
 
         def prepare_preflight(review):
-            nonlocal release_source, build
+            nonlocal release_source, build, ledger_digest
             release_source = ReleaseSource(scratch, archive, review["archive_sha256"])
-            build = reserve_build_number(ledger)
+            build, ledger_digest = reserve_build_number(ledger, expected_ledger_digest)
+            print(f"W4_RESERVED_IPHONE_BUILD_NUMBER={build}", flush=True)
+            print(f"W4_IPHONE_BUILD_NUMBER_LEDGER_SHA256={ledger_digest}", flush=True)
             release_source.configure_phone(build, team)
             preflight_tools = release_source.outputs.with_name("W4Verifier")
             shutil.copytree(tools, preflight_tools)
@@ -1249,6 +1263,7 @@ def stage_release(args):
             "outer_app": mac["outer_app"],
             "candidate_binding_sha256": mac["candidate_binding_sha256"],
             "verifier_install_sha256": verifier_install_sha256,
+            "iphone_build_number_reservation": {"bundle_version": build, "ledger_sha256": ledger_digest},
             "live_review_authorization": authorization,
             "source_custody": {"archive_sha256": release_source.archive_sha256,
                                "ios_config_sha256": release_source.phone_config_sha256, **custody},
@@ -3512,9 +3527,12 @@ def self_test():
         assert not rejected.exists(), "Expectations were derived from an unauthenticated verifier manifest"
 
     with tempfile.TemporaryDirectory(prefix="w4-build-ledger-test-") as directory:
-        first = reserve_build_number(Path(directory))
-        second = reserve_build_number(Path(directory))
-        assert first != second
+        ledger = Path(directory) / BUILD_NUMBER_LEDGER.name
+        ledger.touch(mode=0o600)
+        first, digest = reserve_build_number(ledger, hashlib.sha256(b"").hexdigest())
+        second, digest = reserve_build_number(ledger, digest)
+        assert (first, second) == ("1000.0.1", "1000.0.2")
+        assert ledger.read_bytes() == b"1\n2\n" and digest == sha256(ledger)
     with tempfile.TemporaryDirectory(prefix="w4-baseline-test-") as directory:
         root = Path(directory)
         build_path = root / "build.json"
@@ -5869,13 +5887,14 @@ class TrialTests(unittest.TestCase):
         archive_sha256 = hashlib.sha256(archive).hexdigest()
         source, review = ({**item, "archive_sha256": archive_sha256} for item in staging_fixture())
         authorization = authorization_fixture(review, int(time.time()) + 600)
-        team, version = "TEAMID0001", "1000.0.1"
+        team = "TEAMID0001"
         signatures = {
             name: {"identifier": identifier, "team": team, "cdhash": "1" * 40}
             for name, identifier in (("w4-review-helper", HELPER), ("host-agent", AGENT), ("Phone.app", BUNDLE))
         }
         cases = (
             (None, None, [HELPER, AGENT, APP, "iOS"]),
+            ("fresh IPA in replacement environment", None, [HELPER, AGENT, APP, "iOS"]),
             ("preflight tool after verification", "Build input custody changed", []),
             ("helper source", "Staged source changed", []),
             ("helper source deletion", r"Staged source missing: scripts/w4_review_helper\.swift", []),
@@ -5906,8 +5925,22 @@ class TrialTests(unittest.TestCase):
                 staging = root / "staging"
                 kit = root / "kit"
                 tools = kit / "W4Verifier"
-                for directory in (worktree, staging, root / "Library/Application Support"):
+                ledger = root / BUILD_NUMBER_LEDGER
+                for directory in (worktree, staging, ledger.parent):
                     directory.mkdir(mode=0o700, parents=True)
+                ledger.touch(mode=0o600)
+                expected_ledger_digest = hashlib.sha256(b"").hexdigest()
+                previous_entries = b""
+                version = "1000.0.1"
+                if mutation == "fresh IPA in replacement environment":
+                    original = root / "original-home" / BUILD_NUMBER_LEDGER
+                    original.parent.mkdir(mode=0o700, parents=True)
+                    original.touch(mode=0o600)
+                    first, expected_ledger_digest = reserve_build_number(original, expected_ledger_digest)
+                    self.assertEqual(first, "1000.0.1")
+                    previous_entries = original.read_bytes()
+                    ledger.write_bytes(previous_entries)
+                    version = "1000.0.2"
                 tool_digests = {}
                 for name in ("bin/gh", "bin/node", "scripts/gate-trailer.cjs", "scripts/phase-code-review.cjs"):
                     path = tools / name
@@ -5917,6 +5950,7 @@ class TrialTests(unittest.TestCase):
                 args = argparse.Namespace(
                     release_worktree=worktree, staging_dir=staging, team=team, reviewer_id=authorization["reviewer_id"],
                     expected_verifier_install_sha256="0" * 64, mac_signing_identity="fixture identity",
+                    expected_build_number_ledger_sha256=expected_ledger_digest,
                     w3_evidence=None, w3_evidence_sha256=None, w3_build_record=None,
                 )
                 w3 = {"revision": "1" * 40, "tree": "2" * 40, "producer_sha256": "3" * 64, "evidence_sha256": "4" * 64}
@@ -6154,12 +6188,16 @@ class TrialTests(unittest.TestCase):
                                      sign_info=lambda path: signatures[path.name],
                                      bundle_identity=lambda *_args, **_kwargs: {
                                          "bundle_id": BUNDLE, "bundle_version": version, "executable": "Phone"}),
-                      patch("builtins.print")):
+                      patch("builtins.print") as staging_output):
                     if hold:
                         with self.assertRaisesRegex(Hold, hold):
                             stage_release(args)
                     else:
                         stage_release(args)
+                entry = b"2\n" if previous_entries else b"1\n"
+                self.assertEqual(ledger.read_bytes(), previous_entries + entry)
+                staging_output.assert_any_call(f"W4_RESERVED_IPHONE_BUILD_NUMBER={version}", flush=True)
+                staging_output.assert_any_call(f"W4_IPHONE_BUILD_NUMBER_LEDGER_SHA256={sha256(ledger)}", flush=True)
                 if mutation == "preflight tool after verification":
                     self.assertEqual(compiled, ["preflight"])
                     self.assertEqual(preflight_runs, [review])
@@ -6175,6 +6213,10 @@ class TrialTests(unittest.TestCase):
                     self.assertFalse(candidate.exists())
                 else:
                     record = load(candidate / "release-record.json")
+                    self.assertEqual(record["iphone_build_number_reservation"],
+                                     {"bundle_version": version, "ledger_sha256": sha256(ledger)})
+                    self.assertEqual(load(candidate / "candidate.json")["phone"]["bundle_version"], version)
+                    self.assertEqual((candidate / "phone.ipa").read_bytes(), b"fixture IPA")
                     self.assertEqual(record["live_review_authorization"], authorization)
                     self.assertEqual(record["source_custody"]["archive_sha256"], archive_sha256)
                     self.assertEqual((candidate / "source.tar").read_bytes(), archive)
@@ -6186,6 +6228,32 @@ class TrialTests(unittest.TestCase):
                     for field_name in ("frontend_sha256", "mac_bundle_inputs_sha256", "ios_generated_project_sha256",
                                        "ios_signing_project_sha256", "ios_export_options_sha256", "ios_archive_sha256"):
                         hexadecimal(record["source_custody"][field_name], 32, field_name)
+
+    def test_build_number_retry_requires_retained_ledger(self):
+        with tempfile.TemporaryDirectory(prefix="w4-allocator-retry-") as directory:
+            ledger = Path(directory) / BUILD_NUMBER_LEDGER.name
+            expected = hashlib.sha256(b"1\n2\n").hexdigest()
+            with self.assertRaisesRegex(Hold, "Cannot open the retained build number ledger"):
+                reserve_build_number(ledger, expected)
+            self.assertFalse(ledger.exists())
+            ledger.touch(mode=0o600)
+            for contents in (b"", b"1\n"):
+                with self.subTest(contents=contents):
+                    ledger.write_bytes(contents)
+                    with self.assertRaisesRegex(Hold, "Retained build number ledger SHA-256 mismatch"):
+                        reserve_build_number(ledger, expected)
+                    self.assertEqual(ledger.read_bytes(), contents)
+            ledger.write_bytes(b"1\n2")
+            with self.assertRaisesRegex(Hold, "Damaged build number ledger"):
+                reserve_build_number(ledger, sha256(ledger))
+            self.assertEqual(ledger.read_bytes(), b"1\n2")
+            ledger.write_bytes(b"1\n2\n")
+            version, digest = reserve_build_number(ledger, expected)
+            self.assertEqual(version, "1000.0.3")
+            self.assertEqual(digest, sha256(ledger))
+            with self.assertRaisesRegex(Hold, "Retained build number ledger SHA-256 mismatch"):
+                reserve_build_number(ledger, expected)
+            self.assertEqual(ledger.read_bytes(), b"1\n2\n3\n")
 
     def test_release_staging(self):
         self_test()
@@ -6966,6 +7034,8 @@ def main():
     parser.add_argument("--w3-evidence-sha256")
     parser.add_argument("--w3-build-record", type=Path)
     parser.add_argument("--expected-verifier-install-sha256")
+    parser.add_argument("--expected-build-number-ledger-sha256",
+                        help="independently retained SHA-256 of the current iPhone build number ledger")
     parser.add_argument("--candidate-manifest", type=Path)
     parser.add_argument("--expected-candidate-manifest-sha256")
     parser.add_argument("--mac-candidate", type=Path)
@@ -6998,7 +7068,7 @@ def main():
         elif args.stage:
             require(all((args.staging_dir, args.release_worktree, args.team, args.reviewer_id, args.mac_signing_identity,
                          args.w3_evidence, args.w3_evidence_sha256, args.w3_build_record,
-                         args.expected_verifier_install_sha256)),
+                         args.expected_verifier_install_sha256, args.expected_build_number_ledger_sha256)),
                     "Incomplete release staging inputs")
             stage_release(args)
         else:

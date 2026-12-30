@@ -7,7 +7,7 @@ Keep the trial on HOLD until current review, the staged signatures, administrato
 - Confirm the landed Phase 3 integration commit is an ancestor of both the live integration base and the exact Phase 4 candidate head. The Phase 3 baseline includes the original installed-service proof and installed acceptance tooling. Retain the actual passing W3 installed report, its independently retained digest, and the matching build record for the tested revision and tree. The tracked W3 report can be a HOLD record. Use the installed acceptance procedure to obtain the real PASS. [Phase 3 integration](https://github.com/serhii-nochevnyi/remote-sessions/pull/190) · [Service proof](https://github.com/serhii-nochevnyi/remote-sessions/pull/184) · [Acceptance tooling](https://github.com/serhii-nochevnyi/remote-sessions/pull/189) · [Installed Mac workflow](LOCAL-DESKTOP-WORKFLOW.md)
 - Use full Xcode, the iPhoneOS SDK, the Rust arm64 iOS target, an authorized Apple signing team, its Mac signing identity, and a development provisioning profile for the selected arm64 iPhone. Confirm that `xcode-select -p` points to the approved Xcode installation, that the phone is paired to Xcode with Developer Mode, and that you recorded its model and iOS version/build. Use the release Mac's device help to confirm each devicectl flag and result field. [Apple device tooling](https://developer.apple.com/documentation/xcode/interacting-with-devices-using-the-command-line)
 - Use the authorized release account with read access to authenticated Shipyard architecture and code review records. Its canonical installation lives under `~/.codex/shipyard`. Obtain `W4_VERIFIER_INSTALL_SHA256` from the release authority's independently retained record of the approved `~/.codex/agents/.shipyard-manifest.json` bytes for this installation. The local manifest and matching verifier files alone cannot establish provenance. Provision the verifier from that pinned installation and retain it under administrator custody in the release kit. Use administrator-managed, signed standalone arm64-capable node and gh in `/usr/local/bin` with system library dependencies only. Authenticate gh to the canonical GitHub repository through its normal account configuration. The source build uses Node 24, the checked-in npm lock and the pinned Rust toolchain.
-- Use one release account and retain its private ~/Library/Application Support/Remote Sessions W4 Release/iphone-build-numbers ledger across candidates. The 1000.* build namespace is reserved for this bundle's trial. Each allocation consumes a build number, including when a later validation fails.
+- Use one active iPhone build-number allocator for this bundle across all release environments. The `1000.*` build namespace is reserved for the trial. Each reservation consumes a build number, including when staging later fails.
 - Review the locked `snow` 0.10.3 baseline and its transitive dependencies for the exact candidate. Advisory RUSTSEC-2026-0626 rules out the originally drafted 0.10.0 candidate.
 
 ~~~sh
@@ -93,6 +93,18 @@ sudo /bin/chmod -RN "$W4_RELEASE_KIT"
 
 Use private directories outside the source checkout. Keep private tool output, the release record and report there. Do not retain terminal contents, keystroke traces, provisioning profiles, private keys or credentials in the report.
 
+### Retain the iPhone build-number ledger
+
+The original allocator is the release account with the authoritative ledger at `~/Library/Application Support/Remote Sessions W4 Release/iphone-build-numbers`. Before the bundle's first trial allocation, the release authority provisions that account's private directory with mode `0700` and an empty ledger with mode `0600`. Keep both owned by the account. If the bundle already has reservations, use its existing ledger, including reservations from failed stages.
+
+The release authority keeps the current ledger digest separately from the ledger and the candidate artifacts. Before staging, obtain that digest from the authority's retained record and set `W4_EXPECTED_BUILD_NUMBER_LEDGER_SHA256`. The stager checks the ledger against the digest with the allocation lock held. A missing, rolled-back or mismatched ledger yields HOLD.
+
+As soon as a reservation succeeds, record `W4_RESERVED_IPHONE_BUILD_NUMBER` and `W4_IPHONE_BUILD_NUMBER_LEDGER_SHA256` from the staging output in the authority's record. Use that digest for the next stage even if this stage subsequently fails. If output is lost or staging is interrupted during reservation, pause staging until the authority reconciles the original ledger with the last retained reservation. Preserve every consumed number.
+
+When an installation environment needs a new IPA, stage on the original allocator with development provisioning for the selected phone, then hand off the candidate for installation. If staging must move, wait for any active staging run to finish and stop allocation on the original account. Transfer the complete current ledger byte for byte to the replacement release account's ledger path. Keep the directory private and set the receiving account's ownership and the same modes. Obtain the expected digest independently from the release authority's current record. Before enabling allocation on the replacement account, archive the original ledger privately outside its active path so only the receiving account can allocate. If the current ledger or its independently retained digest is unavailable, keep fresh staging on HOLD.
+
+### Stage the signed candidate
+
 ~~~sh
 umask 077
 W4_EVIDENCE=$(mktemp -d "${TMPDIR%/}/w4-evidence.XXXXXXXX")
@@ -116,7 +128,8 @@ W4_STAGE=$(mktemp -d "${TMPDIR%/}/w4-stage.XXXXXXXX")
     --reviewer-id "$APPROVED_REVIEWER_ID" --mac-signing-identity "$MAC_SIGNING_IDENTITY" \
     --w3-evidence "$W3_REPORT" --w3-evidence-sha256 "$W3_REPORT_SHA256" \
     --w3-build-record "$W3_BUILD_RECORD" \
-    --expected-verifier-install-sha256 "$W4_VERIFIER_INSTALL_SHA256"
+    --expected-verifier-install-sha256 "$W4_VERIFIER_INSTALL_SHA256" \
+    --expected-build-number-ledger-sha256 "$W4_EXPECTED_BUILD_NUMBER_LEDGER_SHA256"
 )
 ~~~
 
@@ -129,6 +142,8 @@ The stager seals both npm workspace dependency directories immediately after the
 A changed, missing or unexpected build input, or a failure to apply or verify its protection, results in HOLD. A moved ref, a changed review or approval, a missing or malformed authorization, or an approval too close to expiry also results in HOLD.
 
 Set `CANDIDATE` and `CANDIDATE_MANIFEST_SHA256` from the successful staging output. Independently retain the manifest digest. Keep the staged Mac artifact, signed iPhone IPA, and private `release-record.json` before installation. The release record includes `live_review_authorization` with the reviewed tuple, reviewer ID, approval ID, approval body SHA-256 and UTC expiry in Unix seconds. Its `source_custody` field records digests for the reviewed source archive, derived Tauri configuration, installed dependencies, frontend assets, Mac bundle inputs, generated iOS project, signing project, Xcode archive and export options. The stager checks the retained archive, Mac ZIP and signed iPhone IPA digests before publishing the candidate. Each stage obtains fresh authorization from the protected verifier. The signed Mac helper checks installed identity and refreshes the live review during operation.
+
+For installation on a separately provisioned Mac, hand off the complete candidate directory and communicate the independently retained manifest digest separately. The private release record's `iphone_build_number_reservation` identifies the phone bundle version and the ledger digest immediately after that reservation. Match the reserved version to the candidate manifest. Verify the archive and both signed artifacts before using the Mac app and IPA from that same candidate. Confirm the unpacked iPhone app's `CFBundleVersion` against the manifest before installing it on the selected phone. Keep the allocation ledger with the active allocator during an installation-only handoff.
 
 ~~~sh
 W4_SOURCE_CHECKOUT=$(mktemp -d "${TMPDIR%/}/w4-source.XXXXXXXX")
@@ -202,6 +217,7 @@ codesign --verify --strict "$MAC_APP/Contents/Helpers/w4-review-helper"
 codesign --verify --strict "$PHONE_APP"
 codesign --display --verbose=4 --arch arm64 "$MAC_APP/Contents/Helpers/w4-review-helper"
 codesign --display --verbose=4 --arch arm64 "$PHONE_APP"
+/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PHONE_APP/Info.plist"
 /usr/libexec/PlistBuddy -c 'Print :NSLocalNetworkUsageDescription' "$PHONE_APP/Info.plist"
 ~~~
 
@@ -426,7 +442,7 @@ For a fresh trusted trial, provision one of these environments before starting t
 - Use a replacement owner-controlled arm64 physical iPhone whose native phone identity has never been approved or revoked in this Mac's catalog. Confirm Xcode pairing, Developer Mode and development provisioning for that device, and install the matching signed candidate.
 - To reuse the same physical iPhone, use a separately provisioned disposable Mac release environment with its own login Keychain, catalog and installed service registration. Complete normal installed Setup there with fresh state. Leave the old environment's catalog and revocation intact. At the initial Claude connection, use **Re-pair** from the disconnected foreground iPhone to clear the old Mac pin and start a fresh handshake with the new Mac endpoint.
 
-For either option, recheck the release prerequisites, current review, exact signed artifacts, Mac custody and live installed service before starting. Stage a fresh approved candidate if required, including when the existing signed IPA's development provisioning does not cover the selected iPhone. Start with no active paired phone on Mac. Use one physical iPhone for all three phone captures. Carry out the Keychain-denial check before establishing trust. At the initial Claude connection, use the current displayed private IPv4 address and port and verify that inventory stays closed before approval. Compare both live fingerprints, confirm the match on iPhone, and approve only that exact pending connection on Mac. Repeat the prescribed Codex re-pair and final cleanup, revoking the exact pairing granted during this run.
+For either option, recheck the release prerequisites, current review, exact signed artifacts, Mac custody and live installed service before starting. If the existing signed IPA's development provisioning does not cover the selected iPhone or a fresh approved candidate is otherwise required, follow [Retain the iPhone build-number ledger](#retain-the-iphone-build-number-ledger) for staging and handoff. Install the matching Mac and iPhone artifacts from the resulting candidate. Start with no active paired phone on Mac. Use one physical iPhone for all three phone captures. Carry out the Keychain-denial check before establishing trust. At the initial Claude connection, use the current displayed private IPv4 address and port and verify that inventory stays closed before approval. Compare both live fingerprints, confirm the match on iPhone, and approve only that exact pending connection on Mac. Repeat the prescribed Codex re-pair and final cleanup, revoking the exact pairing granted during this run.
 
 Keep the listener off and withhold phone input on HOLD. Missing provisioning, uncertain key or catalog state, failure to obtain a fresh matching fingerprint and exact approval, and ambiguous final revocation all keep the trial on HOLD. Physical acceptance requires both installed-device journeys, the prescribed capture order, the final cleanup and a full validator PASS for that run.
 
