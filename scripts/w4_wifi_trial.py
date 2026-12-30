@@ -21,6 +21,7 @@ import select
 import shutil
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -857,9 +858,12 @@ def build_mac(source, inputs, review, helper, tools, requirement, custody, reche
     inputs.use(run, "cargo", "build", "--locked", "--release", "-p", "remote-sessions-host", "--bin", "host-agent",
                "--target", "aarch64-apple-darwin", cwd=source.root, env=host_env)
     agent = target / "aarch64-apple-darwin/release/host-agent"
+    require(stat.S_ISREG(agent.lstat().st_mode), "Invalid Mac host build output")
+    agent_digest = sha256(agent)
     directory = source.outputs / "mac-inputs"
     directory.mkdir()
-    overlay = stage(directory, agent, source.root / "config/tmux.conf")
+    overlay = inputs.use(stage, directory, agent, source.root / "config/tmux.conf")
+    match_hash(sha256(directory / "resources/host-agent"), agent_digest, 32, "staged Mac host agent")
     config = load(overlay)
     config["build"] = {"beforeBuildCommand": None}
     overlay.write_text(json.dumps(config), encoding="utf-8")
@@ -870,6 +874,7 @@ def build_mac(source, inputs, review, helper, tools, requirement, custody, reche
                cwd=source.root / "apps/client", env=env)
     app = target / "release/bundle/macos" / APP
     inputs.use(validate_bundle, app, overlay)
+    built_payload = mac_payload_entries(app)
     for path, _ in reviewed_entries(app):
         flags = path.lstat().st_flags
         if flags & stat.UF_IMMUTABLE:
@@ -877,18 +882,87 @@ def build_mac(source, inputs, review, helper, tools, requirement, custody, reche
     package_helper = source.outputs / "package-helper"
     shutil.copy(helper, package_helper)
     inputs.use(package_reviewed_assets, app, package_helper, tools)
-    match_hash(sha256(app / "Contents/Helpers/w4-review-helper"), sha256(helper), 32, "packaged review helper")
-    return app
+    payload = mac_payload_entries(app)
+    require(all(entry in payload and payload[entry][1] == digest for entry, (_, digest) in built_payload.items()),
+            "Mac build payload changed during packaging")
+    match_hash(payload[Path("Contents/Helpers/w4-review-helper")][1], sha256(helper), 32, "packaged review helper")
+    match_hash(payload[Path("Contents/Resources/host-agent")][1], agent_digest, 32, "packaged Mac host agent")
+    return app, payload
 
 
-def sign_mac_release(path, signing_identity, inputs, recheck, *, identifier=None):
+def mac_payload_entries(root):
+    return {entry.relative_to(root): (mode, sha256(entry) if stat.S_ISREG(mode) else None)
+            for entry, mode in reviewed_entries(root)}
+
+
+def mac_signature_extent(signed):
+    invalid = "Invalid embedded Mac signature extent"
+    require(len(signed) >= 32, invalid)
+    magic, cpu, _, kind, count, size, _, _ = struct.unpack_from("<8I", signed)
+    require((magic, cpu, kind) == (0xfeedfacf, 0x0100000c, 2), "Expected a thin arm64 Mac executable")
+    end = 32 + size
+    require(end <= len(signed) and count <= size // 8, invalid)
+    offset = 32
+    signature = None
+    for _ in range(count):
+        require(offset + 8 <= end, invalid)
+        command, length = struct.unpack_from("<2I", signed, offset)
+        require(8 <= length <= end - offset and length % 8 == 0, invalid)
+        if command == 0x1d:
+            require(length == 16 and signature is None, invalid)
+            signature = struct.unpack_from("<2I", signed, offset + 8)
+        offset += length
+    require(offset == end and signature is not None, invalid)
+    start, length = signature
+    require(end <= start and length > 0 and length % 16 == 0 and start + length == len(signed), invalid)
+    return start, length
+
+
+def verify_mac_signing_payload(unsigned, signed, inputs):
+    start, length = mac_signature_extent(signed)
+    with tempfile.TemporaryDirectory(prefix="w4-mac-signing-payload-") as directory:
+        original = Path(directory) / "original"
+        allocated = Path(directory) / "allocated"
+        original.write_bytes(unsigned)
+        inputs.use(run, "/usr/bin/codesign_allocate", "-i", original, "-a", "arm64", str(length), "-o", allocated)
+        expected = allocated.read_bytes()
+    require(mac_signature_extent(expected) == (start, length) and expected[:start] == signed[:start],
+            "Mac executable payload changed during signing")
+
+
+def sign_mac_release(path, signing_identity, inputs, recheck, *, identifier=None, bundle=None, expected=None):
     flags = ["--identifier", identifier] if identifier is not None else []
-    unsigned = {entry: input_identity(entry.lstat()) for entry, _ in reviewed_entries(path)}
+    root = bundle or path
+    before = mac_payload_entries(root)
+    require(expected is None or before == expected, "Mac payload changed before signing")
+    executable = bundle_executable(path)[0] if identifier is None else path
+    relative = executable.relative_to(root)
+    unsigned = executable.read_bytes()
+    match_hash(hashlib.sha256(unsigned).hexdigest(), before[relative][1], 32, "Mac signing input")
+    identities = {entry: input_identity(entry.lstat()) for entry, _ in reviewed_entries(root)}
     recheck()
-    require(unsigned == {entry: input_identity(entry.lstat()) for entry, _ in reviewed_entries(path)},
+    require(identities == {entry: input_identity(entry.lstat()) for entry, _ in reviewed_entries(root)}
+            and before == mac_payload_entries(root),
             "Mac signing input changed during authorization")
     inputs.use(subprocess.run, ["/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp",
                                 *flags, "--sign", signing_identity, path], check=True, umask=0o022, timeout=3600)
+    after = mac_payload_entries(root)
+    require(relative in after and before[relative][0] == after[relative][0],
+            "Mac executable mode changed during signing")
+    allowed = {relative}
+    if identifier is None:
+        signature = Path("Contents/_CodeSignature")
+        resources = signature / "CodeResources"
+        require(stat.S_ISDIR(after.get(signature, (0, None))[0])
+                and stat.S_ISREG(after.get(resources, (0, None))[0]), "Missing Mac bundle resource seal")
+        allowed.update((signature, resources))
+    require({entry: record for entry, record in before.items() if entry not in allowed}
+            == {entry: record for entry, record in after.items() if entry not in allowed},
+            "Mac bundle payload changed during signing")
+    signed = executable.read_bytes()
+    match_hash(hashlib.sha256(signed).hexdigest(), after[relative][1], 32, "Mac signing output")
+    verify_mac_signing_payload(unsigned, signed, inputs)
+    return after
 
 
 def phone_signing_project(generated, project, library, info_override, version, inputs):
@@ -1107,8 +1181,9 @@ def stage_release(args):
                 helper = build_swift(extracted, release_source.outputs, "w4-review-helper", {
                     **settings, "review": review, "candidate_binding_public_key": public_key,
                 }, inputs=inputs)
-                sign_mac_release(helper, args.mac_signing_identity, inputs, recheck, identifier=HELPER)
+                signed_helper = sign_mac_release(helper, args.mac_signing_identity, inputs, recheck, identifier=HELPER)
                 inputs.seal(helper)
+                require(mac_payload_entries(helper) == signed_helper, "Signed Mac review helper changed")
                 helper_signature = sign_info(helper)
                 exact(helper_signature, "team", team)
                 exact(helper_signature, "identifier", HELPER)
@@ -1125,12 +1200,14 @@ def stage_release(args):
                 }
                 custody["frontend_sha256"] = build_frontend(release_source, inputs, tools)
                 recheck()
-                app = build_mac(release_source, inputs, review, helper, tools, requirement, custody, recheck)
+                app, payload = build_mac(release_source, inputs, review, helper, tools, requirement, custody, recheck)
                 agent = app / "Contents/Resources/host-agent"
-                sign_mac_release(agent, args.mac_signing_identity, inputs, recheck, identifier=AGENT)
-                sign_mac_release(app, args.mac_signing_identity, inputs, recheck)
+                payload = sign_mac_release(agent, args.mac_signing_identity, inputs, recheck,
+                                           identifier=AGENT, bundle=app, expected=payload)
+                payload = sign_mac_release(app, args.mac_signing_identity, inputs, recheck, expected=payload)
                 mac_archive = release_source.outputs / "mac.zip"
                 staged_app, mac_identity = archive_mac_app(app, mac_archive, team)
+                require(mac_payload_entries(staged_app) == payload, "Archived Mac bundle differs from signing output")
                 host = staged_app / "Contents/Resources/host-agent"
                 verify_code(host, requirement=apple_requirement(AGENT, team))
                 verify_code(staged_app / "Contents/Helpers/w4-review-helper", requirement=requirement)
@@ -3313,6 +3390,43 @@ def start_installed(args, manifest):
         "PATH": "/usr/bin:/bin", "HOME": str(home_directory()),
         "W4_CANDIDATE_BINDING": str(binding_path), "W4_CANDIDATE_BINDING_SHA256": binding_digest,
     })
+
+
+def fixture_mac_executable(payload, signature=bytes(16)):
+    header = struct.pack("<8I", 0xfeedfacf, 0x0100000c, 0, 2, 1, 16, 0, 0)
+    padding = (-len(payload)) % 16
+    command = struct.pack("<4I", 0x1d, 16, 48 + len(payload) + padding, len(signature))
+    return header + command + payload + bytes(padding) + signature
+
+
+def fixture_mac_bundle(app):
+    executable = app / "Contents/MacOS/fixture"
+    executable.parent.mkdir(parents=True)
+    (app / "Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": executable.name}))
+    executable.write_bytes(fixture_mac_executable(b"fixture app"))
+    executable.chmod(0o755)
+
+
+def fixture_mac_allocate(argv):
+    _, input_flag, original, arch_flag, arch, size, output_flag, allocated = argv
+    assert (input_flag, arch_flag, arch, output_flag) == ("-i", "-a", "arm64", "-o")
+    signed = original.read_bytes()
+    start = struct.unpack_from("<I", signed, 40)[0]
+    allocated.write_bytes(signed[:44] + struct.pack("<I", int(size)) + signed[48:start] + bytes(int(size)))
+
+
+def fixture_mac_sign(path, *, change_payload=False):
+    if path.is_dir():
+        resources = path / "Contents/_CodeSignature/CodeResources"
+        resources.parent.mkdir()
+        resources.write_bytes(b"fixture resource seal")
+        path, _ = bundle_executable(path)
+    original = path.read_bytes()
+    start = struct.unpack_from("<I", original, 40)[0]
+    payload = original[48:start]
+    if change_payload:
+        payload = b"X" + payload[1:]
+    path.write_bytes(fixture_mac_executable(payload, b"S" * 32))
 
 
 def staging_fixture():
@@ -5542,6 +5656,9 @@ class TrialTests(unittest.TestCase):
             responses = iter(receipts)
 
             def release_process(argv, **kwargs):
+                if argv[0] == "/usr/bin/codesign_allocate":
+                    fixture_mac_allocate(argv)
+                    return subprocess.CompletedProcess(argv, 0)
                 if argv[0] == "/usr/bin/codesign":
                     self.assertTrue(kwargs["check"])
                     self.assertEqual(argv[-3:-1], ["--sign", "fixture identity"])
@@ -5551,6 +5668,7 @@ class TrialTests(unittest.TestCase):
                     else:
                         self.assertEqual(argv[-1], app)
                         effects.append("sign app")
+                    fixture_mac_sign(argv[-1])
                     return subprocess.CompletedProcess(argv, 0)
                 self.assertEqual(argv, [authority])
                 self.assertEqual(kwargs["cwd"], RELEASE_KIT)
@@ -5575,8 +5693,8 @@ class TrialTests(unittest.TestCase):
                 self.assertEqual(passing, review)
                 effects.append("candidate build")
                 inputs = ReleaseInputs(ExitStack())
-                sign_mac_release(agent, "fixture identity", inputs, recheck, identifier=AGENT)
-                sign_mac_release(app, "fixture identity", inputs, recheck)
+                payload = sign_mac_release(agent, "fixture identity", inputs, recheck, identifier=AGENT, bundle=app)
+                sign_mac_release(app, "fixture identity", inputs, recheck, expected=payload)
                 return "candidate"
 
             def release():
@@ -5592,10 +5710,11 @@ class TrialTests(unittest.TestCase):
             with (tempfile.TemporaryDirectory(prefix="w4-review-signing-") as directory,
                   patch(f"{__name__}.time.time", return_value=now),
                   patch(f"{__name__}.subprocess.run", side_effect=release_process)):
-                app = Path(directory) / APP
+                app = Path(directory).resolve() / APP
+                fixture_mac_bundle(app)
                 agent = app / "Contents/Resources/host-agent"
                 agent.parent.mkdir(parents=True)
-                agent.write_bytes(b"fixture signing input")
+                agent.write_bytes(fixture_mac_executable(b"fixture signing input"))
                 if hold:
                     with self.assertRaisesRegex(Hold, hold):
                         release()
@@ -5689,11 +5808,16 @@ class TrialTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="w4-mac-signing-") as temporary:
             root = Path(temporary)
             source_dir = argparse.Namespace(root=root / "source", outputs=root)
-            overlay = root / "overlay.json"
-            overlay.write_text("{}", encoding="utf-8")
+            agent = root / "mac-target/aarch64-apple-darwin/release/host-agent"
+            agent.parent.mkdir(parents=True)
+            agent.write_bytes(fixture_mac_executable(b"fixture Cargo output"))
+            agent.chmod(0o755)
+            config = source_dir.root / "config/tmux.conf"
+            config.parent.mkdir(parents=True)
+            config.write_text("set -g mouse on\n", encoding="utf-8")
             inputs = Mock()
             inputs.use.side_effect = lambda effect, *args, **kwargs: effect(*args, **kwargs)
-            with (patch(f"{__name__}.run") as invoke, patch(f"{__name__}.stage", return_value=overlay)):
+            with patch(f"{__name__}.run") as invoke:
                 def expired_after_agent_build():
                     invoke.assert_called_once()
                     self.assertEqual(invoke.call_args.args[:2], ("cargo", "build"))
@@ -5721,6 +5845,24 @@ class TrialTests(unittest.TestCase):
                     build_phone(staged, inputs, "1000.0.1", "EXAMPLETEA", tools, {}, expired_after_init)
                 invoke.assert_called_once()
 
+    @unittest.skipUnless(sys.platform == "darwin" and os.uname().machine == "arm64", "requires native arm64 signing")
+    def test_native_mac_signing_payload(self):
+        with tempfile.TemporaryDirectory(prefix="w4-native-signing-") as directory, ExitStack() as cleanup:
+            root = Path(directory)
+            source = root / "main.c"
+            source.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+            inputs = ReleaseInputs(cleanup)
+            for linker_flag in ("-adhoc_codesign", "-no_adhoc_codesign"):
+                with self.subTest(linker_flag=linker_flag):
+                    executable = root / linker_flag[1:]
+                    run("/usr/bin/clang", "-arch", "arm64", f"-Wl,{linker_flag}", source, "-o", executable)
+                    unsigned = executable.read_bytes()
+                    run("/usr/bin/codesign", "--force", "--options", "runtime", "--timestamp=none",
+                        "--identifier", HELPER, "--sign", "-", executable)
+                    signed = executable.read_bytes()
+                    self.assertNotEqual(unsigned, signed)
+                    verify_mac_signing_payload(unsigned, signed, inputs)
+
     @unittest.skipUnless(hasattr(os, "chflags"), "release input protection uses macOS file flags")
     def test_release_source_snapshot_custody(self):
         archive = source_archive_fixture()
@@ -5736,8 +5878,14 @@ class TrialTests(unittest.TestCase):
             (None, None, [HELPER, AGENT, APP, "iOS"]),
             ("helper source", "Staged source changed", []),
             ("helper source deletion", r"Staged source missing: scripts/w4_review_helper\.swift", []),
+            ("helper code during signing", "Mac executable payload changed", [HELPER]),
             ("Mac source during bundling", "Build input custody changed", [HELPER]),
             ("Mac dependency during bundling", "Build input custody changed", [HELPER]),
+            ("agent code during signing", "Mac executable payload changed", [HELPER, AGENT]),
+            ("app code during signing", "Mac executable payload changed", [HELPER, AGENT, APP]),
+            ("app resource during signing", "Mac bundle payload changed", [HELPER, AGENT, APP]),
+            ("extra signature resource", "Mac bundle payload changed", [HELPER, AGENT, APP]),
+            ("archived Mac resource", "Archived Mac bundle differs", [HELPER, AGENT, APP]),
             ("iOS source during init", "Build input custody changed", [HELPER, AGENT, APP]),
             ("iOS config during init", "Build input custody changed", [HELPER, AGENT, APP]),
             ("iOS project after init", "Build input custody changed", [HELPER, AGENT, APP]),
@@ -5791,7 +5939,8 @@ class TrialTests(unittest.TestCase):
                             set_input_flags(helper_source.parent, 0)
                             helper_source.unlink()
                     executable = scratch / name
-                    executable.write_bytes(b"fixture Swift output")
+                    executable.write_bytes(fixture_mac_executable(b"fixture Swift output"))
+                    executable.chmod(0o755)
                     return executable
 
                 def package_fixture(app, helper, _tools):
@@ -5801,13 +5950,19 @@ class TrialTests(unittest.TestCase):
 
                 def archive_mac(app, path, expected_team):
                     path.write_bytes(b"fixture Mac ZIP")
+                    staged_app = path.parent / "mac-payload" / APP
+                    shutil.copytree(app, staged_app)
+                    if mutation == "archived Mac resource":
+                        (staged_app / "Contents/Resources/tmux.conf").write_bytes(b"changed archived resource")
                     identity = {"identifier": BUNDLE, "team": expected_team, "cdhash": "2" * 40,
                                 "executable_sha256": "3" * 64}
-                    return app, {"bundle_id": BUNDLE, "bundle_version": "0.1.0", "outer_app": identity,
-                                 "artifact_sha256": sha256(path)}
+                    return staged_app, {"bundle_id": BUNDLE, "bundle_version": "0.1.0", "outer_app": identity,
+                                        "artifact_sha256": sha256(path)}
 
                 def run_tool(*argv, cwd=None, env=None):
-                    if argv[:2] == ("npm", "ci"):
+                    if argv[0] == "/usr/bin/codesign_allocate":
+                        fixture_mac_allocate(argv)
+                    elif argv[:2] == ("npm", "ci"):
                         tool = cwd / NPM_INPUTS[0] / "@tauri-apps/cli/tauri.js"
                         tool.parent.mkdir(parents=True)
                         tool.write_bytes(b"fixture locked CLI")
@@ -5821,8 +5976,10 @@ class TrialTests(unittest.TestCase):
                         binary = target / ("aarch64-apple-ios/release/libremote_sessions_client.a" if phone
                                            else "aarch64-apple-darwin/release/host-agent")
                         binary.parent.mkdir(parents=True)
-                        binary.write_bytes(b"fixture Cargo output")
+                        binary.write_bytes(b"fixture Cargo output" if phone else fixture_mac_executable(b"fixture host"))
                         binary.chmod(0o700)
+                        if not phone:
+                            os.link(binary, binary.with_name("linked-host-agent"))
                     elif argv[0] == "node" and argv[2:4] == ("ios", "init"):
                         extracted = cwd.parents[2]
                         self.assertEqual(argv[1], extracted / "node_modules/@tauri-apps/cli/tauri.js")
@@ -5852,9 +6009,11 @@ class TrialTests(unittest.TestCase):
                         self.assertIsNone(load(overlay)["build"]["beforeBuildCommand"])
                         self.assertTrue(overlay.lstat().st_flags & stat.UF_IMMUTABLE)
                         app = Path(env["CARGO_TARGET_DIR"]) / "release/bundle/macos" / APP
+                        fixture_mac_bundle(app)
                         resources = app / "Contents/Resources"
-                        resources.mkdir(parents=True)
+                        resources.mkdir()
                         shutil.copy2(overlay.parent / "resources/host-agent", resources / "host-agent")
+                        shutil.copyfile(overlay.parent / "resources/tmux.conf", resources / "tmux.conf")
                         if mutation == "Mac source during bundling":
                             rewrite(cwd / "vite.config.ts", b"changed")
                         if mutation == "Mac dependency during bundling":
@@ -5935,8 +6094,16 @@ class TrialTests(unittest.TestCase):
 
                 def codesign(argv, **kwargs):
                     self.assertEqual(argv[0], "/usr/bin/codesign")
-                    name = argv[-1].name
-                    signed.append(APP if name == APP else signatures[name]["identifier"])
+                    path = argv[-1]
+                    target = APP if path.name == APP else signatures[path.name]["identifier"]
+                    signed.append(target)
+                    changed = {HELPER: "helper code during signing", AGENT: "agent code during signing",
+                               APP: "app code during signing"}[target]
+                    fixture_mac_sign(path, change_payload=mutation == changed)
+                    if target == APP and mutation == "app resource during signing":
+                        (path / "Contents/Resources/tmux.conf").write_bytes(b"changed resource")
+                    if target == APP and mutation == "extra signature resource":
+                        (path / "Contents/_CodeSignature/unexpected").write_bytes(b"extra resource")
 
                 @contextmanager
                 def signer(_path):
