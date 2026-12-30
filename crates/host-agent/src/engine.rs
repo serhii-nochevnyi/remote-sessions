@@ -9520,20 +9520,8 @@ pub(super) mod tests {
             .unwrap();
         let (session, _) = parse_name(&read.name).unwrap();
         let (_temp, catalog) = wifi_history_catalog_fixture(session, terminal, read.server).await;
-        let engine = Arc::into_inner(fixture.engine)
-            .unwrap()
-            .with_wifi_observer_fixture(&ProvenObserver {
-                terminal: terminal.clone(),
-                server: read.server,
-                committed: read.committed,
-            });
-        *engine
-            .wifi_writer_fixture
-            .as_ref()
-            .unwrap()
-            .read
-            .lock()
-            .unwrap() = read;
+        let mut engine = Arc::into_inner(fixture.engine).unwrap();
+        engine.wifi_observer_fixture = Some(Mutex::new(None));
 
         let mut baseline = engine.wifi_inventory(&catalog, None).await.unwrap();
         assert_eq!(baseline.rows.len(), 1);
@@ -9575,6 +9563,13 @@ pub(super) mod tests {
         assert_eq!(inventory.rows[0].state, ManagedState::Unavailable);
         assert_eq!(inventory.rows[0].runtime_id, None);
         assert!(inventory.fences.is_empty());
+
+        let fresh = engine.wifi_inventory(&catalog, None).await.unwrap();
+        assert_eq!(fresh.rows.len(), 1);
+        assert_eq!(fresh.rows[0].session_id, session.into_bytes());
+        assert_eq!(fresh.rows[0].state, ManagedState::Unavailable);
+        assert_eq!(fresh.rows[0].runtime_id, None);
+        assert!(fresh.fences.is_empty());
     }
 
     #[tokio::test]
