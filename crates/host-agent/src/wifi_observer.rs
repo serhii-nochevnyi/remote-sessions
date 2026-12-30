@@ -24,7 +24,7 @@ use std::{
     path::PathBuf,
     pin::Pin,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context as TaskContext, Poll, Waker},
@@ -47,6 +47,7 @@ use wifi_control::{ControlAuthority, ControlPeer, Grant, PeerLifetime};
 
 const PTY_POLL: Duration = Duration::from_millis(5);
 const GRID_POLL: Duration = Duration::from_millis(500);
+const SUBMISSION_RETRY: Duration = Duration::from_millis(5);
 const OBSERVER_REAP_BUDGET: Duration = Duration::from_millis(500);
 const OBSERVER_REAP_RECHECK: Duration = Duration::from_millis(100);
 const MAX_OBSERVER_CHILDREN: usize = 8;
@@ -1165,6 +1166,7 @@ struct ReplyWrite {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RuntimeWrite {
     NeedsAuthority,
+    WaitingForSubmission,
     Authorized,
     Flushing,
 }
@@ -1202,6 +1204,9 @@ pub(super) trait PeerStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {
 
     #[cfg(test)]
     fn report_pending_write(&self) {}
+
+    #[cfg(test)]
+    fn report_submission_wait(&self) {}
 
     #[cfg(target_os = "macos")]
     fn attachment_socket(&self) -> Option<AttachmentSocket> {
@@ -1340,11 +1345,19 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         match REPLY_WRITE.try_with(|reply| {
-            if let Some(runtime) = &reply.runtime
-                && runtime.replace(RuntimeWrite::NeedsAuthority) != RuntimeWrite::Authorized
-            {
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
+            if let Some(runtime) = &reply.runtime {
+                match runtime.replace(RuntimeWrite::NeedsAuthority) {
+                    RuntimeWrite::Authorized => {}
+                    RuntimeWrite::WaitingForSubmission => {
+                        #[cfg(test)]
+                        self.0.lock().unwrap().stream.report_submission_wait();
+                        return Poll::Pending;
+                    }
+                    _ => {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                }
             }
             let mut transport = self.0.lock().unwrap();
             let Some(_runtime) = reply
@@ -1622,6 +1635,7 @@ pub(super) async fn serve<S: PeerStream>(
             REPLY_WRITE
                 .scope(write, async {
                     let mut send = std::pin::pin!(channel.send_observer(message));
+                    let mut submission_retry = std::pin::pin!(sleep_until(Instant::now()));
                     poll_fn(|cx| {
                         let needs_authority = REPLY_WRITE.with(|reply| {
                             reply
@@ -1639,12 +1653,29 @@ pub(super) async fn serve<S: PeerStream>(
                         else {
                             return Poll::Ready(Err(WireError::Closed));
                         };
-                        let Ok(_submission) = authority
+                        let _submission = match authority
                             .writer_submission()
                             .map(|lock| lock.try_lock())
                             .transpose()
-                        else {
-                            return Poll::Ready(Err(WireError::Io));
+                        {
+                            Ok(submission) => submission,
+                            Err(TryLockError::WouldBlock) => {
+                                REPLY_WRITE.with(|reply| {
+                                    if let Some(runtime) = &reply.runtime {
+                                        runtime.set(RuntimeWrite::WaitingForSubmission);
+                                    }
+                                });
+                                submission_retry
+                                    .as_mut()
+                                    .reset(Instant::now() + SUBMISSION_RETRY);
+                                if submission_retry.as_mut().poll(cx).is_ready() {
+                                    cx.waker().wake_by_ref();
+                                }
+                                return send.as_mut().poll(cx);
+                            }
+                            Err(TryLockError::Poisoned(_)) => {
+                                return Poll::Ready(Err(WireError::Io));
+                            }
                         };
                         if !trusted() || admission() != RuntimeAdmission::Approved {
                             return Poll::Ready(Err(WireError::Closed));
@@ -2816,6 +2847,7 @@ pub(super) mod tests {
         peer_eof: bool,
         reached: Option<oneshot::Sender<PausedFrame>>,
         resume: Option<oneshot::Receiver<()>>,
+        submission_wait: Option<oneshot::Sender<()>>,
     }
 
     type ReplyGate = Arc<Mutex<Option<PausedReplyWrite>>>;
@@ -2836,6 +2868,7 @@ pub(super) mod tests {
             peer_eof: false,
             reached: Some(reached),
             resume: Some(release),
+            submission_wait: None,
         });
         (parked, resume)
     }
@@ -2914,6 +2947,18 @@ pub(super) mod tests {
                     full_length: pause.frame.full_length,
                     kind: pause.frame.kind,
                 });
+            }
+        }
+
+        fn report_submission_wait(&self) {
+            if let Some(waiting) = self
+                .write
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|pause| pause.submission_wait.take())
+            {
+                let _ = waiting.send(());
             }
         }
 
@@ -3281,6 +3326,96 @@ pub(super) mod tests {
         })
         .await
         .expect("new grid did not publish geometry before its redraw");
+    }
+
+    #[tokio::test]
+    async fn w4_observer_geometry_waits_for_submission_and_rechecks_publication() {
+        let resized = TerminalSize { cols: 90, rows: 27 };
+        let newest = TerminalSize {
+            cols: 100,
+            rows: 31,
+        };
+        for (cutoff, superseded) in [(0, false), (3, true)] {
+            timeout(Duration::from_secs(8), async {
+                let (fixture, _temp) = Fixture::new().with_observer_publication().await;
+                let listener = &fixture.0.listener;
+                let target = fixture.0.target;
+                let mut mac = MacResize::acquire(&fixture).await;
+                let PausedObserver {
+                    mut phone,
+                    served,
+                    write,
+                    ..
+                } = paused_observer(&fixture).await;
+                let scope = attach_phone(&mut phone, target).await;
+                let (parked, resume) = pause_reply(&write, cutoff);
+                let (waiting, submission_wait) = oneshot::channel();
+                write.lock().unwrap().as_mut().unwrap().submission_wait = Some(waiting);
+                assert!(matches!(
+                    mac.resize(&fixture, resized, WifiResizeFixture::Committed)
+                        .await,
+                    ResizeResult::Committed { .. }
+                ));
+                let expected = ObserverMessage::ViewGeometry {
+                    scope,
+                    sequence: 1,
+                    cols: resized.cols,
+                    rows: resized.rows,
+                };
+                let frame = parked.await.unwrap();
+                assert_eq!(frame.kind, Some(std::mem::discriminant(&expected)));
+                assert_eq!(frame.accepted, cutoff);
+                assert!(cutoff < frame.full_length);
+
+                let submission = listener.submission.clone();
+                let (locked, acquired) = oneshot::channel();
+                let (release, unlock) = fixture_channel::channel();
+                let holder = tokio::task::spawn_blocking(move || {
+                    let _submission = submission.lock().unwrap();
+                    locked.send(()).unwrap();
+                    let _ = unlock.recv_timeout(Duration::from_secs(3));
+                });
+                acquired.await.unwrap();
+                resume.send(()).unwrap();
+                submission_wait.await.unwrap();
+                assert!(listener.revocation.try_write().is_ok());
+                assert_eq!(
+                    write.lock().unwrap().as_ref().unwrap().frame.accepted,
+                    cutoff
+                );
+                if superseded {
+                    assert!(matches!(
+                        mac.resize(&fixture, newest, WifiResizeFixture::Committed)
+                            .await,
+                        ResizeResult::Committed { .. }
+                    ));
+                }
+                release.send(()).unwrap();
+                holder.await.unwrap();
+
+                if superseded {
+                    assert_eq!(served.await.unwrap(), Err(WireError::Io));
+                    assert_eq!(phone.next_observer_message().await, Err(WireError::Io));
+                    assert_eq!(
+                        write.lock().unwrap().as_ref().unwrap().frame.accepted,
+                        cutoff
+                    );
+                } else {
+                    assert_eq!(phone.next_observer_message().await, Ok(expected));
+                    assert_eq!(
+                        write.lock().unwrap().take().unwrap().frame.accepted,
+                        frame.full_length
+                    );
+                    wait_until(|| fixture.cleanups() == [0]).await;
+                    fixture.emit(target, b"fresh redraw");
+                    expect_output(&mut phone, scope, 2, b"fresh redraw").await;
+                    drop(phone);
+                    assert_eq!(served.await.unwrap(), Err(WireError::Closed));
+                }
+            })
+            .await
+            .expect("geometry reply did not settle after submission contention");
+        }
     }
 
     #[tokio::test]
