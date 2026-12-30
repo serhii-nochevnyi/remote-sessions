@@ -531,9 +531,28 @@ def input_identity(metadata):
 
 
 class ReleaseInputs:
-    def __init__(self, cleanup):
+    def __init__(self, cleanup, *, label="Build input"):
         self.cleanup = cleanup
+        self.label = label
         self.entries = {}
+
+    def retain(self, path, before, *, immutable=True, allow_immutable=False):
+        require(path not in self.entries, f"{self.label} already sealed: {path}")
+        metadata = path.lstat()
+        require(input_identity(metadata) == input_identity(before), f"{self.label} changed while sealing: {path}")
+        if immutable:
+            flags = metadata.st_flags
+            if flags & stat.UF_IMMUTABLE:
+                require(allow_immutable, f"Unexpected immutable {self.label.lower()}: {path}")
+            else:
+                set_input_flags(path, flags | stat.UF_IMMUTABLE)
+                self.cleanup.callback(self.restore_flags, path, input_identity(metadata)[:2], flags)
+                sealed = path.lstat()
+                require(input_identity(sealed)[:6] == input_identity(metadata)[:6]
+                        and sealed.st_flags & stat.UF_IMMUTABLE, f"Could not protect {self.label.lower()}: {path}")
+                metadata = sealed
+        self.entries[path] = input_identity(metadata)
+        return metadata
 
     def seal(self, root, *, writable=(), link_roots=(), link_destinations=(), immutable_contents=True):
         records = []
@@ -561,19 +580,7 @@ class ReleaseInputs:
         visit(root)
         digest = hashlib.sha256()
         for path, before, value in records:
-            require(path not in self.entries, f"Build input already sealed: {path}")
-            metadata = path.lstat()
-            require(input_identity(metadata) == input_identity(before), f"Build input changed while sealing: {path}")
-            if immutable_contents or path == root:
-                flags = metadata.st_flags
-                require(not flags & stat.UF_IMMUTABLE, f"Unexpected immutable build input: {path}")
-                set_input_flags(path, flags | stat.UF_IMMUTABLE)
-                self.cleanup.callback(self.restore_flags, path, input_identity(metadata)[:2], flags)
-                sealed = path.lstat()
-                require(input_identity(sealed)[:6] == input_identity(metadata)[:6]
-                        and sealed.st_flags & stat.UF_IMMUTABLE, f"Could not protect build input: {path}")
-                metadata = sealed
-            self.entries[path] = input_identity(metadata)
+            metadata = self.retain(path, before, immutable=immutable_contents or path == root)
             digest.update(json.dumps([path.relative_to(root).as_posix(), metadata.st_mode, value]).encode())
             digest.update(b"\n")
         self.verify()
@@ -594,7 +601,7 @@ class ReleaseInputs:
                 unchanged = input_identity(path.lstat()) == identity
             except FileNotFoundError:
                 unchanged = False
-            require(unchanged, f"Build input custody changed: {path}")
+            require(unchanged, f"{self.label} custody changed: {path}")
 
     def use(self, effect, *args, **kwargs):
         self.verify()
@@ -1377,39 +1384,59 @@ def retained_manifest(path, expected, mac_candidate):
 
 
 def verify_handoff(args):
-    path = args.candidate_manifest
-    directory = path.parent
-    manifest = load_candidate_manifest(path, args.expected_candidate_manifest_sha256)
-    review = manifest["review"]
-    artifacts = (
-        ("source.tar", review["archive_sha256"], "reviewed source archive"),
-        ("mac.zip", manifest["mac"]["artifact_sha256"], "staged Mac artifact"),
-        ("phone.ipa", manifest["phone"]["artifact_sha256"], "staged iPhone artifact"),
-    )
-    for filename, digest, label in artifacts:
-        artifact = directory / filename
-        require(single_regular_file(artifact.lstat()), f"Invalid received {filename}")
-        match_hash(sha256(artifact), digest, 32, f"{label} SHA-256")
-    load_manifest_binding(path, manifest)
+    require(hasattr(os, "chflags"), "Handoff requires macOS immutable file flags")
+    directory = private_directory(args.candidate_manifest.parent)
+    string(str(directory), "canonical candidate directory")
+    path = directory / args.candidate_manifest.name
+    with ExitStack() as cleanup:
+        inputs = ReleaseInputs(cleanup, label="Received candidate")
+        metadata = directory.lstat()
+        require(stat.S_ISDIR(metadata.st_mode) and metadata.st_uid == os.geteuid()
+                and stat.S_IMODE(metadata.st_mode) == 0o700, "Invalid received candidate directory")
+        inputs.retain(directory, metadata, allow_immutable=True)
 
-    context = field(manifest, "installed_review_context")
-    worktree = Path(string(field(context, "worktree"), "signed release worktree"))
-    graph = Path(string(field(context, "graph"), "signed review graph"))
-    require(worktree.is_absolute() and graph.is_absolute(), "Invalid signed review paths")
-    require(args.release_worktree.resolve(strict=True) == worktree,
-            "Destination checkout differs from the signed review worktree")
-    reviewer_id = positive(field(context, "reviewer_id"), "authorized independent reviewer user ID")
-    source = {key: review[key] for key in SOURCE_KEYS}
-    settings = {"source": source, "review": review, "team": manifest["mac"]["outer_app"]["team"],
-                "worktree": str(worktree), "graph": str(graph), "reviewer_id": reviewer_id,
-                "tools": field(context, "tools"),
-                "expected_verifier_install_sha256": field(context, "expected_verifier_install_sha256")}
-    authority = retained_release_authority()
-    authorization = authorize_live_review(authority, settings)
-    validate_live_authorization(authorization, source, reviewer_id)
-    exact(authorization, "review", review)
-    require_current_approval(authorization)
+        def protect_file(artifact):
+            metadata = artifact.lstat()
+            require(single_regular_file(metadata) and metadata.st_uid == os.geteuid()
+                    and not metadata.st_mode & 0o022, f"Invalid received {artifact.name}")
+            inputs.retain(artifact, metadata, allow_immutable=True)
+
+        protect_file(path)
+        manifest = load_candidate_manifest(path, args.expected_candidate_manifest_sha256)
+        review = manifest["review"]
+        artifacts = (
+            ("source.tar", review["archive_sha256"], "reviewed source archive"),
+            ("mac.zip", manifest["mac"]["artifact_sha256"], "staged Mac artifact"),
+            ("phone.ipa", manifest["phone"]["artifact_sha256"], "staged iPhone artifact"),
+        )
+        for filename, digest, label in artifacts:
+            artifact = directory / filename
+            protect_file(artifact)
+            match_hash(sha256(artifact), digest, 32, f"{label} SHA-256")
+        protect_file(directory / CANDIDATE_BINDING_FILE)
+        load_manifest_binding(path, manifest)
+
+        context = field(manifest, "installed_review_context")
+        worktree = Path(string(field(context, "worktree"), "signed release worktree"))
+        graph = Path(string(field(context, "graph"), "signed review graph"))
+        require(worktree.is_absolute() and graph.is_absolute(), "Invalid signed review paths")
+        require(args.release_worktree.resolve(strict=True) == worktree,
+                "Destination checkout differs from the signed review worktree")
+        reviewer_id = positive(field(context, "reviewer_id"), "authorized independent reviewer user ID")
+        source = {key: review[key] for key in SOURCE_KEYS}
+        settings = {"source": source, "review": review, "team": manifest["mac"]["outer_app"]["team"],
+                    "worktree": str(worktree), "graph": str(graph), "reviewer_id": reviewer_id,
+                    "tools": field(context, "tools"),
+                    "expected_verifier_install_sha256": field(context, "expected_verifier_install_sha256")}
+        authority = retained_release_authority()
+        authorization = inputs.use(authorize_live_review, authority, settings)
+        validate_live_authorization(authorization, source, reviewer_id)
+        exact(authorization, "review", review)
+        require_current_approval(authorization)
+        inputs.verify()
+        cleanup.pop_all()
     print("W4 Wi-Fi trial handoff: PASS")
+    print(f"W4_VERIFIED_CANDIDATE={directory}")
     print(f"W4_SOURCE_ARCHIVE_SHA256={review['archive_sha256']}")
     print(f"W4_IPHONE_BUNDLE_VERSION={manifest['phone']['bundle_version']}")
 
@@ -4527,10 +4554,13 @@ def fixture_grader_args(root, mac, manifest, report, phones, mac_samples, direct
 
 
 class TrialTests(unittest.TestCase):
+    @unittest.skipUnless(hasattr(os, "chflags"), "handoff protection uses macOS file flags")
     def test_transferred_candidate_handoff(self):
-        with tempfile.TemporaryDirectory(prefix="w4-handoff-") as directory:
-            root = Path(directory).resolve()
-            checkout = root / "destination/review"
+        with tempfile.TemporaryDirectory(prefix="w4-handoff-") as directory, ExitStack() as cleanup:
+            scratch = Path(directory).resolve()
+            root = scratch / "received"
+            root.mkdir(mode=0o700)
+            checkout = scratch / "destination/review"
             checkout.mkdir(parents=True)
             source = root / "source.tar"
             mac = root / "mac.zip"
@@ -4544,7 +4574,8 @@ class TrialTests(unittest.TestCase):
                        "reviewer_id": 987, "tools": {"bin/gh": "a" * 64},
                        "expected_verifier_install_sha256": "b" * 64}
             manifest["installed_review_context"] = context
-            manifest["mac"]["candidate_binding_sha256"] = write_private(root / CANDIDATE_BINDING_FILE, {
+            binding = root / CANDIDATE_BINDING_FILE
+            manifest["mac"]["candidate_binding_sha256"] = write_private(binding, {
                 "payload": base64.b64encode(candidate_binding_payload(review, manifest["mac"])).decode(),
                 "signature": base64.b64encode(bytes(64)).decode(),
             })
@@ -4555,6 +4586,16 @@ class TrialTests(unittest.TestCase):
             authority = RELEASE_KIT / "w4-release-authority"
             argv = ["w4_wifi_trial.py", "--verify-handoff", "--candidate-manifest", str(path),
                     "--release-worktree", str(checkout)]
+            received = (path, binding, source, mac, phone)
+
+            def clear_protection():
+                for entry in (root, *received):
+                    if entry.exists():
+                        flags = entry.lstat().st_flags
+                        if flags & stat.UF_IMMUTABLE:
+                            set_input_flags(entry, flags & ~stat.UF_IMMUTABLE)
+
+            cleanup.callback(clear_protection)
 
             def invoke(expected=digest, *, hold=None, command=argv):
                 args = command + (["--expected-candidate-manifest-sha256", expected] if expected else [])
@@ -4566,6 +4607,7 @@ class TrialTests(unittest.TestCase):
                         self.assertEqual(printed.getvalue(), "")
                     else:
                         self.assertIn("handoff: PASS", printed.getvalue())
+                        self.assertIn(f"W4_VERIFIED_CANDIDATE={root}\n", printed.getvalue())
                         self.assertIn(f"W4_SOURCE_ARCHIVE_SHA256={review['archive_sha256']}", printed.getvalue())
                         self.assertIn(f"W4_IPHONE_BUNDLE_VERSION={manifest['phone']['bundle_version']}",
                                       printed.getvalue())
@@ -4579,7 +4621,7 @@ class TrialTests(unittest.TestCase):
                 path.write_bytes(b"not JSON")
                 invoke(hold="retained manifest SHA-256 mismatch")
                 path.unlink()
-                invoke(hold="Evidence file unavailable")
+                invoke(hold="required artifact")
                 path.write_bytes(manifest_bytes)
                 validate.assert_not_called()
                 hash_artifact.assert_not_called()
@@ -4602,7 +4644,7 @@ class TrialTests(unittest.TestCase):
                 phone.unlink()
                 moved_phone.rename(phone)
 
-                other_checkout = root / "other/review"
+                other_checkout = scratch / "other/review"
                 other_checkout.mkdir(parents=True)
                 invoke(command=argv[:-1] + [str(other_checkout)], hold="Destination checkout differs")
                 retained.assert_not_called()
@@ -4627,6 +4669,32 @@ class TrialTests(unittest.TestCase):
                     [authority], 0, json.dumps({**response, "expires_at": int(time.time())}).encode())
                 invoke(hold="independent approval is stale")
                 process.return_value = subprocess.CompletedProcess([authority], 0, json.dumps(response).encode())
+                for artifact in received:
+                    with self.subTest(replaced_during_authorization=artifact.name):
+                        original = artifact.read_bytes()
+                        replacement = scratch / "replacement"
+                        replacement.write_bytes(b"replaced while live approval was pending")
+
+                        def replace_pending(*_args, **_kwargs):
+                            for entry in (root, *received):
+                                self.assertTrue(entry.lstat().st_flags & stat.UF_IMMUTABLE, entry)
+                            with self.assertRaises(PermissionError):
+                                replacement.replace(artifact)
+                            set_input_flags(root, root.lstat().st_flags & ~stat.UF_IMMUTABLE)
+                            set_input_flags(artifact, artifact.lstat().st_flags & ~stat.UF_IMMUTABLE)
+                            replacement.replace(artifact)
+                            return process.return_value
+
+                        process.side_effect = replace_pending
+                        invoke(hold="Received candidate custody changed")
+                        for entry in (root, *received):
+                            self.assertFalse(entry.lstat().st_flags & stat.UF_IMMUTABLE, entry)
+                        artifact.write_bytes(original)
+
+                process.side_effect = None
+                invoke()
+                for entry in (root, *received):
+                    self.assertTrue(entry.lstat().st_flags & stat.UF_IMMUTABLE, entry)
                 invoke()
                 self.assertEqual(process.call_args.args, ([authority],))
                 self.assertEqual(decode(process.call_args.kwargs["input"]), {

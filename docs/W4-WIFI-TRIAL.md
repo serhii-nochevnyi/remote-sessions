@@ -145,7 +145,7 @@ Set `CANDIDATE` and `CANDIDATE_MANIFEST_SHA256` from the successful staging outp
 
 ### Verify the received candidate and destination review context
 
-Transfer the complete candidate directory into private custody and obtain `CANDIDATE_MANIFEST_SHA256` separately from the release authority's independently retained staging output. Run this check from the destination Mac's intended release login, without `sudo`, using its administrator-installed release kit. Set `W4_RELEASE_WORKTREE` to the destination's canonical review checkout and `CANDIDATE` to the received directory. For a separate destination, create a private `W4_EVIDENCE` directory there for the source checks and installed observations.
+Transfer the complete candidate directory into private custody on a volume that supports macOS immutable file flags. Use a release-account-owned directory with mode `0700` outside the source checkout and keep its parent path under private custody. The manifest, binding, source archive, Mac ZIP and iPhone IPA must be release-account-owned regular files with one link each and no group or other write bits. Obtain `CANDIDATE_MANIFEST_SHA256` separately from the release authority's independently retained staging output. Run this check from the destination Mac's intended release login, without `sudo`, using its administrator-installed release kit. Set `W4_RELEASE_WORKTREE` to the destination's canonical review checkout and `CANDIDATE` to the received directory. For a separate destination, create a private `W4_EVIDENCE` directory there for the source checks and installed observations.
 
 ~~~sh
 "$W4_RELEASE_PYTHON" -I -S "$W4_RELEASE_KIT/scripts/w4_wifi_trial.py" --verify-handoff \
@@ -154,13 +154,13 @@ Transfer the complete candidate directory into private custody and obtain `CANDI
   --release-worktree "$W4_RELEASE_WORKTREE" || exit $?
 ~~~
 
-The check authenticates the received manifest bytes before reading any artifact hash or bundle version. It checks `source.tar`, `mac.zip`, `phone.ipa` and the candidate binding against that manifest. A missing or mismatched manifest digest, missing or changed artifact, or failed review-context check yields HOLD and exits 2. On HOLD, stop before extracting an archive, running candidate commands or installing either app. A digest calculated from the received manifest or taken from the transferred release record cannot substitute for the authority's retained value.
+The check seals the directory and the five files with the user immutable flag (`uchg`). It authenticates the sealed manifest bytes before reading any artifact hash or bundle version, then checks `source.tar`, `mac.zip`, `phone.ipa` and the candidate binding against that manifest. It verifies the directory and file identities before and after the live authorization. A missing or mismatched manifest digest, a missing or changed artifact, failed protection, or a failed review-context check yields HOLD and exits 2. On HOLD, stop before extracting an archive, running candidate commands or installing either app. Use the authority's independently retained manifest digest.
 
 The candidate binds the absolute review checkout and graph paths, the verifier installation digest and tool digests, the exact sealed review path and digest, and the independent reviewer. The destination must resolve those checkout and graph paths and have access to the matching review records, verifier installation and GitHub authentication from its own login. The protected verifier checks that context and the live approval with the same review checks used at installed startup and refresh. Offer installation-only handoff only after this check passes and the IPA's development provisioning covers the selected phone. Keep the ledger with the active allocator.
 
 If the destination needs different bindings, keep this candidate on HOLD. Have the release authority approve and provision the required verifier installation and canonical review context. Obtain a current independent approval for the exact review tuple, including the sealed artifact path and digest in that context. Follow [Retain the iPhone build-number ledger](#retain-the-iphone-build-number-ledger) and stage a fresh signed candidate with those bindings and provisioning for the selected phone. Verify the new candidate from the destination login with its own independently retained manifest digest.
 
-After PASS, set `W4_SOURCE_ARCHIVE_SHA256` and `W4_IPHONE_BUNDLE_VERSION` from the check output. Match the verified phone version against the retained release record's `iphone_build_number_reservation.bundle_version`. Keep the verified candidate files under private custody through extraction and installation.
+After PASS, set `CANDIDATE` to the canonical path printed as `W4_VERIFIED_CANDIDATE` and set `W4_SOURCE_ARCHIVE_SHA256` and `W4_IPHONE_BUNDLE_VERSION` from the same output. Match the verified phone version against the retained release record's `iphone_build_number_reservation.bundle_version`. Use the source archive, Mac ZIP and iPhone IPA from that directory for extraction and installation. The seals remain in place after PASS. Keep the directory path under private custody and leave its seals intact while using the candidate. When retiring the candidate, the release account can clear the flags with `chflags nouchg` on the directory and the five sealed files.
 
 ~~~sh
 W4_SOURCE_CHECKOUT=$(mktemp -d "${TMPDIR%/}/w4-source.XXXXXXXX")
@@ -196,7 +196,7 @@ Record the printed binding digest in the release account's separate retained rec
 
 ### Verify administrator custody before launch
 
-Have an administrator unpack the verified staged Mac ZIP with `ditto -x -k` in private administrator-controlled scratch and install the exact app at `/Applications/Remote Sessions.app`. Start with a clear destination so the copy cannot merge with an older bundle. The reviewed builder sets directories and executables to `0755` and data files to `0644` in the packaged app. Preserve those modes and the staged bytes, set owner UID `0` throughout the installed copy, clear group and other write bits, and remove extended ACLs from the installed copy. A release-account-owned installation is HOLD, even if it is signed and the helper has mode `0555`.
+Have an administrator unpack `"$CANDIDATE/mac.zip"` with `ditto -x -k` in private administrator-controlled scratch and install the exact app at `/Applications/Remote Sessions.app`. Start with a clear destination so the copy cannot merge with an older bundle. The reviewed builder sets directories and executables to `0755` and data files to `0644` in the packaged app. Preserve those modes and the staged bytes, set owner UID `0` throughout the installed copy, clear group and other write bits, and remove extended ACLs from the installed copy. A release-account-owned installation is HOLD, even if it is signed and the helper has mode `0555`.
 
 `/` and `/Applications` must be real, root-owned directories with no extended ACLs. `/` must also have no group or other write bit. If `/Applications` is group- or other-writable, the administrator must protect the installed bundle directory itself with `sudo /usr/bin/chflags schg '/Applications/Remote Sessions.app'`. Verify that the bundle listing shows the system immutable flag `schg`. A listing with only the user immutable flag `uchg` is HOLD in a writable `/Applications`.
 
@@ -219,7 +219,7 @@ Keep the listener disabled on HOLD. If custody fails during a guard refresh, dis
 
 ### Verify signatures
 
-Unpack the IPA with `ditto -x -k` and select its sole signed Payload app. Set `PHONE_APP` to that path and `DEVICE` to the selected Xcode device identifier.
+Unpack `"$CANDIDATE/phone.ipa"` with `ditto -x -k` in private scratch and select its sole signed Payload app. Set `PHONE_APP` to that path and `DEVICE` to the selected Xcode device identifier. Keep the extracted app in private custody through installation.
 
 ~~~sh
 codesign --verify --deep --strict "$MAC_APP"
