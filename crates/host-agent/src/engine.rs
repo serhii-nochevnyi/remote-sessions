@@ -4097,20 +4097,38 @@ impl Engine {
             .into_iter()
             .filter(|record| record.row.origin == HistoryOrigin::Managed)
             .collect::<Vec<_>>();
-        for record in &mut records {
-            if record.row.observation != HistoryObservation::ConfirmedExited
-                && AsyncInstant::now() < probe_deadline
-                && matches!(
-                    timeout_at(probe_deadline, self.wifi_history_geometry(record)).await,
-                    Ok(Ok(_))
-                )
+        let mut samples = Vec::new();
+        for (index, record) in records.iter_mut().enumerate() {
+            if record.row.observation == HistoryObservation::ConfirmedExited
+                || AsyncInstant::now() >= probe_deadline
             {
+                continue;
+            }
+            let Some(runtime) = record.row.runtime_id else {
+                continue;
+            };
+            let generation = {
+                let lane = self.lane(runtime);
+                let Ok(lane) = lane.try_lock() else {
+                    continue;
+                };
+                let publication = lane.wifi_publication.lock().unwrap();
+                if publication.pending_resize.is_some() {
+                    continue;
+                }
+                publication.generation
+            };
+            if matches!(
+                timeout_at(probe_deadline, self.wifi_history_geometry(record)).await,
+                Ok(Ok(_))
+            ) {
                 record.row.observation = HistoryObservation::Running;
+                samples.push((runtime, index, generation));
             }
         }
         #[cfg(test)]
         self.pause_after_wifi_proof().await;
-        let mut fences = self.fence_wifi_inventory(&mut records);
+        let mut fences = self.fence_wifi_inventory(&mut records, samples);
         timeout_at(
             deadline,
             Self::reconcile_wifi_history(catalog, &mut records),
@@ -4153,22 +4171,21 @@ impl Engine {
     }
 
     #[cfg(any(target_os = "macos", test))]
-    fn fence_wifi_inventory(&self, records: &mut [HistoryRecord]) -> Vec<WifiPublicationFence> {
-        let mut candidates: Vec<_> = records
-            .iter()
-            .enumerate()
-            .filter(|(_, record)| record.row.observation == HistoryObservation::Running)
-            .filter_map(|(index, record)| record.row.runtime_id.map(|runtime| (runtime, index)))
-            .collect();
+    fn fence_wifi_inventory(
+        &self,
+        records: &mut [HistoryRecord],
+        mut samples: Vec<(Uuid, usize, u64)>,
+    ) -> Vec<WifiPublicationFence> {
         // @invariant: Take Runtime lanes and reply guards in Runtime ID order.
-        candidates.sort_unstable_by_key(|(runtime, _)| *runtime);
-        candidates
+        samples.sort_unstable_by_key(|(runtime, _, _)| *runtime);
+        samples
             .into_iter()
-            .filter_map(|(runtime, index)| {
+            .filter_map(|(runtime, index, generation)| {
                 if let Ok(lane) = self.lane(runtime).try_lock_owned() {
                     let publication = lane.wifi_publication.lock().unwrap();
-                    if publication.pending_resize.is_none() {
-                        let reply = WifiReplyFence::capture(runtime, &lane, publication.generation);
+                    if publication.pending_resize.is_none() && publication.generation == generation
+                    {
+                        let reply = WifiReplyFence::capture(runtime, &lane, generation);
                         drop(publication);
                         return Some(WifiPublicationFence {
                             reply,
@@ -9487,6 +9504,77 @@ pub(super) mod tests {
             assert_eq!(view.epoch, Some(successor));
             assert_eq!(view.committed, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn w4_inventory_withholds_liveness_after_local_stop_before_fence_capture() {
+        use remote_sessions_protocol::wifi_wire::ManagedState;
+
+        let fixture = Fixture::paste();
+        let terminal = &fixture.terminal.target;
+        let runtime_id = terminal.runtime_id;
+        let read = fixture
+            .engine
+            .geometry(runtime_id, &terminal.pane)
+            .await
+            .unwrap();
+        let (session, _) = parse_name(&read.name).unwrap();
+        let (_temp, catalog) = wifi_history_catalog_fixture(session, terminal, read.server).await;
+        let engine = Arc::into_inner(fixture.engine)
+            .unwrap()
+            .with_wifi_observer_fixture(&ProvenObserver {
+                terminal: terminal.clone(),
+                server: read.server,
+                committed: read.committed,
+            });
+        *engine
+            .wifi_writer_fixture
+            .as_ref()
+            .unwrap()
+            .read
+            .lock()
+            .unwrap() = read;
+
+        let mut baseline = engine.wifi_inventory(&catalog, None).await.unwrap();
+        assert_eq!(baseline.rows.len(), 1);
+        assert_eq!(baseline.rows[0].state, ManagedState::Running);
+        assert_eq!(baseline.rows[0].runtime_id, Some(runtime_id.into_bytes()));
+        let reply = baseline.fences.pop().unwrap().into_reply_fence();
+        assert!(engine.wifi_runtime_lane_available(runtime_id));
+        assert!(reply.admit().is_some());
+
+        let (sampled, publish) = engine.pause_wifi_publication(2);
+        let stop = async {
+            sampled.wait().await;
+            assert!(matches!(
+                engine
+                    .handle(
+                        Request::Stop {
+                            runtime_id,
+                            expected_pane_id: terminal.pane.clone(),
+                        },
+                        None,
+                    )
+                    .await
+                    .unwrap(),
+                Response::Stopped { runtime_id: stopped } if stopped == runtime_id
+            ));
+            assert!(engine.wifi_runtime_lane_available(runtime_id));
+            assert!(reply.admit().is_none());
+            engine.resume_wifi_publication();
+            publish.wait().await;
+        };
+        let (inventory, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(engine.wifi_inventory(&catalog, None), stop)
+        })
+        .await
+        .unwrap();
+        let inventory = inventory.unwrap();
+        assert_eq!(inventory.rows.len(), 1);
+        assert_eq!(inventory.rows[0].session_id, session.into_bytes());
+        assert_eq!(inventory.rows[0].state, ManagedState::Unavailable);
+        assert_eq!(inventory.rows[0].runtime_id, None);
+        assert!(inventory.fences.is_empty());
     }
 
     #[tokio::test]
