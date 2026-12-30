@@ -1235,17 +1235,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
                 read_rest(stream, first, TAG_BYTES, MAX_CIPHERTEXT),
             )
             .await?;
-            let plain = self.codec.decrypt(&frame)?;
-            self.last_received = Instant::now();
-            match plain.as_slice() {
-                [VERSION, 6] => self.send_active(&[VERSION, 7]).await?,
-                [VERSION, 7] => {}
-                _ => {
-                    return ObserverMessage::decode(self.codec.role.peer(), &plain)
-                        .map(ObserverEvent::Message);
-                }
+            if let Some(message) = self.receive_observer_frame(&frame, deadline).await? {
+                return Ok(ObserverEvent::Message(message));
             }
         }
+    }
+
+    async fn receive_observer_frame(
+        &mut self,
+        frame: &[u8],
+        deadline: Instant,
+    ) -> Result<Option<ObserverMessage>, WireError> {
+        let plain = self.codec.decrypt(frame)?;
+        let ping = plain == [VERSION, 6];
+        let message = if ping || plain == [VERSION, 7] {
+            None
+        } else {
+            Some(ObserverMessage::decode(self.codec.role.peer(), &plain)?)
+        };
+        let received_at = Instant::now();
+        if received_at >= deadline {
+            return Err(WireError::Timeout);
+        }
+        self.last_received = received_at;
+        if ping {
+            self.send_active(&[VERSION, 7]).await?;
+        }
+        Ok(message)
     }
 }
 
@@ -1756,6 +1772,64 @@ mod tests {
             };
             assert_eq!(*accepted.borrow(), prefix);
             assert_eq!(phone.send_observer(message).await, Err(WireError::Closed));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn observer_receive_deadline_after_frame_read() {
+        let request = ObserverMessage::ListManagedSessions { cursor: None };
+        let encoded = request.clone().encode(Role::Phone).unwrap();
+        let elapsed = Duration::from_secs(1);
+        let healthy_budget = elapsed * 2;
+
+        for (idle_budget, lifetime_budget) in [
+            (elapsed, healthy_budget),
+            (healthy_budget, elapsed),
+            (healthy_budget, healthy_budget),
+        ] {
+            for (plain, expected) in [
+                (encoded.as_slice(), Some(request.clone())),
+                (&[VERSION, 6], None),
+                (&[VERSION, 7], None),
+            ] {
+                let (mut phone, mut host) = pair().await;
+                let started = Instant::now();
+                host.last_received = started - (IDLE_TIMEOUT - idle_budget);
+                host.established = started - (CONNECTION_LIFETIME - lifetime_budget);
+                let last_received = host.last_received;
+                let deadline = host.observer_deadline();
+                phone.send_active(plain).await.unwrap();
+                let frame = read_frame(host.stream.as_mut().unwrap(), TAG_BYTES, MAX_CIPHERTEXT)
+                    .await
+                    .unwrap();
+                assert!(Instant::now() < deadline);
+                tokio::time::advance(elapsed).await;
+
+                let result = host.receive_observer_frame(&frame, deadline).await;
+                let expired = idle_budget.min(lifetime_budget) == elapsed;
+                if expired {
+                    assert_eq!(result, Err(WireError::Timeout));
+                    assert_eq!(host.last_received, last_received);
+                } else {
+                    assert_eq!(result, Ok(expected));
+                    assert_eq!(host.last_received, Instant::now());
+                }
+                if plain == [VERSION, 6] {
+                    let reply = tokio::time::timeout(
+                        Duration::from_millis(100),
+                        read_frame(phone.stream.as_mut().unwrap(), TAG_BYTES, MAX_CIPHERTEXT),
+                    )
+                    .await;
+                    if expired {
+                        assert!(reply.is_err());
+                    } else {
+                        assert_eq!(
+                            phone.codec.open(&reply.unwrap().unwrap()),
+                            Ok(Message::Pong)
+                        );
+                    }
+                }
+            }
         }
     }
 
