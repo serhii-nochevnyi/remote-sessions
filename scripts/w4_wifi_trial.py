@@ -1930,7 +1930,6 @@ def collect_tcp_sockets(pid, *, listeners_only=False):
     redacted = []
     for descriptor, (device, name, state) in sockets.items():
         state = state or "LISTEN"
-        # A listener's name must be a lone endpoint. Other TCP names may include a peer.
         local, peer_port = name, None
         if state != "LISTEN":
             local, _, peer = name.partition("->")
