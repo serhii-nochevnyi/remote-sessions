@@ -10,6 +10,7 @@ pub mod wifi {
             MAX_VIEW_OUTPUT_CHUNKS, ManagedProvider, ManagedSession, ManagedState, ManagedTarget,
             Message, ObserverEvent, ObserverMessage, ObserverScope, ObserverStatus, OrdinaryKey,
             PinStatus, Role, TerminalAction, TrialConnectionId, WireError,
+            check_frame_write_deadline,
         },
     };
     use serde::{Deserialize, Serialize};
@@ -410,6 +411,9 @@ pub mod wifi {
             {
                 return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
             }
+            #[cfg(test)]
+            tests::advance_to_write_deadline(cx);
+            check_frame_write_deadline()?;
             let result = Pin::new(&mut transport.stream).poll_write(cx, bytes);
             if matches!(result, Poll::Ready(Ok(count)) if count > 0) {
                 *transport.writes.lock().unwrap() = WriteProgress::Written;
@@ -418,6 +422,7 @@ pub mod wifi {
         }
 
         fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            check_frame_write_deadline()?;
             Pin::new(&mut self.stream).poll_flush(cx)
         }
 
@@ -2605,6 +2610,19 @@ pub mod wifi {
             }
         }
 
+        tokio::task_local! {
+            static EXPIRE_AT_WRITE_POLL: Instant;
+        }
+
+        pub(super) fn advance_to_write_deadline(cx: &mut Context<'_>) {
+            let _ = EXPIRE_AT_WRITE_POLL.try_with(|deadline| {
+                assert!(check_frame_write_deadline().is_ok());
+                let mut advance = std::pin::pin!(tokio::time::advance(*deadline - Instant::now()));
+                let _ = advance.as_mut().poll(cx);
+                assert_eq!(Instant::now(), *deadline);
+            });
+        }
+
         #[tokio::test(start_paused = true)]
         async fn phone_input_send_settles_by_transport_progress() {
             #[derive(Debug, PartialEq, Eq)]
@@ -2614,6 +2632,8 @@ pub mod wifi {
                 Zero,
                 Blocked,
                 Partial,
+                BlockedAtSocket,
+                PartialAtSocket,
                 PartialThenError,
             }
 
@@ -2662,6 +2682,18 @@ pub mod wifi {
                     PhoneInputReceipt::Unknown,
                 ),
                 (
+                    SendCase::BlockedAtSocket,
+                    WireError::Timeout,
+                    WriteProgress::NotStarted,
+                    PhoneInputReceipt::Rejected,
+                ),
+                (
+                    SendCase::PartialAtSocket,
+                    WireError::Timeout,
+                    WriteProgress::Written,
+                    PhoneInputReceipt::Unknown,
+                ),
+                (
                     SendCase::PartialThenError,
                     WireError::Io,
                     WriteProgress::Written,
@@ -2675,7 +2707,7 @@ pub mod wifi {
                         stream: phone_stream,
                         gate: Arc::clone(&gate),
                     },
-                    None,
+                    Some(RendererLifetime::new()),
                 );
                 let writes = Arc::clone(&transport.writes);
                 let (phone, host) = tokio::join!(
@@ -2688,10 +2720,14 @@ pub mod wifi {
                     drop(host.take());
                 }
                 *gate.lock().unwrap() = match case {
-                    SendCase::Expired | SendCase::Blocked => WriteGate::Blocked,
+                    SendCase::Expired | SendCase::Blocked | SendCase::BlockedAtSocket => {
+                        WriteGate::Blocked
+                    }
                     SendCase::Closed => WriteGate::Open,
                     SendCase::Zero => WriteGate::ReturnZero,
-                    SendCase::Partial => WriteGate::AllowPrefix { fail_next: false },
+                    SendCase::Partial | SendCase::PartialAtSocket => {
+                        WriteGate::AllowPrefix { fail_next: false }
+                    }
                     SendCase::PartialThenError => WriteGate::AllowPrefix { fail_next: true },
                 };
                 let (reply, mut response) = oneshot::channel();
@@ -2714,16 +2750,16 @@ pub mod wifi {
                         }),
                     ),
                 };
-                let send = control.send(
-                    &mut phone,
-                    &writes,
-                    ObserverMessage::TerminalInput {
-                        grant,
-                        sequence: 0,
-                        action: TerminalAction::Scalar('x'),
-                    },
-                );
-                let at_deadline = matches!(case, SendCase::Blocked | SendCase::Partial);
+                let message = ObserverMessage::TerminalInput {
+                    grant,
+                    sequence: 0,
+                    action: TerminalAction::Scalar('x'),
+                };
+                let send = control.send(&mut phone, &writes, message.clone());
+                let expire_at_socket =
+                    matches!(case, SendCase::BlockedAtSocket | SendCase::PartialAtSocket);
+                let at_deadline =
+                    expire_at_socket || matches!(case, SendCase::Blocked | SendCase::Partial);
                 let result = if at_deadline {
                     let mut send = std::pin::pin!(send);
                     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -2731,10 +2767,18 @@ pub mod wifi {
                     assert_eq!(*gate.lock().unwrap(), WriteGate::PolledPending, "{case:?}");
                     assert_eq!(*writes.lock().unwrap(), progress, "{case:?}");
 
-                    tokio::time::advance(send_window).await;
-                    assert_eq!(Instant::now(), deadline, "{case:?}");
+                    if !expire_at_socket {
+                        tokio::time::advance(send_window).await;
+                        assert_eq!(Instant::now(), deadline, "{case:?}");
+                    }
                     *gate.lock().unwrap() = WriteGate::AllowPrefix { fail_next: true };
-                    let Poll::Ready(result) = send.as_mut().poll(&mut cx) else {
+                    let mut poll_send = || send.as_mut().poll(&mut cx);
+                    let result = if expire_at_socket {
+                        EXPIRE_AT_WRITE_POLL.sync_scope(deadline, poll_send)
+                    } else {
+                        poll_send()
+                    };
+                    let Poll::Ready(result) = result else {
                         panic!("send remained pending at deadline for {case:?}");
                     };
                     result
@@ -2746,21 +2790,20 @@ pub mod wifi {
                     SendCase::Expired => WriteGate::Blocked,
                     SendCase::Closed => WriteGate::Open,
                     SendCase::Zero => WriteGate::ReturnZero,
-                    SendCase::Blocked | SendCase::Partial => {
-                        WriteGate::AllowPrefix { fail_next: true }
-                    }
+                    SendCase::Blocked
+                    | SendCase::Partial
+                    | SendCase::BlockedAtSocket
+                    | SendCase::PartialAtSocket => WriteGate::AllowPrefix { fail_next: true },
                     SendCase::PartialThenError => WriteGate::Fail,
                 };
-                assert_eq!(*gate.lock().unwrap(), expected_gate, "{case:?}");
                 if at_deadline {
                     assert_eq!(
-                        phone
-                            .send_observer(ObserverMessage::ListManagedSessions { cursor: None })
-                            .await,
+                        phone.send_observer(message).await,
                         Err(WireError::Closed),
                         "{case:?}"
                     );
                 }
+                assert_eq!(*gate.lock().unwrap(), expected_gate, "{case:?}");
                 assert_eq!(
                     response.try_recv(),
                     Err(oneshot::error::TryRecvError::Empty)
