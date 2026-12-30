@@ -1035,7 +1035,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
             .await
     }
 
-    /// Bounds each write poll by the caller's deadline as well as the channel and frame limits.
     pub async fn send_observer_before(
         &mut self,
         message: ObserverMessage,

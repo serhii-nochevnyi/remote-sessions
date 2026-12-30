@@ -2460,7 +2460,6 @@ pub mod wifi {
 
                     tokio::time::advance(send_window).await;
                     assert_eq!(Instant::now(), deadline, "{case:?}");
-                    // The writer can now accept a byte, which would change the gate to Fail.
                     *gate.lock().unwrap() = WriteGate::AllowPrefix { fail_next: true };
                     let Poll::Ready(result) = send.as_mut().poll(&mut cx) else {
                         panic!("send remained pending at deadline for {case:?}");
