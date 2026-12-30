@@ -1304,6 +1304,9 @@ pub(super) trait PeerStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {
     #[cfg(test)]
     fn report_submission_wait(&self) {}
 
+    #[cfg(test)]
+    fn report_initial_admission(&self) {}
+
     #[cfg(target_os = "macos")]
     fn attachment_socket(&self) -> Option<AttachmentSocket> {
         None
@@ -1477,10 +1480,6 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
             {
                 return Poll::Ready(Err(io::Error::other(CancelFrameBeforeWrite)));
             }
-            if reply.initial.is_some() {
-                let producer = producer.as_mut().ok_or(ErrorKind::BrokenPipe)?;
-                std::task::ready!(producer.poll_initial_liveness(cx))?;
-            }
             check_frame_write_deadline()?;
             let mut admission = match &reply.listener {
                 Some(listener) => Some(
@@ -1497,6 +1496,13 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
                 .is_some_and(|admission| !admission.review.current())
             {
                 return Poll::Ready(Err(ErrorKind::BrokenPipe.into()));
+            }
+            if reply.initial.is_some() {
+                #[cfg(test)]
+                transport.stream.report_initial_admission();
+                let producer = producer.as_mut().ok_or(ErrorKind::BrokenPipe)?;
+                std::task::ready!(producer.poll_initial_liveness(cx))?;
+                check_frame_write_deadline()?;
             }
             let result = Pin::new(&mut transport.stream).poll_write(cx, bytes);
             if let Some(ProducerState::Starting(writer) | ProducerState::Live(writer)) =
@@ -3076,6 +3082,7 @@ pub(super) mod tests {
         peer_eof: bool,
         expire_during_probe: bool,
         before_probe: Option<Box<dyn FnOnce() + Send>>,
+        after_admission: Option<Box<dyn FnOnce() + Send>>,
         before_write: Option<Box<dyn FnOnce() + Send>>,
         reached: Option<oneshot::Sender<PausedFrame>>,
         resume: Option<oneshot::Receiver<()>>,
@@ -3100,6 +3107,7 @@ pub(super) mod tests {
             peer_eof: false,
             expire_during_probe: false,
             before_probe: None,
+            after_admission: None,
             before_write: None,
             reached: Some(reached),
             resume: Some(release),
@@ -3202,6 +3210,18 @@ pub(super) mod tests {
                 .and_then(|pause| pause.submission_wait.take())
             {
                 let _ = waiting.send(());
+            }
+        }
+
+        fn report_initial_admission(&self) {
+            let after_admission = self
+                .write
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|pause| pause.after_admission.take());
+            if let Some(after_admission) = after_admission {
+                after_admission();
             }
         }
 
@@ -4043,6 +4063,98 @@ pub(super) mod tests {
                 .await
                 .expect("initial attach wrote after its PTY stopped");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn w4_observer_initial_attach_checks_pty_after_final_admission() {
+        use crate::w4_review_gate::tests::assert_runtime_write_locked;
+
+        for (cutoff, read) in [
+            (3, FixtureRead::Live),
+            (0, FixtureRead::Eof),
+            (3, FixtureRead::BufferedEof),
+        ] {
+            timeout(Duration::from_secs(8), async {
+                let (mut fixture, _temp) = Fixture::new().with_observer_publication().await;
+                let review = fixture_gate();
+                activate(&review, Uuid::new_v4(), Instant::now());
+                Arc::get_mut(&mut fixture.0).unwrap().listener =
+                    Arc::new(ListenerControl::new(Some(review.clone())));
+                let target = fixture.0.target;
+                let PausedObserver {
+                    mut phone,
+                    served,
+                    write,
+                    #[cfg(target_os = "macos")]
+                    witnesses,
+                    ..
+                } = paused_observer(&fixture).await;
+                let (parked, resume) = pause_reply(&write, cutoff);
+                phone
+                    .send_observer(ObserverMessage::AttachObserver { target })
+                    .await
+                    .unwrap();
+                let frame = parked.await.unwrap();
+                assert_eq!(frame.accepted, cutoff);
+                assert!(cutoff < frame.full_length);
+                #[cfg(target_os = "macos")]
+                assert!(witnesses.lock().unwrap().is_empty());
+
+                let source = fixture.clone();
+                write.lock().unwrap().as_mut().unwrap().after_admission =
+                    Some(Box::new(move || {
+                        assert_runtime_write_locked(&review);
+                        if matches!(read, FixtureRead::Live) {
+                            source.emit(target, b"admitted redraw");
+                        } else {
+                            *source.0.phone_read.lock().unwrap() = read;
+                        }
+                    }));
+                resume.send(()).unwrap();
+
+                let accepted = if matches!(read, FixtureRead::Live) {
+                    let ObserverMessage::ViewAttached {
+                        target: attached,
+                        scope,
+                        cols,
+                        rows,
+                    } = phone.next_observer_message().await.unwrap()
+                    else {
+                        panic!("live PTY did not publish ViewAttached after final admission");
+                    };
+                    assert_eq!(attached, target);
+                    assert_eq!(TerminalSize { cols, rows }, GRID);
+                    expect_output(&mut phone, scope, 1, b"admitted redraw").await;
+                    #[cfg(target_os = "macos")]
+                    assert_eq!(*witnesses.lock().unwrap(), [scope]);
+                    drop(phone);
+                    assert_eq!(served.await.unwrap(), Err(WireError::Closed));
+                    frame.full_length
+                } else {
+                    if cutoff == 0 {
+                        assert_eq!(
+                            phone.next_observer_message().await,
+                            Ok(status(None, ObserverStatus::Unavailable))
+                        );
+                        assert!(!served.is_finished());
+                        drop(phone);
+                        assert_eq!(served.await.unwrap(), Err(WireError::Closed));
+                    } else {
+                        assert_eq!(served.await.unwrap(), Err(WireError::Io));
+                        assert_eq!(phone.next_observer_message().await, Err(WireError::Io));
+                    }
+                    #[cfg(target_os = "macos")]
+                    assert!(witnesses.lock().unwrap().is_empty());
+                    cutoff
+                };
+                let paused = write.lock().unwrap().take().unwrap();
+                assert!(paused.after_admission.is_none());
+                assert_eq!(paused.frame.accepted, accepted);
+                wait_until(|| fixture.cleanups() == [0]).await;
+            })
+            .await
+            .expect("initial attach did not settle after the final PTY check");
         }
     }
 
