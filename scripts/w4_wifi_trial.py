@@ -2411,6 +2411,8 @@ def collect_mac(args, manifest):
     sample = {"stage": stage, "source": "installed_launchd", "capture_id": uuid.uuid4().hex,
               "capture_begin_ns": time.monotonic_ns(),
               "capture_begin_unix_us": time.time_ns() // 1000, "bind_method": "lsof installed PID TCP LISTEN"}
+    capture_errors = (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError)
+    stage_error = None
     try:
         captures = retained_mac_prefix(capture_path.parent)
         previous, digest = captures[-1] if captures else (None, None)
@@ -2418,12 +2420,15 @@ def collect_mac(args, manifest):
         boot = output("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid").decode().strip()
         sample["boot_session"] = uuid.UUID(boot).hex
         if stage in MAC_PHONE_CHECKS:
-            phone_stage, predecessor = MAC_PHONE_CHECKS[stage]
-            require(previous is not None and previous["stage"] == predecessor,
-                    f"Missing preceding Mac capture for {phone_stage} iPhone check")
-            sample["phone_check"] = collect_mac_phone_check(
-                capture_path.parent, sample, (previous, digest), manifest["phone"],
-                args.expected_phone_receipt_sha256)
+            try:
+                phone_stage, predecessor = MAC_PHONE_CHECKS[stage]
+                require(previous is not None and previous["stage"] == predecessor,
+                        f"Missing preceding Mac capture for {phone_stage} iPhone check")
+                sample["phone_check"] = collect_mac_phone_check(
+                    capture_path.parent, sample, (previous, digest), manifest["phone"],
+                    args.expected_phone_receipt_sha256)
+            except capture_errors as error:
+                stage_error = error
         app = installed_app(args.installed_mac)
         process = process_identity(launchd_pid())
         pid, start, executable, kernel = process
@@ -2434,19 +2439,23 @@ def collect_mac(args, manifest):
         sample["guard_output"] = collect_sockets(guard_pids, "-U")
         sample["tcp_output"] = collect_tcp_sockets(pid)
         sample["collector_output"] = collect_tcp_sockets(pid, listeners_only=True)
-        if stage == "keychain_denied":
-            observation = collect_keychain_observation(sample, previous, executable)
-        if stage == "codex_disabled":
-            require(previous is not None and previous["stage"] == "codex_enabled",
-                    "Missing installed Codex listener capture before final Disable")
-            validate_mac_capture_chain(captures, mac)
-            phone = attachment_phone_capture(capture_path.parent, "codex", previous["phone_check"]["receipt_sha256"],
-                                             manifest["phone"], captures)
-            attachments = {}
-            attachment_digests = load_attachment_sequence(
-                capture_path.parent, ATTACHMENT_SEALS[stage], {"codex": phone}, {"codex_enabled": captures[-1]},
-                attachments, attachment_cutoff(sample))
-            revocation = collect_final_revocation(sample, executable, attachments)
+        try:
+            if stage == "keychain_denied":
+                observation = collect_keychain_observation(sample, previous, executable)
+            elif stage == "codex_disabled":
+                require(previous is not None and previous["stage"] == "codex_enabled",
+                        "Missing installed Codex listener capture before final Disable")
+                validate_mac_capture_chain(captures, mac)
+                phone = attachment_phone_capture(capture_path.parent, "codex",
+                                                 previous["phone_check"]["receipt_sha256"],
+                                                 manifest["phone"], captures)
+                attachments = {}
+                attachment_digests = load_attachment_sequence(
+                    capture_path.parent, ATTACHMENT_SEALS[stage], {"codex": phone}, {"codex_enabled": captures[-1]},
+                    attachments, attachment_cutoff(sample))
+                revocation = collect_final_revocation(sample, executable, attachments)
+        except capture_errors as error:
+            stage_error = error
         sample["collector_recheck"] = collect_tcp_sockets(pid, listeners_only=True)
         sample["tcp_recheck"] = collect_tcp_sockets(pid)
         sample["guard_recheck"] = collect_sockets(guard_pids, "-U")
@@ -2464,6 +2473,8 @@ def collect_mac(args, manifest):
         sample["capture_end_ns"] = time.monotonic_ns()
         sample["capture_end_unix_us"] = time.time_ns() // 1000
         sample["event_anchor"] = mac_event_anchor(sample, previous, digest, mac)
+        if stage_error is not None:
+            raise stage_error
         if stage == "keychain_denied":
             validate_keychain_preapproval(sample)
             validate_keychain_observation(observation, sample, previous)
@@ -2478,7 +2489,7 @@ def collect_mac(args, manifest):
         elif stage in ATTACHMENT_SEALS:
             sample["attachment_sha256"] = seal_attachment_observations(capture_path.parent, sample)
         validate_mac_capture_chain([*captures, (sample, None)], mac)
-    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
+    except capture_errors as error:
         sample["transition_error"] = (str(error) if isinstance(error, Hold)
                                       else "Installed transition collector unavailable or invalid")
         if "capture_end_ns" not in sample:
@@ -3489,6 +3500,8 @@ def collect_fixture_disable(directory, manifest, sample, *, edit_events=None):
     boot = str(uuid.UUID(sample["boot_session"]))
     samples = iter(MAC_SAMPLE_ORDER[1:-1])
     statuses = iter(sample[key] for key in ("owner_status", "owner_status_recheck"))
+    ticks = [sample["capture_begin_ns"], sample["owner_status"]["observed_ns"],
+             sample["owner_status_recheck"]["observed_ns"], sample["capture_end_ns"]]
 
     def owner_request(peer_pid, request):
         assert peer_pid == pid and request == b'{"wifi_owner":{"op":"status"}}\n'
@@ -3517,23 +3530,20 @@ def collect_fixture_disable(directory, manifest, sample, *, edit_events=None):
         event = {"eventType": "logEvent", "processID": pid, "processImagePath": str(executable), "bootUUID": boot,
                  "timestamp": f"1970-01-01 00:00:00.{event_time:06d}+0000",
                  "eventMessage": REVOCATION_PREFIX + json.dumps(native), "formatString": "private fixture data"}
+        ticks.insert(0, sample["collector_output"]["observed_ns"] + 1)
         return json.dumps(edit_events(event, native) if edit_events else [event]).encode()
 
     identity = {key: sample[key] for key in (*APP_FIELDS, "outer_app", "identifier", "pid", "process_start",
                 "kernel_cdhash", "service_label", "architecture", "executable_locator", "provenance",
                 "executable_sha256", "packaged_executable_sha256", "mac_artifact_sha256",
                 "bundle_signature_verified", "agent_signature_verified")}
-    ticks = [sample["capture_begin_ns"], sample["owner_status"]["observed_ns"]]
-    if stage == "codex_disabled":
-        ticks.append(sample["collector_output"]["observed_ns"] + 1)
-    ticks.extend((sample["owner_status_recheck"]["observed_ns"], sample["capture_end_ns"]))
     with (patch.multiple(sys.modules[__name__], output=tool, installed_app=lambda path: path,
                          launchd_pid=lambda: pid, process_identity=lambda _: process,
                          installed_mac_identity=lambda *_: identity, home_directory=lambda: Path("/Users/fixture"),
                          collect_helper_process=lambda _: sample["helper_process"], owner_socket_request=owner_request,
                          collect_sockets=lambda *_args, **_kwargs: fixture_socket_probe(sample, next(samples))),
           patch.object(uuid, "uuid4", return_value=uuid.UUID(sample["capture_id"])),
-          patch.object(time, "monotonic_ns", side_effect=ticks),
+          patch.object(time, "monotonic_ns", side_effect=lambda: ticks.pop(0)),
           patch.object(time, "time_ns", side_effect=(
               sample["capture_begin_unix_us"] * 1000, sample["capture_end_unix_us"] * 1000))):
         return collect_mac(args, manifest)
@@ -4500,8 +4510,13 @@ class TrialTests(unittest.TestCase):
                                              (json.dumps(incomplete).encode(), "Unexpected fields in attachment observation")):
                     with (self.subTest(stage=stage, missing_receipt=replacement is None),
                           replace_fixture_evidence(path, replacement)):
-                        with replace_fixture_evidence(final_path, None), self.assertRaisesRegex(Hold, message):
-                            collect_fixture_disable(directory, manifest, final)
+                        with replace_fixture_evidence(final_path, None):
+                            with self.assertRaisesRegex(Hold, message):
+                                collect_fixture_disable(directory, manifest, final)
+                            failed = load(final_path)
+                            self.assertEqual(failed["event_anchor"]["event"], "disable")
+                            self.assertEqual(failed["tcp_recheck"], final["tcp_recheck"])
+                            self.assertIn(message, failed["transition_error"])
                         with self.assertRaisesRegex(Hold, message):
                             grade()
 
@@ -6248,7 +6263,19 @@ class TrialTests(unittest.TestCase):
                 launch.assert_not_called()
 
     def test_collector_keeps_observed_transition_when_requested_stage_is_wrong(self):
-        self.check_retained_termination("codex_before")
+        for stage, expected_error in (
+            ("codex_before", "Observed helper_termination at helper_terminated"),
+            ("claude_before", "Missing preceding Mac capture for claude iPhone check"),
+            ("keychain_denied", "stage mismatch"),
+            ("codex_disabled", "Missing installed Codex listener capture before final Disable"),
+        ):
+            with self.subTest(stage=stage):
+                self.check_retained_transition(stage, expected_error)
+
+    def test_collector_keeps_mac_observations_when_phone_receipt_is_missing(self):
+        self.check_retained_transition("claude_before",
+                                       r"Missing or non-private retained iPhone file: phone-claude\.json",
+                                       observed_stage="claude_before")
 
     def test_collector_keeps_contradictory_socket_observation(self):
         unexpected_sockets = [
@@ -6257,62 +6284,78 @@ class TrialTests(unittest.TestCase):
             {"descriptor": 12, "generation": "00000000000000bc", "local_endpoint": "192.168.42.8:49152",
              "state": "ESTABLISHED", "peer_port": 49153},
         ]
-        self.check_retained_termination("helper_terminated", unexpected_sockets=unexpected_sockets)
+        self.check_retained_transition("helper_terminated", "TCP listening state does not match",
+                                       unexpected_sockets=unexpected_sockets)
 
-    def check_retained_termination(self, stage, *, unexpected_sockets=None):
+    def check_retained_transition(self, stage, expected_error, *, observed_stage="helper_terminated",
+                                  unexpected_sockets=None):
         with tempfile.TemporaryDirectory(prefix="w4-observed-transition-") as directory:
             root = Path(directory).resolve()
             artifact = root / "mac.zip"
             artifact.write_bytes(b"fixture signed Mac artifact")
             manifest, _, observations = evidence_fixture(artifact)
             captures = root / "captures"
-            retain_fixture_mac_captures(captures, observations, MAC_CAPTURE_ORDER[:2])
-            _, previous_digest = retained_mac_capture(captures, "helper_enabled")
-            sample = observations["binds"][1]  # @invariant: native state after helper termination.
+            index = MAC_CAPTURE_ORDER.index(observed_stage)
+            retain_fixture_mac_captures(captures, observations, MAC_CAPTURE_ORDER[:index])
+            prefix = retained_mac_prefix(captures)
+            previous, previous_digest = prefix[-1]
+            sample = next(bind for bind in observations["binds"] if bind["stage"] == observed_stage)
             if unexpected_sockets is not None:
                 sample["tcp_recheck"]["sockets"] = unexpected_sockets
-                expected_error = "TCP listening state does not match"
-            else:
-                expected_error = "Observed helper_termination at helper_terminated"
             args = argparse.Namespace(capture_mac=stage, installed_mac=root / "fake.app", mac_candidate=artifact,
-                                      observation_output=mac_capture_path(captures, stage))
+                                      observation_output=mac_capture_path(captures, stage),
+                                      expected_phone_receipt_sha256=None)
             identity = {key: sample[key] for key in (*APP_FIELDS, "outer_app", "identifier", "pid", "process_start",
                         "kernel_cdhash", "service_label", "architecture", "executable_locator", "provenance",
                         "executable_sha256", "packaged_executable_sha256", "mac_artifact_sha256",
                         "bundle_signature_verified", "agent_signature_verified")}
             process = (sample["pid"], sample["process_start"], root / "agent", sample["kernel_cdhash"])
+            helper = sample["helper_process"]
             statuses = iter(sample[key] for key in ("owner_status", "owner_status_recheck"))
             sockets = (fixture_socket_probe(sample, key) for key in MAC_SAMPLE_ORDER[1:-1])
-            ticks = (sample["capture_begin_ns"], sample["helper_exit"]["observed_ns"], sample["capture_end_ns"])
+            ticks = [sample["capture_begin_ns"]]
+            if sample["helper_exit"] is not None:
+                ticks.append(sample["helper_exit"]["observed_ns"])
+            ticks.append(sample["capture_end_ns"])
             wall = (sample["capture_begin_unix_us"] * 1000, sample["capture_end_unix_us"] * 1000)
             with (patch.multiple(
                     sys.modules[__name__], output=lambda *_: str(uuid.UUID(sample["boot_session"])).encode(),
                     installed_app=lambda path: path, launchd_pid=lambda: sample["pid"],
                     process_identity=lambda _: process, installed_mac_identity=lambda *_: identity,
-                    collect_helper_process=lambda _: None, collect_owner_status=lambda _: next(statuses)),
+                    collect_helper_process=lambda _: helper, collect_owner_status=lambda _: next(statuses)),
                   patch(f"{__name__}.collect_sockets", side_effect=sockets) as socket_probe,
                   patch.object(os, "kill", side_effect=ProcessLookupError) as probe,
                   patch.object(time, "monotonic_ns", side_effect=ticks),
                   patch.object(time, "time_ns", side_effect=wall)):
                 with self.assertRaisesRegex(Hold, expected_error):
                     collect_mac(args, manifest)
-            probe.assert_called_once_with(observations["binds"][0]["helper_process"]["pid"], 0)
+            if sample["helper_exit"] is not None:
+                probe.assert_called_once_with(previous["helper_process"]["pid"], 0)
+            else:
+                probe.assert_not_called()
+            pid = sample["pid"]
+            guard_pids = (pid, helper["pid"]) if helper else (pid,)
             self.assertEqual([call.args for call in socket_probe.call_args_list], [
-                ((sample["pid"],), *selection) for selection in (
-                    ("-U",), ("-iTCP",), ("-iTCP", "-sTCP:LISTEN"),
-                    ("-iTCP", "-sTCP:LISTEN"), ("-iTCP",), ("-U",))
+                (guard_pids, "-U"), ((pid,), "-iTCP"), ((pid,), "-iTCP", "-sTCP:LISTEN"),
+                ((pid,), "-iTCP", "-sTCP:LISTEN"), ((pid,), "-iTCP"), (guard_pids, "-U"),
             ])
             self.assertEqual([call.kwargs for call in socket_probe.call_args_list],
                              [{}, {"tcp_state": True}, {}, {}, {"tcp_state": True}, {}])
-            retained, _ = retained_mac_capture(captures, stage)
-            self.assertEqual(retained["collector_sequence"], 3)
-            self.assertIn(expected_error, retained["transition_error"])
+            capture = retained_mac_capture(captures, stage)
+            retained, _ = capture
+            self.assertEqual(retained["collector_sequence"], index + 1)
+            self.assertRegex(retained["transition_error"], expected_error)
+            self.assertNotIn("phone_check", retained)
+            for key in (*MAC_SAMPLE_ORDER, "stable_process", "recheck", "helper_process", "helper_recheck",
+                        "helper_exit", "listeners"):
+                self.assertEqual(retained[key], sample[key], key)
+            with self.assertRaisesRegex(Hold, "retained a failed transition observation"):
+                validate_mac_capture_chain([*prefix, capture], manifest["mac"])
             if unexpected_sockets is not None:
-                self.assertEqual(retained["tcp_recheck"], sample["tcp_recheck"])
                 self.assertNotIn(FIXTURE_PHONE_ADDRESS.encode(), args.observation_output.read_bytes())
                 self.assertNotIn("event_anchor", retained)
             else:
-                self.assertEqual(retained["event_anchor"]["event"], "helper_termination")
+                self.assertEqual(retained["event_anchor"]["event"], MAC_EVENTS[observed_stage])
                 self.assertEqual(retained["event_anchor"]["previous_capture_sha256"], previous_digest)
 
     def test_failed_mac_capture_is_retained(self):
