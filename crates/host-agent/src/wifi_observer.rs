@@ -1482,15 +1482,22 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
                 std::task::ready!(producer.poll_initial_liveness(cx))?;
             }
             check_frame_write_deadline()?;
-            let _runtime = match &reply.listener {
+            let mut admission = match &reply.listener {
                 Some(listener) => Some(
                     listener
                         .listening
-                        .runtime_submission()
+                        .runtime_reply_admission()
                         .ok_or(ErrorKind::BrokenPipe)?,
                 ),
                 None => None,
             };
+            check_frame_write_deadline()?;
+            if admission
+                .as_mut()
+                .is_some_and(|admission| !admission.review.current())
+            {
+                return Poll::Ready(Err(ErrorKind::BrokenPipe.into()));
+            }
             let result = Pin::new(&mut transport.stream).poll_write(cx, bytes);
             if let Some(ProducerState::Starting(writer) | ProducerState::Live(writer)) =
                 producer.as_mut().map(|producer| &mut producer.state)
@@ -1505,9 +1512,18 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
                 && initial.accept(bytes, *count)
             {
                 #[cfg(target_os = "macos")]
-                if let Some(native) = &initial.native
-                    && let Some(socket) = transport.stream.attachment_socket()
+                let native = initial
+                    .native
+                    .as_ref()
+                    .and_then(|native| Some((native, transport.stream.attachment_socket()?)));
+                if admission
+                    .as_mut()
+                    .is_some_and(|admission| !admission.review.current())
                 {
+                    return Poll::Ready(Err(ErrorKind::BrokenPipe.into()));
+                }
+                #[cfg(target_os = "macos")]
+                if let Some((native, socket)) = native {
                     native.witness.set(Some(NativeAttachment::published(
                         native.target,
                         native.scope,
@@ -2529,6 +2545,13 @@ pub(super) mod tests {
             Some(&self.0.listener.revocation)
         }
 
+        fn runtime_listener(&self) -> Option<&Arc<ListenerControl>> {
+            self.0
+                .observer_publication
+                .as_ref()
+                .map(|_| &self.0.listener)
+        }
+
         #[cfg(target_os = "macos")]
         fn attachment_listener_generation(&self) -> Option<Uuid> {
             self.0
@@ -3053,6 +3076,7 @@ pub(super) mod tests {
         peer_eof: bool,
         expire_during_probe: bool,
         before_probe: Option<Box<dyn FnOnce() + Send>>,
+        before_write: Option<Box<dyn FnOnce() + Send>>,
         reached: Option<oneshot::Sender<PausedFrame>>,
         resume: Option<oneshot::Receiver<()>>,
         submission_wait: Option<oneshot::Sender<()>>,
@@ -3076,6 +3100,7 @@ pub(super) mod tests {
             peer_eof: false,
             expire_during_probe: false,
             before_probe: None,
+            before_write: None,
             reached: Some(reached),
             resume: Some(release),
             submission_wait: None,
@@ -3132,6 +3157,9 @@ pub(super) mod tests {
                 } else {
                     limit = limit.min(pause.pause_after - pause.frame.accepted);
                 }
+            }
+            if let Some(before_write) = pause.before_write.take() {
+                before_write();
             }
             let count =
                 std::task::ready!(Pin::new(&mut stream.stream).poll_write(cx, &bytes[..limit]))?;
@@ -4052,6 +4080,103 @@ pub(super) mod tests {
         })
         .await
         .expect("initial attach did not close after expiring during write admission");
+    }
+
+    #[tokio::test]
+    async fn w4_observer_initial_attach_rechecks_review_at_socket_write() {
+        use crate::w4_review_gate::tests::{assert_runtime_write_locked, expire_active_fixture};
+
+        enum ReviewChange {
+            Retire,
+            Expire,
+            Current,
+        }
+
+        for (cutoff, change) in [
+            (0, ReviewChange::Retire),
+            (3, ReviewChange::Retire),
+            (3, ReviewChange::Expire),
+            (3, ReviewChange::Current),
+        ] {
+            timeout(Duration::from_secs(8), async {
+                let (mut fixture, _temp) = Fixture::new().with_observer_publication().await;
+                let review = fixture_gate();
+                let review_id = Uuid::new_v4();
+                activate(&review, review_id, Instant::now());
+                Arc::get_mut(&mut fixture.0).unwrap().listener =
+                    Arc::new(ListenerControl::new(Some(review.clone())));
+                let target = fixture.0.target;
+                let PausedObserver {
+                    mut phone,
+                    served,
+                    write,
+                    #[cfg(target_os = "macos")]
+                    witnesses,
+                    ..
+                } = paused_observer(&fixture).await;
+                let (parked, resume) = pause_reply(&write, cutoff);
+                phone
+                    .send_observer(ObserverMessage::AttachObserver { target })
+                    .await
+                    .unwrap();
+                let frame = parked.await.unwrap();
+                assert_eq!(frame.accepted, cutoff);
+                assert!(cutoff < frame.full_length);
+
+                {
+                    let mut write = write.lock().unwrap();
+                    let pause = write.as_mut().unwrap();
+                    match change {
+                        ReviewChange::Retire => {
+                            pause.before_probe = Some(Box::new(move || review.close(review_id)));
+                        }
+                        ReviewChange::Expire => {
+                            pause.before_probe =
+                                Some(Box::new(move || expire_active_fixture(&review)));
+                        }
+                        ReviewChange::Current => {
+                            pause.before_write =
+                                Some(Box::new(move || assert_runtime_write_locked(&review)));
+                        }
+                    }
+                }
+                resume.send(()).unwrap();
+                if matches!(change, ReviewChange::Current) {
+                    let ObserverMessage::ViewAttached {
+                        target: attached,
+                        scope: _,
+                        ..
+                    } = phone.next_observer_message().await.unwrap()
+                    else {
+                        panic!("current review did not publish ViewAttached");
+                    };
+                    assert_eq!(attached, target);
+                    let pause = write.lock().unwrap().take().unwrap();
+                    assert!(pause.before_write.is_none());
+                    assert_eq!(pause.frame.accepted, frame.full_length);
+                    #[cfg(target_os = "macos")]
+                    assert_eq!(witnesses.lock().unwrap().len(), 1);
+                    drop(phone);
+                    assert_eq!(served.await.unwrap(), Err(WireError::Closed));
+                } else {
+                    assert_eq!(served.await.unwrap(), Err(WireError::Io));
+                    let error = if cutoff == 0 {
+                        WireError::Closed
+                    } else {
+                        WireError::Io
+                    };
+                    assert_eq!(phone.next_observer_message().await, Err(error));
+                    let pause = write.lock().unwrap().take().unwrap();
+                    assert!(pause.before_probe.is_none());
+                    assert_eq!(pause.frame.accepted, cutoff);
+                    #[cfg(target_os = "macos")]
+                    assert!(witnesses.lock().unwrap().is_empty());
+                }
+                wait_until(|| fixture.cleanups() == [0]).await;
+            })
+            .await
+            .expect("initial attach did not settle after the final review check");
+        }
     }
 
     #[tokio::test]

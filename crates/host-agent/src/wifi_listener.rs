@@ -1,5 +1,5 @@
 use crate::{
-    w4_review_gate::Gate,
+    w4_review_gate::{Gate, RuntimeReview},
     wifi_observer::{InstalledObserver, ObserverAuthority, PeerStream},
     wifi_pairing::{Pairing, PairingCatalogStatus, respond_observer},
 };
@@ -1174,6 +1174,11 @@ pub(crate) struct RuntimeSubmission<'a> {
     _ingress: MutexGuard<'a, DisableIngressState>,
 }
 
+pub(super) struct RuntimeReplyAdmission<'a> {
+    _submission: RuntimeSubmission<'a>,
+    pub(super) review: RuntimeReview<'a>,
+}
+
 impl ListenerAdmission {
     pub(super) fn load(&self, ordering: Ordering) -> bool {
         self.state(ordering) != RuntimeAdmission::Closed
@@ -1217,6 +1222,16 @@ impl ListenerAdmission {
             return None;
         }
         Some(RuntimeSubmission { _ingress: ingress })
+    }
+
+    pub(super) fn runtime_reply_admission(&self) -> Option<RuntimeReplyAdmission<'_>> {
+        let (gate, retirements) = self.review.as_ref()?;
+        let review = gate.admit_runtime_write(*retirements)?;
+        let submission = self.runtime_submission()?;
+        Some(RuntimeReplyAdmission {
+            _submission: submission,
+            review,
+        })
     }
 }
 
