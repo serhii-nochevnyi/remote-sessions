@@ -669,55 +669,55 @@ impl GridStream {
         let fence = submission.clone();
         let producer = tokio::spawn(async move {
             let mut buffer = [0; MAX_OUTPUT_BYTES];
+            let mut overflowed = false;
             while retired.has_changed().is_ok() {
-                let read = {
+                let idle = {
                     let mut state = live.lock().unwrap();
-                    let read = reader.read(&mut buffer);
-                    match &read {
-                        Ok(0) => state.retire(),
-                        Ok(_) if sender.capacity() == 0 => state.retire(),
+                    match reader.read(&mut buffer) {
+                        Ok(0) => {
+                            state.retire();
+                            break;
+                        }
+                        Ok(count) => {
+                            let output = GridOutput {
+                                generation,
+                                committed,
+                                bytes: buffer[..count].to_vec(),
+                            };
+                            match sender.try_send(output) {
+                                Ok(()) => continue,
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    state.retire();
+                                    overflowed = true;
+                                    break;
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => break,
+                            }
+                        }
                         Err(error) => match error.kind() {
-                            ErrorKind::WouldBlock => state.mark_ready(),
-                            ErrorKind::Interrupted => {}
-                            _ => state.retire(),
-                        },
-                        Ok(_) => {}
-                    }
-                    read
-                };
-                match read {
-                    Ok(0) => break,
-                    Ok(count) => {
-                        let output = GridOutput {
-                            generation,
-                            committed,
-                            bytes: buffer[..count].to_vec(),
-                        };
-                        let _submission = fence
-                            .as_ref()
-                            .filter(|_| sender.capacity() == 0)
-                            .map(|lock| lock.lock().unwrap());
-                        match sender.try_send(output) {
-                            Ok(()) => {}
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                saturated.store(true, Ordering::Release);
-                                live.lock().unwrap().retire();
+                            ErrorKind::WouldBlock => {
+                                state.mark_ready();
+                                true
+                            }
+                            ErrorKind::Interrupted => false,
+                            _ => {
+                                state.retire();
                                 break;
                             }
-                            Err(mpsc::error::TrySendError::Closed(_)) => break,
-                        }
+                        },
                     }
-                    Err(error) if error.kind() == ErrorKind::Interrupted => {
-                        tokio::task::yield_now().await;
-                    }
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                        tokio::time::sleep(PTY_POLL).await;
-                    }
-                    Err(_) => break,
+                };
+                if idle {
+                    tokio::time::sleep(PTY_POLL).await;
+                } else {
+                    tokio::task::yield_now().await;
                 }
             }
             {
                 let _submission = fence.as_ref().map(|lock| lock.lock().unwrap());
+                if overflowed {
+                    saturated.store(true, Ordering::Release);
+                }
                 live.lock().unwrap().retire();
                 drop(sender);
             }
@@ -783,6 +783,11 @@ impl ObserverReply {
             fences,
             producer: None,
         }
+    }
+
+    fn with_producer(mut self, grid: &GridStream) -> Self {
+        self.producer = Some(grid.liveness.clone());
+        self
     }
 }
 
@@ -869,7 +874,7 @@ impl Connection {
                     Ok((view, fence)) => {
                         let scope = view.scope;
                         let TerminalSize { cols, rows } = view.proof.committed.size;
-                        let mut reply = ObserverReply::fenced(
+                        let reply = ObserverReply::fenced(
                             ObserverMessage::ViewAttached {
                                 target,
                                 scope,
@@ -877,8 +882,8 @@ impl Connection {
                                 rows,
                             },
                             fence,
-                        );
-                        reply.producer = Some(view.grid.liveness.clone());
+                        )
+                        .with_producer(&view.grid);
                         self.view = Some(view);
                         return Ok(reply);
                     }
@@ -984,14 +989,17 @@ impl Connection {
                             && output.committed == fresh.committed
                     })
                     .map(|output| {
-                        Ok::<_, WireError>(ObserverReply::fenced(
-                            ObserverMessage::TerminalOutput {
-                                scope: view.scope,
-                                sequence: view.next_sequence()?,
-                                bytes: output.bytes,
-                            },
-                            fence,
-                        ))
+                        Ok::<_, WireError>(
+                            ObserverReply::fenced(
+                                ObserverMessage::TerminalOutput {
+                                    scope: view.scope,
+                                    sequence: view.next_sequence()?,
+                                    bytes: output.bytes,
+                                },
+                                fence,
+                            )
+                            .with_producer(&view.grid),
+                        )
                     })
                     .transpose()?;
                 return Ok((None, bytes));
@@ -1019,15 +1027,18 @@ impl Connection {
                     view.client = open.client;
                     view.proof = open.proof;
                     return Ok((
-                        Some(ObserverReply::fenced(
-                            ObserverMessage::ViewGeometry {
-                                scope: view.scope,
-                                sequence: view.next_sequence()?,
-                                cols,
-                                rows,
-                            },
-                            redraw_fence,
-                        )),
+                        Some(
+                            ObserverReply::fenced(
+                                ObserverMessage::ViewGeometry {
+                                    scope: view.scope,
+                                    sequence: view.next_sequence()?,
+                                    cols,
+                                    rows,
+                                },
+                                redraw_fence,
+                            )
+                            .with_producer(&view.grid),
+                        ),
                         None,
                     ));
                 }
@@ -1095,6 +1106,7 @@ tokio::task_local! {
 struct ReplyWrite {
     fences: Vec<WifiReplyFence>,
     runtime: Option<Cell<RuntimeWrite>>,
+    producer: Option<Arc<Mutex<ProducerState>>>,
     initial: Option<InitialReplyWrite>,
     #[cfg(test)]
     kind: std::mem::Discriminant<ObserverMessage>,
@@ -1108,7 +1120,6 @@ enum RuntimeWrite {
 }
 
 struct InitialReplyWrite {
-    producer: Arc<Mutex<ProducerState>>,
     remaining: Cell<Option<usize>>,
     #[cfg(target_os = "macos")]
     native: Option<NativeAttachWrite>,
@@ -1295,18 +1306,18 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
                 return Poll::Ready(Err(io::Error::from(ErrorKind::BrokenPipe)));
             };
             let mut producer = reply
-                .initial
+                .producer
                 .as_ref()
-                .map(|initial| initial.producer.lock().unwrap());
-            if matches!(
-                producer.as_deref(),
-                Some(ProducerState::Starting(_) | ProducerState::Retired)
-            ) || (reply.runtime.is_some() && matches!(transport.probe(), ReadState::Closed))
+                .map(|producer| producer.lock().unwrap());
+            if matches!(producer.as_deref(), Some(ProducerState::Retired))
+                || (reply.runtime.is_some() && matches!(transport.probe(), ReadState::Closed))
             {
                 return Poll::Ready(Err(io::Error::from(ErrorKind::BrokenPipe)));
             }
             let result = Pin::new(&mut transport.stream).poll_write(cx, bytes);
-            if let Some(ProducerState::Live(writer)) = producer.as_deref_mut() {
+            if let Some(ProducerState::Starting(writer) | ProducerState::Live(writer)) =
+                producer.as_deref_mut()
+            {
                 *writer = result.is_pending().then(|| cx.waker().clone());
             }
             #[cfg(test)]
@@ -1525,22 +1536,23 @@ pub(super) async fn serve<S: PeerStream>(
             if !trusted() || admission() != RuntimeAdmission::Approved {
                 return Err(WireError::Closed);
             }
-            let initial = producer.map(|producer| InitialReplyWrite {
-                producer,
-                remaining: Cell::new(None),
-                #[cfg(target_os = "macos")]
-                native: match &message {
-                    ObserverMessage::ViewAttached { target, scope, .. } => authority
-                        .attachment_listener_generation()
-                        .map(|listener| NativeAttachWrite {
-                            target: *target,
-                            scope: *scope,
-                            connection: connection.peer.epoch,
-                            listener,
-                            witness: Cell::new(None),
-                        }),
-                    _ => None,
-                },
+            let initial = matches!(&message, ObserverMessage::ViewAttached { .. }).then(|| {
+                InitialReplyWrite {
+                    remaining: Cell::new(None),
+                    #[cfg(target_os = "macos")]
+                    native: match &message {
+                        ObserverMessage::ViewAttached { target, scope, .. } => authority
+                            .attachment_listener_generation()
+                            .map(|listener| NativeAttachWrite {
+                                target: *target,
+                                scope: *scope,
+                                connection: connection.peer.epoch,
+                                listener,
+                                witness: Cell::new(None),
+                            }),
+                        _ => None,
+                    },
+                }
             });
             let write = ReplyWrite {
                 fences,
@@ -1552,6 +1564,7 @@ pub(super) async fn serve<S: PeerStream>(
                         | ObserverMessage::ViewGeometry { .. }
                 )
                 .then(|| Cell::new(RuntimeWrite::NeedsAuthority)),
+                producer,
                 initial,
                 #[cfg(test)]
                 kind: std::mem::discriminant(&message),
@@ -3164,6 +3177,85 @@ pub(super) mod tests {
         })
         .await
         .expect("new grid did not publish geometry before its redraw");
+    }
+
+    #[tokio::test]
+    async fn w4_observer_output_producer_handoff() {
+        for geometry in [false, true] {
+            for cutoff in [0, 3] {
+                for read in [None, Some(FixtureRead::Eof), Some(FixtureRead::Error)] {
+                    timeout(Duration::from_secs(8), async {
+                        let (fixture, _temp) = Fixture::new().with_observer_publication().await;
+                        let target = fixture.0.target;
+                        let mac_view = fixture.mac_view(target);
+                        let PausedObserver {
+                            mut phone,
+                            served,
+                            write,
+                            ..
+                        } = paused_observer(&fixture).await;
+                        let scope = attach_phone(&mut phone, target).await;
+                        let (parked, resume) = pause_reply(&write, cutoff);
+                        let expected = if geometry {
+                            let size = TerminalSize { cols: 90, rows: 27 };
+                            let mut mac = MacResize::acquire(&fixture).await;
+                            assert!(matches!(
+                                mac.resize(&fixture, size, WifiResizeFixture::Committed)
+                                    .await,
+                                ResizeResult::Committed { .. }
+                            ));
+                            ObserverMessage::ViewGeometry {
+                                scope,
+                                sequence: 1,
+                                cols: size.cols,
+                                rows: size.rows,
+                            }
+                        } else {
+                            let bytes = b"observer output".to_vec();
+                            fixture.emit(target, &bytes);
+                            assert_eq!(mac_view.1.try_recv().unwrap(), bytes);
+                            ObserverMessage::TerminalOutput {
+                                scope,
+                                sequence: 1,
+                                bytes,
+                            }
+                        };
+                        let frame = parked.await.unwrap();
+                        assert_eq!(frame.kind, Some(std::mem::discriminant(&expected)));
+                        assert_eq!(frame.accepted, cutoff);
+                        assert!(cutoff < frame.full_length);
+
+                        if let Some(read) = read {
+                            *fixture.0.phone_read.lock().unwrap() = read;
+                        } else {
+                            let views = fixture.0.views.lock().unwrap();
+                            let producer = &views.phone[&usize::from(geometry)];
+                            for _ in 0..=MAX_VIEW_OUTPUT_CHUNKS {
+                                producer.send(b"queued".to_vec()).unwrap();
+                            }
+                        }
+                        assert_eq!(served.await.unwrap(), Err(WireError::Io));
+                        drop(resume);
+                        assert_eq!(
+                            write.lock().unwrap().as_ref().unwrap().frame.accepted,
+                            cutoff
+                        );
+                        let expected = if cutoff == 0 {
+                            WireError::Closed
+                        } else {
+                            WireError::Io
+                        };
+                        assert_eq!(phone.next_observer_message().await, Err(expected));
+                        let cleanups = if geometry { &[0, 1][..] } else { &[0][..] };
+                        wait_until(|| fixture.cleanups() == cleanups).await;
+                        fixture.emit(target, b"Mac continues");
+                        assert_eq!(mac_view.1.try_recv().unwrap(), b"Mac continues");
+                    })
+                    .await
+                    .expect("retired observer producer did not close the pending frame");
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -5639,7 +5731,7 @@ pub(super) mod tests {
             let pair = Arc::new(Pairing::new(WifiPeerStore::memory()));
             let keys = Identity(Slot::HostStatic, 1);
             let host = Arc::new(load_or_create_identity(&keys, Slot::HostStatic).unwrap());
-            let fixture = Fixture::new();
+            let fixture = Fixture::new().with_writer(|_| panic!("unexpected phone input"));
 
             let (mut pending, retired) =
                 connect(&pair, &host, Some(fixture.clone()), PinStatus::NeedsHostPin).await;
@@ -5795,6 +5887,14 @@ pub(super) mod tests {
             let mac = fixture.mac_view(target);
             let proof_before = fixture.resolve(target).await.unwrap();
             let scope = attach_phone(&mut phone, target).await;
+            assert!(matches!(
+                exchange(
+                    &mut phone,
+                    ObserverMessage::RequestControl { target, scope }
+                )
+                .await,
+                ObserverMessage::ControlGranted { .. }
+            ));
             let resolved = fixture.0.resolutions.load(Ordering::SeqCst);
             let first_output = [b'X'; MAX_OUTPUT_BYTES];
             fixture.emit(target, &first_output);
@@ -5814,12 +5914,10 @@ pub(super) mod tests {
             fixture.emit(target, b"seventeenth");
             assert_eq!(mac.1.try_recv().unwrap(), b"seventeenth");
             wait_until(|| fixture.cleanups() == [0, 1, 2]).await;
-            expect_output(&mut phone, scope, 1, &first_output).await;
-            assert_eq!(
-                phone.next_observer_message().await,
-                Ok(super::status(Some(scope), ObserverStatus::Overflow)),
-            );
-            assert!(!overloaded.is_finished());
+            assert_eq!(overloaded.await.unwrap(), Err(WireError::Io));
+            assert_eq!(phone.next_observer_message().await, Err(WireError::Io));
+            let engine = fixture.0.writer.as_ref().unwrap();
+            assert!(engine.wifi_writer_fixture_unowned(Uuid::from_bytes(target.runtime_id)));
             fixture.emit(target, b"Mac continues");
             assert_eq!(mac.1.try_recv().unwrap(), b"Mac continues");
             assert!(
@@ -5836,7 +5934,6 @@ pub(super) mod tests {
                 assert_eq!(views.mac_cleanups, 0);
             }
             drop(phone);
-            assert_eq!(overloaded.await.unwrap(), Err(WireError::Closed));
 
             let (mut held, held_task) = connect(&pair, &host, None, PinStatus::PinnedMatch).await;
             assert_eq!(held.next_pairing_message().await, Ok(Message::HostHello));
