@@ -513,8 +513,7 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
     } catch (error) {
       if (connection() !== id) return;
       if (error !== "view_retired") {
-        await retire(error === "busy" ? disconnected : { state: "reconnect" },
-          { issue: "runtime_unavailable" });
+        await retire({ state: "reconnect" }, { issue: "runtime_unavailable" });
         return;
       }
     }
