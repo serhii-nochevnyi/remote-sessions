@@ -429,13 +429,17 @@ private final class Verifier {
         else { throw Hold("A logged-in release account is required") }
         self.home = String(cString: dir)
         let parent = executable.deletingLastPathComponent()
-        if !installed {
-            self.tools = authorityTools ?? parent.appendingPathComponent("W4Verifier", isDirectory: true)
-        } else {
+        if installed {
             let contents = parent.deletingLastPathComponent()
             self.tools = contents.appendingPathComponent("Resources/W4Verifier", isDirectory: true)
             try require(parent.lastPathComponent == "Helpers" && contents.lastPathComponent == "Contents"
                 && executable.lastPathComponent == "w4-review-helper", "Use the helper in the signed Mac app")
+        } else if let authorityTools {
+            self.tools = authorityTools
+        } else {
+            try require(parent.lastPathComponent == "outputs" && executable.lastPathComponent == "preflight",
+                "Use the staged candidate preflight")
+            self.tools = parent.deletingLastPathComponent().appendingPathComponent("W4Verifier", isDirectory: true)
         }
         try require(settings.source.repository == repository && settings.source.head_ref == epic
             && settings.source.pr > 0 && settings.reviewer_id > 0
@@ -750,7 +754,12 @@ private struct Main {
             let settings = try releaseSettings()
             #if W4_PREFLIGHT
             let verifier = try Verifier(settings: settings, executable: executable, installed: false)
+            #if W4_PREFLIGHT_TEST
+            try verifyToolTree(verifier.tools, digests: settings.tools, retained: false)
+            guard let review = settings.review else { throw Hold("Missing fixture review") }
+            #else
             let review = try verifier.verify()
+            #endif
             let result = try JSONEncoder().encode(review)
             try FileHandle.standardOutput.write(contentsOf: result + Data([10]))
             #else
