@@ -932,12 +932,17 @@ def mac_signature_extent(signed):
 
 def verify_mac_signing_payload(unsigned, signed, inputs):
     start, length = mac_signature_extent(signed)
-    with tempfile.TemporaryDirectory(prefix="w4-mac-signing-payload-") as directory:
+    with tempfile.TemporaryDirectory(prefix="w4-mac-signing-payload-") as directory, ExitStack() as cleanup:
+        comparison = ReleaseInputs(cleanup)
         original = Path(directory) / "original"
         allocated = Path(directory) / "allocated"
         original.write_bytes(unsigned)
-        inputs.use(run, "/usr/bin/codesign_allocate", "-i", original, "-a", "arm64", str(length), "-o", allocated)
-        expected = allocated.read_bytes()
+        comparison.seal(original)
+        require(comparison.use(original.read_bytes) == unsigned, "Mac allocator input differs from verified executable")
+        inputs.use(comparison.use, run, "/usr/bin/codesign_allocate", "-i", original, "-a", "arm64", str(length),
+                   "-o", allocated)
+        comparison.seal(allocated)
+        expected = comparison.use(allocated.read_bytes)
     require(mac_signature_extent(expected) == (start, length) and expected[:start] == signed[:start],
             "Mac executable payload changed during signing")
 
@@ -5674,9 +5679,6 @@ class TrialTests(unittest.TestCase):
             responses = iter(receipts)
 
             def release_process(argv, **kwargs):
-                if argv[0] == "/usr/bin/codesign_allocate":
-                    fixture_mac_allocate(argv)
-                    return subprocess.CompletedProcess(argv, 0)
                 if argv[0] == "/usr/bin/codesign":
                     self.assertTrue(kwargs["check"])
                     self.assertEqual(argv[-3:-1], ["--sign", "fixture identity"])
@@ -5727,6 +5729,7 @@ class TrialTests(unittest.TestCase):
 
             with (tempfile.TemporaryDirectory(prefix="w4-review-signing-") as directory,
                   patch(f"{__name__}.time.time", return_value=now),
+                  patch(f"{__name__}.verify_mac_signing_payload"),
                   patch(f"{__name__}.subprocess.run", side_effect=release_process)):
                 app = Path(directory).resolve() / APP
                 fixture_mac_bundle(app)
@@ -5899,6 +5902,8 @@ class TrialTests(unittest.TestCase):
             ("helper source", "Staged source changed", []),
             ("helper source deletion", r"Staged source missing: scripts/w4_review_helper\.swift", []),
             ("helper code during signing", "Mac executable payload changed", [HELPER]),
+            ("Mac allocator input replaced", "Build input custody changed: .*/original", [HELPER]),
+            ("Mac allocator output mutated", "Build input custody changed: .*/allocated", [HELPER]),
             ("Mac source during bundling", "Build input custody changed", [HELPER]),
             ("Mac dependency during bundling", "Build input custody changed", [HELPER]),
             ("agent code during signing", "Mac executable payload changed", [HELPER, AGENT]),
@@ -5962,6 +5967,7 @@ class TrialTests(unittest.TestCase):
                 real_preflight = mutation in (None, "preflight tool after verification")
                 native_build_swift, native_run, native_output = build_swift, run, output
                 native_process = subprocess.run
+                native_read_bytes = Path.read_bytes
 
                 def rewrite(path, payload):
                     flags = path.lstat().st_flags
@@ -5969,6 +5975,13 @@ class TrialTests(unittest.TestCase):
                     set_input_flags(path, flags & ~stat.UF_IMMUTABLE)
                     path.write_bytes(payload)
                     set_input_flags(path, flags)
+
+                def read_bytes(path):
+                    data = native_read_bytes(path)
+                    if (mutation == "Mac allocator output mutated" and path.name == "allocated"
+                            and path.parent.name.startswith("w4-mac-signing-payload-")):
+                        rewrite(path, b"changed allocator output")
+                    return data
 
                 def compile_swift(extracted, scratch, name, settings=None, *, mode=None, inputs=None):
                     self.assertEqual(sha256(extracted.parent / "source.tar"), archive_sha256)
@@ -6012,6 +6025,12 @@ class TrialTests(unittest.TestCase):
                     if argv[:2] == ("/usr/bin/xcrun", "swiftc"):
                         native_run(*argv, "-D", "W4_PREFLIGHT_TEST", cwd=cwd, env=env)
                     elif argv[0] == "/usr/bin/codesign_allocate":
+                        if mutation == "Mac allocator input replaced":
+                            original = argv[2]
+                            replacement = original.with_name("replacement")
+                            replacement.write_bytes(original.read_bytes())
+                            set_input_flags(original, original.lstat().st_flags & ~stat.UF_IMMUTABLE)
+                            replacement.replace(original)
                         fixture_mac_allocate(argv)
                     elif argv[:2] == ("npm", "ci"):
                         tool = cwd / NPM_INPUTS[0] / "@tauri-apps/cli/tauri.js"
@@ -6175,6 +6194,7 @@ class TrialTests(unittest.TestCase):
 
                 with (patch.object(sys, "platform", "darwin"),
                       patch.object(os, "uname", return_value=argparse.Namespace(machine="arm64")),
+                      patch.object(Path, "read_bytes", read_bytes),
                       patch.object(subprocess, "run", side_effect=release_process),
                       patch.multiple(sys.modules[__name__], home_directory=lambda: root,
                                      retained_release_authority=lambda: kit / "w4-release-authority",
