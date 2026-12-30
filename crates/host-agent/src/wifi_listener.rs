@@ -1,5 +1,5 @@
 use crate::{
-    w4_review_gate::{Gate, RuntimeReview},
+    w4_review_gate::{Gate, RuntimeReview, VerifiedGuest},
     wifi_observer::{InstalledObserver, ObserverAuthority, PeerStream, ReadState},
     wifi_pairing::{Pairing, PairingCatalogStatus, PairingStatus, respond_observer},
 };
@@ -1385,6 +1385,13 @@ pub(crate) struct RuntimeSubmission<'a> {
     _ingress: MutexGuard<'a, DisableIngressState>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum RuntimeWriteProof {
+    Reviewed(VerifiedGuest),
+    #[cfg(test)]
+    Fixture,
+}
+
 pub(super) struct RuntimeWriteAdmission<'a> {
     _submission: RuntimeSubmission<'a>,
     review: Option<RuntimeReview<'a>>,
@@ -1417,7 +1424,7 @@ impl ListenerAdmission {
         let Some((gate, retirements)) = &self.review else {
             return RuntimeAdmission::ReviewHold;
         };
-        let snapshot = gate.snapshot(Instant::now());
+        let snapshot = gate.current_snapshot(Instant::now());
         // @invariant: A verified guard lost since Enable closes this generation even if it was never sampled.
         if snapshot.retirements != *retirements {
             RuntimeAdmission::Closed
@@ -1486,14 +1493,37 @@ impl ListenerAdmission {
         Some(RuntimeSubmission { _ingress: ingress })
     }
 
-    pub(super) fn runtime_write_admission(
+    pub(super) async fn verify_runtime_write(
         &self,
         require_review: bool,
+    ) -> Option<RuntimeWriteProof> {
+        if !self.current() {
+            return None;
+        }
+        let Some((gate, _)) = &self.review else {
+            #[cfg(test)]
+            if !require_review {
+                return Some(RuntimeWriteProof::Fixture);
+            }
+            let _ = require_review;
+            return None;
+        };
+        let verified = gate.verify_runtime_guest().await?;
+        (self.state(Ordering::Acquire) == RuntimeAdmission::Approved)
+            .then_some(RuntimeWriteProof::Reviewed(verified))
+    }
+
+    pub(super) fn runtime_write_admission(
+        &self,
+        proof: RuntimeWriteProof,
     ) -> Option<RuntimeWriteAdmission<'_>> {
-        let review = match &self.review {
-            Some((gate, retirements)) => Some(gate.admit_runtime_write(*retirements)?),
-            None if cfg!(test) && !require_review => None,
-            None => return None,
+        let review = match (proof, &self.review) {
+            (RuntimeWriteProof::Reviewed(verified), Some((gate, retirements))) => {
+                Some(gate.admit_runtime_write(*retirements, verified)?)
+            }
+            #[cfg(test)]
+            (RuntimeWriteProof::Fixture, None) => None,
+            _ => return None,
         };
         let submission = self.admit_at_ingress(self.submission_endpoint())?;
         Some(RuntimeWriteAdmission {
@@ -3292,7 +3322,8 @@ pub(crate) mod tests {
                 );
                 assert!(control.runtime_live());
                 *before_verify.lock().unwrap() = Some((verifying, resumed));
-                let admission = tokio::task::spawn_blocking(move || control.admission());
+                let admission =
+                    tokio::spawn(async move { control.listening.verify_runtime_write(true).await });
                 verification_started.await.unwrap();
 
                 let revision = fixture.handle.disable_revision();
@@ -3310,7 +3341,7 @@ pub(crate) mod tests {
                 ));
 
                 resume.send(()).unwrap();
-                assert!(admission.await.unwrap() == RuntimeAdmission::Closed);
+                assert!(admission.await.unwrap().is_none());
                 let status = wifi_owner_request(&directory, WifiOwnerRequest::Status {}, None)
                     .await
                     .unwrap();

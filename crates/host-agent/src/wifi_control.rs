@@ -6,7 +6,7 @@ use crate::{
         WriterCheckKind, WriterSubmissionProbe,
     },
     model::Response,
-    wifi_listener::ListenerControl,
+    wifi_listener::{ListenerControl, RuntimeWriteProof},
 };
 use anyhow::{Result, ensure};
 use remote_sessions_protocol::wifi_wire::{
@@ -129,11 +129,15 @@ impl<'a> ControlAuthority<'a> {
         &self,
         peer: ControlPeer,
         admission: &PeerAdmission<'_>,
-    ) -> Result<RwLockReadGuard<'_, ()>> {
+    ) -> Result<(RuntimeWriteProof, RwLockReadGuard<'_, ()>)> {
         tokio::select! {
             biased;
             _ = admission.ended() => anyhow::bail!("Wi-Fi peer admission ended"),
-            permit = self.approved_peer(peer) => {
+            permit = async {
+                let review = self.listener.listening.verify_runtime_write(self.catalog.is_some())
+                    .await.ok_or_else(|| anyhow::anyhow!("Wi-Fi listener is unavailable"))?;
+                Ok((review, self.approved_peer(peer).await?))
+            } => {
                 admission.check()?;
                 permit
             }
@@ -245,6 +249,7 @@ impl View {
         control: &'a ControlAuthority<'_>,
         authority: &'a impl ObserverAuthority,
         admission: &'a PeerAdmission<'_>,
+        review: RuntimeWriteProof,
         scope_matches: impl FnOnce() -> bool + Copy + Send + Sync + 'a,
     ) -> impl Fn(WriterCheckKind) -> WriterCheckFuture<'a> + Sync + 'a {
         let queue_generation = self.grid.generation;
@@ -300,7 +305,7 @@ impl View {
                     check_peer: Box::new(move || admission.check()),
                     producer: &self.grid.producer,
                     listener: control.listener,
-                    require_review: control.catalog.is_some(),
+                    review,
                     #[cfg(test)]
                     before_producer_lock: Box::new(|| {
                         let before = self.grid.before_writer_lock.lock().unwrap().take();
@@ -333,7 +338,7 @@ impl Connection {
                 .as_mut()
                 .filter(|view| view.matches(target, scope))?;
             let control = authority.control()?;
-            let _permit = control.permit(self.peer, &admission).await.ok()?;
+            let (review, _permit) = control.permit(self.peer, &admission).await.ok()?;
             view.verify_writer_attachment(authority, &admission)
                 .await
                 .ok()?;
@@ -345,7 +350,7 @@ impl Connection {
                 .engine
                 .wifi_terminal_view(&view.proof.terminal, Uuid::from_bytes(scope.view_id));
             let outcome = {
-                let check = view.writer_check(&control, authority, &admission, || true);
+                let check = view.writer_check(&control, authority, &admission, review, || true);
                 control
                     .engine
                     .acquire_terminal(
@@ -405,11 +410,11 @@ impl Connection {
         };
         let renewed = async {
             let control = authority.control()?;
-            let _permit = control.permit(self.peer, &admission).await.ok()?;
+            let (review, _permit) = control.permit(self.peer, &admission).await.ok()?;
             view.verify_writer_attachment(authority, &admission)
                 .await
                 .ok()?;
-            let check = view.writer_check(&control, authority, &admission, || {
+            let check = view.writer_check(&control, authority, &admission, review, || {
                 view.current_grant(self.peer, scope).is_some()
             });
             control
@@ -491,11 +496,11 @@ impl Connection {
         };
         let outcome = async {
             let control = authority.control()?;
-            let _permit = control.permit(self.peer, &admission).await.ok()?;
+            let (review, _permit) = control.permit(self.peer, &admission).await.ok()?;
             view.verify_writer_attachment(authority, &admission)
                 .await
                 .ok()?;
-            let check = view.writer_check(&control, authority, &admission, || {
+            let check = view.writer_check(&control, authority, &admission, review, || {
                 view.current_grant(self.peer, scope)
                     .is_some_and(|grant| grant.next_sequence == sequence)
             });

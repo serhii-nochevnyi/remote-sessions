@@ -88,22 +88,28 @@ mod w4_review_gate {
     pub(super) struct RuntimeReview<'a> {
         gate: &'a Gate,
         state: MutexGuard<'a, GuardState>,
+        verified: VerifiedGuest,
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct VerifiedGuest {
+        id: Uuid,
+        guest: Guest,
+        retirements: u64,
+        expiry: Instant,
     }
 
     impl RuntimeReview<'_> {
         pub(super) fn current(&mut self) -> bool {
-            let now = (self.gate.clock)(Instant::now());
-            if self
-                .state
-                .connection
-                .as_ref()
-                .and_then(|connection| connection.active)
-                .is_some_and(|(expiry, _)| now < expiry)
-            {
-                return true;
-            }
-            self.gate.retire(&mut self.state);
-            false
+            self.gate.expire(&mut self.state, Instant::now());
+            self.gate.retirements() == self.verified.retirements
+                && self.state.connection.as_ref().is_some_and(|connection| {
+                    connection.id == self.verified.id
+                        && connection.guest == self.verified.guest
+                        && connection
+                            .active
+                            .is_some_and(|(expiry, _)| expiry == self.verified.expiry)
+                })
         }
     }
 
@@ -176,7 +182,7 @@ mod w4_review_gate {
             let connection = state
                 .connection
                 .as_ref()
-                .filter(|connection| connection.id == id)?;
+                .filter(|connection| connection.id == id && connection.guest == guest)?;
             // @invariant: Sample after locking and guest verification so both delays count toward expiry.
             let now = (self.clock)(sample);
             if same_guest && connection.active.is_none_or(|(expiry, _)| now < expiry) {
@@ -255,10 +261,20 @@ mod w4_review_gate {
             self.retirements.load(Ordering::Acquire)
         }
 
+        #[cfg(test)]
         pub(super) fn snapshot(&self, now: Instant) -> GuardSnapshot {
             let verified = self.verified_state(None, now);
             GuardSnapshot {
                 active: verified.as_ref().and_then(|(state, _)| Self::active(state)),
+                retirements: self.retirements(),
+            }
+        }
+
+        pub(super) fn current_snapshot(&self, now: Instant) -> GuardSnapshot {
+            let mut state = self.state.lock().unwrap();
+            self.expire(&mut state, now);
+            GuardSnapshot {
+                active: Self::active(&state),
                 retirements: self.retirements(),
             }
         }
@@ -285,16 +301,27 @@ mod w4_review_gate {
         }
 
         pub(super) async fn verify_guest(self: Arc<Self>) {
-            if self.reviewed_build() {
-                let permit = self.worker.clone().lock_owned().await;
-                let gate = self.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    let _ = gate.check_guest(None, Instant::now());
+            let _ = self.verify_runtime_guest().await;
+        }
+
+        pub(super) async fn verify_runtime_guest(self: &Arc<Self>) -> Option<VerifiedGuest> {
+            self.review.as_ref()?;
+            let permit = self.worker.clone().lock_owned().await;
+            let gate = self.clone();
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let (state, _) = gate.check_guest(None, Instant::now())?;
+                let connection = state.connection.as_ref()?;
+                Some(VerifiedGuest {
+                    id: connection.id,
+                    guest: connection.guest,
+                    retirements: gate.retirements(),
+                    expiry: connection.active?.0,
                 })
-                .await
-                .inspect_err(|_| self.retire(&mut self.state.lock().unwrap()));
-            }
+            })
+            .await
+            .inspect_err(|_| self.retire(&mut self.state.lock().unwrap()))
+            .ok()?
         }
 
         pub(super) fn bind_if_current<T>(
@@ -309,10 +336,17 @@ mod w4_review_gate {
             (self.retirements() == retirements).then(bind)
         }
 
-        pub(super) fn admit_runtime_write(&self, retirements: u64) -> Option<RuntimeReview<'_>> {
-            let (state, _) = self.verified_state(None, Instant::now())?;
-            (self.retirements() == retirements && Self::active(&state).is_some())
-                .then_some(RuntimeReview { gate: self, state })
+        pub(super) fn admit_runtime_write(
+            &self,
+            retirements: u64,
+            verified: VerifiedGuest,
+        ) -> Option<RuntimeReview<'_>> {
+            let mut review = RuntimeReview {
+                gate: self,
+                state: self.state.lock().unwrap(),
+                verified,
+            };
+            (verified.retirements == retirements && review.current()).then_some(review)
         }
 
         #[cfg(test)]
@@ -405,6 +439,34 @@ mod w4_review_gate {
                 gate.state.try_lock(),
                 Err(std::sync::TryLockError::WouldBlock)
             ));
+        }
+
+        #[tokio::test]
+        async fn w4_review_write_proof_is_bound_to_guest_generation_and_expiry() {
+            let gate = fixture_gate();
+            let id = Uuid::new_v4();
+            let now = Instant::now();
+            activate(&gate, id, now);
+            let verified = gate.verify_runtime_guest().await.unwrap();
+            assert!(gate.admit_runtime_write(0, verified).is_some());
+
+            let refresh = now + Duration::from_secs(1);
+            let challenge = gate.challenge(id, refresh, || [3; 32]).unwrap();
+            gate.admit(id, refresh, challenge).unwrap();
+            assert!(gate.admit_runtime_write(0, verified).is_none());
+            let refreshed = gate.verify_runtime_guest().await.unwrap();
+            assert!(gate.admit_runtime_write(0, refreshed).is_some());
+
+            gate.close(id);
+            activate(&gate, Uuid::new_v4(), Instant::now());
+            assert!(gate.admit_runtime_write(1, refreshed).is_none());
+            let successor = gate.verify_runtime_guest().await.unwrap();
+            assert!(gate.admit_runtime_write(0, successor).is_none());
+            assert!(gate.admit_runtime_write(1, successor).is_some());
+
+            expire_active_fixture(&gate);
+            assert!(gate.admit_runtime_write(1, successor).is_none());
+            assert_eq!(gate.retirements(), 2);
         }
 
         #[tokio::test]
