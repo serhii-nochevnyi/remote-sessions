@@ -181,7 +181,14 @@ impl ObserverCleanup {
                 }
                 retained.append(&mut state.unreaped);
             }
-            retained.retain_mut(|observer| !matches!(observer.child.try_wait(), Ok(Some(_))));
+            retained.retain_mut(|observer| match observer.child.try_wait() {
+                Ok(Some(_)) => false,
+                Ok(None) => {
+                    observer.signal_if_needed();
+                    true
+                }
+                Err(_) => true,
+            });
             if !retained.is_empty() {
                 thread::sleep(OBSERVER_REAP_RECHECK);
             }
@@ -191,7 +198,16 @@ impl ObserverCleanup {
 
 struct UnreapedObserver {
     child: Box<dyn portable_pty::Child + Send + Sync>,
+    signalled: bool,
     _slot: SemaphorePermit<'static>,
+}
+
+impl UnreapedObserver {
+    fn signal_if_needed(&mut self) {
+        if !self.signalled {
+            self.signalled = self.child.kill().is_ok();
+        }
+    }
 }
 
 struct ObserverRetirement {
@@ -202,19 +218,16 @@ struct ObserverRetirement {
 impl ObserverRetirement {
     fn run(mut self) {
         let deadline = MonotonicInstant::now() + OBSERVER_REAP_BUDGET;
-        let child = &mut self.pending.as_mut().unwrap().child;
-        let mut signalled = false;
+        let observer = self.pending.as_mut().unwrap();
         loop {
-            match child.try_wait() {
+            match observer.child.try_wait() {
                 Ok(Some(_)) => {
                     drop(self.pending.take());
                     return;
                 }
                 _ if MonotonicInstant::now() >= deadline => return,
-                Ok(None) if !signalled => {
-                    signalled = child.kill().is_ok();
-                }
-                _ => {}
+                Ok(None) => observer.signal_if_needed(),
+                Err(_) => {}
             }
             thread::sleep(
                 PTY_POLL.min(deadline.saturating_duration_since(MonotonicInstant::now())),
@@ -280,7 +293,11 @@ impl ObserverPty {
             reader,
             retirement: Some(ObserverRetirement {
                 cleanup,
-                pending: Some(UnreapedObserver { child, _slot: slot }),
+                pending: Some(UnreapedObserver {
+                    child,
+                    signalled: false,
+                    _slot: slot,
+                }),
             }),
         };
         Ok((pty, client))
@@ -2826,6 +2843,8 @@ pub(super) mod tests {
     #[derive(Debug, Default)]
     struct RetirementProbe {
         signals: AtomicUsize,
+        signal_ready: AtomicBool,
+        signalled: AtomicBool,
         reap_errors: AtomicUsize,
         rechecked: AtomicBool,
         reap_ready: AtomicBool,
@@ -2842,10 +2861,13 @@ pub(super) mod tests {
     impl portable_pty::ChildKiller for RetirementChild {
         fn kill(&mut self) -> io::Result<()> {
             self.probe.signals.fetch_add(1, Ordering::SeqCst);
-            match self.outcome {
-                RetirementOutcome::SignalFailure => Err(ErrorKind::PermissionDenied.into()),
-                _ => Ok(()),
+            if matches!(self.outcome, RetirementOutcome::SignalFailure)
+                && !self.probe.signal_ready.load(Ordering::SeqCst)
+            {
+                return Err(ErrorKind::PermissionDenied.into());
             }
+            self.probe.signalled.store(true, Ordering::SeqCst);
+            Ok(())
         }
 
         fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
@@ -2859,7 +2881,7 @@ pub(super) mod tests {
             if *self.first_poll.get_or_insert(current) != current {
                 self.probe.rechecked.store(true, Ordering::SeqCst);
             }
-            if self.probe.signals.load(Ordering::SeqCst) == 0 {
+            if !self.probe.signalled.load(Ordering::SeqCst) {
                 return Ok(None);
             }
             if self.probe.reap_ready.load(Ordering::SeqCst) {
@@ -2964,6 +2986,7 @@ pub(super) mod tests {
             .await;
             assert_eq!(CLEANUP.slots.available_permits(), 0);
             assert!(failures[0].signals.load(Ordering::SeqCst) > 0);
+            assert!(!failures[0].signalled.load(Ordering::SeqCst));
             assert_eq!(failures[1].signals.load(Ordering::SeqCst), 1);
             assert!(failures[1].reap_errors.load(Ordering::SeqCst) > 0);
             assert!(
@@ -2979,6 +3002,9 @@ pub(super) mod tests {
                 b"Mac View still receives Runtime output"
             );
 
+            failures[0].signal_ready.store(true, Ordering::SeqCst);
+            wait_until(|| failures[0].signalled.load(Ordering::SeqCst)).await;
+            assert_eq!(CLEANUP.slots.available_permits(), 0);
             failures[0].reap_ready.store(true, Ordering::SeqCst);
             wait_until(|| CLEANUP.slots.available_permits() == 1).await;
             assert!(failures[0].dropped.load(Ordering::SeqCst));
@@ -2987,6 +3013,7 @@ pub(super) mod tests {
             failures[1].reap_ready.store(true, Ordering::SeqCst);
             wait_until(|| CLEANUP.slots.available_permits() == 2).await;
             assert!(failures[1].dropped.load(Ordering::SeqCst));
+            assert_eq!(failures[1].signals.load(Ordering::SeqCst), 1);
 
             let recovered = Arc::new(RetirementProbe::default());
             let mut grid = launch(RetirementOutcome::NormalExit, &recovered)
