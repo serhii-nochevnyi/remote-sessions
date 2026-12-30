@@ -3396,9 +3396,10 @@ pub(crate) mod tests {
                 };
                 verifying.await.unwrap();
 
+                let mut fail = Some(fail);
                 let retire = async {
                     if lose_ingress {
-                        fail.send(()).unwrap();
+                        fail.take().unwrap().send(()).unwrap();
                         while directory.join(WIFI_DISABLE_SOCKET).exists() {
                             tokio::task::yield_now().await;
                         }
@@ -3444,6 +3445,7 @@ pub(crate) mod tests {
                     .await
                     .expect("listener retirement must settle before verification resumes");
 
+                drop(fail);
                 resume.send(()).unwrap();
                 if let Some(check) = submission_check {
                     assert_eq!(check.await.unwrap(), Some(guard_id));
@@ -3454,6 +3456,8 @@ pub(crate) mod tests {
                     .unwrap();
                 assert_eq!(settled.endpoint, None);
                 assert_eq!(settled.owner_generation, status.owner_generation);
+                assert_eq!(settled.issue, status.issue);
+                assert_eq!(settled.listener_closure, status.listener_closure);
                 let reopen = wifi_owner_request(
                     &directory,
                     WifiOwnerRequest::Enable { selection },

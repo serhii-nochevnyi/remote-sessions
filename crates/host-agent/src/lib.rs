@@ -7136,21 +7136,28 @@ impl WifiDisableSocket {
     async fn serve(
         &self,
         owner: &wifi_listener::OwnerHandle,
-        #[cfg(test)] mut fail_accept: Option<tokio::sync::oneshot::Receiver<()>>,
+        #[cfg(test)] fail_accept: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> std::io::Error {
+        #[cfg(test)]
+        let fail_accept = async {
+            if let Some(failure) = fail_accept
+                && failure.await.is_ok()
+            {
+                return Err(std::io::Error::other("fixture Disable accept failure"));
+            }
+            std::future::pending().await
+        };
+        #[cfg(test)]
+        tokio::pin!(fail_accept);
         let mut jobs = JoinSet::new();
         loop {
             let accept = self.listener.accept();
             #[cfg(test)]
             let accept = async {
-                if let Some(failure) = &mut fail_accept {
-                    tokio::select! {
-                        biased;
-                        _ = failure => Err(std::io::Error::other("fixture Disable accept failure")),
-                        result = accept => result,
-                    }
-                } else {
-                    accept.await
+                tokio::select! {
+                    biased;
+                    result = &mut fail_accept => result,
+                    result = accept => result,
                 }
             };
             let (stream, _) = tokio::select! {
