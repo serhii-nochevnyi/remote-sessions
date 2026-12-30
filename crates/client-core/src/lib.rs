@@ -1403,7 +1403,7 @@ pub mod wifi {
                     reply.send(Ok(true))
                 }
                 (ControlOperation::Acquire(reply), message) if message == denied => {
-                    reply.send(Ok(false))
+                    reply.send(view.map(|_| false).ok_or(PhoneCommandError::ViewRetired))
                 }
                 (ControlOperation::Renew(expected), ObserverMessage::ControlGranted { grant })
                     if grant == expected =>
@@ -2560,6 +2560,134 @@ pub mod wifi {
             assert!(!phone.read(scope.into()).await.unwrap().control_granted);
             assert_eq!(type_scalar().await, Ok(PhoneInputReceipt::Rejected));
             phone.detach(scope.into()).await.unwrap();
+            host.await.unwrap();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn phone_control_denial_settles_after_view_retirement() {
+            let phone_identity = load_or_create_identity(&FixtureKeys, Slot::PhoneStatic).unwrap();
+            let host_identity = load_or_create_identity(&FixtureKeys, Slot::HostStatic).unwrap();
+            let (phone_stream, host_stream) = duplex(8192);
+            let target = ManagedTarget {
+                session_id: [1; 16],
+                runtime_id: [2; 16],
+            };
+            let scope = |epoch| ObserverScope {
+                view_id: [3; 16],
+                epoch: [epoch; 16],
+            };
+            let host = tokio::spawn(async move {
+                let mut host = Channel::handshake(host_stream, Role::Host, &host_identity)
+                    .await
+                    .unwrap();
+                expect(&mut host, Message::PhoneHello(PinStatus::PinnedMatch))
+                    .await
+                    .unwrap();
+                host.send(Message::HostHello).await.unwrap();
+                host.send_authorized_hello(fixture_trial_connection_id())
+                    .await
+                    .unwrap();
+                for epoch in 4..=6 {
+                    let scope = scope(epoch);
+                    assert_eq!(
+                        host.next_observer_message().await,
+                        Ok(ObserverMessage::AttachObserver { target })
+                    );
+                    host.send_observer(ObserverMessage::ViewAttached {
+                        target,
+                        scope,
+                        cols: 80,
+                        rows: 24,
+                    })
+                    .await
+                    .unwrap();
+                    assert_eq!(
+                        host.next_observer_message().await,
+                        Ok(ObserverMessage::RequestControl { target, scope })
+                    );
+                    if epoch != 4 {
+                        let grant = ControlGrant {
+                            target,
+                            scope,
+                            id: [epoch; 16],
+                        };
+                        host.send_observer(ObserverMessage::ControlGranted { grant })
+                            .await
+                            .unwrap();
+                        if epoch == 6 {
+                            break;
+                        }
+                        assert_eq!(
+                            host.next_observer_message().await,
+                            Ok(ObserverMessage::RenewControl { grant })
+                        );
+                    }
+                    host.send_observer(ObserverMessage::Status {
+                        scope: Some(scope),
+                        status: ObserverStatus::Unavailable,
+                    })
+                    .await
+                    .unwrap();
+                    host.send_observer(ObserverMessage::ControlDenied { target, scope })
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        host.next_observer_message().await,
+                        Ok(ObserverMessage::ListManagedSessions { cursor: None })
+                    );
+                    host.send_observer(ObserverMessage::SessionInventory {
+                        rows: Vec::new(),
+                        next_cursor: None,
+                    })
+                    .await
+                    .unwrap();
+                }
+                assert_eq!(host.next_observer_message().await, Err(WireError::Closed));
+            });
+            let mut phone = PhoneConnection::start(AttemptId::reserve(), None, move |task| {
+                drive(
+                    phone_stream,
+                    phone_identity,
+                    task,
+                    true,
+                    |_, _| async { Ok(PinStatus::PinnedMatch) },
+                    |_, _| async { unreachable!() },
+                )
+            });
+            phone
+                .subscribe()
+                .wait_for(|state| *state == ConnectionState::Connected)
+                .await
+                .unwrap();
+            let phone_target = PhoneTarget {
+                session_id: encode_hex(target.session_id),
+                runtime_id: encode_hex(target.runtime_id),
+            };
+            for epoch in 4..=6 {
+                let scope = scope(epoch);
+                let attached = phone.attach(phone_target.clone()).await.unwrap();
+                assert_eq!(attached.scope.decode().unwrap(), scope);
+                assert!(!phone.read(scope.into()).await.unwrap().control_granted);
+                let control = phone.request_control(scope.into()).await;
+                if epoch == 6 {
+                    assert_eq!(control, Ok(true));
+                    break;
+                }
+                if epoch == 4 {
+                    assert_eq!(control, Err(PhoneCommandError::ViewRetired));
+                } else {
+                    assert_eq!(control, Ok(true));
+                    tokio::time::advance(CONTROL_RENEW_INTERVAL).await;
+                }
+                assert!(phone.inventory(None).await.unwrap().rows.is_empty());
+                assert!(matches!(
+                    phone.read(scope.into()).await,
+                    Err(PhoneCommandError::ViewRetired)
+                ));
+                tokio::time::advance(CONTROL_RENEW_INTERVAL).await;
+                assert_eq!(phone.status(), ConnectionState::Connected);
+            }
+            phone.disconnect().await;
             host.await.unwrap();
         }
 

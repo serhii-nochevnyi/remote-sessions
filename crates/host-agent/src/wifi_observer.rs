@@ -1068,6 +1068,14 @@ impl Connection {
             }
             _ => return Err(WireError::Message),
         };
+        if let ObserverMessage::ControlGranted { grant } = &reply {
+            let view = self
+                .view
+                .as_ref()
+                .filter(|view| view.target == grant.target && view.scope == grant.scope)
+                .ok_or(WireError::Closed)?;
+            return Ok(ObserverReply::from(reply).with_producer(&view.grid));
+        }
         Ok(reply.into())
     }
 
@@ -1704,7 +1712,7 @@ pub(super) async fn serve<S: PeerStream>(
             RuntimeAdmission::Closed => None,
         }
         .ok_or(WireError::Closed)?;
-        let (preceding, reply) = match event {
+        let (mut preceding, mut reply) = match event {
             ObserverEvent::Message(message) => {
                 let deadline = channel.observer_deadline();
                 if matches!(
@@ -1776,7 +1784,6 @@ pub(super) async fn serve<S: PeerStream>(
                 continue;
             }
         };
-        let mut replies = preceding.into_iter().chain(reply);
         let mut retirement = None;
         loop {
             let replacing = retirement.is_some();
@@ -1787,18 +1794,20 @@ pub(super) async fn serve<S: PeerStream>(
             }) = retirement
                 .take()
                 .map(ObserverReply::from)
-                .or_else(|| replies.next())
+                .or_else(|| preceding.take())
+                .or_else(|| reply.take())
             else {
                 break;
             };
             if !trusted() || listener.admission() != RuntimeAdmission::Approved {
                 return Err(WireError::Closed);
             }
-            let view_scope = match &message {
+            let (view_scope, cancelled_grant) = match &message {
                 ObserverMessage::ViewAttached { scope, .. }
                 | ObserverMessage::TerminalOutput { scope, .. }
-                | ObserverMessage::ViewGeometry { scope, .. } => Some(*scope),
-                _ => None,
+                | ObserverMessage::ViewGeometry { scope, .. } => (Some(*scope), None),
+                ObserverMessage::ControlGranted { grant } => (Some(grant.scope), Some(*grant)),
+                _ => (None, None),
             };
             let initial = matches!(&message, ObserverMessage::ViewAttached { .. }).then(|| {
                 InitialReplyWrite {
@@ -1963,6 +1972,17 @@ pub(super) async fn serve<S: PeerStream>(
                     Ok::<_, WireError>(None)
                 })
                 .await?;
+            if retirement.is_some()
+                && let Some(grant) = cancelled_grant
+            {
+                reply = Some(
+                    ObserverMessage::ControlDenied {
+                        target: grant.target,
+                        scope: grant.scope,
+                    }
+                    .into(),
+                );
+            }
         }
     }
 }
@@ -4585,6 +4605,99 @@ pub(super) mod tests {
             })
             .await
             .expect("initial attach did not settle after the final review check");
+        }
+    }
+
+    #[tokio::test]
+    async fn w4_control_grant_producer_handoff() {
+        for renew in [false, true] {
+            for cutoff in [0, 1, 3] {
+                timeout(Duration::from_secs(8), async {
+                    let (fixture, _temp) = Fixture::new()
+                        .with_writer(|_| panic!("control grant submitted input"))
+                        .with_observer_publication()
+                        .await;
+                    let target = fixture.0.target;
+                    let runtime = Uuid::from_bytes(target.runtime_id);
+                    let writer = fixture.0.writer.as_ref().unwrap();
+                    let PausedObserver {
+                        mut phone,
+                        served,
+                        write,
+                        ..
+                    } = paused_observer(&fixture).await;
+                    let scope = attach_phone(&mut phone, target).await;
+                    let acquire = ObserverMessage::RequestControl { target, scope };
+                    let request = if renew {
+                        let ObserverMessage::ControlGranted { grant } =
+                            exchange(&mut phone, acquire).await
+                        else {
+                            panic!("initial phone writer grant missing");
+                        };
+                        ObserverMessage::RenewControl { grant }
+                    } else {
+                        acquire
+                    };
+
+                    let (parked, _resume) = pause_reply(&write, cutoff);
+                    phone.send_observer(request).await.unwrap();
+                    let frame = parked.await.unwrap();
+                    assert_eq!(frame.accepted, cutoff);
+                    assert!(cutoff < frame.full_length);
+                    assert!(!writer.wifi_writer_fixture_unowned(runtime));
+
+                    *fixture.0.phone_read.lock().unwrap() = FixtureRead::Eof;
+                    if cutoff == 0 {
+                        assert_eq!(
+                            phone.next_observer_message().await,
+                            Ok(status(Some(scope), ObserverStatus::Unavailable))
+                        );
+                        assert_eq!(
+                            phone.next_observer_message().await,
+                            Ok(ObserverMessage::ControlDenied { target, scope })
+                        );
+                        assert_eq!(write.lock().unwrap().take().unwrap().frame.accepted, 0);
+                        assert!(writer.wifi_writer_fixture_unowned(runtime));
+                        wait_until(|| fixture.cleanups() == [0]).await;
+                        assert!(matches!(
+                            exchange(
+                                &mut phone,
+                                ObserverMessage::ListManagedSessions { cursor: None }
+                            )
+                            .await,
+                            ObserverMessage::SessionInventory { .. }
+                        ));
+                        *fixture.0.phone_read.lock().unwrap() = FixtureRead::Live;
+                        let fresh = attach_phone(&mut phone, target).await;
+                        assert_ne!(fresh, scope);
+                        assert!(matches!(
+                            exchange(
+                                &mut phone,
+                                ObserverMessage::RequestControl {
+                                    target,
+                                    scope: fresh,
+                                }
+                            )
+                            .await,
+                            ObserverMessage::ControlGranted { grant }
+                                if grant.target == target && grant.scope == fresh
+                        ));
+                        drop(phone);
+                        assert_eq!(served.await.unwrap(), Err(WireError::Closed));
+                        wait_until(|| fixture.cleanups() == [0, 1]).await;
+                    } else {
+                        assert_eq!(served.await.unwrap(), Err(WireError::Io));
+                        assert_eq!(phone.next_observer_message().await, Err(WireError::Io));
+                        assert_eq!(write.lock().unwrap().take().unwrap().frame.accepted, cutoff);
+                        assert!(writer.wifi_writer_fixture_unowned(runtime));
+                        wait_until(|| fixture.cleanups() == [0]).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("control handoff stalled (renew={renew}, bytes={cutoff})")
+                });
+            }
         }
     }
 
