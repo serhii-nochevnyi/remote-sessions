@@ -357,8 +357,12 @@ mod w4_review_gate {
         }
 
         pub(crate) fn fixture_gate() -> Arc<Gate> {
+            fixture_gate_with_clock(|sample| sample)
+        }
+
+        pub(crate) fn fixture_gate_with_clock(clock: fn(Instant) -> Instant) -> Arc<Gate> {
             let mut gate = Gate::new(Some(fixture_review()));
-            gate.clock = |sample| sample;
+            gate.clock = clock;
             Arc::new(gate)
         }
 

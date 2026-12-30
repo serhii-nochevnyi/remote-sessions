@@ -6,7 +6,7 @@ use crate::{
         WriterCheckKind, WriterSubmissionProbe,
     },
     model::Response,
-    wifi_listener::{ListenerControl, RuntimeAdmission},
+    wifi_listener::ListenerControl,
 };
 use anyhow::{Result, ensure};
 use remote_sessions_protocol::wifi_wire::{
@@ -88,15 +88,12 @@ impl PeerAdmission<'_> {
         self.check()
     }
 
-    fn probe_submission(&self, control: &ControlAuthority<'_>) -> Result<WriterSubmissionProbe> {
-        ensure!(control.review_admitted(), "Wi-Fi listener is unavailable");
-        let probe = match self.read_fence.map(|fence| (fence.probe)()) {
+    fn probe_submission(&self) -> Result<WriterSubmissionProbe> {
+        match self.read_fence.map(|fence| (fence.probe)()) {
             Some(ReadState::Closed) => anyhow::bail!("Wi-Fi peer closed"),
-            Some(ReadState::Data) => WriterSubmissionProbe::FenceRead,
-            Some(ReadState::Idle) | None => WriterSubmissionProbe::Ready,
-        };
-        self.check()?;
-        Ok(probe)
+            Some(ReadState::Data) => Ok(WriterSubmissionProbe::FenceRead),
+            Some(ReadState::Idle) | None => Ok(WriterSubmissionProbe::Ready),
+        }
     }
 }
 
@@ -126,15 +123,6 @@ impl<'a> ControlAuthority<'a> {
             catalog: None,
             listener,
         }
-    }
-
-    fn review_admitted(&self) -> bool {
-        let review = self.listener.listening.review_state(Ordering::Acquire);
-        #[cfg(test)]
-        if self.catalog.is_none() {
-            return review != RuntimeAdmission::Closed;
-        }
-        review == RuntimeAdmission::Approved
     }
 
     async fn permit(
@@ -308,9 +296,11 @@ impl View {
                     revalidate_attachment: Box::new(move || {
                         authority.revalidate_writer_binding(&self.client, &self.proof)
                     }),
-                    probe_submission: Box::new(move || admission.probe_submission(control)),
+                    probe_submission: Box::new(move || admission.probe_submission()),
+                    check_peer: Box::new(move || admission.check()),
                     producer: &self.grid.producer,
                     listener: control.listener,
+                    require_review: control.catalog.is_some(),
                     #[cfg(test)]
                     before_producer_lock: Box::new(|| {
                         let before = self.grid.before_writer_lock.lock().unwrap().take();

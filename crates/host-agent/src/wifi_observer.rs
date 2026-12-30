@@ -1485,7 +1485,7 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
                 Some(listener) => Some(
                     listener
                         .listening
-                        .runtime_reply_admission()
+                        .runtime_write_admission(true)
                         .ok_or(ErrorKind::BrokenPipe)?,
                 ),
                 None => None,
@@ -1493,7 +1493,7 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
             check_frame_write_deadline()?;
             if admission
                 .as_mut()
-                .is_some_and(|admission| !admission.review.current())
+                .is_some_and(|admission| !admission.current())
             {
                 return Poll::Ready(Err(ErrorKind::BrokenPipe.into()));
             }
@@ -1524,7 +1524,7 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
                     .and_then(|native| Some((native, transport.stream.attachment_socket()?)));
                 if admission
                     .as_mut()
-                    .is_some_and(|admission| !admission.review.current())
+                    .is_some_and(|admission| !admission.current())
                 {
                     return Poll::Ready(Err(ErrorKind::BrokenPipe.into()));
                 }
@@ -5965,6 +5965,192 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn w4_control_rechecks_authority_after_final_disable_endpoint_check() {
+        use crate::w4_review_gate::tests::{assert_runtime_write_locked, fixture_gate_with_clock};
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Operation {
+            Acquire,
+            Renew,
+            Input,
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum EndpointEvent {
+            ReviewExpiry,
+            PeerEof,
+            RequestExpiry,
+            Live,
+        }
+
+        static REVIEW_EXPIRED: AtomicBool = AtomicBool::new(false);
+
+        for (operation, event) in [
+            (Operation::Acquire, EndpointEvent::ReviewExpiry),
+            (Operation::Acquire, EndpointEvent::PeerEof),
+            (Operation::Renew, EndpointEvent::ReviewExpiry),
+            (Operation::Renew, EndpointEvent::PeerEof),
+            (Operation::Input, EndpointEvent::ReviewExpiry),
+            (Operation::Input, EndpointEvent::PeerEof),
+            (Operation::Input, EndpointEvent::RequestExpiry),
+            (Operation::Input, EndpointEvent::Live),
+        ] {
+            REVIEW_EXPIRED.store(false, Ordering::SeqCst);
+            let gate = fixture_gate_with_clock(|sample| {
+                if REVIEW_EXPIRED.load(Ordering::SeqCst) {
+                    sample + Duration::from_secs(31)
+                } else {
+                    sample
+                }
+            });
+            activate(&gate, Uuid::new_v4(), Instant::now());
+            let submissions = Arc::new(AtomicUsize::new(0));
+            let submitted = submissions.clone();
+            let submission_gate = gate.clone();
+            let mut fixture = Fixture::new().with_writer(move |_| {
+                assert_runtime_write_locked(&submission_gate);
+                submitted.fetch_add(1, Ordering::SeqCst);
+                REVIEW_EXPIRED.store(true, Ordering::SeqCst);
+                Ok("rs-input-accepted".into())
+            });
+            Arc::get_mut(&mut fixture.0).unwrap().listener =
+                Arc::new(ListenerControl::new(Some(gate.clone())));
+            let listener = &fixture.0.listener;
+            let (_lifetime, retired) = PeerLifetime::new(Some(&listener.submission));
+            let target = fixture.0.target;
+            let runtime = Uuid::from_bytes(target.runtime_id);
+            let engine = fixture.0.writer.as_ref().unwrap();
+            let view = attach(&fixture, target, retired.clone()).await.unwrap();
+            let scope = view.scope;
+            let mut connection = publication_connection(retired);
+            connection.view = Some(view);
+            let grant = if operation == Operation::Acquire {
+                None
+            } else {
+                let ObserverMessage::ControlGranted { grant } = connection
+                    .request_control(
+                        &fixture,
+                        target,
+                        scope,
+                        Instant::now() + Duration::from_secs(3),
+                    )
+                    .await
+                else {
+                    panic!("phone writer grant missing");
+                };
+                Some(grant)
+            };
+
+            let (phone, host) = duplex(64);
+            let mut phone = Some(phone);
+            let mut transport = PeerTransport::new(host);
+            let probe = transport.admission_probe();
+            poll_fn(|cx| {
+                assert!(
+                    Pin::new(&mut transport)
+                        .poll_read(cx, &mut ReadBuf::new(&mut [0]))
+                        .is_pending()
+                );
+                Poll::Ready(())
+            })
+            .await;
+            let (requests, mut fences) = mpsc::channel::<oneshot::Sender<()>>(1);
+            let reader = tokio::spawn(async move {
+                while let Some(checked) = fences.recv().await {
+                    checked.send(()).unwrap();
+                }
+            });
+            connection.read_fence = Some(ReadFence {
+                requests,
+                probe: Box::new(probe),
+            });
+
+            let deadline = Instant::now()
+                + Duration::from_secs(if event == EndpointEvent::RequestExpiry {
+                    1
+                } else {
+                    3
+                });
+            let endpoint_checks = Arc::new(AtomicUsize::new(0));
+            let checked = endpoint_checks.clone();
+            let endpoint_gate = gate.clone();
+            let final_check = if operation == Operation::Acquire {
+                3
+            } else {
+                1
+            };
+            listener.before_submission_endpoint_check(move || {
+                assert_runtime_write_locked(&endpoint_gate);
+                if checked.fetch_add(1, Ordering::SeqCst) + 1 == final_check {
+                    match event {
+                        EndpointEvent::ReviewExpiry => REVIEW_EXPIRED.store(true, Ordering::SeqCst),
+                        EndpointEvent::PeerEof => drop(phone.take().unwrap()),
+                        EndpointEvent::RequestExpiry => {
+                            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                        }
+                        EndpointEvent::Live => {}
+                    }
+                }
+            });
+            let denied = ObserverMessage::ControlDenied { target, scope };
+            let accepted = event == EndpointEvent::Live;
+            match operation {
+                Operation::Acquire => {
+                    assert_eq!(
+                        connection
+                            .request_control(&fixture, target, scope, deadline)
+                            .await,
+                        denied
+                    );
+                    assert!(engine.wifi_writer_fixture_epoch().is_some());
+                }
+                Operation::Renew => {
+                    assert_eq!(
+                        connection
+                            .renew_control(&fixture, grant.unwrap(), deadline)
+                            .await,
+                        denied
+                    );
+                }
+                Operation::Input => {
+                    let grant = grant.unwrap();
+                    assert_eq!(
+                        connection
+                            .terminal_input(
+                                &fixture,
+                                grant,
+                                0,
+                                TerminalAction::Scalar('x'),
+                                deadline
+                            )
+                            .await,
+                        ObserverMessage::InputDisposition {
+                            grant,
+                            sequence: 0,
+                            disposition: if accepted {
+                                InputDisposition::Accepted
+                            } else {
+                                InputDisposition::Rejected
+                            },
+                        }
+                    );
+                }
+            }
+            assert_eq!(endpoint_checks.load(Ordering::SeqCst), final_check);
+            assert_eq!(submissions.load(Ordering::SeqCst), usize::from(accepted));
+            assert_eq!(engine.wifi_writer_fixture_unowned(runtime), !accepted);
+            assert!(connection.retired.has_changed().is_ok());
+            assert_eq!(
+                gate.snapshot(Instant::now()).active.is_none(),
+                accepted || event == EndpointEvent::ReviewExpiry,
+            );
+            drop(connection);
+            reader.await.unwrap();
+            drop(transport);
+        }
+    }
+
+    #[tokio::test]
     async fn w4_control_checks_peer_and_review_after_live_producer_contention() {
         use crate::w4_review_gate::tests::expire_active_fixture;
 
@@ -6031,11 +6217,37 @@ pub(super) mod tests {
             let (start, started) = fixture_channel::channel();
             let (held, holding) = fixture_channel::channel();
             let (acquiring, acquire) = fixture_channel::channel();
+            let engine = fixture.0.writer.as_ref().unwrap().clone();
+            let mac_runtime = Uuid::new_v4();
+            assert_ne!(mac_runtime.into_bytes(), target.runtime_id);
+            let mac_token = engine.fixture_local_lease(mac_runtime);
+            let (release_mac, release) = fixture_channel::channel();
+            let (mac_released, mac_done) = fixture_channel::channel();
+            let runtime = tokio::runtime::Handle::current();
+            let mac = tokio::task::spawn_blocking(move || {
+                release.recv_timeout(Duration::from_secs(3)).unwrap();
+                let response = runtime
+                    .block_on(engine.handle(
+                        crate::model::Request::Release {
+                            runtime_id: mac_runtime,
+                            token: mac_token,
+                        },
+                        None,
+                    ))
+                    .unwrap();
+                assert!(matches!(response, crate::model::Response::Accepted {}));
+                assert!(engine.wifi_writer_fixture_unowned(mac_runtime));
+                mac_released.send(()).unwrap();
+            });
             let change = tokio::task::spawn_blocking(move || {
                 started.recv_timeout(Duration::from_secs(3)).unwrap();
                 let mut producer = GridProducer::lock_live(&held_producer).unwrap();
                 held.send(()).unwrap();
                 acquire.recv_timeout(Duration::from_secs(3)).unwrap();
+                release_mac.send(()).unwrap();
+                mac_done
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("local lease release blocked behind another Runtime's phone producer");
                 let phone = if close_peer {
                     drop(phone);
                     None
@@ -6067,6 +6279,7 @@ pub(super) mod tests {
                 }
             );
             let _phone = change.await.unwrap();
+            mac.await.unwrap();
             assert!(connection.view.as_ref().unwrap().grid.producer_live());
             assert_eq!(submissions.load(Ordering::SeqCst), 1);
             drop(connection);
