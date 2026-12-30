@@ -208,7 +208,13 @@ impl DisableIngress {
     }
 
     fn checked_state(&self) -> MutexGuard<'_, DisableIngressState> {
-        let state = self.state.lock().unwrap();
+        self.check_endpoint(self.state.lock().unwrap())
+    }
+
+    fn check_endpoint<'a>(
+        &self,
+        state: MutexGuard<'a, DisableIngressState>,
+    ) -> MutexGuard<'a, DisableIngressState> {
         #[cfg(target_os = "macos")]
         let mut state = state;
         #[cfg(target_os = "macos")]
@@ -1319,6 +1325,8 @@ impl ListenerControl {
                 enabled: AtomicBool::new(true),
                 review,
                 disable_ingress,
+                #[cfg(test)]
+                before_submission_endpoint_check: Mutex::default(),
             },
             revocation: tokio::sync::RwLock::new(()),
             submission: Arc::new(Mutex::new(())),
@@ -1341,6 +1349,15 @@ impl ListenerControl {
         self.listening.state(Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    pub(super) fn before_submission_endpoint_check(&self, check: impl FnMut() + Send + 'static) {
+        *self
+            .listening
+            .before_submission_endpoint_check
+            .lock()
+            .unwrap() = Some(Box::new(check));
+    }
+
     fn bind_if_current<T>(&self, now: Instant, bind: impl FnOnce() -> T) -> Option<T> {
         match &self.listening.review {
             Some((gate, retirements)) => gate.bind_if_current(*retirements, now, bind),
@@ -1360,15 +1377,23 @@ pub(super) struct ListenerAdmission {
     enabled: AtomicBool,
     review: Option<(Arc<Gate>, u64)>,
     disable_ingress: Arc<DisableIngress>,
+    #[cfg(test)]
+    before_submission_endpoint_check: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
 pub(crate) struct RuntimeSubmission<'a> {
     _ingress: MutexGuard<'a, DisableIngressState>,
 }
 
-pub(super) struct RuntimeReplyAdmission<'a> {
+pub(super) struct RuntimeWriteAdmission<'a> {
     _submission: RuntimeSubmission<'a>,
-    pub(super) review: RuntimeReview<'a>,
+    review: Option<RuntimeReview<'a>>,
+}
+
+impl RuntimeWriteAdmission<'_> {
+    pub(super) fn current(&mut self) -> bool {
+        self.review.as_mut().is_none_or(RuntimeReview::current)
+    }
 }
 
 impl ListenerAdmission {
@@ -1412,8 +1437,15 @@ impl ListenerAdmission {
     }
 
     pub(crate) fn runtime_submission(&self) -> Option<RuntimeSubmission<'_>> {
-        let ingress = self.disable_ingress.live()?;
-        if !self.enabled.load(Ordering::Acquire)
+        self.admit_at_ingress(self.disable_ingress.checked_state())
+    }
+
+    fn admit_at_ingress<'a>(
+        &self,
+        ingress: MutexGuard<'a, DisableIngressState>,
+    ) -> Option<RuntimeSubmission<'a>> {
+        if !ingress.is_live()
+            || !self.enabled.load(Ordering::Acquire)
             || self
                 .review
                 .as_ref()
@@ -1424,11 +1456,27 @@ impl ListenerAdmission {
         Some(RuntimeSubmission { _ingress: ingress })
     }
 
-    pub(super) fn runtime_reply_admission(&self) -> Option<RuntimeReplyAdmission<'_>> {
-        let (gate, retirements) = self.review.as_ref()?;
-        let review = gate.admit_runtime_write(*retirements)?;
-        let submission = self.runtime_submission()?;
-        Some(RuntimeReplyAdmission {
+    pub(super) fn runtime_write_admission(
+        &self,
+        require_review: bool,
+    ) -> Option<RuntimeWriteAdmission<'_>> {
+        let review = match &self.review {
+            Some((gate, retirements)) => Some(gate.admit_runtime_write(*retirements)?),
+            None if cfg!(test) && !require_review => None,
+            None => return None,
+        };
+        let ingress = self.disable_ingress.state.lock().unwrap();
+        #[cfg(test)]
+        if let Some(check) = self
+            .before_submission_endpoint_check
+            .lock()
+            .unwrap()
+            .as_mut()
+        {
+            check();
+        }
+        let submission = self.admit_at_ingress(self.disable_ingress.check_endpoint(ingress))?;
+        Some(RuntimeWriteAdmission {
             _submission: submission,
             review,
         })

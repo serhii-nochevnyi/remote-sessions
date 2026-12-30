@@ -127,6 +127,9 @@ pub(crate) struct WriterAdmission<'a> {
     pub producer: &'a Mutex<GridProducer>,
     #[cfg(any(target_os = "macos", test))]
     pub listener: &'a crate::wifi_listener::ListenerControl,
+    #[cfg(any(target_os = "macos", test))]
+    pub require_review: bool,
+    pub check_peer: Box<dyn FnOnce() -> Result<()> + Send + 'a>,
     #[cfg(test)]
     pub before_producer_lock: Box<dyn FnOnce() + Send + 'a>,
 }
@@ -140,10 +143,26 @@ pub(crate) enum WriterSubmissionProbe {
 
 struct WriterSubmissionGuard<'a> {
     #[cfg(any(target_os = "macos", test))]
-    _runtime: crate::wifi_listener::RuntimeSubmission<'a>,
+    runtime: crate::wifi_listener::RuntimeWriteAdmission<'a>,
     #[cfg(any(target_os = "macos", test))]
     _producer: MutexGuard<'a, GridProducer>,
     _submission: MutexGuard<'a, ()>,
+    observer: WifiWriterAttachment<'a>,
+    check_peer: Box<dyn FnOnce() -> Result<()> + Send + 'a>,
+}
+
+impl WriterSubmissionGuard<'_> {
+    fn submit<T>(self, commit: impl FnOnce() -> Result<T>) -> Result<T> {
+        #[cfg(any(target_os = "macos", test))]
+        let mut admission = self.runtime;
+        #[cfg(any(target_os = "macos", test))]
+        if !admission.current() {
+            self.observer.retire();
+            bail!("Wi-Fi listener is unavailable");
+        }
+        (self.check_peer)().inspect_err(|_| self.observer.retire())?;
+        commit()
+    }
 }
 
 impl<'a> WriterAdmission<'a> {
@@ -157,6 +176,9 @@ impl<'a> WriterAdmission<'a> {
             producer,
             #[cfg(any(target_os = "macos", test))]
             listener,
+            #[cfg(any(target_os = "macos", test))]
+            require_review,
+            check_peer,
             #[cfg(test)]
             before_producer_lock,
         } = self;
@@ -165,24 +187,26 @@ impl<'a> WriterAdmission<'a> {
         before_producer_lock();
         #[cfg(any(target_os = "macos", test))]
         let producer = GridProducer::lock_live(producer).inspect_err(|_| observer.retire())?;
+        #[cfg(any(target_os = "macos", test))]
+        let runtime = listener
+            .listening
+            .runtime_write_admission(require_review)
+            .context("Wi-Fi listener is unavailable")
+            .inspect_err(|_| observer.retire())?;
         // @contract: EOF during revalidation requires a second read fence before submission.
         let probe = probe_submission().inspect_err(|_| observer.retire())?;
         match probe {
             #[cfg(any(target_os = "macos", test))]
-            WriterSubmissionProbe::Ready => {
-                let runtime = listener
-                    .listening
-                    .runtime_submission()
-                    .context("Wi-Fi listener is unavailable")
-                    .inspect_err(|_| observer.retire())?;
-                Ok(Some(WriterSubmissionGuard {
-                    _runtime: runtime,
-                    _producer: producer,
-                    _submission: submission,
-                }))
-            }
+            WriterSubmissionProbe::Ready => Ok(Some(WriterSubmissionGuard {
+                runtime,
+                _producer: producer,
+                _submission: submission,
+                observer,
+                check_peer,
+            })),
             WriterSubmissionProbe::FenceRead => {
-                drop(submission);
+                #[cfg(not(any(target_os = "macos", test)))]
+                let _ = (submission, check_peer);
                 Ok(None)
             }
         }
@@ -263,15 +287,19 @@ pub(crate) enum WriterCheckKind {
 
 pub(crate) type WriterCheck<'a> = dyn Fn(WriterCheckKind) -> WriterCheckFuture<'a> + Sync + 'a;
 
-async fn with_wifi_submission<'a, Prepared, Submitted>(
+async fn with_wifi_submission<'a, Prepared, Lock, Submitted>(
     check: Option<&WriterCheck<'a>>,
     read: &GeometryReadback,
     kind: WriterCheckKind,
     mut prepare: impl FnMut(Option<WifiWriterAttachment<'a>>) -> Prepared,
-    submit: impl FnOnce(Prepared) -> Result<Submitted>,
+    lock_for_commit: impl Fn(bool) -> Option<Lock>,
+    submit: impl FnOnce(Prepared, Lock) -> Result<Submitted>,
 ) -> Result<Submitted> {
     let Some(check) = check else {
-        return submit(prepare(None));
+        return submit(
+            prepare(None),
+            lock_for_commit(false).expect("local commit lock"),
+        );
     };
     loop {
         let admission = check(kind).await?;
@@ -281,9 +309,11 @@ async fn with_wifi_submission<'a, Prepared, Submitted>(
         let Some(submission) = admission.into_submission_guard()? else {
             continue;
         };
-        let submitted = submit(prepared);
+        if let Some(lock) = lock_for_commit(true) {
+            return submission.submit(|| submit(prepared, lock));
+        }
         drop(submission);
-        return submitted;
+        tokio::task::yield_now().await;
     }
 }
 
@@ -2356,6 +2386,12 @@ impl Engine {
         self.owners().unowned(runtime_id, self.now()).is_ok()
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_local_lease(&self, runtime: Uuid) -> Uuid {
+        self.lane(runtime);
+        self.owners().acquire(runtime, self.now()).unwrap()
+    }
+
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn wifi_terminal_view(
         &self,
@@ -2524,6 +2560,17 @@ impl Engine {
 
     fn owners(&self) -> std::sync::MutexGuard<'_, crate::ownership::Ownership> {
         self.ownership.lock().expect("ownership state poisoned")
+    }
+
+    fn owners_for_commit(&self, wifi: bool) -> Option<MutexGuard<'_, crate::ownership::Ownership>> {
+        if !wifi {
+            return Some(self.owners());
+        }
+        match self.ownership.try_lock() {
+            Ok(owners) => Some(owners),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+            Err(error) => panic!("ownership state poisoned: {error}"),
+        }
     }
 
     fn lane(&self, runtime: Uuid) -> Arc<tokio::sync::Mutex<ResizeLane>> {
@@ -7396,7 +7443,8 @@ impl Engine {
                 command.stdout(Stdio::piped()).stderr(Stdio::piped());
                 (command, observer)
             },
-            |(command, observer)| Ok((submit(command)?, observer)),
+            |_| Some(()),
+            |(command, observer), ()| Ok((submit(command)?, observer)),
         )
         .await?;
         if let Some(child) = child {
@@ -7475,7 +7523,15 @@ impl Engine {
             Err(_) if lane.has_paste_hold() => return Ok(control_hold()),
             Err(error) => return Err(error),
         };
-        with_wifi_submission(check, &read, WriterCheckKind::GuardedSubmission, |_| (), Ok).await?;
+        with_wifi_submission(
+            check,
+            &read,
+            WriterCheckKind::GuardedSubmission,
+            |_| (),
+            |_| Some(()),
+            |(), ()| Ok(()),
+        )
+        .await?;
         #[cfg(test)]
         if !local {
             PasteBarrier::pause_once(&self.paste_test.phone_acquire_admitted).await;
@@ -7568,8 +7624,9 @@ impl Engine {
             check,
             provider_read.as_ref().unwrap_or(&after),
             WriterCheckKind::PublishLease,
-            |observer| (observer, self.owners()),
-            |(observer, mut owners)| {
+            std::convert::identity,
+            |wifi| self.owners_for_commit(wifi),
+            |observer, mut owners| {
                 if let Some(observer) = observer {
                     observer.require_readback(&after)?;
                 }
@@ -7813,8 +7870,9 @@ impl Engine {
             check,
             &read,
             WriterCheckKind::PublishLease,
-            |_| self.owners(),
-            |mut owners| {
+            |_| (),
+            |wifi| self.owners_for_commit(wifi),
+            |(), mut owners| {
                 owners.renew(runtime_id, token, self.now())?;
                 Ok(Response::Accepted {})
             },
@@ -7887,9 +7945,10 @@ impl Engine {
                         .args(rejection)
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped());
-                    (command, observer, self.owners())
+                    (command, observer)
                 },
-                |(mut command, observer, mut owners)| {
+                |wifi| self.owners_for_commit(wifi),
+                |(mut command, observer), mut owners| {
                     owners.input(runtime_id, token, sequence, self.now())?;
                     owners.discard_stage(runtime_id, token);
                     drop(owners);
@@ -9291,15 +9350,11 @@ pub(super) mod tests {
                     submission: listener.submission.try_lock().unwrap(),
                     observer,
                     revalidate_attachment: Box::new(|| Ok(())),
-                    probe_submission: Box::new(|| {
-                        ensure!(
-                            listener.listening.load(Ordering::Acquire),
-                            "listener retired"
-                        );
-                        Ok(WriterSubmissionProbe::Ready)
-                    }),
+                    probe_submission: Box::new(|| Ok(WriterSubmissionProbe::Ready)),
+                    check_peer: Box::new(|| Ok(())),
                     producer,
                     listener,
+                    require_review: false,
                     before_producer_lock: Box::new(|| {}),
                 })
             })
@@ -9308,7 +9363,7 @@ pub(super) mod tests {
             .acquire_terminal(runtime_id, Some(terminal), None, Some(&admission))
             .await
             .unwrap_err();
-        assert_eq!(error.to_string(), "listener retired");
+        assert_eq!(error.to_string(), "Wi-Fi listener is unavailable");
         assert_eq!(checks.load(Ordering::SeqCst), 3);
         assert!(attachment_lost.load(Ordering::Acquire));
         close.await.unwrap();
