@@ -66,6 +66,8 @@ pub(super) struct Pairing {
     #[cfg(all(test, target_os = "macos"))]
     catalog_status_pause: Mutex<Option<LookupPause>>,
     #[cfg(all(test, target_os = "macos"))]
+    revoke_pause: Mutex<Option<LookupPause>>,
+    #[cfg(all(test, target_os = "macos"))]
     lookup_pause: Mutex<Option<LookupPause>>,
     #[cfg(all(test, target_os = "macos"))]
     activation_pause: Mutex<Option<ActivationPause>>,
@@ -99,6 +101,8 @@ impl Pairing {
             catalog_revision: AtomicU64::new(0),
             #[cfg(all(test, target_os = "macos"))]
             catalog_status_pause: Mutex::new(None),
+            #[cfg(all(test, target_os = "macos"))]
+            revoke_pause: Mutex::new(None),
             #[cfg(all(test, target_os = "macos"))]
             lookup_pause: Mutex::new(None),
             #[cfg(all(test, target_os = "macos"))]
@@ -213,7 +217,8 @@ impl Pairing {
 
     pub(super) async fn revoke(self: &Arc<Self>, id: Uuid) -> Result<Uuid, WifiListenerIssue> {
         let pairing = Arc::clone(self);
-        self.store
+        let result = self
+            .store
             .run(move |db, cancelled| {
                 let tx = wifi_peers::transaction(db)?;
                 let Some(key) = wifi_peers::revoke(&tx, id)? else {
@@ -246,7 +251,16 @@ impl Pairing {
                 })
             })
             .await
-            .map_err(|_| WifiListenerIssue::PairingUnavailable)?
+            .map_err(|_| WifiListenerIssue::PairingUnavailable)?;
+        #[cfg(all(test, target_os = "macos"))]
+        {
+            let pause = self.revoke_pause.lock().unwrap().take();
+            if let Some(pause) = pause {
+                let _ = pause.entered.send(());
+                let _ = pause.release.await;
+            }
+        }
+        result
     }
 
     async fn lookup_stage(
@@ -369,6 +383,17 @@ impl Pairing {
         let (entered, blocked) = oneshot::channel();
         let (release, wait) = oneshot::channel();
         *self.catalog_status_pause.lock().unwrap() = Some(LookupPause {
+            entered,
+            release: wait,
+        });
+        (blocked, release)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn block_revoke_fixture(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, blocked) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        *self.revoke_pause.lock().unwrap() = Some(LookupPause {
             entered,
             release: wait,
         });
