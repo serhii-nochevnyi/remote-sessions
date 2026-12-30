@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Notify, mpsc, oneshot},
+    sync::{Notify, Semaphore, mpsc, oneshot},
     task::JoinSet,
     time::{Instant, sleep_until},
 };
@@ -863,6 +863,19 @@ struct InFlightOwner {
     revocation_closure: Option<ListenerClosure>,
 }
 
+async fn load_identity_blocking(
+    capacity: &'static Semaphore,
+    load: impl FnOnce() -> Option<Arc<StaticIdentity>> + Send + 'static,
+) -> Option<Arc<StaticIdentity>> {
+    let permit = capacity.try_acquire().ok()?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        load()
+    })
+    .await
+    .ok()?
+}
+
 async fn supervise<
     P: Platform + 'static,
     L: Future<Output = Option<Arc<StaticIdentity>>> + Send + 'static,
@@ -944,6 +957,9 @@ async fn supervise<
                 }
                 match progress {
                     OwnerProgress::Identity(selection, listener, loaded) => {
+                        if reply.is_closed() {
+                            continue;
+                        }
                         identity = loaded;
                         let now = Instant::now();
                         let outcome = if identity.is_some() {
@@ -997,7 +1013,8 @@ async fn supervise<
                     WifiOwnerRequest::Enable { selection } => {
                         let now = Instant::now();
                         let listener = call.listener.expect("Enable must carry its listener control");
-                        if disable_ingress.live().is_none()
+                        if call.reply.is_closed()
+                            || disable_ingress.live().is_none()
                             || listener.listener_retirements != supervisor.listener_retirements()
                         {
                             continue;
@@ -1273,8 +1290,10 @@ mod macos {
     };
     use tokio::{
         net::{TcpListener, TcpSocket, TcpStream},
-        task::{JoinHandle, spawn_blocking},
+        task::JoinHandle,
     };
+
+    static HOST_IDENTITY_CAPACITY: Semaphore = Semaphore::const_new(1);
 
     type CfRef = *const c_void;
 
@@ -1592,13 +1611,15 @@ mod macos {
     }
 
     async fn load_identity() -> Option<Arc<StaticIdentity>> {
-        spawn_blocking(|| {
-            load_or_create_identity(&HostIdentityStore(AppleKeyStore::new()?), Slot::HostStatic)
+        load_identity_blocking(&HOST_IDENTITY_CAPACITY, || {
+            load_or_create_identity(
+                &HostIdentityStore(AppleKeyStore::new().ok()?),
+                Slot::HostStatic,
+            )
+            .ok()
+            .map(Arc::new)
         })
         .await
-        .ok()?
-        .ok()
-        .map(Arc::new)
     }
 }
 
@@ -2766,6 +2787,86 @@ pub(crate) mod tests {
         timeout(Duration::from_secs(8), LocalSet::new().run_until(exercise))
             .await
             .expect("Disable ingress startup failure fixture timed out");
+    }
+
+    #[tokio::test]
+    async fn w4_owner_enable_retries_are_bounded_by_running_identity_load() {
+        static CAPACITY: Semaphore = Semaphore::const_new(1);
+
+        let (supervisor, selection) = fixture();
+        let observations = supervisor.platform.observations.clone();
+        let (handle, requests) = owner_channel(1, &supervisor);
+        let started = Arc::new(Notify::new());
+        let loads = Arc::new(AtomicU64::new(0));
+        let (release, wait_for_release) = std::sync::mpsc::channel();
+        let wait_for_release = Cell::new(Some(wait_for_release));
+        let load = || {
+            let started = started.clone();
+            let loads = loads.clone();
+            let wait_for_release = wait_for_release.take();
+            load_identity_blocking(&CAPACITY, move || {
+                loads.fetch_add(1, Ordering::Relaxed);
+                if let Some(wait_for_release) = wait_for_release {
+                    started.notify_one();
+                    wait_for_release.recv().ok()?;
+                }
+                let keys = FixtureIdentity(Slot::HostStatic, 1);
+                load_or_create_identity(&keys, Slot::HostStatic)
+                    .ok()
+                    .map(Arc::new)
+            })
+        };
+        let exercise = async {
+            let enable = || WifiOwnerRequest::Enable {
+                selection: selection.clone(),
+            };
+            let request = async |action| {
+                handle
+                    .submit(action)
+                    .await
+                    .unwrap()
+                    .await
+                    .unwrap()
+                    .wifi_owner
+            };
+
+            let interrupted = handle.submit(enable()).await.unwrap();
+            started.notified().await;
+            assert_eq!(request(WifiOwnerRequest::Status {}).await.endpoint, None);
+            assert_eq!(request(WifiOwnerRequest::Disable {}).await.endpoint, None);
+            assert!(interrupted.await.is_err());
+
+            for _ in 0..3 {
+                let busy = request(enable()).await;
+                assert_eq!(busy.endpoint, None);
+                assert_eq!(busy.issue, Some(WifiListenerIssue::KeyStoreUnavailable));
+                assert_eq!(loads.load(Ordering::Relaxed), 1);
+                assert_eq!(request(WifiOwnerRequest::Status {}).await.endpoint, None);
+                assert_eq!(request(WifiOwnerRequest::Disable {}).await.endpoint, None);
+                assert!(observations.borrow().binds.is_empty());
+            }
+
+            release.send(()).unwrap();
+            drop(release);
+            drop(CAPACITY.acquire().await.unwrap());
+            assert_eq!(request(WifiOwnerRequest::Status {}).await.endpoint, None);
+            assert!(observations.borrow().binds.is_empty());
+
+            let enabled = request(enable()).await;
+            assert_eq!(
+                enabled.endpoint,
+                Some(SocketAddrV4::new(selection.address, PORT))
+            );
+            assert_eq!(enabled.issue, None);
+            assert_eq!(loads.load(Ordering::Relaxed), 2);
+            assert_eq!(observations.borrow().binds.len(), 1);
+            drop(handle);
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(supervise(supervisor, requests, load), exercise);
+        })
+        .await
+        .expect("Enable retry identity fixture timed out");
     }
 
     #[tokio::test]
