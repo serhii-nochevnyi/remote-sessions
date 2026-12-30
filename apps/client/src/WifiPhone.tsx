@@ -21,9 +21,10 @@ const keyLabels = {
   Tab: "Tab", Escape: "Esc", Enter: "Enter",
 };
 
-function PhoneControls({ attachment, control, flow }: {
+function PhoneControls({ attachment, control, canType, flow }: {
   readonly attachment: WifiAttachment;
   readonly control: WifiControlView;
+  readonly canType: boolean;
   readonly flow: ReturnType<typeof createWifiPhoneFlow>;
 }) {
   const field = useRef<HTMLTextAreaElement>(null);
@@ -82,12 +83,12 @@ function PhoneControls({ attachment, control, flow }: {
     </div>
     {hasControl && <div>
       <label htmlFor="wifi-phone-input">Введення в термінал</label>
-      <textarea id="wifi-phone-input" ref={field} rows={1}
+      <textarea id="wifi-phone-input" ref={field} rows={1} disabled={!canType}
         autoCapitalize="none" autoCorrect="off" autoComplete="off" spellCheck={false}
         style={{ display: "block", width: "100%", minHeight: 44, fontSize: 16, marginTop: 6 }} />
       <div className="terminal-controls">
         {wifiOrdinaryKeys.map(key =>
-          <button key={key} type="button" aria-label={key} disabled={control.phase !== "held"} onClick={event => {
+          <button key={key} type="button" aria-label={key} disabled={!canType} onClick={event => {
             if (document.visibilityState === "visible") void flow.typeKey(attachment, key, event.nativeEvent);
           }}>{keyLabels[key]}</button>)}
       </div>
@@ -299,7 +300,8 @@ export function WifiPhone({ initialStatus }: { readonly initialStatus: WifiPhone
       {status.state === "connected" && (observer.attachment
         ? <>
           <PhoneTerminal attachment={observer.attachment} flow={flow} />
-          <PhoneControls key={observer.attachment.scope.epoch} attachment={observer.attachment} control={control} flow={flow} />
+          <PhoneControls key={observer.attachment.scope.epoch} attachment={observer.attachment}
+            control={control} canType={view.canType} flow={flow} />
           <div className="terminal-controls">
             <button type="button" onClick={() => void flow.detach()}>Закрити перегляд</button>
           </div>

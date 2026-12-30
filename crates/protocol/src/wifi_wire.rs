@@ -1031,8 +1031,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
     }
 
     pub async fn send_observer(&mut self, message: ObserverMessage) -> Result<(), WireError> {
+        self.send_observer_before(message, self.observer_deadline())
+            .await
+    }
+
+    pub async fn send_observer_before(
+        &mut self,
+        message: ObserverMessage,
+        deadline: Instant,
+    ) -> Result<(), WireError> {
         let plain = message.encode(self.codec.role)?;
-        self.send_active(&plain).await
+        let deadline = deadline.min(self.observer_deadline());
+        self.send_encrypted(deadline, |codec| codec.encrypt(&plain))
+            .await
     }
 
     async fn send_active(&mut self, plain: &[u8]) -> Result<(), WireError> {
