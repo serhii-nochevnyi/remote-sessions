@@ -9,7 +9,10 @@ use remote_sessions_protocol::{
     wifi_wire::{Channel, Message, ObserverEvent, PinStatus, Role, WireError},
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use tokio::{
     sync::oneshot,
     time::{Instant, sleep_until},
@@ -50,9 +53,18 @@ pub(super) struct PairingStatus {
     pub phone_confirmed: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct PairingCatalogStatus {
+    revision: u64,
+    phone: Result<Option<Uuid>, WifiListenerIssue>,
+}
+
 pub(super) struct Pairing {
     store: WifiPeerStore,
     live: Mutex<Option<LivePeer>>,
+    catalog_revision: AtomicU64,
+    #[cfg(all(test, target_os = "macos"))]
+    catalog_status_pause: Mutex<Option<LookupPause>>,
     #[cfg(all(test, target_os = "macos"))]
     lookup_pause: Mutex<Option<LookupPause>>,
     #[cfg(all(test, target_os = "macos"))]
@@ -84,6 +96,9 @@ impl Pairing {
         Self {
             store,
             live: Mutex::new(None),
+            catalog_revision: AtomicU64::new(0),
+            #[cfg(all(test, target_os = "macos"))]
+            catalog_status_pause: Mutex::new(None),
             #[cfg(all(test, target_os = "macos"))]
             lookup_pause: Mutex::new(None),
             #[cfg(all(test, target_os = "macos"))]
@@ -132,11 +147,44 @@ impl Pairing {
         }
     }
 
-    pub(super) async fn paired_phone(&self) -> Result<Option<Uuid>, WifiListenerIssue> {
-        self.store
-            .run(|db, _| wifi_peers::active(db))
+    pub(super) async fn catalog_status(self: &Arc<Self>) -> PairingCatalogStatus {
+        let started_revision = self.catalog_revision.load(Ordering::Acquire);
+        let pairing = Arc::clone(self);
+        let status = self
+            .store
+            .run(move |db, _| {
+                let phone = wifi_peers::active(db)?;
+                Ok(PairingCatalogStatus {
+                    revision: pairing.catalog_revision.load(Ordering::Acquire),
+                    phone: Ok(phone),
+                })
+            })
             .await
-            .map_err(|_| WifiListenerIssue::PairingUnavailable)
+            .unwrap_or(PairingCatalogStatus {
+                revision: started_revision,
+                phone: Err(WifiListenerIssue::PairingUnavailable),
+            });
+        #[cfg(all(test, target_os = "macos"))]
+        {
+            let pause = self.catalog_status_pause.lock().unwrap().take();
+            if let Some(pause) = pause {
+                let _ = pause.entered.send(());
+                let _ = pause.release.await;
+            }
+        }
+        status
+    }
+
+    pub(super) fn current_catalog_phone(
+        &self,
+        status: PairingCatalogStatus,
+    ) -> Option<Result<Option<Uuid>, WifiListenerIssue>> {
+        (status.revision == self.catalog_revision.load(Ordering::Acquire)).then_some(status.phone)
+    }
+
+    #[cfg(test)]
+    pub(super) async fn paired_phone(self: &Arc<Self>) -> Result<Option<Uuid>, WifiListenerIssue> {
+        self.catalog_status().await.phone
     }
 
     pub(super) fn decide(
@@ -174,6 +222,7 @@ impl Pairing {
                 if cancelled() {
                     return Ok(Err(WifiListenerIssue::PairingUnavailable));
                 }
+                pairing.catalog_revision.fetch_add(1, Ordering::AcqRel);
                 wifi_peers::commit(tx)?;
                 {
                     let mut live = pairing.live.lock().unwrap();
@@ -285,6 +334,7 @@ impl Pairing {
                         ReadState::Idle => {}
                     }
                     peer.stage = Stage::Activating;
+                    pairing.catalog_revision.fetch_add(1, Ordering::AcqRel);
                 }
                 #[cfg(all(test, target_os = "macos"))]
                 pairing.pause_activation(ActivationPoint::AfterAdmission);
@@ -310,6 +360,19 @@ impl Pairing {
         }
         self.retire(id, generation);
         Err(WireError::Closed)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn block_catalog_status_fixture(
+        &self,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, blocked) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        *self.catalog_status_pause.lock().unwrap() = Some(LookupPause {
+            entered,
+            release: wait,
+        });
+        (blocked, release)
     }
 
     #[cfg(all(test, target_os = "macos"))]

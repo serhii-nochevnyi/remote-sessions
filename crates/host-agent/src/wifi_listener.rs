@@ -1,7 +1,7 @@
 use crate::{
     w4_review_gate::Gate,
     wifi_observer::{InstalledObserver, ObserverAuthority, PeerStream},
-    wifi_pairing::{Pairing, respond_observer},
+    wifi_pairing::{Pairing, PairingCatalogStatus, respond_observer},
 };
 use remote_sessions_protocol::wifi_keystore::StaticIdentity;
 use serde::{Deserialize, Serialize};
@@ -438,8 +438,6 @@ struct OwnerOutcome {
     had_listener: bool,
 }
 
-type PairedPhone = Result<Option<Uuid>, WifiListenerIssue>;
-
 #[derive(Debug, Eq, PartialEq, Serialize)]
 struct RevocationObservation {
     approved_phone_id: String,
@@ -663,7 +661,7 @@ impl<P: Platform> Supervisor<P> {
         &mut self,
         request: WifiOwnerRequest,
         now: Instant,
-    ) -> impl Future<Output = (OwnerOutcome, PairedPhone)> + use<P> {
+    ) -> impl Future<Output = (OwnerOutcome, PairingCatalogStatus)> + use<P> {
         self.retire_review();
         let had_listener = self.active.is_some();
         self.refresh(now);
@@ -699,7 +697,7 @@ impl<P: Platform> Supervisor<P> {
                     revocation,
                     had_listener,
                 },
-                pairing.paired_phone().await,
+                pairing.catalog_status().await,
             )
         }
     }
@@ -707,7 +705,7 @@ impl<P: Platform> Supervisor<P> {
     fn finish_owner(
         &mut self,
         outcome: OwnerOutcome,
-        paired_phone: Option<PairedPhone>,
+        pairing_catalog: Option<PairingCatalogStatus>,
         now: Instant,
     ) -> OwnerEnvelope<WifiOwnerReply> {
         self.retire_review();
@@ -729,6 +727,8 @@ impl<P: Platform> Supervisor<P> {
             outcome.issue.or(self.issue)
         };
         let revoke_issue = outcome.revocation.and_then(Result::err);
+        let paired_phone =
+            pairing_catalog.and_then(|catalog| self.pairing.current_catalog_phone(catalog));
         let pairing_catalog_confirmed = matches!(paired_phone, Some(Ok(_)));
         let paired_phone = paired_phone.unwrap_or(Ok(None));
         let pairing_unconfirmed =
@@ -777,6 +777,7 @@ impl<P: Platform> Supervisor<P> {
             && reply.endpoint.is_none()
             && reply.issue.is_none()
             && reply.paired_phone.is_none()
+            && reply.pairing_catalog_confirmed
             && !reply.pairing_unconfirmed)
             .then(|| RevocationObservation {
                 approved_phone_id: peer.simple().to_string(),
@@ -791,11 +792,11 @@ impl<P: Platform> Supervisor<P> {
         revision: u64,
         reply: OwnerReply,
         outcome: OwnerOutcome,
-        paired_phone: Option<PairedPhone>,
+        pairing_catalog: Option<PairingCatalogStatus>,
         now: Instant,
     ) {
         let confirmed = outcome.revocation.and_then(Result::ok);
-        let response = self.finish_owner(outcome, paired_phone, now);
+        let response = self.finish_owner(outcome, pairing_catalog, now);
         let _ingress = self.disable_ingress.checked_state();
         if revision == self.disable_ingress.revision() {
             if !reply.is_closed()
@@ -835,7 +836,7 @@ impl<P: Platform> Supervisor<P> {
 
 enum OwnerProgress {
     Identity(WifiAddress, ListenerControl, Option<Arc<StaticIdentity>>),
-    Settled(OwnerOutcome, PairedPhone),
+    Settled(OwnerOutcome, PairingCatalogStatus),
 }
 
 type OwnerWork = Pin<Box<dyn Future<Output = OwnerProgress> + Send>>;
@@ -855,12 +856,12 @@ async fn supervise<
     guest_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut in_flight: Option<(u64, OwnerReply, OwnerWork)> = None;
     let pairing = supervisor.pairing.clone();
-    let read_paired_phone = || {
+    let read_pairing_catalog = || {
         let pairing = pairing.clone();
-        Box::pin(async move { pairing.paired_phone().await })
+        Box::pin(async move { pairing.catalog_status().await })
     };
     let mut pairing_read = None;
-    let mut paired_phone = None;
+    let mut pairing_catalog = None;
     loop {
         let active = supervisor.active.as_ref();
         tokio::select! {
@@ -871,14 +872,14 @@ async fn supervise<
                 supervisor.issue = Some(WifiListenerIssue::ListenerFailed);
                 in_flight = None;
                 pairing_read = None;
-                paired_phone = None;
+                pairing_catalog = None;
             }
             reply = requests.disable.recv() => {
                 let Some(reply) = reply else { break };
                 let disabled = supervisor.disable();
                 in_flight = None;
                 pairing_read = None;
-                paired_phone = None;
+                pairing_catalog = None;
                 let _ = reply.send(disabled);
             }
             _ = async {
@@ -915,30 +916,30 @@ async fn supervise<
                             supervisor.enable(&selection, listener, now)
                         } else {
                             pairing_read = None;
-                            paired_phone = None;
+                            pairing_catalog = None;
                             supervisor.issue = Some(WifiListenerIssue::KeyStoreUnavailable);
                             Some(OwnerOutcome::default())
                         };
                         if let Some(outcome) = outcome {
-                            supervisor.reply_at_revision(revision, reply, outcome, paired_phone, now);
-                            pairing_read.get_or_insert_with(&read_paired_phone);
+                            supervisor.reply_at_revision(revision, reply, outcome, pairing_catalog, now);
+                            pairing_read.get_or_insert_with(&read_pairing_catalog);
                         }
                     }
-                    OwnerProgress::Settled(outcome, phone) => {
+                    OwnerProgress::Settled(outcome, catalog) => {
                         pairing_read = None;
-                        paired_phone = Some(phone);
-                        supervisor.reply_at_revision(revision, reply, outcome, paired_phone, Instant::now());
+                        pairing_catalog = Some(catalog);
+                        supervisor.reply_at_revision(revision, reply, outcome, pairing_catalog, Instant::now());
                     }
                 }
             }
-            phone = async {
+            catalog = async {
                 match &mut pairing_read {
                     Some(read) => read.await,
                     None => pending().await,
                 }
             } => {
                 pairing_read = None;
-                paired_phone = Some(phone);
+                pairing_catalog = Some(catalog);
             }
             call = requests.status.recv() => {
                 let Some(call) = call else { break };
@@ -946,9 +947,9 @@ async fn supervise<
                     continue;
                 }
                 supervisor.reply_at_revision(
-                    call.disable_revision, call.reply, OwnerOutcome::default(), paired_phone, Instant::now(),
+                    call.disable_revision, call.reply, OwnerOutcome::default(), pairing_catalog, Instant::now(),
                 );
-                pairing_read.get_or_insert_with(&read_paired_phone);
+                pairing_read.get_or_insert_with(&read_pairing_catalog);
             }
             call = requests.ordinary.recv(), if in_flight.is_none() => {
                 let Some(call) = call else { break };
@@ -981,15 +982,15 @@ async fn supervise<
                             })
                         };
                         if let Some(outcome) = outcome {
-                            supervisor.reply_at_revision(call.disable_revision, call.reply, outcome, paired_phone, now);
-                            pairing_read.get_or_insert_with(&read_paired_phone);
+                            supervisor.reply_at_revision(call.disable_revision, call.reply, outcome, pairing_catalog, now);
+                            pairing_read.get_or_insert_with(&read_pairing_catalog);
                         }
                     }
                     request => {
                         let work = supervisor.pairing_work(request, Instant::now());
                         in_flight = Some((call.disable_revision, call.reply, Box::pin(async move {
-                            let (outcome, phone) = work.await;
-                            OwnerProgress::Settled(outcome, phone)
+                            let (outcome, catalog) = work.await;
+                            OwnerProgress::Settled(outcome, catalog)
                         })));
                     }
                 }
@@ -1679,11 +1680,11 @@ pub(crate) mod tests {
         })
         .unwrap();
         let request: OwnerEnvelope<_> = serde_json::from_slice(&frame).unwrap();
-        let (outcome, paired_phone) = match request.wifi_owner {
+        let (outcome, pairing_catalog) = match request.wifi_owner {
             WifiOwnerRequest::Disable {} => return supervisor.disable().wifi_owner,
             WifiOwnerRequest::Status {} => (
                 OwnerOutcome::default(),
-                supervisor.pairing.paired_phone().await,
+                supervisor.pairing.catalog_status().await,
             ),
             WifiOwnerRequest::Enable { selection } => {
                 let guard_retirements = supervisor
@@ -1697,12 +1698,12 @@ pub(crate) mod tests {
                     supervisor.disable_ingress.clone(),
                 );
                 let outcome = supervisor.enable(&selection, control, now).unwrap();
-                (outcome, supervisor.pairing.paired_phone().await)
+                (outcome, supervisor.pairing.catalog_status().await)
             }
             action => supervisor.pairing_work(action, now).await,
         };
         supervisor
-            .finish_owner(outcome, Some(paired_phone), now)
+            .finish_owner(outcome, Some(pairing_catalog), now)
             .wifi_owner
     }
 
@@ -2015,6 +2016,133 @@ pub(crate) mod tests {
         })
         .await
         .expect("listener status fixture timed out");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn w4_listener_status_rejects_pairing_lookup_from_before_approval() {
+        use crate::{
+            wifi_observer::tests::{fixture_host_identity, fixture_phone},
+            wifi_pairing::{ActivationPoint, tests::CatalogFixture},
+        };
+        use remote_sessions_protocol::wifi_wire::{Message, PinStatus};
+
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let catalog = CatalogFixture::new().await;
+            let pairing = &catalog.pairing;
+            let (mut supervisor, selection) = fixture();
+            supervisor.pairing = pairing.clone();
+            let (peers, accepted) = mpsc::unbounded_channel();
+            supervisor.platform.peers = Some(accepted);
+            let (requests, receiver) = owner_channel(1, &supervisor);
+            let host = fixture_host_identity();
+            let exercise = async {
+                let request = async |action| {
+                    requests
+                        .submit(action)
+                        .await
+                        .unwrap()
+                        .await
+                        .unwrap()
+                        .wifi_owner
+                };
+                let status = async || request(WifiOwnerRequest::Status {}).await;
+                let endpoint = Some(SocketAddrV4::new(selection.address, PORT));
+                assert_eq!(
+                    request(WifiOwnerRequest::Enable { selection })
+                        .await
+                        .endpoint,
+                    endpoint
+                );
+                let revoked = request(WifiOwnerRequest::Revoke {
+                    device_id: catalog.previous,
+                })
+                .await;
+                assert_eq!(revoked.issue, None);
+                assert!(revoked.pairing_catalog_confirmed);
+                assert_eq!(revoked.paired_phone, None);
+
+                let (phone_stream, host_stream) = tokio::io::duplex(256);
+                peers.send(host_stream).unwrap();
+                let mut phone = fixture_phone(phone_stream, PinStatus::NeedsHostPin).await;
+                assert_eq!(
+                    phone.next_pairing_message().await,
+                    Ok(Message::PairingPending)
+                );
+                phone.send(Message::PhoneConfirmed).await.unwrap();
+                assert_eq!(
+                    phone.next_pairing_message().await,
+                    Ok(Message::PairingPending)
+                );
+                let pending = status().await;
+                assert!(pending.pairing_phone_confirmed);
+                let approved = request(WifiOwnerRequest::Approve {
+                    handle: pending.pairing_handle.unwrap(),
+                    fingerprint: phone.fingerprint(),
+                })
+                .await;
+                assert_eq!(approved.issue, None);
+                phone
+                    .send(Message::PhoneHello(PinStatus::NeedsHostPin))
+                    .await
+                    .unwrap();
+                assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
+
+                let (old_read, release_old) = pairing.block_catalog_status_fixture();
+                let before = status().await;
+                assert_eq!(before.endpoint, endpoint);
+                assert_eq!(before.issue, None);
+                assert_eq!(before.paired_phone, None);
+                assert!(before.pairing_catalog_confirmed);
+                old_read.await.unwrap();
+
+                let (commit, release_commit) =
+                    pairing.block_activation_fixture(ActivationPoint::AfterAdmission);
+                phone.send(Message::PinStored).await.unwrap();
+                commit.await.unwrap();
+                let committing = status().await;
+                assert_eq!(committing.endpoint, endpoint);
+                assert_eq!(committing.issue, None);
+                assert_eq!(committing.paired_phone, None);
+                assert!(!committing.pairing_catalog_confirmed);
+
+                release_commit.send(()).unwrap();
+                assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
+                let approved_phone = pairing.paired_phone().await.unwrap().unwrap();
+                let release_catalog = catalog.lane.hold_stop_worker_fixture(1).await;
+                release_old.send(()).unwrap();
+                let _ = status().await;
+                while !catalog.lane.fixture_queue_full() {
+                    tokio::task::yield_now().await;
+                }
+                let replacing = status().await;
+                assert_eq!(replacing.endpoint, endpoint);
+                assert_eq!(replacing.issue, None);
+                assert_eq!(replacing.paired_phone, None);
+                assert!(!replacing.pairing_catalog_confirmed);
+
+                release_catalog.send(()).unwrap();
+                loop {
+                    let current = status().await;
+                    assert_eq!(current.endpoint, endpoint);
+                    if current.pairing_catalog_confirmed {
+                        assert_eq!(current.issue, None);
+                        assert_eq!(current.paired_phone, Some(approved_phone));
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                drop(requests);
+            };
+            tokio::join!(
+                supervise(supervisor, receiver, || std::future::ready(Some(
+                    host.clone()
+                ))),
+                exercise
+            );
+        })
+        .await
+        .expect("pairing status fixture timed out");
     }
 
     #[tokio::test]
