@@ -751,11 +751,16 @@ export function createWifiPhoneFlow(initial: WifiPhoneStatus, onChange: (view: W
           return;
         }
         update(status, null, { attachment });
-      } catch {
+      } catch (error) {
         const id = epoch;
         if (!isCurrentAction(started)) return;
         const status = id ? await client.status(id).catch(() => null) : null;
         if (!isCurrentAction(started)) return;
+        if (status?.state === "connected" && status.connectionId === id &&
+          (error === "pending_review" || error === "unavailable" || error === "busy")) {
+          update(status, null, { issue: error === "pending_review" ? "pending_review" : "runtime_unavailable" });
+          return;
+        }
         await retire(status && !phoneActive(status) ? status : { state: "status_unavailable" },
           { issue: "runtime_unavailable" });
       }

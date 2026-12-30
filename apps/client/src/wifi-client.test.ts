@@ -1360,6 +1360,92 @@ test("W4 late input receipt resolves after detach without restoring control or r
   assert.deepEqual(sends, Array.from({ length: 3 }, () => ({ kind: "key", value: "ArrowUp" })));
 });
 
+test("remembered Runtime Attach refusal settles against the reserved connection status", async t => {
+  const target = { sessionId: "1".repeat(32), runtimeId: "2".repeat(32) };
+  const nextTarget = { ...target, runtimeId: "3".repeat(32) };
+  const original = { target, scope: { viewId: "4".repeat(32), epoch: "5".repeat(32) }, cols: 80, rows: 24, readOnly: true };
+  const fresh = { ...original, target: nextTarget, scope: { viewId: "6".repeat(32), epoch: "7".repeat(32) } };
+  const connected = { state: "connected", connectionId: "2" } as const;
+  const cases = [
+    { name: "review hold", error: "pending_review", status: connected, issue: "pending_review" },
+    { name: "Runtime unavailable", error: "unavailable", status: connected, issue: "runtime_unavailable" },
+    { name: "Attach busy", error: "busy", status: connected, issue: "runtime_unavailable" },
+    { name: "transport loss", error: "unavailable", status: { state: "reconnect" }, retired: "reconnect" },
+    { name: "different connection", error: "pending_review", status: { ...connected, connectionId: "3" }, retired: "status_unavailable" },
+    { name: "untyped failure", error: new Error("bridge failed"), status: connected, retired: "status_unavailable" },
+  ] as const;
+
+  for (const scenario of cases) {
+    await t.test(scenario.name, async () => {
+      const calls: [string, unknown][] = [];
+      const client = fixturePhoneClient(async (command, args) => {
+        calls.push([command, args]);
+        switch (command) {
+          case "wifi_phone_reserve": return "2";
+          case "wifi_phone_inventory": {
+            const listed = args?.connectionId === "1" ? target : nextTarget;
+            return { rows: [{ ...listed, provider: "codex", state: "running" }] };
+          }
+          case "wifi_phone_attach": return args?.connectionId === "1" ? original : fresh;
+          case "wifi_phone_disconnect": return closed;
+          case "wifi_phone_reconnect": throw scenario.error;
+          case "wifi_phone_status": return scenario.status;
+          default: assert.fail(command);
+        }
+      });
+      const flow = createWifiPhoneFlow({ state: "connected", connectionId: "1" }, () => {}, client, 1);
+      const view = () => flow.view;
+      await flow.firstPage();
+      const row = view().observer.page?.rows[0];
+      assert.ok(row);
+      await flow.select(row);
+      assert.deepEqual(view().observer.attachment, original);
+      await flow.disconnect();
+      calls.length = 0;
+
+      await flow.reconnect(addressA, trustedGesture, "visible");
+
+      const reconnectCalls = [
+        ["wifi_phone_reserve", { rendererEpoch: 2 }],
+        ["wifi_phone_reconnect", { request: { endpoint: addressA }, connectionId: "2", rendererEpoch: 2, target }],
+        ["wifi_phone_status", { connectionId: "2" }],
+      ];
+      assert.equal(view().action, null);
+      assert.equal(view().observer.busy, false);
+      assert.equal(view().observer.page, null);
+      assert.equal(view().observer.attachment, null);
+      assert.equal(view().control.phase, "read_only");
+      if ("retired" in scenario) {
+        assert.deepEqual(view().status, { state: scenario.retired });
+        assert.equal(view().observer.issue, "runtime_unavailable");
+        assert.equal(view().canReconnect, true);
+        await flow.firstPage();
+        assert.deepEqual(calls, [...reconnectCalls, ["wifi_phone_disconnect", { rendererEpoch: 2 }]]);
+        return;
+      }
+
+      assert.deepEqual(view().status, connected);
+      assert.equal(view().observer.issue, scenario.issue);
+      assert.equal(view().canReconnect, false);
+      assert.equal(wifiPhonePresentation(view()).canDisconnect, true);
+      assert.deepEqual(calls, reconnectCalls);
+
+      await flow.firstPage();
+      const nextRow = view().observer.page?.rows[0];
+      assert.ok(nextRow);
+      assert.equal(view().observer.issue, null);
+      await flow.select(nextRow);
+      assert.deepEqual(view().status, connected);
+      assert.deepEqual(view().observer.attachment, fresh);
+      assert.deepEqual(calls, [
+        ...reconnectCalls,
+        ["wifi_phone_inventory", { connectionId: "2" }],
+        ["wifi_phone_attach", { connectionId: "2", target: nextTarget }],
+      ]);
+    });
+  }
+});
+
 test("W4 renderer loss retires only its connection and preserves its input receipt", async t => {
   const target = { sessionId: "1".repeat(32), runtimeId: "2".repeat(32) };
   const attachment = (id: string) => ({
