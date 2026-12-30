@@ -214,12 +214,8 @@ impl View {
         self.target == target && self.scope == scope
     }
 
-    fn attachment_live(&self) -> bool {
-        !self.grid.overflow.load(Ordering::Acquire) && !self.grid.output.is_closed()
-    }
-
     fn require_attachment(&self, verified: bool) -> Result<()> {
-        if !verified || !self.attachment_live() {
+        if !verified || !self.grid.producer_live() {
             self.attachment_lost.store(true, Ordering::Release);
             anyhow::bail!("Wi-Fi writer attachment changed");
         }
@@ -307,11 +303,13 @@ impl View {
                         lost: &self.attachment_lost,
                     },
                     revalidate_attachment: Box::new(move || {
-                        authority.revalidate_writer_binding(&self.client, &self.proof)?;
-                        ensure!(self.attachment_live(), "Wi-Fi writer attachment changed");
-                        Ok(())
+                        authority.revalidate_writer_binding(&self.client, &self.proof)
                     }),
-                    probe_submission: Box::new(move || admission.probe_submission(control)),
+                    probe_submission: Box::new(move || {
+                        let probe = admission.probe_submission(control)?;
+                        ensure!(self.grid.producer_live(), "Wi-Fi writer attachment changed");
+                        Ok(probe)
+                    }),
                 })
             })
         }

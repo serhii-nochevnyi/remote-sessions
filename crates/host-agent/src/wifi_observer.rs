@@ -829,6 +829,10 @@ impl GridStream {
         }
     }
 
+    fn producer_live(&self) -> bool {
+        !matches!(self.producer.lock().unwrap().state, ProducerState::Retired)
+    }
+
     async fn wait_ready(&self) -> Result<()> {
         poll_fn(|cx| match &mut self.producer.lock().unwrap().state {
             ProducerState::Starting(waiter) => {
@@ -1033,7 +1037,7 @@ impl Connection {
             .and_then(|view| view.grid.submission.clone());
         let _submission = submission.as_ref().map(|lock| lock.lock().unwrap());
         let view = self.view.take().ok_or(WireError::Closed)?;
-        let retired = if view.grid.overflow.load(Ordering::Acquire) {
+        let retired = if view.grid.producer.lock().unwrap().overflowed {
             ObserverStatus::Overflow
         } else {
             ObserverStatus::Unavailable
@@ -5403,6 +5407,92 @@ pub(super) mod tests {
                     disposition: InputDisposition::Rejected,
                 }
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn w4_control_fences_retired_producer_before_input_submission() {
+        for (read, status_reason) in [
+            (Some(FixtureRead::Eof), ObserverStatus::Unavailable),
+            (Some(FixtureRead::Error), ObserverStatus::Unavailable),
+            (None, ObserverStatus::Overflow),
+        ] {
+            let submissions = Arc::new(AtomicUsize::new(0));
+            let submitted = submissions.clone();
+            let fixture = Fixture::new().with_writer(move |_| {
+                submitted.fetch_add(1, Ordering::SeqCst);
+                Ok("rs-input-accepted".into())
+            });
+            let (_lifetime, retired) = PeerLifetime::new(Some(&fixture.0.listener.submission));
+            let target = fixture.0.target;
+            let view = attach(&fixture, target, retired.clone()).await.unwrap();
+            let scope = view.scope;
+            let producer = view.grid.producer.clone();
+            let mut connection = publication_connection(retired);
+            connection.view = Some(view);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let ObserverMessage::ControlGranted { grant } = connection
+                .request_control(&fixture, target, scope, deadline)
+                .await
+            else {
+                panic!("phone writer grant missing");
+            };
+            assert_eq!(
+                connection
+                    .terminal_input(&fixture, grant, 0, TerminalAction::Scalar('x'), deadline)
+                    .await,
+                ObserverMessage::InputDisposition {
+                    grant,
+                    sequence: 0,
+                    disposition: InputDisposition::Accepted,
+                }
+            );
+
+            let (requests, mut fences) = mpsc::channel::<oneshot::Sender<()>>(1);
+            let fence_reader = tokio::spawn(async move {
+                while let Some(checked) = fences.recv().await {
+                    checked.send(()).unwrap();
+                }
+            });
+            let reporting_fixture = fixture.clone();
+            connection.read_fence = Some(ReadFence {
+                requests,
+                probe: Box::new(move || {
+                    assert!(reporting_fixture.0.listener.submission.try_lock().is_err());
+                    let mut producer = producer.lock().unwrap();
+                    let mut buffer = [0; MAX_OUTPUT_BYTES];
+                    if let Some(read) = read {
+                        *reporting_fixture.0.phone_read.lock().unwrap() = read;
+                    } else {
+                        for _ in 0..MAX_VIEW_OUTPUT_CHUNKS {
+                            reporting_fixture.emit(target, b"queued");
+                            assert!(matches!(producer.read(&mut buffer), ProducerRead::Output));
+                        }
+                        reporting_fixture.emit(target, b"overflow");
+                    }
+                    assert!(matches!(producer.read(&mut buffer), ProducerRead::Retired));
+                    assert!(producer.source.is_some());
+                    ReadState::Idle
+                }),
+            });
+
+            assert_eq!(
+                connection
+                    .terminal_input(&fixture, grant, 1, TerminalAction::Scalar('y'), deadline)
+                    .await,
+                ObserverMessage::InputDisposition {
+                    grant,
+                    sequence: 1,
+                    disposition: InputDisposition::Rejected,
+                }
+            );
+            assert_eq!(submissions.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                connection.retire_lost_attachment().unwrap(),
+                Some(status(Some(scope), status_reason))
+            );
+            drop(connection);
+            fence_reader.await.unwrap();
         }
     }
 
