@@ -1877,9 +1877,12 @@ mod macos {
             supervisor.observer = Some(observer);
             supervisor.review = Some(review.clone());
             let (sender, receiver) = owner_channel(16, &supervisor);
+            let pairing = supervisor.pairing.clone();
             Self {
                 sender,
-                task: tokio::spawn(supervise(supervisor, receiver, load_identity)),
+                task: tokio::spawn(supervise(supervisor, receiver, move || {
+                    load_identity(pairing.clone())
+                })),
                 review,
             }
         }
@@ -1904,36 +1907,51 @@ mod macos {
         }
     }
 
-    struct HostIdentityStore(AppleKeyStore);
+    pub(super) fn keychain_denial_event(
+        pairing: &Pairing,
+        catalog: PairingCatalogStatus,
+    ) -> &'static CStr {
+        match pairing.catalog_phone_present(catalog) {
+            Some(false) => c"Wi-Fi trial host-static native Keychain read: AccessDenied (catalog=no_approved_phone)",
+            Some(true) => c"Wi-Fi trial host-static native Keychain read: AccessDenied (catalog=approved_phone_present)",
+            None => c"Wi-Fi trial host-static native Keychain read: AccessDenied (catalog=unconfirmed)",
+        }
+    }
+
+    struct HostIdentityStore {
+        keys: AppleKeyStore,
+        pairing: Arc<Pairing>,
+        catalog: PairingCatalogStatus,
+    }
 
     impl KeyStore for HostIdentityStore {
         fn read(&self, slot: Slot) -> Result<Option<KeyValue>, KeyStoreError> {
-            let result = self.0.read(slot);
-            if matches!(result, Err(KeyStoreError::AccessDenied)) {
+            let result = self.keys.read(slot);
+            if slot == Slot::HostStatic && matches!(result, Err(KeyStoreError::AccessDenied)) {
+                let event = keychain_denial_event(&self.pairing, self.catalog);
                 unsafe {
-                    libc::syslog(
-                        libc::LOG_NOTICE,
-                        c"%s".as_ptr(),
-                        c"Wi-Fi trial host-static native Keychain read: AccessDenied".as_ptr(),
-                    );
+                    libc::syslog(libc::LOG_NOTICE, c"%s".as_ptr(), event.as_ptr());
                 }
             }
             result
         }
 
         fn add(&self, slot: Slot, value: &KeyValue) -> Result<Add, KeyStoreError> {
-            self.0.add(slot, value)
+            self.keys.add(slot, value)
         }
     }
 
-    async fn load_identity() -> Option<Arc<StaticIdentity>> {
-        load_identity_blocking(&HOST_IDENTITY_CAPACITY, || {
-            load_or_create_identity(
-                &HostIdentityStore(AppleKeyStore::new().ok()?),
-                Slot::HostStatic,
-            )
-            .ok()
-            .map(Arc::new)
+    async fn load_identity(pairing: Arc<Pairing>) -> Option<Arc<StaticIdentity>> {
+        let catalog = pairing.catalog_status().await;
+        load_identity_blocking(&HOST_IDENTITY_CAPACITY, move || {
+            let store = HostIdentityStore {
+                keys: AppleKeyStore::new().ok()?,
+                pairing,
+                catalog,
+            };
+            load_or_create_identity(&store, Slot::HostStatic)
+                .ok()
+                .map(Arc::new)
         })
         .await
     }
@@ -2488,6 +2506,95 @@ pub(crate) mod tests {
         })
         .await
         .expect("listener status fixture timed out");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn w4_keychain_denial_catalog_evidence() {
+        use crate::wifi_pairing::tests::CatalogFixture;
+
+        let catalog = CatalogFixture::new().await;
+        let pairing = &catalog.pairing;
+        let (mut supervisor, selection) = fixture();
+        supervisor.pairing = pairing.clone();
+        let (requests, receiver) = owner_channel(1, &supervisor);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let load = || {
+            let pairing = pairing.clone();
+            let events = events.clone();
+            async move {
+                let snapshot = pairing.catalog_status().await;
+                events
+                    .lock()
+                    .unwrap()
+                    .push(macos::keychain_denial_event(&pairing, snapshot));
+                None
+            }
+        };
+        let exercise = async {
+            let enable = || WifiOwnerRequest::Enable {
+                selection: selection.clone(),
+            };
+            let request = async |action| {
+                requests
+                    .submit(action)
+                    .await
+                    .unwrap()
+                    .await
+                    .unwrap()
+                    .wifi_owner
+            };
+            let approved = pairing.catalog_status().await;
+            let (paused, release) = pairing.block_catalog_status_fixture();
+            let mut denied = requests.submit(enable()).await.unwrap();
+            paused.await.unwrap();
+            let status = request(WifiOwnerRequest::Status {}).await;
+            assert_eq!(status.endpoint, None);
+            assert!(!status.pairing_catalog_confirmed);
+            assert!(matches!(
+                denied.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            release.send(()).unwrap();
+            let denied = denied.await.unwrap().wifi_owner;
+            assert_eq!(denied.issue, Some(WifiListenerIssue::KeyStoreUnavailable));
+            assert_eq!(denied.endpoint, None);
+
+            let revoked = request(WifiOwnerRequest::Revoke {
+                device_id: catalog.previous,
+            })
+            .await;
+            assert!(revoked.pairing_catalog_confirmed);
+            let status = request(WifiOwnerRequest::Status {}).await;
+            assert!(status.pairing_catalog_confirmed);
+            assert_eq!(status.paired_phone, None);
+            assert!(
+                events.lock().unwrap()[0]
+                    .to_bytes()
+                    .ends_with(b"(catalog=approved_phone_present)")
+            );
+            assert!(
+                macos::keychain_denial_event(pairing, approved)
+                    .to_bytes()
+                    .ends_with(b"(catalog=unconfirmed)")
+            );
+
+            assert_eq!(
+                request(enable()).await.issue,
+                Some(WifiListenerIssue::KeyStoreUnavailable)
+            );
+            assert!(
+                events.lock().unwrap()[1]
+                    .to_bytes()
+                    .ends_with(b"(catalog=no_approved_phone)")
+            );
+            drop(requests);
+        };
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(supervise(supervisor, receiver, load), exercise);
+        })
+        .await
+        .expect("Keychain denial catalog fixture timed out");
     }
 
     #[cfg(target_os = "macos")]
