@@ -101,7 +101,7 @@ The release authority keeps the current ledger digest separately from the ledger
 
 As soon as a reservation succeeds, record `W4_RESERVED_IPHONE_BUILD_NUMBER` and `W4_IPHONE_BUILD_NUMBER_LEDGER_SHA256` from the staging output in the authority's record. Use that digest for the next stage even if this stage subsequently fails. If output is lost or staging is interrupted during reservation, pause staging until the authority reconciles the original ledger with the last retained reservation. Preserve every consumed number.
 
-When an installation environment needs a new IPA, stage on the original allocator with development provisioning for the selected phone, then hand off the candidate for installation. If staging must move, wait for any active staging run to finish and stop allocation on the original account. Transfer the complete current ledger byte for byte to the replacement release account's ledger path. Keep the directory private and set the receiving account's ownership and the same modes. Obtain the expected digest independently from the release authority's current record. Before enabling allocation on the replacement account, archive the original ledger privately outside its active path so only the receiving account can allocate. If the current ledger or its independently retained digest is unavailable, keep fresh staging on HOLD.
+When an installation environment needs a new IPA, stage on the original allocator with development provisioning for the selected phone if that environment can produce the required review bindings. If staging must move, wait for any active staging run to finish and stop allocation on the original account. Transfer the complete current ledger byte for byte to the replacement release account's ledger path. Keep the directory private and set the receiving account's ownership and the same modes. Obtain the expected digest independently from the release authority's current record. Before enabling allocation on the replacement account, archive the original ledger privately outside its active path so only the receiving account can allocate. Use the retained digest with `--expected-build-number-ledger-sha256` for the first stage on the replacement account. The next reservation continues after every number consumed on the original account. If the current ledger or its independently retained digest is unavailable or mismatched, keep fresh staging on HOLD.
 
 ### Stage the signed candidate
 
@@ -143,16 +143,27 @@ A changed, missing or unexpected build input, or a failure to apply or verify it
 
 Set `CANDIDATE` and `CANDIDATE_MANIFEST_SHA256` from the successful staging output. Independently retain the manifest digest. Keep the staged Mac artifact, signed iPhone IPA, and private `release-record.json` before installation. The release record includes `live_review_authorization` with the reviewed tuple, reviewer ID, approval ID, approval body SHA-256 and UTC expiry in Unix seconds. Its `source_custody` field records digests for the reviewed source archive, derived Tauri configuration, installed dependencies, frontend assets, Mac bundle inputs, generated iOS project, signing project, Xcode archive and export options. The stager checks the retained archive, Mac ZIP and signed iPhone IPA digests before publishing the candidate. Each stage obtains fresh authorization from the protected verifier. The signed Mac helper checks installed identity and refreshes the live review during operation.
 
-For installation on a separately provisioned Mac, hand off the complete candidate directory and communicate the independently retained manifest digest separately. The private release record's `iphone_build_number_reservation` identifies the phone bundle version and the ledger digest immediately after that reservation. Match the reserved version to the candidate manifest. Verify the archive and both signed artifacts before using the Mac app and IPA from that same candidate. Confirm the unpacked iPhone app's `CFBundleVersion` against the manifest before installing it on the selected phone. Keep the allocation ledger with the active allocator during an installation-only handoff.
+### Verify the received candidate and destination review context
+
+Transfer the complete candidate directory into private custody and obtain `CANDIDATE_MANIFEST_SHA256` separately from the release authority's independently retained staging output. Run this check from the destination Mac's intended release login, without `sudo`, using its administrator-installed release kit. Set `W4_RELEASE_WORKTREE` to the destination's canonical review checkout and `CANDIDATE` to the received directory. For a separate destination, create a private `W4_EVIDENCE` directory there for the source checks and installed observations.
+
+~~~sh
+"$W4_RELEASE_PYTHON" -I -S "$W4_RELEASE_KIT/scripts/w4_wifi_trial.py" --verify-handoff \
+  --candidate-manifest "$CANDIDATE/candidate.json" \
+  --expected-candidate-manifest-sha256 "$CANDIDATE_MANIFEST_SHA256" \
+  --release-worktree "$W4_RELEASE_WORKTREE" || exit $?
+~~~
+
+The check authenticates the received manifest bytes before reading any artifact hash or bundle version. It checks `source.tar`, `mac.zip`, `phone.ipa` and the candidate binding against that manifest. A missing or mismatched manifest digest, missing or changed artifact, or failed review-context check yields HOLD and exits 2. On HOLD, stop before extracting an archive, running candidate commands or installing either app. A digest calculated from the received manifest or taken from the transferred release record cannot substitute for the authority's retained value.
+
+The candidate binds the absolute review checkout and graph paths, the verifier installation digest and tool digests, the exact sealed review path and digest, and the independent reviewer. The destination must resolve those checkout and graph paths and have access to the matching review records, verifier installation and GitHub authentication from its own login. The protected verifier checks that context and the live approval with the same review checks used at installed startup and refresh. Offer installation-only handoff only after this check passes and the IPA's development provisioning covers the selected phone. Keep the ledger with the active allocator.
+
+If the destination needs different bindings, keep this candidate on HOLD. Have the release authority approve and provision the required verifier installation and canonical review context. Obtain a current independent approval for the exact review tuple, including the sealed artifact path and digest in that context. Follow [Retain the iPhone build-number ledger](#retain-the-iphone-build-number-ledger) and stage a fresh signed candidate with those bindings and provisioning for the selected phone. Verify the new candidate from the destination login with its own independently retained manifest digest.
+
+After PASS, set `W4_SOURCE_ARCHIVE_SHA256` and `W4_IPHONE_BUNDLE_VERSION` from the check output. Match the verified phone version against the retained release record's `iphone_build_number_reservation.bundle_version`. Keep the verified candidate files under private custody through extraction and installation.
 
 ~~~sh
 W4_SOURCE_CHECKOUT=$(mktemp -d "${TMPDIR%/}/w4-source.XXXXXXXX")
-shasum -a 256 "$CANDIDATE/source.tar" "$CANDIDATE/mac.zip" "$CANDIDATE/phone.ipa"
-~~~
-
-Compare the three hashes against the manifest and retained release record before extracting or installing. Set `W4_SOURCE_ARCHIVE_SHA256` to the verified digest of `source.tar`.
-
-~~~sh
 tar -xf "$CANDIDATE/source.tar" -C "$W4_SOURCE_CHECKOUT"
 npm --prefix "$W4_SOURCE_CHECKOUT" ci
 make -C "$W4_SOURCE_CHECKOUT" check
@@ -221,7 +232,7 @@ codesign --display --verbose=4 --arch arm64 "$PHONE_APP"
 /usr/libexec/PlistBuddy -c 'Print :NSLocalNetworkUsageDescription' "$PHONE_APP/Info.plist"
 ~~~
 
-Compare the helper identifier, team and arm64 CDHash to the manifest. Verify the following exact requirement with codesign --verify --strict and -R against the installed helper, substituting the team and hash. The phone purpose must read **Connect to your Mac over Wi-Fi to view and control your existing Remote Sessions.**
+Compare the helper identifier, team and arm64 CDHash to the authenticated manifest. Verify the following exact requirement with codesign --verify --strict and -R against the installed helper, substituting the team and hash. Require the unpacked phone app's `CFBundleVersion` to equal the verified `W4_IPHONE_BUNDLE_VERSION` before installing it. A mismatch yields HOLD. The phone purpose must read **Connect to your Mac over Wi-Fi to view and control your existing Remote Sessions.**
 
 ~~~text
 anchor apple generic and identifier "dev.remotesessions.w4-review-helper" and certificate leaf[subject.OU] = "<TEAM>" and cdhash H"<CDHash>"
@@ -399,7 +410,7 @@ The collector checks the four transcribed identifiers against the installed agen
    capture_mac keychain_denied
    ~~~
 
-   Verify that no listener is bound. The collector queries the local macOS unified log for the installed agent's exact native `AccessDenied` event between its initial listener sample and recheck. Both owner status samples must show that the catalog lookup after the failed enable confirmed no approved phone. The collector writes `keychain-denial.json` beside `mac-keychain_denied.json` after those checks pass. Record the printed receipt SHA-256 at collection. After a successful capture, restore normal login Keychain access while leaving the helper running. Keep that same helper and guard through `keychain_denied`, `claude_before`, and `claude_enabled`.
+   Verify that no listener is bound. The failed enable must emit the installed agent's exact native `AccessDenied` event before `capture_mac keychain_denied` begins. During the capture, the collector queries the local macOS unified log for that earlier event after the initial listener and owner status samples and before their rechecks. Both owner status samples must show that the catalog lookup after the failed enable confirmed no approved phone. The collector writes `keychain-denial.json` beside `mac-keychain_denied.json` after those checks pass. Record the printed receipt SHA-256 at collection. After a successful capture, restore normal login Keychain access while leaving the helper running. Keep that same helper and guard through `keychain_denied`, `claude_before`, and `claude_enabled`.
 
 2. **Claude Code.** Use a disposable Runtime already created on Mac. Set `PHONE_STAGE=claude`, run `capture_phone`, and retain the printed digest. With the listener still off after Keychain recovery, run `capture_mac claude_before --expected-phone-receipt-sha256 "$W4_PHONE_CLAUDE_SHA256"`. Explicitly enable the selected private Wi-Fi address, run `capture_mac claude_enabled`, and make a fresh connection from the foreground iPhone to the displayed endpoint. Record local-network permission, reachability and no inventory before approval. Compare both live fingerprints. Confirm on iPhone, then use Mac's exact pending connection approval. Open a read-only View of that existing Runtime, observe redraw, and run `capture_attachment claude_initial "$W4_PHONE_CLAUDE_SHA256"`. Deliberately acquire control. On an empty disposable line type one x without Enter and observe it once as delivery evidence.
 3. **Disconnect and reconnect.** Confirm the Mac View and managed tmux Runtime survive. Edit the unsent line locally without submitting. Reconnect from iPhone to the same Session and Runtime on the original listener. Verify a fresh View and epoch, redraw, no second Runtime, no replay, and control still unclaimed. Run `capture_attachment claude_reconnected "$W4_PHONE_CLAUDE_SHA256"` before restarting the Mac agent.
