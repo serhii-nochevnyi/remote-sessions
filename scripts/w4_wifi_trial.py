@@ -3224,7 +3224,7 @@ def collect_native_attachment(bind, executable, lower, upper):
     return {**native, "pid": bind["pid"], "boot_session": bind["boot_session"], "event_unix_us": event_us}
 
 
-def matching_native_trust(data, prefix, fields, trial_connection_id, pid, executable, lower, *, boot_session=None):
+def matching_native_trust(data, prefix, fields, attachment, pid, executable, lower, *, boot_session=None):
     events = decode(data)
     require(type(events) is list, "Invalid native trust log output")
     candidates = []
@@ -3242,13 +3242,16 @@ def matching_native_trust(data, prefix, fields, trial_connection_id, pid, execut
         require(message.startswith(prefix), "Invalid native trust event prefix")
         trust = decode(message[len(prefix):])
         require(type(trust) is dict and set(trust) == fields, "Invalid native trust event fields")
-        if native_trial_connection_id(trust) == trial_connection_id:
-            observation = {**trust, "pid": pid, "event_unix_us": event_us}
-            if boot_session is not None:
-                require(uuid.UUID(field(event, "bootUUID")).hex == boot_session,
-                        "Native host trust event belongs to a different Mac boot")
-                observation["boot_session"] = boot_session
-            candidates.append(observation)
+        if native_trial_connection_id(trust) != attachment["trial_connection_id"]:
+            continue
+        if prefix == PHONE_TRUST_PREFIX and any(trust[key] != attachment[key] for key in ATTACHMENT_IDS):
+            continue
+        observation = {**trust, "pid": pid, "event_unix_us": event_us}
+        if boot_session is not None:
+            require(uuid.UUID(field(event, "bootUUID")).hex == boot_session,
+                    "Native host trust event belongs to a different Mac boot")
+            observation["boot_session"] = boot_session
+        candidates.append(observation)
     require(len(candidates) == 1, f"Missing or conflicting {prefix.strip()} observations for the View connection")
     return candidates[0]
 
@@ -3258,7 +3261,7 @@ def collect_host_trust(bind, executable, attachment, lower):
     data = output("/usr/bin/log", "show", "--style", "json", "--no-pager", "--process", str(bind["pid"]),
                   "--start", log_time(lower // 1_000_000),
                   "--end", log_time(attachment["event_unix_us"] // 1_000_000 + 1), "--predicate", predicate)
-    return matching_native_trust(data, HOST_TRUST_PREFIX, HOST_TRUST_FIELDS, attachment["trial_connection_id"],
+    return matching_native_trust(data, HOST_TRUST_PREFIX, HOST_TRUST_FIELDS, attachment,
                                  bind["pid"], executable, lower, boot_session=bind["boot_session"])
 
 
@@ -3294,8 +3297,7 @@ def collect_phone_trust(directory, phone, attachment, lower):
                "--output", str(archive), timeout=90)
         data = output("/usr/bin/log", "show", "--style", "json", "--no-pager", "--archive", str(archive),
                       "--process", str(pid), "--start", start, "--predicate", predicate)
-    return matching_native_trust(data, PHONE_TRUST_PREFIX, PHONE_TRUST_FIELDS, attachment["trial_connection_id"],
-                                 pid, executable, lower)
+    return matching_native_trust(data, PHONE_TRUST_PREFIX, PHONE_TRUST_FIELDS, attachment, pid, executable, lower)
 
 
 def attachment_phone_capture(directory, stage, expected_digest, signed_phone, captures):
@@ -5446,7 +5448,7 @@ class TrialTests(unittest.TestCase):
                 ("claude_resumed", "host", {"trial_connection_id": "0" * 32}, "Invalid native trial connection ID"),
                 ("claude_resumed", "phone", {"connection_id": "a" * 64}, "Invalid native trust event fields"),
                 ("claude_resumed", "host", {"connection_id": "a" * 64}, "Invalid native trust event fields"),
-                ("claude_resumed", "phone", {"attachment_epoch": "f" * 32}, "attachment_epoch mismatch"),
+                *(("claude_resumed", "phone", {key: "f" * 32}, "Missing or conflicting") for key in ATTACHMENT_IDS),
                 ("claude_resumed", "host", {"terminal_output": "fixture"}, "Invalid native trust event fields"),
                 ("claude_resumed", "phone", {"conflict": True}, "Missing or conflicting"),
                 ("claude_resumed", "phone", {"wrong_launch": True}, "processID mismatch"),
@@ -5489,6 +5491,53 @@ class TrialTests(unittest.TestCase):
                     retain_fixture_attachment_trial(directory, manifest, deepcopy(report), mac_samples,
                                                     edit_native_events=retire_resumed)
                 self.assertFalse(attachment_path(directory, "claude_resumed").exists())
+
+    def test_phone_trust_matches_live_view_on_same_connection(self):
+        stage = "claude_resumed"
+        retired_ids = {"view_id": "f" * 32, "attachment_epoch": "e" * 32}
+        retired_at = "1970-01-01 00:00:00.002271+0000"
+
+        def edit_native_events(event_stage, event, native):
+            if event_stage != stage:
+                return [event]
+            retired = json.dumps({**native, **retired_ids})
+            return [
+                {**event, "timestamp": retired_at, "eventMessage": ATTACHMENT_EVENT_PREFIX + "attached " + retired},
+                {**event, "timestamp": "1970-01-01 00:00:00.002272+0000",
+                 "eventMessage": ATTACHMENT_EVENT_PREFIX + "retired " + retired},
+                event,
+            ]
+
+        with tempfile.TemporaryDirectory(prefix="w4-live-view-trust-") as scratch:
+            root = Path(scratch).resolve()
+            artifact = root / "mac.zip"
+            artifact.write_bytes(b"fixture Mac candidate")
+            manifest, report, mac_samples = evidence_fixture(artifact)
+            for live_count in (1, 2, 0):
+                def edit_trust_events(event_stage, role, event, trust):
+                    if (event_stage, role) != (stage, "phone"):
+                        return [event]
+                    retired = {**event, "timestamp": retired_at,
+                               "eventMessage": PHONE_TRUST_PREFIX + json.dumps({**trust, **retired_ids})}
+                    return [retired, *([event] * live_count)]
+
+                directory = root / f"live-count-{live_count}"
+                receipt = attachment_path(directory, stage)
+                with self.subTest(live_count=live_count):
+                    if live_count == 1:
+                        retain_fixture_attachment_trial(directory, manifest, deepcopy(report), deepcopy(mac_samples),
+                                                        edit_native_events=edit_native_events,
+                                                        edit_trust_events=edit_trust_events)
+                        record = load(receipt)
+                        trust = record["native_trust"]["phone"]
+                        for key in ("trial_connection_id", *ATTACHMENT_IDS):
+                            self.assertEqual(trust[key], record["native_attachment"][key])
+                    else:
+                        with self.assertRaisesRegex(Hold, "Missing or conflicting.*phone trust"):
+                            retain_fixture_attachment_trial(directory, manifest, deepcopy(report), deepcopy(mac_samples),
+                                                            edit_native_events=edit_native_events,
+                                                            edit_trust_events=edit_trust_events)
+                        self.assertFalse(receipt.exists())
 
     def test_post_restart_attachment_observation(self):
         with tempfile.TemporaryDirectory(prefix="w4-attachments-") as scratch:
