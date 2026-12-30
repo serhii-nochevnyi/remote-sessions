@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { createWifiOwnerClient, createWifiPhoneClient, createWifiPhoneFlow, wifiPhonePresentation } from "./wifi-client.ts";
 import type { WifiAttachment, WifiInvoke, WifiPhoneView } from "./wifi-client.ts";
@@ -424,6 +425,37 @@ test("W4 inventory review hold keeps the same phone connection available", async
   assert.equal(flow.view.observer.issue, null);
   assert.deepEqual(flow.view.observer.page?.rows, []);
   assert.equal(wifiPhonePresentation(flow.view).runtimeAccess, "observer");
+});
+
+test("phone refreshes an initially empty inventory on the same connection", async () => {
+  const source = readFileSync(new URL("./WifiPhone.tsx", import.meta.url), "utf8");
+  assert.match(source, /observer\.page && !observer\.laterPage && <button[^\n]*disabled=\{observer\.busy\}[^\n]*onClick=\{\(\) => void flow\.firstPage\(\)\}/);
+
+  const connected = { state: "connected", connectionId: "20" } as const;
+  const runtime = {
+    sessionId: "1".repeat(32), runtimeId: "2".repeat(32), provider: "codex", state: "running",
+  };
+  const inventoryCalls: unknown[] = [];
+  let rows: (typeof runtime)[] = [];
+  const client = fixturePhoneClient(async (command, args) => {
+    assert.equal(command, "wifi_phone_inventory");
+    inventoryCalls.push(args);
+    return { rows };
+  });
+  const flow = createWifiPhoneFlow(connected, () => {}, client, 1);
+  const view = () => flow.view;
+
+  await flow.loadInitialPage(connected.connectionId);
+  assert.deepEqual(view().observer.page?.rows, []);
+  assert.equal(view().observer.laterPage, false);
+
+  rows = [runtime];
+  await flow.firstPage();
+
+  assert.deepEqual(view().observer.page?.rows, [runtime]);
+  assert.equal(view().observer.laterPage, false);
+  assert.deepEqual(view().status, connected);
+  assert.deepEqual(inventoryCalls, [{ connectionId: "20" }, { connectionId: "20" }]);
 });
 
 test("W4 observer reset discards stale View output", async () => {
