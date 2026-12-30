@@ -80,6 +80,8 @@ mod w4_review_gate {
         state: Mutex<GuardState>,
         verification: Mutex<()>,
         worker: Arc<tokio::sync::Mutex<()>>,
+        #[cfg(all(test, target_os = "macos"))]
+        before_runtime_verification: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         retirements: AtomicU64,
         retired: Notify,
         clock: fn(Instant) -> Instant,
@@ -120,6 +122,8 @@ mod w4_review_gate {
                 state: Mutex::new(GuardState::default()),
                 verification: Mutex::new(()),
                 worker: Arc::default(),
+                #[cfg(all(test, target_os = "macos"))]
+                before_runtime_verification: Mutex::default(),
                 retirements: AtomicU64::new(0),
                 retired: Notify::new(),
                 clock: |_| Instant::now(),
@@ -160,13 +164,14 @@ mod w4_review_gate {
             expected_id: Option<Uuid>,
             sample: Instant,
         ) -> Option<(MutexGuard<'_, GuardState>, Instant)> {
-            Self::with_native_verification(|| self.check_guest(expected_id, sample))
+            Self::with_native_verification(|| self.check_guest(expected_id, sample, || {}))
         }
 
         fn check_guest(
             &self,
             expected_id: Option<Uuid>,
             sample: Instant,
+            before_verify: impl FnOnce(),
         ) -> Option<(MutexGuard<'_, GuardState>, Instant)> {
             let _verification = self.verification.lock().unwrap();
             let (id, guest, verify) = {
@@ -177,6 +182,7 @@ mod w4_review_gate {
                     .filter(|connection| expected_id.is_none_or(|id| connection.id == id))?;
                 (connection.id, connection.guest, connection.verify.clone())
             };
+            before_verify();
             let same_guest = verify() == Some(guest);
             let mut state = self.state.lock().unwrap();
             let connection = state
@@ -301,16 +307,36 @@ mod w4_review_gate {
         }
 
         pub(super) async fn verify_guest(self: Arc<Self>) {
-            let _ = self.verify_runtime_guest().await;
+            let _ = self.verify_guest_on_worker(|| {}).await;
         }
 
         pub(super) async fn verify_runtime_guest(self: &Arc<Self>) -> Option<VerifiedGuest> {
+            #[cfg(all(test, target_os = "macos"))]
+            let before = self.before_runtime_verification.lock().unwrap().take();
+            self.verify_guest_on_worker(move || {
+                #[cfg(all(test, target_os = "macos"))]
+                if let Some(before) = before {
+                    before();
+                }
+            })
+            .await
+        }
+
+        #[cfg(all(test, target_os = "macos"))]
+        pub(super) fn before_runtime_verification(&self, before: impl FnOnce() + Send + 'static) {
+            *self.before_runtime_verification.lock().unwrap() = Some(Box::new(before));
+        }
+
+        async fn verify_guest_on_worker(
+            self: &Arc<Self>,
+            before: impl FnOnce() + Send + 'static,
+        ) -> Option<VerifiedGuest> {
             self.review.as_ref()?;
             let permit = self.worker.clone().lock_owned().await;
             let gate = self.clone();
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                let (state, _) = gate.check_guest(None, Instant::now())?;
+                let (state, _) = gate.check_guest(None, Instant::now(), before)?;
                 let connection = state.connection.as_ref()?;
                 Some(VerifiedGuest {
                     id: connection.id,

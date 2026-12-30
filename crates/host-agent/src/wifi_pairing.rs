@@ -643,12 +643,11 @@ pub(super) async fn respond_observer<S: PeerStream>(
         peer.expires = deadline;
     }
     observe_host_trust(connection, approved_peer, pin, fresh_approval);
-    let admission = || generation.admission();
     tokio::select! {
         biased;
         _ = retired => Err(WireError::Closed),
         _ = sleep_until(deadline) => Err(WireError::Timeout),
-        result = wifi_observer::serve(channel, connection, move || probe(), authority, admission, || {
+        result = wifi_observer::serve(channel, connection, move || probe(), authority, &generation, || {
             pairing.peer_key(id, Stage::Authorized).is_some()
         }) => result,
     }
