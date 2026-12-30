@@ -323,6 +323,9 @@ export function WifiPhone({ initialStatus }: { readonly initialStatus: WifiPhone
             {observer.laterPage && <button type="button" disabled={observer.busy} onClick={() => void flow.firstPage()}>
               Перша сторінка
             </button>}
+            {observer.page && !observer.laterPage && <button type="button" disabled={observer.busy} onClick={() => void flow.firstPage()}>
+              Оновити сесії
+            </button>}
             {observer.page?.nextCursor && <button type="button" disabled={observer.busy} onClick={() => void flow.moreSessions()}>
               Більше сесій
             </button>}
