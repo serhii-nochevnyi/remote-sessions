@@ -88,6 +88,8 @@ PHONE_OBSERVATIONS = {"apps.json": ("info.apps", "inventory_sha256"),
                       "launch.json": ("process.launch", "launch_sha256"),
                       "processes.json": ("info.processes", "processes_sha256")}
 PHONE_COLLECTOR = "remote-sessions.w4-phone-collector.v2"
+PHONE_LLDB_COLLECTOR = "remote-sessions.w4-phone-collector.v3"
+PHONE_EXPORT_SCHEMA = "remote-sessions.w4-phone-live-lldb-export.v1"
 PHONE_EXPORT_METHOD = "NSBundle.mainBundle.executableURL + SBProcess.ReadMemory"
 PHONE_EXECUTABLE_LIMIT = 128 * 1024 * 1024
 MAC_STAGES = ("before_restart", "after_restart")
@@ -2520,6 +2522,10 @@ def retained_phone_path(path):
         raise Hold(f"Missing or non-private retained iPhone file: {path.name}") from error
 
 
+def phone_collector(record):
+    return PHONE_LLDB_COLLECTOR if "lldb_receipt_sha256" in record else PHONE_COLLECTOR
+
+
 def load_phone_receipt(directory, stage, expected_digest):
     path = retained_phone_path(directory / f"phone-{stage}.json")
     data = read_evidence(path)
@@ -2527,7 +2533,7 @@ def load_phone_receipt(directory, stage, expected_digest):
     match_hash(digest, expected_digest, 32, f"Independently retained {stage} iPhone collector receipt SHA-256")
     record = decode(data)
     exact(record, "stage", stage)
-    exact(field(record, "provenance"), "collector", PHONE_COLLECTOR)
+    exact(field(record, "provenance"), "collector", phone_collector(record))
     return record, digest
 
 
@@ -2576,7 +2582,7 @@ def phone_inventory_start(record):
 def validate_phone_event(record, predecessor, successor=None):
     mac, mac_digest = predecessor
     provenance = field(record, "provenance")
-    exact(provenance, "collector", PHONE_COLLECTOR)
+    exact(provenance, "collector", phone_collector(record))
     exact(provenance, "mac_capture_sha256", mac_digest)
     exact(provenance, "boot_session", mac["boot_session"])
     stages = ("apps.json", "launch.json")
@@ -2647,6 +2653,94 @@ def verify_phone_executable(executable, executable_digest, device_path, phone, c
     return identity
 
 
+PHONE_LLDB_EXPORT = """
+import hashlib
+import json
+import lldb
+import os
+
+process = lldb.debugger.GetSelectedTarget().GetProcess()
+if process.GetProcessID() != request["pid"] or process.GetState() != lldb.eStateStopped:
+    raise RuntimeError("The installed app is not stopped at the observed PID")
+
+def evaluate(expression):
+    value = frame.EvaluateExpression(expression, options)
+    if not value.GetError().Success():
+        raise RuntimeError("Installed executable expression failed")
+    return value
+
+try:
+    frame = process.GetSelectedThread().GetSelectedFrame()
+    options = lldb.SBExpressionOptions()
+    options.SetLanguage(lldb.eLanguageTypeObjC_plus_plus)
+    options.SetTimeoutInMicroSeconds(5_000_000)
+    path = evaluate("(id)[[[NSBundle mainBundle] executableURL] path]").GetObjectDescription()
+    if path != request["executable_path"]:
+        raise RuntimeError("Unexpected installed bundle executable")
+    evaluate("id $w4Data = [[NSData alloc] initWithContentsOfURL:[[NSBundle mainBundle] executableURL]]")
+    size = evaluate("(unsigned long long)[(NSData *)$w4Data length]").GetValueAsUnsigned()
+    address = evaluate("(unsigned long long)[(NSData *)$w4Data bytes]").GetValueAsUnsigned()
+    if not address or not 0 < size <= limit:
+        raise RuntimeError("The installed executable buffer is absent or out of bounds")
+    digest = hashlib.sha256()
+    with os.fdopen(executable_fd, "wb") as stream:
+        for offset in range(0, size, 65536):
+            length = min(65536, size - offset)
+            error = lldb.SBError()
+            chunk = process.ReadMemory(address + offset, length, error)
+            if not error.Success() or len(chunk) != length:
+                raise RuntimeError("Short installed executable transfer")
+            stream.write(chunk)
+            digest.update(chunk)
+finally:
+    detached = process.Detach().Success()
+
+if not detached:
+    raise RuntimeError("Debugger did not detach")
+with os.fdopen(receipt_fd, "w", encoding="utf-8") as stream:
+    json.dump({**request, "detached": True, "size": size, "sha256": digest.hexdigest()}, stream)
+"""
+
+
+def collect_phone_export(directory, request):
+    stage = request["stage"]
+    environment = phone_tool_environment()
+    with (tempfile.TemporaryDirectory(prefix="w4-phone-lldb-", dir=directory) as scratch,
+          tempfile.TemporaryFile(dir=directory) as executable, tempfile.TemporaryFile(dir=directory) as receipt):
+        udid = phone_hardware_udid(request["device_identifier"], Path(scratch) / "devices.json")
+        try:
+            debugger = Path(output("/usr/bin/xcrun", "--find", "lldb", env=environment).decode().strip())
+            require(debugger.is_absolute(), "Missing selected Xcode LLDB")
+            fds = (executable.fileno(), receipt.fileno())
+            variables = {"request": request, "limit": PHONE_EXECUTABLE_LIMIT,
+                         "executable_fd": fds[0], "receipt_fd": fds[1]}
+            subprocess.run(
+                [debugger, "--batch", "--no-lldbinit",
+                 "-o", "settings set target.load-script-from-symbol-file false",
+                 "-o", f"device select {udid}",
+                 "-o", "script lldb.debugger.SetAsync(False)",
+                 "-o", 'script lldb.debugger.CreateTarget("")',
+                 "-o", f"device process attach --pid {request['pid']}",
+                 "-o", f"script exec({PHONE_LLDB_EXPORT!r}, {variables!r})"],
+                cwd=scratch, env=environment, pass_fds=fds, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=120,
+            )
+        except subprocess.SubprocessError as error:
+            raise Hold("Missing live LLDB export and detach") from error
+        receipt.seek(0)
+        data = receipt.read(EVIDENCE_LIMIT + 1)
+        require(0 < len(data) <= EVIDENCE_LIMIT, "Missing or invalid live LLDB export and detach")
+        observation = decode(data)
+        size = positive(field(observation, "size"), "device executable capture size")
+        require(size <= PHONE_EXECUTABLE_LIMIT and os.fstat(executable.fileno()).st_size == size,
+                "Device executable transfer was incomplete or out of bounds")
+        path = private_path(phone_capture_path(directory, stage, "lldb.arm64"))
+        executable.seek(0)
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+            shutil.copyfileobj(executable, stream)
+        return write_private(phone_capture_path(directory, stage, "lldb.json"), observation)
+
+
 def phone_signing_evidence(directory, stage, app, phone, candidate, device, pid, launch_path, launch_digest,
                            capture_id, retained, observe_export):
     team, cdhash = app.get("teamIdentifier"), app.get("cdHash")
@@ -2654,23 +2748,22 @@ def phone_signing_evidence(directory, stage, app, phone, candidate, device, pid,
     if arm64 and team is not None and cdhash is not None:
         return {"team": team, "cdhash": cdhash, "signature_method": "devicectl device info apps arm64"}
 
+    request = {"schema": PHONE_EXPORT_SCHEMA, "stage": stage, "capture_id": capture_id, "pid": pid,
+               "device_identifier": device, "executable_path": str(launch_path),
+               "launch_sha256": launch_digest, "method": PHONE_EXPORT_METHOD}
     if observe_export is not None:
         require(candidate is not None, "LLDB verification requires the retained signed iPhone IPA")
-        observe_export(pid, launch_path)
+        expected_receipt = observe_export(request)
+    else:
+        expected_receipt = field(retained, "lldb_receipt_sha256")
     receipt_path = retained_phone_path(phone_capture_path(directory, stage, "lldb.json"))
     executable = retained_phone_path(phone_capture_path(directory, stage, "lldb.arm64"))
     receipt_bytes = read_evidence(receipt_path)
     receipt_digest = hashlib.sha256(receipt_bytes).hexdigest()
-    if retained is not None:
-        match_hash(receipt_digest, field(retained, "lldb_receipt_sha256"), 32, "LLDB receipt SHA-256")
+    match_hash(receipt_digest, expected_receipt, 32, "LLDB receipt SHA-256")
     receipt = decode(receipt_bytes)
-    exact(receipt, "stage", stage)
-    exact(receipt, "capture_id", capture_id)
-    exact(receipt, "pid", pid)
-    exact(receipt, "device_identifier", device)
-    exact(receipt, "executable_path", str(launch_path))
-    match_hash(field(receipt, "launch_sha256"), launch_digest, 32, "device launch of LLDB capture")
-    exact(receipt, "method", PHONE_EXPORT_METHOD)
+    for key, value in request.items():
+        exact(receipt, key, value)
     exact(receipt, "detached", True)
     size = positive(field(receipt, "size"), "device executable capture size")
     require(size <= PHONE_EXECUTABLE_LIMIT and size == executable.stat().st_size,
@@ -2794,7 +2887,7 @@ def collect_phone(args, manifest):
     else:
         require(args.expected_phone_receipt_sha256 is None, "Claude must start a fresh iPhone capture chain")
 
-    provenance = {"collector": PHONE_COLLECTOR, "capture_id": uuid.uuid4().hex,
+    provenance = {"capture_id": uuid.uuid4().hex,
                   "device_identifier": device, "phone_artifact_sha256": phone["artifact_sha256"],
                   "previous_receipt_sha256": previous_digest, "mac_capture_sha256": mac_digest,
                   "boot_session": boot, "commands": {}}
@@ -2813,16 +2906,11 @@ def collect_phone(args, manifest):
         path = phone_capture_path(directory, stage, suffix)
         return observe(suffix, lambda: run_phone_command(path, suffix, device, phone["bundle_id"]))
 
-    def wait_for_export(pid, path):
-        print(f"LLDB export required for PID {pid} at {path}. Capture ID: {provenance['capture_id']}", flush=True)
-        try:
-            observe("lldb", lambda: input("Press Enter after the live LLDB export and detach: "))
-        except EOFError as error:
-            raise Hold("Missing live LLDB export and detach") from error
-
     xcode = "; ".join(output("/usr/bin/xcodebuild", "-version", env=phone_tool_environment()).decode().splitlines())
     record = derive_phone_observation(directory, stage, phone, args.phone_candidate, xcode, provenance, capture,
-                                      observe_export=wait_for_export)
+                                      observe_export=lambda request: observe(
+                                          "lldb", lambda: collect_phone_export(directory, request)))
+    provenance["collector"] = phone_collector(record)
     provenance["completed_unix_us"] = time.time_ns() // 1000
     provenance["completed_ns"] = time.monotonic_ns()
     validate_phone_event(record, captures[-1])
@@ -2983,7 +3071,7 @@ def collect_host_trust(bind, executable, attachment, lower):
                                  bind["pid"], executable, lower, boot_session=bind["boot_session"])
 
 
-def phone_log_udid(device, path):
+def phone_hardware_udid(device, path):
     arguments = ["devicectl", "list", "devices", "--json-output", str(path)]
     os.close(os.open(private_path(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
     output("/usr/bin/xcrun", *arguments, env=phone_tool_environment())
@@ -2995,11 +3083,12 @@ def phone_log_udid(device, path):
     devices = field(field(listing, "result"), "devices")
     require(type(devices) is list, "Invalid CoreDevice list")
     matches = [row for row in devices if phone_device(field(row, "identifier")).casefold() == device.casefold()]
-    require(len(matches) == 1, "Missing or ambiguous iPhone for native log collection")
+    require(len(matches) == 1, "Missing or ambiguous iPhone in the CoreDevice list")
     match = matches[0]
     hardware = field(field(match, "properties"), "hardware") if "properties" in match else field(match, "hardwareProperties")
     exact(hardware, "deviceType", "iPhone")
-    return string(field(hardware, "udid"), "iPhone log UDID", r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{8}-[a-fA-F0-9]{16})")
+    return string(field(hardware, "udid"), "iPhone hardware UDID",
+                  r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{8}-[a-fA-F0-9]{16})")
 
 
 def collect_phone_trust(directory, phone, attachment, lower):
@@ -3008,7 +3097,7 @@ def collect_phone_trust(directory, phone, attachment, lower):
     predicate = f'eventType == "logEvent" AND eventMessage BEGINSWITH "{PHONE_TRUST_PREFIX}"'
     start = log_time(lower // 1_000_000)
     with tempfile.TemporaryDirectory(prefix="attachment-log-", dir=directory) as scratch:
-        udid = phone_log_udid(device, Path(scratch) / "devices.json")
+        udid = phone_hardware_udid(device, Path(scratch) / "devices.json")
         archive = Path(scratch) / "phone.logarchive"
         output("/usr/bin/log", "collect", "--device-udid", udid, "--start", start, "--predicate", predicate,
                "--output", str(archive), timeout=90)
@@ -3431,8 +3520,11 @@ def fixture_socket_probe(sample, key):
             "observed_ns": observed["observed_ns"]}
 
 
-def collect_fixture_phone(directory, stage, manifest, previous_digest, *, lldb=False, candidate=None, pid=None):
+def collect_fixture_phone(directory, stage, manifest, previous_digest, *, lldb=False, candidate=None, pid=None,
+                          live_export=True):
     device = FIXTURE_PHONE_DEVICE
+    udid = "01234567-89abcdef01234567"
+    debugger = Path("/fixture/Xcode/usr/bin/lldb")
     exported = b"fixture signed iPhone executable"
     phone = manifest["phone"]
     executable = "/private/var/containers/Bundle/Application/fixture/RemoteSessions.app/" + phone["executable"]
@@ -3450,6 +3542,15 @@ def collect_fixture_phone(directory, stage, manifest, previous_digest, *, lldb=F
             return b"Xcode fixture\nBuild version fixture\n"
         if argv == ("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"):
             return str(uuid.UUID("b" * 32)).encode()
+        if argv == ("/usr/bin/xcrun", "--find", "lldb"):
+            return str(debugger).encode()
+        if argv[:5] == ("/usr/bin/xcrun", "devicectl", "list", "devices", "--json-output"):
+            Path(argv[-1]).write_text(json.dumps({
+                "info": {"commandType": "devicectl.list.devices", "outcome": "success", "arguments": argv[1:]},
+                "result": {"devices": [{"identifier": device,
+                                        "hardwareProperties": {"deviceType": "iPhone", "udid": udid}}]},
+            }), encoding="utf-8")
+            return b""
         suffix = next(stages)
         kind, _ = PHONE_OBSERVATIONS[suffix]
         path = phone_capture_path(directory, stage, suffix)
@@ -3464,23 +3565,54 @@ def collect_fixture_phone(directory, stage, manifest, previous_digest, *, lldb=F
 
     capture_id = uuid.uuid4()
 
-    def export(_):
-        binary = phone_capture_path(directory, stage, "lldb.arm64")
-        binary.touch(mode=0o600)
-        binary.write_bytes(exported)
-        write_private(phone_capture_path(directory, stage, "lldb.json"), {
+    def export(argv, *, pass_fds, **kwargs):
+        assert argv[0] == debugger and "--no-lldbinit" in argv and f"device select {udid}" in argv
+        assert f"device process attach --pid {process['processIdentifier']}" in argv
+        assert kwargs["stdout"] == subprocess.DEVNULL and kwargs["check"] is True
+        if live_export:
+            api = Mock()
+            stopped = api.debugger.GetSelectedTarget().GetProcess()
+            stopped.GetState.return_value = api.eStateStopped
+            stopped.GetProcessID.return_value = process["processIdentifier"]
+            frame = stopped.GetSelectedThread().GetSelectedFrame()
+            frame.EvaluateExpression.side_effect = [
+                Mock(**{"GetObjectDescription.return_value": executable}), Mock(),
+                Mock(**{"GetValueAsUnsigned.return_value": len(exported)}),
+                Mock(**{"GetValueAsUnsigned.return_value": 1}),
+            ]
+            stopped.ReadMemory.return_value = exported
+            stopped.Detach.return_value.Success.return_value = True
+            fdopen = os.fdopen
+
+            def inherit(fd, *args, **kwargs):
+                assert fd in pass_fds
+                return fdopen(os.dup(fd), *args, **kwargs)
+
+            with patch.dict(sys.modules, {"lldb": api}), patch.object(os, "fdopen", side_effect=inherit):
+                exec(argv[-1].removeprefix("script "), {})
+            stopped.Detach.assert_called_once_with()
+            return subprocess.CompletedProcess(argv, 0)
+        observation = {
+            "schema": PHONE_EXPORT_SCHEMA,
             "stage": stage, "capture_id": capture_id.hex, "device_identifier": device,
             "pid": process["processIdentifier"], "executable_path": executable,
             "launch_sha256": sha256(phone_capture_path(directory, stage, "launch.json")),
-            "size": len(exported), "sha256": sha256(binary), "method": PHONE_EXPORT_METHOD, "detached": True,
-        })
+            "size": len(exported), "sha256": hashlib.sha256(exported).hexdigest(),
+            "method": PHONE_EXPORT_METHOD, "detached": True,
+        }
+        binary = phone_capture_path(directory, stage, "lldb.arm64")
+        binary.touch(mode=0o600)
+        binary.write_bytes(exported)
+        write_private(phone_capture_path(directory, stage, "lldb.json"), observation)
+        return subprocess.CompletedProcess(argv, 0)
 
     args = argparse.Namespace(capture_phone=stage, observation_output=receipt, device=device,
                               expected_phone_receipt_sha256=previous_digest, phone_candidate=candidate)
     first_us = {"claude": 2011, "after_relaunch": 2251, "codex": 2311}[stage]
     predecessor, _ = retained_mac_capture(directory, PHONE_MAC_WINDOWS[stage][0])
     start_ns = predecessor["capture_end_ns"]
-    with (patch(f"{__name__}.output", side_effect=capture_tool), patch("builtins.input", side_effect=export),
+    with (patch(f"{__name__}.output", side_effect=capture_tool), patch.object(subprocess, "run", side_effect=export),
+          patch("builtins.input", side_effect=AssertionError("iPhone collector must run LLDB directly")),
           patch.object(uuid, "uuid4", return_value=capture_id),
           patch.object(time, "time_ns", side_effect=iter(range(first_us * 1000, (first_us + 9) * 1000, 1000))),
           patch.object(time, "monotonic_ns", side_effect=iter(range(start_ns + 1, start_ns + 10))),
@@ -5666,6 +5798,31 @@ class TrialTests(unittest.TestCase):
     def test_retained_evidence(self):
         self_test_evidence()
 
+    def test_phone_capture_holds_without_live_debugger_output(self):
+        with tempfile.TemporaryDirectory(prefix="w4-phone-live-export-") as scratch:
+            root = Path(scratch).resolve()
+            candidate = root / "phone.ipa"
+            mac = root / "mac.zip"
+            mac.write_bytes(b"fixture Mac candidate")
+            manifest, _, mac_samples = evidence_fixture(mac, phone_candidate=candidate)
+            directory = root / "captures"
+            stage = "claude"
+            preceding = MAC_CAPTURE_ORDER.index(PHONE_MAC_WINDOWS[stage][0]) + 1
+            retain_fixture_mac_captures(directory, mac_samples, MAC_CAPTURE_ORDER[:preceding])
+            phone = manifest["phone"]
+            signature = {key: phone[key] for key in ("identifier", "team", "cdhash")}
+            with (patch(f"{__name__}.verify_phone_executable", return_value=signature) as verify,
+                  self.assertRaisesRegex(Hold, "Missing or invalid live LLDB export and detach")):
+                collect_fixture_phone(directory, stage, manifest, None, lldb=True, candidate=candidate,
+                                      live_export=False)
+            binary = phone_capture_path(directory, stage, "lldb.arm64")
+            receipt = load(phone_capture_path(directory, stage, "lldb.json"))
+            self.assertEqual(receipt["sha256"], sha256(binary))
+            self.assertTrue(receipt["detached"])
+            verify.assert_not_called()
+            self.assertFalse((directory / f"phone-{stage}.json").exists())
+            self.assertFalse(phone_capture_path(directory, stage, "processes.json").exists())
+
     def test_retained_phone_observation_identity(self):
         with tempfile.TemporaryDirectory(prefix="w4-phone-identity-") as scratch:
             root = Path(scratch).resolve()
@@ -5708,6 +5865,12 @@ class TrialTests(unittest.TestCase):
                 self.assertEqual(verification.call_count, 4)
                 self.assertEqual(devices[1]["device_executable_sha256"], devices[2]["device_executable_sha256"])
                 self.assertNotEqual(devices[1]["lldb_receipt_sha256"], devices[2]["lldb_receipt_sha256"])
+                old_receipt = deepcopy(devices[1])
+                old_receipt["provenance"]["collector"] = PHONE_COLLECTOR
+                old_bytes = json.dumps(old_receipt).encode()
+                with (replace_fixture_evidence(directory / "phone-after_relaunch.json", old_bytes),
+                      self.assertRaisesRegex(Hold, "collector mismatch")):
+                    load_phone_receipt(directory, "after_relaunch", hashlib.sha256(old_bytes).hexdigest())
 
                 for stage, suffix in (("claude", "apps.json"), ("claude", "launch.json"),
                                       ("after_relaunch", "processes.json"), ("after_relaunch", "lldb.json"),
@@ -5720,11 +5883,17 @@ class TrialTests(unittest.TestCase):
                             validate()
 
                 receipt = phone_capture_path(directory, "after_relaunch", "lldb.json")
-                for key, wrong in (("stage", "claude"), ("capture_id", devices[2]["launch_identity"]),
+                for key, wrong in (("schema", None), ("stage", "claude"),
+                                   ("capture_id", devices[2]["launch_identity"]),
                                    ("pid", 99), ("device_identifier", "0" * 36),
                                    ("executable_path", "/another/path"), ("launch_sha256", "0" * 64),
                                    ("size", 1), ("sha256", "0" * 64), ("detached", False)):
-                    replacement = json.dumps({**load(receipt), key: wrong}).encode()
+                    edited = load(receipt)
+                    if key == "schema":
+                        del edited[key]
+                    else:
+                        edited[key] = wrong
+                    replacement = json.dumps(edited).encode()
                     changed = {**devices[1], "lldb_receipt_sha256": hashlib.sha256(replacement).hexdigest()}
                     with (self.subTest(lldb_receipt=key), replace_fixture_evidence(receipt, replacement),
                           self.assertRaises(Hold)):

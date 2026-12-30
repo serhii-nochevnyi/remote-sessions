@@ -376,70 +376,13 @@ capture_phone() {
 }
 ~~~
 
-When the fresh inventory supplies both `teamIdentifier` and `cdHash` for `architecture` set to `arm64`, the collector verifies the signature from those fields. Otherwise it pauses after launch and prints the PID, executable path and capture ID. While that collector is waiting, attach Xcode's LLDB to that launched process on the selected iPhone using the approved development provisioning. Match the launch PID and installed executable path. Read the file at NSBundle.mainBundle.executableURL through an NSData expression, export only that buffer and detach. Then press Enter in the waiting collector so it can verify the export and take its running-process sample. [Apple code signature hashes](https://developer.apple.com/documentation/technotes/tn3126-inside-code-signing-hashes) · [LLDB process memory API](https://lldb.llvm.org/python_api/lldb.SBProcess.html)
+When the fresh inventory supplies both `teamIdentifier` and `cdHash` for `architecture` set to `arm64`, the collector verifies the signature from those fields. Otherwise `capture_phone` resolves the selected CoreDevice UUID to its hardware UDID and starts CLI LLDB from the approved Xcode installation. Keep the paired iPhone connected and available for debugging under its approved development provisioning. The collector selects that device in LLDB and attaches to the launched PID. Run the capture from the release account with the app free of other debugger attachments. [Apple device tooling](https://developer.apple.com/documentation/xcode/interacting-with-devices-using-the-command-line) · [LLDB process memory API](https://lldb.llvm.org/python_api/lldb.SBProcess.html)
 
-Save this export helper as `w4_phone_export.py` in private scratch and load it with `command script import` in LLDB. Start Xcode or LLDB with a private file-creation mask, or set both export files to mode `0600` immediately after capture in the private directory. Set `PREFIX="$W4_EVIDENCE/phone-$PHONE_STAGE-lldb"` in the shell. Call `capture` from LLDB's Python interpreter with `lldb.debugger`, the stage value, the capture ID printed by the waiting collector, the absolute path to `phone-<stage>-launch.json`, and the absolute value of `PREFIX`.
+LLDB checks the stopped PID and the path from `NSBundle.mainBundle.executableURL`, then reads only that file through an NSData buffer. It writes the bytes and, after successful detachment, the receipt through private file descriptors inherited from the collector. The receipt binds the byte digest to the capture ID, stage, device, PID, executable path and launch digest. The collector retains both outputs, verifies the arm64 signature against the staged IPA and takes the running-process sample.
 
-~~~python
-import hashlib
-import json
-import lldb
-from pathlib import Path
-from urllib.parse import unquote, urlsplit
+Matching signed bytes and a manually prepared receipt still yield HOLD without the live debugger outputs. Repeat earlier manual LLDB captures using the updated collector. A failed attach, short transfer or failed detach yields HOLD. Identical signed executable bytes across stages are valid with separate live exports and fresh device observations. Both signature branches match the launch and running paths to the main executable named in the signed manifest. Each stage must match the staged bundle ID, build, team and 20-byte arm64 CDHash before the next Runtime operation.
 
-
-def capture(debugger, stage, capture_id, launch_json, prefix):
-    launch_bytes = Path(launch_json).read_bytes()
-    launch = json.loads(launch_bytes)["result"]
-    launch_pid = launch["process"]["processIdentifier"]
-    executable_path = unquote(urlsplit(launch["process"]["executable"]).path)
-    process = debugger.GetSelectedTarget().GetProcess()
-    if process.GetProcessID() != launch_pid or process.GetState() != lldb.eStateStopped:
-        raise RuntimeError("The selected installed app is not stopped at the observed PID")
-    frame = process.GetSelectedThread().GetSelectedFrame()
-    options = lldb.SBExpressionOptions()
-    options.SetLanguage(lldb.eLanguageTypeObjC_plus_plus)
-    options.SetTimeoutInMicroSeconds(5_000_000)
-
-    def evaluate(expression):
-        value = frame.EvaluateExpression(expression, options)
-        if not value.GetError().Success():
-            raise RuntimeError("Installed executable expression failed")
-        return value
-
-    evaluate("id $w4Data = [[NSData alloc] initWithContentsOfURL:[[NSBundle mainBundle] executableURL]]")
-    path = evaluate("(id)[[[NSBundle mainBundle] executableURL] path]").GetObjectDescription()
-    if path != executable_path:
-        raise RuntimeError("Unexpected installed bundle executable")
-    length = evaluate("(unsigned long long)[(NSData *)$w4Data length]").GetValueAsUnsigned()
-    address = evaluate("(unsigned long long)[(NSData *)$w4Data bytes]").GetValueAsUnsigned()
-    if not address or not 0 < length <= 128 * 1024 * 1024:
-        raise RuntimeError("The installed executable buffer is absent or out of bounds")
-    destination = Path(prefix + ".arm64")
-    digest = hashlib.sha256()
-    with destination.open("xb") as file:
-        for offset in range(0, length, 65536):
-            size = min(65536, length - offset)
-            error = lldb.SBError()
-            chunk = process.ReadMemory(address + offset, size, error)
-            if not error.Success() or len(chunk) != size:
-                raise RuntimeError("Short installed executable transfer")
-            file.write(chunk)
-            digest.update(chunk)
-    if not process.Detach().Success():
-        raise RuntimeError("Debugger did not detach")
-    with Path(prefix + ".json").open("x") as receipt:
-        json.dump({"stage": stage, "capture_id": capture_id, "pid": launch_pid,
-                   "executable_path": executable_path, "size": length,
-                   "device_identifier": launch["deviceIdentifier"],
-                   "launch_sha256": hashlib.sha256(launch_bytes).hexdigest(),
-                   "sha256": digest.hexdigest(), "detached": True,
-                   "method": "NSBundle.mainBundle.executableURL + SBProcess.ReadMemory"}, receipt)
-~~~
-
-The collector verifies the LLDB executable against the staged IPA and its arm64 signature. The LLDB receipt binds the export to the live capture ID, stage, device, PID, executable path and launch digest and records successful detachment. Identical signed executable bytes across stages are valid with separate LLDB exports and fresh device observations. Both signature branches match the launch and running paths to the main executable named in the signed manifest. Each stage must match the staged bundle ID, build, team and 20-byte arm64 CDHash before the next Runtime operation.
-
-Use the original release-account-owned directory with mode `0700` for all three stages. Keep each collector receipt `phone-<stage>.json` and the exact `phone-<stage>-apps.json`, `phone-<stage>-launch.json` and `phone-<stage>-processes.json` at their original paths with mode `0600`. Keep the separate `mac-<stage>-phone-processes.json` query output for each following Mac capture, with the same permissions. Also retain `phone-<stage>-lldb.json` and `phone-<stage>-lldb.arm64` for each LLDB export, along with the signed IPA. These files contain device identifiers, executable paths, Xcode diagnostics and, for the LLDB branch, executable bytes. Keep them and the independent digest log out of source control and published evidence. Use the redacted report for publication. The administrator-installed collector, release account, selected Xcode tools, live LLDB operator and separately held digest log form the custody boundary. Retain the digests at collection time and use those original pins when grading. Missing, linked, altered, reused or crossed observations and failed signature or relaunch checks yield HOLD. Preserve failed observations privately and follow [Cleanup and retry](#cleanup-and-retry).
+Use the original release-account-owned directory with mode `0700` for all three stages. Keep each collector receipt `phone-<stage>.json` and the exact `phone-<stage>-apps.json`, `phone-<stage>-launch.json` and `phone-<stage>-processes.json` at their original paths with mode `0600`. Keep the separate `mac-<stage>-phone-processes.json` query output for each following Mac capture, with the same permissions. Also retain `phone-<stage>-lldb.json` and `phone-<stage>-lldb.arm64` for each LLDB export, along with the signed IPA. These files contain device identifiers, executable paths, Xcode diagnostics and, for the LLDB branch, executable bytes. Keep them and the independent digest log out of source control and published evidence. Use the redacted report for publication. The administrator-installed collector, release account, selected Xcode tools and separately held digest log form the custody boundary. Retain the digests at collection time and use those original pins when grading. Missing, linked, altered, reused or crossed observations and failed signature or relaunch checks yield HOLD. Preserve failed observations privately and follow [Cleanup and retry](#cleanup-and-retry).
 
 ## Perform both owner journeys
 
