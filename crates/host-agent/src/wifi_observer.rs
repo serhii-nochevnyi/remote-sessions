@@ -716,7 +716,6 @@ impl GridProducer {
 struct GridStream {
     generation: Uuid,
     submission: Option<Arc<Mutex<()>>>,
-    overflow: Arc<AtomicBool>,
     producer: Arc<Mutex<GridProducer>>,
     output: mpsc::Receiver<GridOutput>,
     task: JoinHandle<()>,
@@ -793,8 +792,6 @@ impl GridStream {
     ) -> Self {
         let (sender, output) = mpsc::channel(MAX_VIEW_OUTPUT_CHUNKS);
         let generation = Uuid::new_v4();
-        let overflow = Arc::new(AtomicBool::new(false));
-        let saturated = overflow.clone();
         let producer = Arc::new(Mutex::new(GridProducer::new(GridSource {
             reader,
             sender,
@@ -817,9 +814,6 @@ impl GridStream {
             let reader = {
                 let _submission = fence.as_ref().map(|lock| lock.lock().unwrap());
                 let mut producer = task_producer.lock().unwrap();
-                if producer.overflowed {
-                    saturated.store(true, Ordering::Release);
-                }
                 producer.state.retire();
                 let GridSource { reader, sender, .. } = producer.source.take().unwrap();
                 drop(sender);
@@ -830,7 +824,6 @@ impl GridStream {
         Self {
             generation,
             submission,
-            overflow,
             producer,
             output,
             task,
@@ -839,6 +832,14 @@ impl GridStream {
 
     fn producer_live(&self) -> bool {
         !matches!(self.producer.lock().unwrap().state, ProducerState::Retired)
+    }
+
+    fn retire_for_replacement(&self) -> bool {
+        let Ok(mut producer) = GridProducer::lock_live(&self.producer) else {
+            return false;
+        };
+        producer.state.retire();
+        true
     }
 
     async fn wait_ready(&self) -> Result<()> {
@@ -1049,10 +1050,14 @@ impl Connection {
             .and_then(|view| view.grid.submission.clone());
         let _submission = submission.as_ref().map(|lock| lock.lock().unwrap());
         let view = self.view.take().ok_or(WireError::Closed)?;
-        let retired = if view.grid.producer.lock().unwrap().overflowed {
-            ObserverStatus::Overflow
-        } else {
-            ObserverStatus::Unavailable
+        let retired = {
+            let mut producer = view.grid.producer.lock().unwrap();
+            producer.state.retire();
+            if producer.overflowed {
+                ObserverStatus::Overflow
+            } else {
+                ObserverStatus::Unavailable
+            }
         };
         Ok(status(published.then_some(view.scope), retired))
     }
@@ -1079,7 +1084,7 @@ impl Connection {
     ) -> Result<(Option<ObserverReply>, Option<ObserverReply>), WireError> {
         let view = self.view.as_mut().ok_or(WireError::Closed)?;
         let deadline = Instant::now() + HISTORY_PAGE_BUDGET;
-        if !view.grid.overflow.load(Ordering::Acquire)
+        if view.grid.producer_live()
             && let Ok(Ok((fresh, fence))) = timeout_at(
                 deadline,
                 authority.publication_attachment(
@@ -1090,7 +1095,7 @@ impl Connection {
             )
             .await
             && view.proof.matches_attachment(&fresh)
-            && !view.grid.overflow.load(Ordering::Acquire)
+            && view.grid.producer_live()
             && view.client.verify_pty(view.proof.committed.size).is_ok()
         {
             view.grid_due = Instant::now() + GRID_POLL;
@@ -1128,7 +1133,7 @@ impl Connection {
             {
                 let submission = view.grid.submission.clone();
                 let _submission = submission.as_ref().map(|lock| lock.lock().unwrap());
-                if !view.grid.overflow.load(Ordering::Acquire) {
+                if view.grid.retire_for_replacement() {
                     let TerminalSize { cols, rows } = open.proof.committed.size;
                     view.grid = GridStream::start(
                         open.proof.committed,
@@ -1929,6 +1934,7 @@ pub(super) mod tests {
         wrong_client_pane: AtomicBool,
         drift_after_open: AtomicBool,
         next_open_requires_runtime_fence: AtomicBool,
+        after_redraw_proof: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         before_writer_binding: Mutex<Option<WriterBindingPause>>,
         after_writer_binding: Mutex<Option<WriterBindingPause>>,
         client_start: Arc<AtomicUsize>,
@@ -2168,6 +2174,7 @@ pub(super) mod tests {
                 wrong_client_pane: AtomicBool::new(false),
                 drift_after_open: AtomicBool::new(false),
                 next_open_requires_runtime_fence: AtomicBool::new(false),
+                after_redraw_proof: Mutex::new(None),
                 before_writer_binding: Mutex::new(None),
                 after_writer_binding: Mutex::new(None),
                 client_start: Arc::new(AtomicUsize::new(5)),
@@ -2393,9 +2400,14 @@ pub(super) mod tests {
             publication: WifiPublication<'_>,
         ) -> Result<(ProvenObserver, Option<WifiPublicationFence>)> {
             if let Some((engine, catalog)) = &self.0.observer_publication {
-                return engine
+                let redraw = matches!(publication, WifiPublication::Redraw(_));
+                let proof = engine
                     .wifi_observer_publication(catalog, target, client, publication)
-                    .await;
+                    .await?;
+                if redraw && let Some(after) = self.0.after_redraw_proof.lock().unwrap().take() {
+                    after();
+                }
+                return Ok(proof);
             }
             Ok((self.resolve_attachment(target, client).await?, None))
         }
@@ -4583,6 +4595,86 @@ pub(super) mod tests {
                 )
             );
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn w4_observer_grid_replacement_retires_overflow_before_cleanup() {
+        let (fixture, _temp) = Fixture::new()
+            .with_writer(|_| panic!("retirement submitted input"))
+            .with_observer_publication()
+            .await;
+        let target = fixture.0.target;
+        let runtime = Uuid::from_bytes(target.runtime_id);
+        let writer = fixture.0.writer.as_ref().unwrap();
+        let (_live, retired) = watch::channel(());
+        let mut connection = publication_connection(retired);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let ObserverMessage::ViewAttached { scope, .. } = connection
+            .dispatch(
+                &fixture,
+                ObserverMessage::AttachObserver { target },
+                deadline,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("phone View missing");
+        };
+        assert!(matches!(
+            connection
+                .request_control(&fixture, target, scope, deadline)
+                .await,
+            ObserverMessage::ControlGranted { .. }
+        ));
+        assert!(!writer.wifi_writer_fixture_unowned(runtime));
+
+        fixture.emit(target, b"old grid in flight");
+        let grid = &mut connection.view.as_mut().unwrap().grid;
+        let old = timeout(Duration::from_secs(1), grid.output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let producer = Arc::downgrade(&grid.producer);
+        let old_reader = fixture.0.views.lock().unwrap().phone[&0].clone();
+        let resized = TerminalSize { cols: 90, rows: 27 };
+        let mut mac = MacResize::acquire(&fixture).await;
+        assert!(matches!(
+            mac.resize(&fixture, resized, WifiResizeFixture::Committed)
+                .await,
+            ResizeResult::Committed { .. }
+        ));
+
+        let submission = fixture.0.listener.submission.clone();
+        *fixture.0.after_redraw_proof.lock().unwrap() = Some(Box::new(move || {
+            let _cleanup_fence = submission.lock().unwrap();
+            let producer = producer.upgrade().unwrap();
+            let mut producer = GridProducer::lock_live(&producer).unwrap();
+            let mut buffer = [0; MAX_OUTPUT_BYTES];
+            for _ in 0..MAX_VIEW_OUTPUT_CHUNKS {
+                old_reader.send(b"queued old grid".to_vec()).unwrap();
+                assert!(matches!(producer.read(&mut buffer), ProducerRead::Output));
+            }
+            old_reader.send(b"overflow".to_vec()).unwrap();
+            assert!(matches!(producer.read(&mut buffer), ProducerRead::Retired));
+            assert!(producer.overflowed);
+            assert!(producer.source.is_some());
+        }));
+
+        assert_eq!(
+            connection
+                .output_messages(&fixture, Some(old))
+                .await
+                .unwrap(),
+            (Some(status(Some(scope), ObserverStatus::Overflow)), None)
+        );
+        assert!(connection.view.is_none());
+        assert!(writer.wifi_writer_fixture_unowned(runtime));
+        timeout(
+            Duration::from_secs(1),
+            wait_until(|| fixture.cleanups().len() == 2),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
