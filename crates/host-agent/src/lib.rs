@@ -16,7 +16,7 @@ mod w4_review_gate {
     use serde::{Deserialize, Serialize};
     use std::{
         sync::{
-            Arc, Mutex,
+            Arc, Mutex, MutexGuard,
             atomic::{AtomicU64, Ordering},
         },
         time::Duration,
@@ -81,6 +81,28 @@ mod w4_review_gate {
         retirements: AtomicU64,
         retired: Notify,
         clock: fn(Instant) -> Instant,
+    }
+
+    pub(super) struct RuntimeReview<'a> {
+        gate: &'a Gate,
+        state: MutexGuard<'a, GuardState>,
+    }
+
+    impl RuntimeReview<'_> {
+        pub(super) fn current(&mut self) -> bool {
+            let now = (self.gate.clock)(Instant::now());
+            if self
+                .state
+                .connection
+                .as_ref()
+                .and_then(|connection| connection.active)
+                .is_some_and(|(expiry, _)| now < expiry)
+            {
+                return true;
+            }
+            self.gate.retire(&mut self.state);
+            false
+        }
     }
 
     impl Gate {
@@ -220,6 +242,13 @@ mod w4_review_gate {
             (self.snapshot_locked(&mut state, now).retirements == retirements).then(bind)
         }
 
+        pub(super) fn admit_runtime_write(&self, retirements: u64) -> Option<RuntimeReview<'_>> {
+            let mut state = self.state.lock().unwrap();
+            let snapshot = self.snapshot_locked(&mut state, Instant::now());
+            (snapshot.retirements == retirements && snapshot.active.is_some())
+                .then_some(RuntimeReview { gate: self, state })
+        }
+
         #[cfg(test)]
         fn current(&self, now: Instant) -> Option<Uuid> {
             self.snapshot(now).active
@@ -300,6 +329,13 @@ mod w4_review_gate {
                 .as_mut()
                 .unwrap()
                 .0 = Instant::now();
+        }
+
+        pub(crate) fn assert_runtime_write_locked(gate: &Gate) {
+            assert!(matches!(
+                gate.state.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
         }
 
         #[tokio::test]
