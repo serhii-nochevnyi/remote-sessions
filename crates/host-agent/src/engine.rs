@@ -128,7 +128,7 @@ pub(crate) struct WriterAdmission<'a> {
     #[cfg(any(target_os = "macos", test))]
     pub listener: &'a crate::wifi_listener::ListenerControl,
     #[cfg(any(target_os = "macos", test))]
-    pub require_review: bool,
+    pub review: crate::wifi_listener::RuntimeWriteProof,
     pub check_peer: Box<dyn FnOnce() -> Result<()> + Send + 'a>,
     #[cfg(test)]
     pub before_producer_lock: Box<dyn FnOnce() + Send + 'a>,
@@ -155,12 +155,12 @@ impl WriterSubmissionGuard<'_> {
     fn submit<T>(self, commit: impl FnOnce() -> Result<T>) -> Result<T> {
         #[cfg(any(target_os = "macos", test))]
         let mut admission = self.runtime;
+        (self.check_peer)().inspect_err(|_| self.observer.retire())?;
         #[cfg(any(target_os = "macos", test))]
         if !admission.current() {
             self.observer.retire();
             bail!("Wi-Fi listener is unavailable");
         }
-        (self.check_peer)().inspect_err(|_| self.observer.retire())?;
         commit()
     }
 }
@@ -177,7 +177,7 @@ impl<'a> WriterAdmission<'a> {
             #[cfg(any(target_os = "macos", test))]
             listener,
             #[cfg(any(target_os = "macos", test))]
-            require_review,
+            review,
             check_peer,
             #[cfg(test)]
             before_producer_lock,
@@ -190,7 +190,7 @@ impl<'a> WriterAdmission<'a> {
         #[cfg(any(target_os = "macos", test))]
         let runtime = listener
             .listening
-            .runtime_write_admission(require_review)
+            .runtime_write_admission(review)
             .context("Wi-Fi listener is unavailable")
             .inspect_err(|_| observer.retire())?;
         // @contract: EOF during revalidation requires a second read fence before submission.
@@ -9354,7 +9354,7 @@ pub(super) mod tests {
                     check_peer: Box::new(|| Ok(())),
                     producer,
                     listener,
-                    require_review: false,
+                    review: crate::wifi_listener::RuntimeWriteProof::Fixture,
                     before_producer_lock: Box::new(|| {}),
                 })
             })

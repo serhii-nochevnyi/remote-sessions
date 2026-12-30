@@ -8,7 +8,7 @@ use crate::{
     },
     model::{CommittedGeometry, TerminalSize, TerminalTarget},
     terminal_attachment::{AttachmentSpec, LaunchedAttachment, pty_size},
-    wifi_listener::RuntimeAdmission,
+    wifi_listener::{RuntimeAdmission, RuntimeWriteProof},
 };
 use anyhow::{Context, Result, ensure};
 use remote_sessions_protocol::wifi_wire::{
@@ -1259,11 +1259,12 @@ struct ReplyWrite {
     kind: std::mem::Discriminant<ObserverMessage>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum RuntimeWrite {
     NeedsAuthority,
+    Verifying,
     WaitingForSubmission,
-    Authorized,
+    Authorized(Option<RuntimeWriteProof>),
     Flushing,
 }
 
@@ -1444,9 +1445,10 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         match REPLY_WRITE.try_with(|reply| {
-            if let Some(runtime) = &reply.runtime {
+            let verified = if let Some(runtime) = &reply.runtime {
                 match runtime.replace(RuntimeWrite::NeedsAuthority) {
-                    RuntimeWrite::Authorized => {}
+                    RuntimeWrite::Authorized(verified) => verified,
+                    RuntimeWrite::Verifying => return Poll::Pending,
                     RuntimeWrite::WaitingForSubmission => {
                         #[cfg(test)]
                         self.0.lock().unwrap().stream.report_submission_wait();
@@ -1457,7 +1459,9 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
                         return Poll::Pending;
                     }
                 }
-            }
+            } else {
+                None
+            };
             let mut transport = self.0.lock().unwrap();
             let Some(_runtime) = reply
                 .fences
@@ -1485,24 +1489,24 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
                 Some(listener) => Some(
                     listener
                         .listening
-                        .runtime_write_admission(true)
+                        .runtime_write_admission(verified.ok_or(ErrorKind::BrokenPipe)?)
                         .ok_or(ErrorKind::BrokenPipe)?,
                 ),
                 None => None,
             };
             check_frame_write_deadline()?;
-            if admission
-                .as_mut()
-                .is_some_and(|admission| !admission.current())
-            {
-                return Poll::Ready(Err(ErrorKind::BrokenPipe.into()));
-            }
             if reply.initial.is_some() {
                 #[cfg(test)]
                 transport.stream.report_initial_admission();
                 let producer = producer.as_mut().ok_or(ErrorKind::BrokenPipe)?;
                 std::task::ready!(producer.poll_initial_liveness(cx))?;
                 check_frame_write_deadline()?;
+            }
+            if admission
+                .as_mut()
+                .is_some_and(|admission| !admission.current())
+            {
+                return Poll::Ready(Err(ErrorKind::BrokenPipe.into()));
             }
             let result = Pin::new(&mut transport.stream).poll_write(cx, bytes);
             if let Some(ProducerState::Starting(writer) | ProducerState::Live(writer)) =
@@ -1554,7 +1558,10 @@ impl<S: PeerStream> AsyncWrite for PeerTransport<S> {
         if REPLY_WRITE
             .try_with(|reply| {
                 reply.runtime.as_ref().is_some_and(|runtime| {
-                    runtime.replace(RuntimeWrite::Flushing) != RuntimeWrite::Flushing
+                    !matches!(
+                        runtime.replace(RuntimeWrite::Flushing),
+                        RuntimeWrite::Flushing
+                    )
                 })
             })
             .unwrap_or(false)
@@ -1786,12 +1793,22 @@ pub(super) async fn serve<S: PeerStream>(
                         | ObserverMessage::ControlGranted { .. }
                 ))
             .then(|| Cell::new(RuntimeWrite::NeedsAuthority));
+            let listener = authority.runtime_listener();
+            if runtime.is_none()
+                && let Some(listener) = listener
+                && (listener
+                    .listening
+                    .verify_runtime_write(true)
+                    .await
+                    .is_none()
+                    || !trusted()
+                    || admission() != RuntimeAdmission::Approved)
+            {
+                return Err(WireError::Closed);
+            }
             let write = ReplyWrite {
                 fences,
-                listener: runtime
-                    .as_ref()
-                    .and_then(|_| authority.runtime_listener())
-                    .cloned(),
+                listener: runtime.as_ref().and(listener).cloned(),
                 runtime,
                 producer,
                 initial,
@@ -1802,16 +1819,38 @@ pub(super) async fn serve<S: PeerStream>(
                 .scope(write, async {
                     let mut send = std::pin::pin!(channel.send_observer_cancellable(message));
                     let mut submission_retry = std::pin::pin!(sleep_until(Instant::now()));
+                    let mut verification = None;
                     let outcome = poll_fn(|cx| {
                         let needs_authority = REPLY_WRITE.with(|reply| {
-                            reply
-                                .runtime
-                                .as_ref()
-                                .is_some_and(|runtime| runtime.get() != RuntimeWrite::Flushing)
+                            reply.runtime.as_ref().is_some_and(|runtime| {
+                                !matches!(runtime.get(), RuntimeWrite::Flushing)
+                            })
                         });
                         if !needs_authority {
                             return send.as_mut().poll(cx);
                         }
+                        let verified = if let Some(listener) = listener {
+                            let verify = verification.get_or_insert_with(|| {
+                                Box::pin(listener.listening.verify_runtime_write(true))
+                            });
+                            match verify.as_mut().poll(cx) {
+                                Poll::Ready(Some(verified)) => {
+                                    verification = None;
+                                    Some(verified)
+                                }
+                                Poll::Ready(None) => return Poll::Ready(Err(WireError::Closed)),
+                                Poll::Pending => {
+                                    REPLY_WRITE.with(|reply| {
+                                        if let Some(runtime) = &reply.runtime {
+                                            runtime.set(RuntimeWrite::Verifying);
+                                        }
+                                    });
+                                    return send.as_mut().poll(cx);
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         let Ok(_revocation) = authority
                             .peer_revocation()
                             .map(tokio::sync::RwLock::try_read)
@@ -1861,7 +1900,7 @@ pub(super) async fn serve<S: PeerStream>(
                         }
                         REPLY_WRITE.with(|reply| {
                             if let Some(runtime) = &reply.runtime {
-                                runtime.set(RuntimeWrite::Authorized);
+                                runtime.set(RuntimeWrite::Authorized(verified));
                             }
                         });
                         send.as_mut().poll(cx)
@@ -4196,6 +4235,109 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn w4_observer_slow_write_verification_leaves_mac_mutations_and_retirement_responsive() {
+        use crate::w4_review_gate::tests::activate_with_verification;
+
+        #[derive(Clone, Copy)]
+        enum DuringVerification {
+            Stop,
+            Resize,
+            Retire,
+            Continue,
+        }
+
+        for action in [
+            DuringVerification::Stop,
+            DuringVerification::Resize,
+            DuringVerification::Retire,
+            DuringVerification::Continue,
+        ] {
+            timeout(Duration::from_secs(8), async {
+                let (mut fixture, _temp) = Fixture::new().with_observer_publication().await;
+                let gate = fixture_gate();
+                let pause = Arc::new(Mutex::new(
+                    None::<(oneshot::Sender<()>, fixture_channel::Receiver<()>)>,
+                ));
+                activate_with_verification(&gate, Uuid::new_v4(), Instant::now(), {
+                    let pause = pause.clone();
+                    move || {
+                        let paused = pause.lock().unwrap().take();
+                        if let Some((started, released)) = paused {
+                            started.send(()).unwrap();
+                            let _ = released.recv_timeout(Duration::from_secs(5));
+                        }
+                    }
+                });
+                let listener = Arc::new(ListenerControl::new(Some(gate)));
+                Arc::get_mut(&mut fixture.0).unwrap().listener = listener.clone();
+                let target = fixture.0.target;
+                let (engine, catalog) = fixture.0.observer_publication.as_ref().unwrap();
+                let mut mac = MacResize::acquire(&fixture).await;
+                let pairing = Arc::new(Pairing::new(WifiPeerStore::memory()));
+                let mut connections =
+                    Connections::new(pairing.clone(), listener.clone(), Some(fixture.clone()));
+                let (phone_stream, stream) = duplex(256);
+                let write = Arc::new(Mutex::new(None));
+                let identity =
+                    load_or_create_identity(&Identity(Slot::HostStatic, 1), Slot::HostStatic)
+                        .unwrap();
+                connections.start(PausedReplyStream { stream, write: write.clone() }, Arc::new(identity));
+                let mut phone = fixture_phone(phone_stream, PinStatus::NeedsHostPin).await;
+                approve_fixture_phone(&mut phone, &pairing).await;
+                let (parked, resume) = pause_reply(&write, 3);
+                phone.send_observer(ObserverMessage::AttachObserver { target }).await.unwrap();
+                assert_eq!(parked.await.unwrap().accepted, 3);
+                let (started, verifying) = oneshot::channel();
+                let (release, released) = fixture_channel::channel();
+                *pause.lock().unwrap() = Some((started, released));
+                resume.send(()).unwrap();
+                verifying.await.unwrap();
+
+                assert!(listener.submission.try_lock().is_ok());
+                let deadline = Instant::now() + Duration::from_secs(2);
+                timeout_at(deadline, async {
+                    match action {
+                        DuringVerification::Stop => {
+                            let (stop, witness) = stop_fixture_identity(&fixture).await;
+                            let admitted = engine.stops.admit().unwrap();
+                            let dispatch = engine.arm_wifi_observer_stop_fixture(
+                                catalog, stop, witness, &admitted, deadline,
+                            ).await.unwrap().unwrap();
+                            assert!(dispatch.abandon().await.unwrap());
+                        }
+                        DuringVerification::Resize => {
+                            let size = TerminalSize { cols: 90, rows: 27 };
+                            assert!(matches!(mac.resize(&fixture, size, WifiResizeFixture::Committed).await,
+                                ResizeResult::Committed { .. }));
+                        }
+                        DuringVerification::Retire => {
+                            drop(connections);
+                            assert_eq!(phone.next_observer_message().await, Err(WireError::Io));
+                            wait_until(|| fixture.cleanups() == [0]).await;
+                        }
+                        DuringVerification::Continue => {}
+                    }
+                }).await.expect("Mac mutation or listener retirement waited for phone verification");
+                release.send(()).unwrap();
+
+                match action {
+                    DuringVerification::Stop | DuringVerification::Resize => {
+                        assert_eq!(phone.next_observer_message().await, Err(WireError::Io));
+                        assert_eq!(write.lock().unwrap().as_ref().unwrap().frame.accepted, 3);
+                    }
+                    DuringVerification::Continue => {
+                        assert!(matches!(phone.next_observer_message().await.unwrap(),
+                            ObserverMessage::ViewAttached { target: attached, .. } if attached == target));
+                    }
+                    DuringVerification::Retire => {}
+                }
+            })
+            .await
+            .expect("phone write did not settle after verification");
+        }
+    }
+
+    #[tokio::test]
     async fn w4_observer_initial_attach_rechecks_review_at_socket_write() {
         use crate::w4_review_gate::tests::{assert_runtime_write_locked, expire_active_fixture};
 
@@ -6049,6 +6191,77 @@ pub(super) mod tests {
                 }
             );
         }
+    }
+
+    #[tokio::test]
+    async fn w4_control_slow_guest_verification_precedes_runtime_and_submission_locks() {
+        use crate::w4_review_gate::tests::activate_with_verification;
+
+        let gate = fixture_gate();
+        let pause = Arc::new(Mutex::new(
+            None::<(oneshot::Sender<()>, fixture_channel::Receiver<()>)>,
+        ));
+        activate_with_verification(&gate, Uuid::new_v4(), Instant::now(), {
+            let pause = pause.clone();
+            move || {
+                let paused = pause.lock().unwrap().take();
+                if let Some((started, released)) = paused {
+                    started.send(()).unwrap();
+                    let _ = released.recv_timeout(Duration::from_secs(5));
+                }
+            }
+        });
+        let mut fixture = Fixture::new().with_writer(|_| Ok("rs-input-accepted".into()));
+        let listener = Arc::new(ListenerControl::new(Some(gate)));
+        Arc::get_mut(&mut fixture.0).unwrap().listener = listener.clone();
+        let (_lifetime, retired) = PeerLifetime::new(Some(&listener.submission));
+        let target = fixture.0.target;
+        let mut connection = publication_connection(retired.clone());
+        let view = attach(&fixture, target, retired).await.unwrap();
+        let scope = view.scope;
+        let producer = view.grid.producer.clone();
+        connection.view = Some(view);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let ObserverMessage::ControlGranted { grant } = connection
+            .request_control(&fixture, target, scope, deadline)
+            .await
+        else {
+            panic!("initial phone writer grant missing");
+        };
+
+        let (started, verifying) = oneshot::channel();
+        let (release, released) = fixture_channel::channel();
+        *pause.lock().unwrap() = Some((started, released));
+        let check_locks = async {
+            verifying.await.unwrap();
+            assert!(listener.submission.try_lock().is_ok());
+            assert!(producer.try_lock().is_ok());
+            let engine = fixture.0.writer.as_ref().unwrap();
+            assert!(engine.wifi_runtime_lane_available(Uuid::from_bytes(target.runtime_id)));
+            release.send(()).unwrap();
+        };
+        let (reply, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                connection.terminal_input(
+                    &fixture,
+                    grant,
+                    0,
+                    TerminalAction::Scalar('x'),
+                    deadline
+                ),
+                check_locks,
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            reply,
+            ObserverMessage::InputDisposition {
+                grant,
+                sequence: 0,
+                disposition: InputDisposition::Accepted,
+            }
+        );
     }
 
     #[tokio::test]
