@@ -2240,8 +2240,8 @@ pub(crate) mod tests {
         assert_retirement_invalidates_enable(WifiListenerIssue::ListenerFailed).await;
     }
 
-    #[test]
-    fn w4_listener_rechecks_review_after_disable_endpoint_validation() {
+    #[tokio::test]
+    async fn w4_listener_rechecks_review_after_disable_endpoint_validation() {
         use crate::w4_review_gate::tests::{activate, fixture_gate_with_clock};
 
         static EXPIRED: AtomicBool = AtomicBool::new(false);
