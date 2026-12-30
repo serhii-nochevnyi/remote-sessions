@@ -2209,6 +2209,7 @@ pub(super) mod tests {
     #[derive(Clone, Copy)]
     enum FixtureRead {
         Live,
+        BeforeLiveRead(fn()),
         Eof,
         BufferedEof,
         Error,
@@ -2237,6 +2238,10 @@ pub(super) mod tests {
             let mut state = self.state.lock().unwrap();
             match *state {
                 FixtureRead::Live => {}
+                FixtureRead::BeforeLiveRead(before_read) => {
+                    *state = FixtureRead::Live;
+                    before_read();
+                }
                 FixtureRead::Eof => return Ok(0),
                 FixtureRead::BufferedEof => {
                     *state = FixtureRead::Eof;
@@ -4246,6 +4251,101 @@ pub(super) mod tests {
             })
             .await
             .expect("initial attach did not settle after the final PTY check");
+        }
+    }
+
+    #[tokio::test]
+    async fn w4_observer_initial_attach_rechecks_review_after_final_pty_probe() {
+        use crate::w4_review_gate::tests::{assert_runtime_write_locked, fixture_gate_with_clock};
+
+        static REVIEW_EXPIRED: AtomicBool = AtomicBool::new(false);
+
+        for (cutoff, expire) in [(0, true), (3, true), (3, false)] {
+            REVIEW_EXPIRED.store(false, Ordering::SeqCst);
+            timeout(Duration::from_secs(8), async {
+                let (mut fixture, _temp) = Fixture::new().with_observer_publication().await;
+                let review = fixture_gate_with_clock(|sample| {
+                    if REVIEW_EXPIRED.load(Ordering::SeqCst) {
+                        sample + Duration::from_secs(31)
+                    } else {
+                        sample
+                    }
+                });
+                activate(&review, Uuid::new_v4(), Instant::now());
+                Arc::get_mut(&mut fixture.0).unwrap().listener =
+                    Arc::new(ListenerControl::new(Some(review.clone())));
+                let target = fixture.0.target;
+                let PausedObserver {
+                    mut phone,
+                    served,
+                    write,
+                    #[cfg(target_os = "macos")]
+                    witnesses,
+                    ..
+                } = paused_observer(&fixture).await;
+                let (parked, resume) = pause_reply(&write, cutoff);
+                phone
+                    .send_observer(ObserverMessage::AttachObserver { target })
+                    .await
+                    .unwrap();
+                let frame = parked.await.unwrap();
+                assert_eq!(frame.accepted, cutoff);
+                assert!(cutoff < frame.full_length);
+
+                let pty = fixture.0.phone_read.clone();
+                write.lock().unwrap().as_mut().unwrap().after_admission =
+                    Some(Box::new(move || {
+                        assert_runtime_write_locked(&review);
+                        *pty.lock().unwrap() = FixtureRead::BeforeLiveRead(if expire {
+                            || REVIEW_EXPIRED.store(true, Ordering::SeqCst)
+                        } else {
+                            || {}
+                        });
+                    }));
+                resume.send(()).unwrap();
+
+                let accepted = if expire {
+                    assert_eq!(served.await.unwrap(), Err(WireError::Io));
+                    let error = if cutoff == 0 {
+                        WireError::Closed
+                    } else {
+                        WireError::Io
+                    };
+                    assert_eq!(phone.next_observer_message().await, Err(error));
+                    #[cfg(target_os = "macos")]
+                    assert!(witnesses.lock().unwrap().is_empty());
+                    cutoff
+                } else {
+                    let ObserverMessage::ViewAttached {
+                        target: attached,
+                        #[cfg(target_os = "macos")]
+                        scope,
+                        cols,
+                        rows,
+                        ..
+                    } = phone.next_observer_message().await.unwrap()
+                    else {
+                        panic!("current review did not publish ViewAttached after the PTY probe");
+                    };
+                    assert_eq!(attached, target);
+                    assert_eq!(TerminalSize { cols, rows }, GRID);
+                    #[cfg(target_os = "macos")]
+                    assert_eq!(*witnesses.lock().unwrap(), [scope]);
+                    drop(phone);
+                    assert_eq!(served.await.unwrap(), Err(WireError::Closed));
+                    frame.full_length
+                };
+                let paused = write.lock().unwrap().take().unwrap();
+                assert!(paused.after_admission.is_none());
+                assert!(matches!(
+                    *fixture.0.phone_read.lock().unwrap(),
+                    FixtureRead::Live
+                ));
+                assert_eq!(paused.frame.accepted, accepted);
+                wait_until(|| fixture.cleanups() == [0]).await;
+            })
+            .await
+            .expect("initial attach did not settle after the PTY probe");
         }
     }
 
