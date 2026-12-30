@@ -278,7 +278,7 @@ xcrun devicectl device install app --device "$DEVICE" "$PHONE_APP"
 
 ## Observe the installed service and signed guard
 
-Use the administrator-installed release kit collector and the original retained manifest digest. Each Mac capture writes a fresh `mac-<stage>.json` in the same private evidence directory. Keep the listener off and the signed helper stopped for `before_restart`.
+Use the administrator-installed release kit collector and the original retained manifest digest. Each Mac capture writes a fresh `mac-<stage>.json` in the same private evidence directory. Keep the listener off and the signed helper stopped for `before_restart`. The collector runs the same-UID guard denial probe during that capture.
 
 ~~~sh
 w4() {
@@ -325,24 +325,7 @@ launchctl print "gui/$(id -u)/dev.remotesessions.app.host-agent"
 lsof -nP -a -p "$AGENT_PID" -iTCP -sTCP:LISTEN
 ~~~
 
-Use a same-UID process to prove the guard refuses a different signing identity at the private entry point. This probe sends only the typed guard opener. Require the exact denial without a challenge.
-
-~~~sh
-python3 - <<'PY'
-import json
-from pathlib import Path
-import socket
-
-path = Path.home() / "Library/Application Support/dev.remotesessions.app/run/agent.sock"
-with socket.socket(socket.AF_UNIX) as sock:
-    sock.settimeout(4)
-    sock.connect(str(path))
-    sock.sendall(b'{"w4_review":{"op":"guard"}}\n')
-    reply = json.loads(sock.makefile("rb").readline(65536))
-    assert reply.get("message") == "Review helper denied", reply
-    print("Same-UID unsigned guard opener denied")
-PY
-~~~
+During `before_restart`, the release-account collector sends only the typed guard opener over private IPC. It checks the peer PID and requires the exact `Review helper denied` error without a challenge. The redacted `guard_denial` outcome is retained inside `mac-before_restart.json`. Wait for that capture to succeed before starting the probe helper.
 
 For each helper start, use the installed launcher below in a separate Terminal session as the logged-in release account without `sudo`. Define `w4` there with the same candidate, retained manifest digest and installed app path. Wait for both activation and refresh messages before continuing.
 
@@ -350,7 +333,7 @@ For each helper start, use the installed launcher below in a separate Terminal s
 w4 --start-installed --installed-mac "$MAC_APP"
 ~~~
 
-Start the probe helper with the listener off. On Mac explicitly select the private Wi-Fi address and enable the listener. Run `capture_mac helper_enabled` and confirm only the selected IPv4 address and displayed port are listening. With Wi-Fi still enabled, end the probe helper with Ctrl-C. Wait for the helper to exit and for the listener to close on its own, then run `capture_mac helper_terminated`. Confirm that guard access ceased and the existing Mac View remained usable. Record the signed helper identity and these outcomes.
+Start the probe helper with the listener off. After it reports activation and refresh, explicitly select the private Wi-Fi address on Mac and enable the listener. Run `capture_mac helper_enabled` and confirm only the selected IPv4 address and displayed port are listening. The collector reads the signed helper's native first-refresh acknowledgment for the sampled host and retains the redacted `guard_refresh` outcome inside `mac-helper_enabled.json`. After the capture succeeds, leave Wi-Fi enabled and end the probe helper with Ctrl-C. Wait for the helper to exit and for the listener to close on its own, then run `capture_mac helper_terminated`. Confirm that guard access ceased and the existing Mac View remained usable. Record the signed helper identity and these outcomes.
 
 Start a new signed helper for the Keychain-denial check after capturing `helper_terminated`. Use the same installed launcher for that start at step 1 below. Any review failure, unexpected channel loss or guard expiry closes admission and requires a fresh review check and explicit owner enable.
 
@@ -458,6 +441,8 @@ Keep the original `mac-<stage>.json` files in place in the same release-account-
 
 Copy each full collector record into its array, including its original process, guard, recheck and provenance fields and its event anchor. The collector samples and rechecks the guard within each capture, even when consecutive rows use the same guard. At `helper_terminated`, the collector observes the probe helper's exit and the retirement of its guard channel from `helper_enabled`. At `codex_before`, it observes the distinct Codex helper and guard channel and verifies in that same capture that the channel active at `claude_disabled` is gone. The listener stays off across that replacement. A failed or missing capture is HOLD. Retain any failed output privately and follow [Cleanup and retry](#cleanup-and-retry).
 
+The grader requires both retained guard outcomes. The denial must come from the sampled host with the helper stopped and fall between the initial listener sample and its recheck in `before_restart`. The refresh must come from the sampled signed helper on the same boot after the denial capture and the helper's start, and before `helper_enabled` begins. Its socket peer must match the sampled host, and the same guard channel must appear in both socket samples. The capture chain seals both outcomes. The collector retains only the fixed outcomes, process and capture identifiers, guard channel identifiers and timing. Keep raw logs, challenge data and review payloads out of the evidence. Report booleans alone leave the grade on HOLD, as do missing or crossed outcomes. Runs without the original outcomes require fresh live evidence.
+
 The collector reduces each TCP sample to the installed PID, observation time, and socket rows with descriptor, socket generation, TCP state, local private IPv4 endpoint and peer port. The local endpoint and peer port are null when there is no corresponding endpoint in the trial's private IPv4 scope. The collector discards raw TCP tool output and phone addresses before writing successful or failed Mac captures. Older captures containing raw TCP output require a fresh live capture chain.
 
 The grader checks the original bytes of `mac-codex_disabled.json` against the independently retained capture digest and verifies every Mac predecessor link back to `before_restart`. The final Disable capture seals both Codex attachment digests, the redacted revocation observation and the `codex_peer_retirement` comparison. It links to `mac-codex_enabled.json`, which binds the Codex iPhone receipt and the digest of `mac-codex_enabled-phone-processes.json`. The independently retained Codex iPhone receipt digest also authenticates the phone receipt chain and ties it to `codex_before`. A missing digest or a missing or changed final capture yields HOLD even when the assembled observations agree. Use the digest recorded at collection. If that record is unavailable, obtain fresh live evidence.
@@ -496,7 +481,7 @@ Write a redacted report with schema set to 1 and the fields below. Set a boolean
 | --- | --- |
 | review, w3, artifacts | Exact manifest review and w3 objects. For artifacts, use mac and phone keys with their signed distribution digests. |
 | phone, local_network_purpose, foreground_privacy_permission | The normalized redacted device alias, physical set to true, model, and ios_version. Record the effective purpose string and witnessed foreground permission. |
-| signed_helper | identifier, team, cdhash, and the observed same_uid_non_helper_denied, fresh_activation, refreshed, termination_retired_guard, termination_closed_listener, termination_preserved_mac_view booleans. |
+| signed_helper | identifier, team, cdhash, and the observed same_uid_non_helper_denied, fresh_activation, refreshed, termination_retired_guard, termination_closed_listener, termination_preserved_mac_view booleans. The grader also checks the retained denial and refresh in the Mac capture chain. |
 | endpoints | The displayed address/port strings for helper_enabled, claude_enabled, claude_resumed, and codex_enabled. |
 | mac_service_restart | before_pid, before_start, after_pid, after_start from the installed collector. |
 | iphone_app_restart | before and after launch identities from the claude and after_relaunch phone observations. |

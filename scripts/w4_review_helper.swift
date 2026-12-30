@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import os
 import Security
 
 private struct Ref: Codable, Equatable {
@@ -638,6 +639,7 @@ private final class Verifier {
 #if !W4_PREFLIGHT
 private final class Socket {
     let file: FileHandle
+    let peerPID: pid_t
 
     init(home: String) throws {
         let path = home + "/Library/Application Support/dev.remotesessions.app/run/agent.sock"
@@ -669,6 +671,11 @@ private final class Socket {
         var uid: uid_t = 0
         var gid: gid_t = 0
         try require(getpeereid(fd, &uid, &gid) == 0 && uid == geteuid(), "Private socket owner changed")
+        var pid: pid_t = 0
+        var pidSize = socklen_t(MemoryLayout<pid_t>.size)
+        try require(getsockopt(fd, 0, LOCAL_PEERPID, &pid, &pidSize) == 0
+            && pidSize == socklen_t(MemoryLayout<pid_t>.size) && pid > 0, "Private review socket peer unavailable")
+        peerPID = pid
         file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         kept = true
     }
@@ -753,7 +760,7 @@ private struct Main {
             let _ = try candidate.verifyStartup(installedIdentity: installedIdentity, liveReview: verifier.verify)
             let socket = try Socket(home: verifier.home)
             try socket.write(Data(#"{"w4_review":{"op":"guard"}}"#.utf8))
-            var activated = false
+            var acknowledgements = 0
             while true {
                 let challenge = try socket.read(Challenge.self)
                 let review = try candidate.verifyRefresh(challenge, installedIdentity: installedIdentity,
@@ -761,9 +768,12 @@ private struct Main {
                 try socket.write(JSONEncoder().encode(Verified(nonce: challenge.nonce, review: review)))
                 let status = try socket.read(Status.self)
                 try require(status.op == "active", "Installed host denied review authorization")
-                print(activated ? "W4 review guard refreshed" : "W4 review guard activated")
+                if acknowledgements == 1 {
+                    os_log("Wi-Fi trial review guard refreshed for host PID %{public}d", socket.peerPID)
+                }
+                print(acknowledgements == 0 ? "W4 review guard activated" : "W4 review guard refreshed")
                 fflush(stdout)
-                activated = true
+                acknowledgements += 1
                 Thread.sleep(forTimeInterval: 2)
                 try socket.write(Data(#"{"op":"refresh"}"#.utf8))
             }

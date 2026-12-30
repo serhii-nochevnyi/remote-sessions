@@ -1331,6 +1331,8 @@ TCP_STATES = frozenset(("CLOSED", "LISTEN", "SYN_SENT", "SYN_RCVD", "ESTABLISHED
 OWNER_SOCKET_SUFFIX = f"/Library/Application Support/{BUNDLE}/run/agent.sock"
 MAC_SAMPLE_ORDER = ("owner_status", "guard_output", "tcp_output", "collector_output",
                     "collector_recheck", "tcp_recheck", "guard_recheck", "owner_status_recheck")
+GUARD_DENIAL_REPLY = {"result": "error", "message": "Review helper denied"}
+GUARD_REFRESH_PREFIX = "Wi-Fi trial review guard refreshed for host PID "
 KEYCHAIN_OBSERVATION_FILE = "keychain-denial.json"
 KEYCHAIN_SOURCE = "installed_mac_native_host_static"
 KEYCHAIN_EVENT = "Wi-Fi trial host-static native Keychain read: AccessDenied"
@@ -1477,6 +1479,48 @@ def mac_event_anchor(record, previous, previous_digest, mac):
             "boot_session": record["boot_session"], "before": before, "after": after}
 
 
+def guard_outcome_binding(record):
+    return {"capture_id": record["capture_id"], "boot_session": record["boot_session"],
+            "host_process": {key: record[key] for key in ("pid", "process_start", "kernel_cdhash")}}
+
+
+def guard_refresh_window(record, previous):
+    helper = field(record, "helper_process")
+    require(previous is not None and previous["stage"] == "before_restart" and helper is not None,
+            "Missing initial Mac capture or probe helper for the guard refresh")
+    return (max(previous["capture_end_unix_us"], process_key(record)[1], process_key(helper)[1]),
+            record["capture_begin_unix_us"])
+
+
+def validate_guard_outcome(record, stage, previous, state):
+    if stage == "before_restart":
+        outcome = field(record, "guard_denial")
+    elif stage == "helper_enabled":
+        outcome = field(record, "guard_refresh")
+    else:
+        return
+    for key, value in guard_outcome_binding(record).items():
+        exact(outcome, key, value)
+    observed = positive(field(outcome, "observed_ns"), "guard outcome observation time")
+    first = record["collector_output"]["observed_ns"]
+    require(first < observed < record["collector_recheck"]["observed_ns"],
+            "Guard outcome was not collected between the installed Mac listener samples")
+    if stage == "before_restart":
+        require(state["helper"] is None, "A review helper was present during the denial probe")
+        begin = positive(field(outcome, "begin_ns"), "guard denial probe start")
+        require(first < begin < observed, "Guard denial request is outside the probe window")
+        probe_pid = positive(field(outcome, "probe_pid"), "same-UID guard probe PID")
+        require(probe_pid != record["pid"], "Guard denial probe belongs to the installed host")
+        exact(outcome, "reply", GUARD_DENIAL_REPLY)
+    else:
+        exact(outcome, "helper_process", state["helper"])
+        exact(outcome, "guard_channel", state["guard"])
+        exact(outcome, "outcome", "refreshed")
+        lower, upper = guard_refresh_window(record, previous)
+        event_us = positive(field(outcome, "event_unix_us"), "guard refresh event time")
+        require(lower < event_us < upper, "Native guard refresh is outside the probe helper window")
+
+
 def validate_mac_capture(record, stage, index, previous, previous_digest, mac):
     require("transition_error" not in record, "Mac collector retained a failed transition observation")
     exact(record, "collector_sequence", index + 1)
@@ -1506,6 +1550,7 @@ def validate_mac_capture(record, stage, index, previous, previous_digest, mac):
             "Retained Mac event anchor mismatch")
     require(anchor["event"] == MAC_EVENTS[stage], f"Observed {anchor['event']} for {stage}")
     require(field(record, "stage") == stage, f"Observed {anchor['event']} at {stage}, received a different stage")
+    validate_guard_outcome(record, stage, previous, anchor["after"])
     if stage == "claude_disabled":
         validate_listener_closure(record, previous, "Claude")
     return capture, anchor["after"]
@@ -2344,6 +2389,47 @@ def installed_mac_identity(app, mac, process, artifact):
             "bundle_signature_verified": True, "agent_signature_verified": True}
 
 
+def collect_guard_denial(sample):
+    require(sample["helper_process"] is None and not listeners_from_capture(sample["collector_output"], sample["pid"]),
+            "Stop the review helper and disable Wi-Fi before the guard denial probe")
+    begin = time.monotonic_ns()
+    reply = owner_socket_request(sample["pid"], b'{"w4_review":{"op":"guard"}}\n')
+    require(reply == GUARD_DENIAL_REPLY, "Installed host did not return the exact guard denial")
+    return {**guard_outcome_binding(sample), "reply": GUARD_DENIAL_REPLY, "probe_pid": os.getpid(),
+            "begin_ns": begin, "observed_ns": time.monotonic_ns()}
+
+
+def collect_guard_refresh(sample, previous, app):
+    lower, upper = guard_refresh_window(sample, previous)
+    require(lower < upper, "Missing probe helper window for native guard refresh")
+    helper = sample["helper_process"]
+    guard, _ = review_channel_from_capture(sample["guard_output"], sample["pid"], helper,
+                                           sample["owner_status"]["socket_path"])
+    require(guard is not None, "Probe helper has no installed guard channel")
+    predicate = f'eventType == "logEvent" AND eventMessage BEGINSWITH "{GUARD_REFRESH_PREFIX}"'
+    data = output("/usr/bin/log", "show", "--style", "json", "--no-pager", "--process", str(helper["pid"]),
+                  "--start", log_time(lower // 1_000_000), "--end", log_time(upper // 1_000_000 + 1),
+                  "--predicate", predicate)
+    observed_ns = time.monotonic_ns()
+    events = decode(data)
+    require(type(events) is list, "Invalid native guard refresh log output")
+    times = []
+    for event in events:
+        event_us = log_event_time(event)
+        if not lower < event_us < upper:
+            continue
+        exact(event, "eventType", "logEvent")
+        exact(event, "processID", helper["pid"])
+        exact(event, "processImagePath", str(app / "Contents/Helpers/w4-review-helper"))
+        require(uuid.UUID(field(event, "bootUUID")).hex == sample["boot_session"],
+                "Native guard refresh belongs to a different Mac boot")
+        exact(event, "eventMessage", f"{GUARD_REFRESH_PREFIX}{sample['pid']}")
+        times.append(event_us)
+    require(len(times) == 1, "Missing or ambiguous native guard refresh in the probe helper window")
+    return {**guard_outcome_binding(sample), "outcome": "refreshed", "helper_process": helper,
+            "guard_channel": guard, "event_unix_us": times[0], "observed_ns": observed_ns}
+
+
 def collect_keychain_observation(bind, previous, executable):
     lower, upper = keychain_event_window(bind, previous)
     start, end = (datetime.fromtimestamp(second, timezone.utc).strftime("%Y-%m-%d %H:%M:%S%z")
@@ -2442,7 +2528,11 @@ def collect_mac(args, manifest):
         sample["tcp_output"] = collect_tcp_sockets(pid)
         sample["collector_output"] = collect_tcp_sockets(pid, listeners_only=True)
         try:
-            if stage == "keychain_denied":
+            if stage == "before_restart":
+                sample["guard_denial"] = collect_guard_denial(sample)
+            elif stage == "helper_enabled":
+                sample["guard_refresh"] = collect_guard_refresh(sample, previous, app)
+            elif stage == "keychain_denied":
                 observation = collect_keychain_observation(sample, previous, executable)
             elif stage == "codex_disabled":
                 require(previous is not None and previous["stage"] == "codex_enabled",
@@ -3358,7 +3448,7 @@ def evidence_fixture(artifact, *, phone_candidate=None):
         sequence = MAC_CAPTURE_ORDER.index(name) + 1
         begin = pid * 100 + sequence * 2
         wall_begin = (begin + (20 if sequence >= 5 else 0)) if pid == 20 else 2100 + sequence * 20
-        if name == "keychain_denied":
+        if name in ("helper_enabled", "keychain_denied"):
             wall_begin += 1
         if name == "codex_disabled":
             wall_begin += 20
@@ -3379,7 +3469,7 @@ def evidence_fixture(artifact, *, phone_candidate=None):
         if name in ("claude_disabled", "codex_disabled"):
             owner["listener_closure"] = {"listener_generation": owner["owner_generation"] | {"revision": revision - 1},
                                          "closed_generation": owner["owner_generation"].copy()}
-        terminating = {"pid": 30, "process_start": 2005, "kernel_cdhash": mac["review_helper"]["cdhash"]}
+        terminating = {"pid": 30, "process_start": 2003, "kernel_cdhash": mac["review_helper"]["cdhash"]}
         next_helper = {"pid": 31, "process_start": 2007, "kernel_cdhash": mac["review_helper"]["cdhash"]}
         resumed = {"pid": 32, "process_start": 2250, "kernel_cdhash": mac["review_helper"]["cdhash"]}
         codex = {"pid": 33, "process_start": 2290, "kernel_cdhash": mac["review_helper"]["cdhash"]}
@@ -3430,6 +3520,15 @@ def evidence_fixture(artifact, *, phone_candidate=None):
         record = samples[name]
         record["event_anchor"] = mac_event_anchor(record, previous, None, mac)
         previous = record
+    initial = samples["before_restart"]
+    enabled = samples["helper_enabled"]
+    initial["guard_denial"] = {**guard_outcome_binding(initial), "reply": GUARD_DENIAL_REPLY.copy(),
+                               "probe_pid": 40, "begin_ns": initial["capture_begin_ns"] + 350,
+                               "observed_ns": initial["capture_begin_ns"] + 400}
+    enabled["guard_refresh"] = {**guard_outcome_binding(enabled), "outcome": "refreshed",
+                                 "helper_process": deepcopy(enabled["helper_process"]),
+                                 "guard_channel": enabled["event_anchor"]["after"]["guard"].copy(),
+                                 "event_unix_us": 2004, "observed_ns": enabled["capture_begin_ns"] + 400}
     journeys = [
         {"stage": name, "session_id": f"{i * 10 + 1:032x}", "runtime_id": f"{i * 10 + 2:032x}",
          "reconnected_session_id": f"{i * 10 + 1:032x}", "reconnected_runtime_id": f"{i * 10 + 2:032x}",
@@ -4222,6 +4321,75 @@ def fixture_grader_args(root, mac, manifest, report, phones, mac_samples, direct
 
 
 class TrialTests(unittest.TestCase):
+    def test_retained_guard_outcomes(self):
+        with tempfile.TemporaryDirectory(prefix="w4-retained-guard-") as scratch:
+            root = Path(scratch).resolve()
+            artifact = root / "mac.zip"
+            artifact.write_bytes(b"fixture Mac candidate")
+            manifest, report, observations = evidence_fixture(artifact)
+            initial, enabled = observations["services"][0], observations["binds"][0]
+            denial, refresh = initial["guard_denial"], enabled["guard_refresh"]
+            app = root / APP
+            native = {"eventType": "logEvent", "processID": refresh["helper_process"]["pid"],
+                      "processImagePath": str(app / "Contents/Helpers/w4-review-helper"),
+                      "bootUUID": str(uuid.UUID(enabled["boot_session"])),
+                      "eventMessage": GUARD_REFRESH_PREFIX + str(enabled["pid"]),
+                      "timestamp": "1970-01-01 00:00:00.002004+0000", "ignored": "private log data"}
+            with (patch(f"{__name__}.owner_socket_request", return_value=GUARD_DENIAL_REPLY) as request,
+                  patch.object(os, "getpid", return_value=denial["probe_pid"]),
+                  patch.object(time, "monotonic_ns", side_effect=[denial["begin_ns"], denial["observed_ns"]])):
+                self.assertEqual(collect_guard_denial(initial), denial)
+                request.assert_called_once_with(initial["pid"], b'{"w4_review":{"op":"guard"}}\n')
+            for reply in ({"op": "challenge"}, GUARD_DENIAL_REPLY | {"challenge": "unexpected"}):
+                with patch(f"{__name__}.owner_socket_request", return_value=reply):
+                    with self.assertRaisesRegex(Hold, "exact guard denial"):
+                        collect_guard_denial(initial)
+            with (patch(f"{__name__}.output", return_value=json.dumps([native]).encode()),
+                  patch.object(time, "monotonic_ns", return_value=refresh["observed_ns"])):
+                self.assertEqual(collect_guard_refresh(enabled, initial, app), refresh)
+            for events, reason in (
+                ([], "Missing or ambiguous native guard refresh"),
+                ([native, native], "Missing or ambiguous native guard refresh"),
+                ([native | {"eventMessage": GUARD_REFRESH_PREFIX + "999"}], "eventMessage mismatch"),
+                ([native | {"processID": initial["pid"]}], "processID mismatch"),
+                ([native | {"processImagePath": "/different/helper"}], "processImagePath mismatch"),
+                ([native | {"bootUUID": str(uuid.uuid4())}], "different Mac boot"),
+                ([native | {"timestamp": "1970-01-01 00:00:00.002003+0000"}], "Missing or ambiguous native guard refresh"),
+            ):
+                with (self.subTest(events=events),
+                      patch(f"{__name__}.output", return_value=json.dumps(events).encode()),
+                      self.assertRaisesRegex(Hold, reason)):
+                    collect_guard_refresh(enabled, initial, app)
+
+            def grade(samples, directory):
+                digest = retain_fixture_mac_captures(directory, samples)
+                validate_mac_samples(samples, manifest["mac"], report, directory, final_capture_digest=digest)
+
+            directory = root / "valid"
+            _, _, digest = retain_fixture_attachment_trial(directory, manifest, report, observations)
+            validate_mac_samples(observations, manifest["mac"], report, directory, final_capture_digest=digest)
+            for number, (group, field_name, replacement, reason) in enumerate((
+                ("services", "guard_denial", None, "Missing guard_denial"),
+                ("binds", "guard_refresh", None, "Missing guard_refresh"),
+                ("services", "guard_denial", refresh, "capture_id mismatch"),
+                ("binds", "guard_refresh", denial, "capture_id mismatch"),
+                ("services", "guard_denial", denial | {"boot_session": "c" * 32}, "boot_session mismatch"),
+                ("binds", "guard_refresh", refresh | {"host_process": {"pid": 21}}, "host_process mismatch"),
+                ("binds", "guard_refresh", refresh | {"helper_process": {"pid": 31}}, "helper_process mismatch"),
+                ("binds", "guard_refresh", refresh | {"guard_channel": {}}, "guard_channel mismatch"),
+                ("binds", "guard_refresh", refresh | {"event_unix_us": 2003}, "outside the probe helper window"),
+                ("services", "guard_denial", denial | {"begin_ns": 1}, "outside the probe window"),
+                ("binds", "guard_refresh", refresh | {"observed_ns": 1}, "between the installed Mac listener samples"),
+            )):
+                samples = deepcopy(observations)
+                record = samples[group][0]
+                if replacement is None:
+                    del record[field_name]
+                else:
+                    record[field_name] = replacement
+                with self.subTest(case=number), self.assertRaisesRegex(Hold, reason):
+                    grade(samples, root / f"guard-{number}")
+
     def test_retained_source_lifecycle_requires_authenticated_result(self):
         with tempfile.TemporaryDirectory(prefix="w4-retained-source-lifecycle-") as scratch:
             root = Path(scratch).resolve()
