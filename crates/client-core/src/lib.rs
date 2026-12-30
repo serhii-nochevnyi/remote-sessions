@@ -9,7 +9,7 @@ pub mod wifi {
             CONTROL_RENEW_INTERVAL, Channel, ControlGrant, InputDisposition, InventoryCursor,
             MAX_VIEW_OUTPUT_CHUNKS, ManagedProvider, ManagedSession, ManagedState, ManagedTarget,
             Message, ObserverEvent, ObserverMessage, ObserverScope, ObserverStatus, OrdinaryKey,
-            PinStatus, Role, TerminalAction, WireError,
+            PinStatus, Role, TerminalAction, TrialConnectionId, WireError,
         },
     };
     use serde::{Deserialize, Serialize};
@@ -1012,6 +1012,9 @@ pub mod wifi {
         let pairing = async {
             channel.send(Message::PhoneHello(pin)).await?;
             expect(&mut channel, Message::HostHello).await?;
+            if channel.trial_connection_id().is_some() {
+                return Err(WireError::Message);
+            }
             let fresh_pairing = match channel.next_pairing_message().await? {
                 Message::PairingPending if !pinned_only => {
                     compare_fingerprint(&mut channel, attempt_id, &updates, confirm, pin).await?;
@@ -1028,8 +1031,8 @@ pub mod wifi {
                 Message::HostHello if pin == PinStatus::PinnedMatch => false,
                 _ => return Err(WireError::Message),
             };
-            let observe_attachment =
-                phone_trust_observer(channel.connection_epoch(), host, pin, fresh_pairing);
+            let connection = channel.trial_connection_id().ok_or(WireError::Message)?;
+            let observe_attachment = phone_trust_observer(connection, host, pin, fresh_pairing);
             updates.send_replace(ConnectionState::Connected);
             run_observer(&mut channel, &writes, observer, observe_attachment).await?;
             Ok(ConnectionState::Reconnect)
@@ -1041,7 +1044,7 @@ pub mod wifi {
     }
 
     fn phone_trust_observer(
-        connection: [u8; 32],
+        connection: TrialConnectionId,
         host: [u8; 32],
         pin: PinStatus,
         fresh_pairing: bool,
@@ -1058,7 +1061,7 @@ pub mod wifi {
             // @security: Retain the authenticated public identity digest and pin decision from before pairing can write a pin.
             let mut digest = [0; 32];
             unsafe { CC_SHA256(host.as_ptr(), host.len() as u32, digest.as_mut_ptr()) };
-            let connection_id = encode_hex(connection);
+            let trial_connection_id = encode_hex(connection.bytes());
             let host_pin_sha256 = encode_hex(digest);
             let pin_status = match pin {
                 PinStatus::PinnedMatch => "pinned_match",
@@ -1073,12 +1076,12 @@ pub mod wifi {
                 let message = CString::new(format!(
                     concat!(
                         "Wi-Fi trial native phone trust ",
-                        "{{\"connection_id\":\"{}\",\"host_pin_sha256\":\"{}\",",
+                        "{{\"trial_connection_id\":\"{}\",\"host_pin_sha256\":\"{}\",",
                         "\"pin_status\":\"{}\",\"decision\":\"{}\",",
                         "\"session_id\":\"{}\",\"runtime_id\":\"{}\",",
                         "\"view_id\":\"{}\",\"attachment_epoch\":\"{}\"}}"
                     ),
-                    connection_id,
+                    trial_connection_id,
                     host_pin_sha256,
                     pin_status,
                     decision,
@@ -1568,7 +1571,7 @@ pub mod wifi {
             sleep(PAIRING_POLL).await;
             channel.send(Message::PhoneHello(pin)).await?;
             match channel.next_pairing_message().await? {
-                Message::HostHello => return Ok(()),
+                Message::HostHello if channel.trial_connection_id().is_none() => return Ok(()),
                 Message::PairingPending => {}
                 _ => return Err(WireError::Message),
             }
@@ -1733,6 +1736,13 @@ pub mod wifi {
 
         struct FixtureKeys;
 
+        fn fixture_trial_connection_id() -> TrialConnectionId {
+            TrialConnectionId::from_bytes([
+                1, 2, 3, 4, 5, 6, 0x47, 8, 0x89, 10, 11, 12, 13, 14, 15, 16,
+            ])
+            .unwrap()
+        }
+
         impl KeyStore for FixtureKeys {
             fn read(&self, slot: Slot) -> Result<Option<KeyValue>, KeyStoreError> {
                 Ok(match slot {
@@ -1797,7 +1807,9 @@ pub mod wifi {
                     .await
                     .unwrap();
                 host.send(Message::HostHello).await.unwrap();
-                host.send(Message::HostHello).await.unwrap();
+                host.send_authorized_hello(fixture_trial_connection_id())
+                    .await
+                    .unwrap();
                 host
             }
 
@@ -2039,7 +2051,9 @@ pub mod wifi {
                     .await
                     .unwrap();
                 host.send(Message::HostHello).await.unwrap();
-                host.send(Message::HostHello).await.unwrap();
+                host.send_authorized_hello(fixture_trial_connection_id())
+                    .await
+                    .unwrap();
                 for (request_cursor, next_cursor) in [(None, Some(cursor)), (Some(cursor), None)] {
                     assert_eq!(
                         host.next_observer_message().await,
@@ -2212,7 +2226,9 @@ pub mod wifi {
                     .await
                     .unwrap();
                 host.send(Message::HostHello).await.unwrap();
-                host.send(Message::HostHello).await.unwrap();
+                host.send_authorized_hello(fixture_trial_connection_id())
+                    .await
+                    .unwrap();
                 assert_eq!(
                     host.next_observer_message().await,
                     Ok(ObserverMessage::AttachObserver { target })
@@ -2805,6 +2821,46 @@ pub mod wifi {
                     .unwrap(),
                 ConnectionState::Reconnect
             );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn phone_requires_trial_connection_id_in_final_host_hello() {
+            for premature in [false, true] {
+                let host_identity =
+                    load_or_create_identity(&FixtureKeys, Slot::HostStatic).unwrap();
+                let phone_identity =
+                    load_or_create_identity(&FixtureKeys, Slot::PhoneStatic).unwrap();
+                let (phone_stream, host_stream) = duplex(256);
+                let host = tokio::spawn(async move {
+                    let mut host = Channel::handshake(host_stream, Role::Host, &host_identity)
+                        .await
+                        .unwrap();
+                    expect(&mut host, Message::PhoneHello(PinStatus::PinnedMatch))
+                        .await
+                        .unwrap();
+                    if premature {
+                        host.send_authorized_hello(fixture_trial_connection_id())
+                            .await
+                            .unwrap();
+                    } else {
+                        host.send(Message::HostHello).await.unwrap();
+                        host.send(Message::HostHello).await.unwrap();
+                    }
+                    assert_eq!(host.next_observer_message().await, Err(WireError::Closed));
+                });
+                let phone = PhoneConnection::start(AttemptId::reserve(), None, move |task| {
+                    drive(
+                        phone_stream,
+                        phone_identity,
+                        task,
+                        true,
+                        |_, _| async { Ok(PinStatus::PinnedMatch) },
+                        |_, _| async { unreachable!() },
+                    )
+                });
+                host.await.unwrap();
+                assert_eq!(phone.status(), ConnectionState::ProtocolRejected);
+            }
         }
 
         #[tokio::test(start_paused = true)]

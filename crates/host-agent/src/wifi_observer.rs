@@ -14,7 +14,7 @@ use anyhow::{Context, Result, ensure};
 use remote_sessions_protocol::wifi_wire::{
     Channel, InventoryCursor, MAX_INVENTORY_ROWS, MAX_OUTPUT_BYTES, MAX_VIEW_OUTPUT_CHUNKS,
     ManagedSession, ManagedTarget, ObserverEvent, ObserverMessage, ObserverScope, ObserverStatus,
-    WireError, check_frame_write_deadline,
+    TrialConnectionId, WireError, check_frame_write_deadline,
 };
 use std::{
     cell::Cell,
@@ -557,22 +557,16 @@ impl NativeAttachment {
     fn published(
         target: ManagedTarget,
         scope: ObserverScope,
-        connection: [u8; 32],
+        connection: TrialConnectionId,
         listener: Uuid,
         socket: AttachmentSocket,
     ) -> Self {
-        // @security: The connection ID is the Noise transcript hash. Exclude peer keys and payloads.
-        let connection_id = format!(
-            "{}{}",
-            Uuid::from_slice(&connection[..16]).unwrap().simple(),
-            Uuid::from_slice(&connection[16..]).unwrap().simple(),
-        );
         let attachment = Self(serde_json::json!({
             "session_id": Uuid::from_bytes(target.session_id).simple().to_string(),
             "runtime_id": Uuid::from_bytes(target.runtime_id).simple().to_string(),
             "view_id": Uuid::from_bytes(scope.view_id).simple().to_string(),
             "attachment_epoch": Uuid::from_bytes(scope.epoch).simple().to_string(),
-            "connection_id": connection_id,
+            "trial_connection_id": Uuid::from_bytes(connection.bytes()).simple().to_string(),
             "native_listener_generation": listener.simple().to_string(),
             "endpoint": socket.endpoint.to_string(),
             "socket_descriptor": socket.descriptor,
@@ -1230,7 +1224,7 @@ struct InitialReplyWrite {
 struct NativeAttachWrite {
     target: ManagedTarget,
     scope: ObserverScope,
-    connection: [u8; 32],
+    connection: TrialConnectionId,
     listener: Uuid,
     witness: Cell<Option<NativeAttachment>>,
 }
@@ -1505,6 +1499,8 @@ pub(super) enum ReadState {
 
 pub(super) async fn serve<S: PeerStream>(
     mut channel: Channel<PeerTransport<S>>,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    trial_connection: TrialConnectionId,
     probe: impl Fn() -> ReadState + Send + Sync + 'static,
     authority: Option<impl ObserverAuthority>,
     admission: impl Fn() -> RuntimeAdmission + Send,
@@ -1521,7 +1517,7 @@ pub(super) async fn serve<S: PeerStream>(
     let mut connection = Connection {
         peer: ControlPeer {
             key: *channel.peer_static(),
-            epoch: channel.connection_epoch(),
+            epoch: channel.control_epoch(),
         },
         retired,
         read_fence: Some(ReadFence {
@@ -1671,7 +1667,7 @@ pub(super) async fn serve<S: PeerStream>(
                             .map(|listener| NativeAttachWrite {
                                 target: *target,
                                 scope: *scope,
-                                connection: connection.peer.epoch,
+                                connection: trial_connection,
                                 listener,
                                 witness: Cell::new(None),
                             }),
@@ -2512,6 +2508,30 @@ pub(super) mod tests {
         prepare_fixture_pin(phone, pairing).await;
         phone.send(Message::PinStored).await.unwrap();
         assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
+    }
+
+    #[tokio::test]
+    async fn trial_connection_id_is_issued_after_approval_and_refreshed_on_reconnect() {
+        let pairing = Arc::new(Pairing::new(WifiPeerStore::memory()));
+        let host = Arc::new(
+            load_or_create_identity(&Identity(Slot::HostStatic, 1), Slot::HostStatic).unwrap(),
+        );
+        let (mut phone, served) = connect(&pairing, &host, None, PinStatus::NeedsHostPin).await;
+        assert!(phone.trial_connection_id().is_none());
+        prepare_fixture_pin(&mut phone, &pairing).await;
+        assert!(phone.trial_connection_id().is_none());
+        phone.send(Message::PinStored).await.unwrap();
+        assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
+        let first = phone.trial_connection_id().unwrap();
+        drop(phone);
+        assert_eq!(served.await.unwrap(), Err(WireError::Closed));
+
+        let (mut phone, served) = connect(&pairing, &host, None, PinStatus::PinnedMatch).await;
+        assert!(phone.trial_connection_id().is_none());
+        assert_eq!(phone.next_pairing_message().await, Ok(Message::HostHello));
+        assert_ne!(phone.trial_connection_id().unwrap(), first);
+        drop(phone);
+        assert_eq!(served.await.unwrap(), Err(WireError::Closed));
     }
 
     pub(crate) async fn prepare_fixture_pin(phone: &mut Channel<DuplexStream>, pairing: &Pairing) {
@@ -5259,6 +5279,7 @@ pub(super) mod tests {
                 let channel = Channel::handshake(stream, Role::Host, &host).await.unwrap();
                 let serve = serve(
                     channel,
+                    TrialConnectionId::from_bytes(Uuid::new_v4().into_bytes()).unwrap(),
                     probe,
                     Some(authority),
                     || RuntimeAdmission::Approved,
