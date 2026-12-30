@@ -6,7 +6,7 @@ use crate::{
         WriterCheckKind, WriterSubmissionProbe,
     },
     model::Response,
-    wifi_listener::ListenerControl,
+    wifi_listener::{ListenerControl, RuntimeAdmission},
 };
 use anyhow::{Result, ensure};
 use remote_sessions_protocol::wifi_wire::{
@@ -89,7 +89,7 @@ impl PeerAdmission<'_> {
     }
 
     fn probe_submission(&self, control: &ControlAuthority<'_>) -> Result<WriterSubmissionProbe> {
-        ensure!(control.runtime_admitted(), "Wi-Fi listener is unavailable");
+        ensure!(control.review_admitted(), "Wi-Fi listener is unavailable");
         let probe = match self.read_fence.map(|fence| (fence.probe)()) {
             Some(ReadState::Closed) => anyhow::bail!("Wi-Fi peer closed"),
             Some(ReadState::Data) => WriterSubmissionProbe::FenceRead,
@@ -128,12 +128,13 @@ impl<'a> ControlAuthority<'a> {
         }
     }
 
-    fn runtime_admitted(&self) -> bool {
+    fn review_admitted(&self) -> bool {
+        let review = self.listener.listening.review_state(Ordering::Acquire);
         #[cfg(test)]
         if self.catalog.is_none() {
-            return self.listener.listening.load(Ordering::Acquire);
+            return review != RuntimeAdmission::Closed;
         }
-        self.listener.runtime_live()
+        review == RuntimeAdmission::Approved
     }
 
     async fn permit(
@@ -309,6 +310,14 @@ impl View {
                     }),
                     probe_submission: Box::new(move || admission.probe_submission(control)),
                     producer: &self.grid.producer,
+                    listener: control.listener,
+                    #[cfg(test)]
+                    before_producer_lock: Box::new(|| {
+                        let before = self.grid.before_writer_lock.lock().unwrap().take();
+                        if let Some(before) = before {
+                            before();
+                        }
+                    }),
                 })
             })
         }

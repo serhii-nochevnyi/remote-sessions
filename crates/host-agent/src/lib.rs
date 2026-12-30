@@ -269,9 +269,37 @@ mod w4_review_gate {
         }
 
         pub(crate) fn activate(gate: &Gate, id: Uuid, now: Instant) {
-            gate.connect(id, Arc::new(|| Some([1; 8]))).unwrap();
+            activate_with_verification(gate, id, now, || {});
+        }
+
+        pub(crate) fn activate_with_verification(
+            gate: &Gate,
+            id: Uuid,
+            now: Instant,
+            before_verify: impl Fn() + Send + Sync + 'static,
+        ) {
+            gate.connect(
+                id,
+                Arc::new(move || {
+                    before_verify();
+                    Some([1; 8])
+                }),
+            )
+            .unwrap();
             let challenge = gate.challenge(id, now, || [3; 32]).unwrap();
             gate.admit(id, now, challenge).unwrap();
+        }
+
+        pub(crate) fn expire_active_fixture(gate: &Gate) {
+            let mut state = gate.state.lock().unwrap();
+            state
+                .connection
+                .as_mut()
+                .unwrap()
+                .active
+                .as_mut()
+                .unwrap()
+                .0 = Instant::now();
         }
 
         #[tokio::test]

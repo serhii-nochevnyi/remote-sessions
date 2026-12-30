@@ -628,9 +628,13 @@ impl<P: Platform> Supervisor<P> {
                 return None;
             }
             // @invariant: Serialize the final bind and publication with loss of priority Disable.
-            let _ingress = self.disable_ingress.live()?;
-            match control.bind_if_current(now, || self.platform.bind(interface)) {
-                Some(Ok((listener, endpoint)))
+            let mut ingress = None;
+            match control.bind_if_current(now, || {
+                ingress = self.disable_ingress.live();
+                ingress.as_ref()?;
+                Some(self.platform.bind(interface))
+            }) {
+                Some(Some(Ok((listener, endpoint))))
                     if *endpoint.ip() == selection.address && endpoint.port() != 0 =>
                 {
                     let control = Arc::new(control);
@@ -648,6 +652,7 @@ impl<P: Platform> Supervisor<P> {
                     self.disabled_listener = None;
                     self.issue = None;
                 }
+                Some(None) => return None,
                 None => request_issue = Some(WifiListenerIssue::PairingUnavailable),
                 _ => self.issue = Some(WifiListenerIssue::BindFailed),
             }
@@ -1148,12 +1153,25 @@ pub(super) struct ListenerAdmission {
     disable_ingress: Arc<DisableIngress>,
 }
 
+pub(crate) struct RuntimeSubmission<'a> {
+    _ingress: MutexGuard<'a, DisableIngressState>,
+}
+
 impl ListenerAdmission {
     pub(super) fn load(&self, ordering: Ordering) -> bool {
         self.state(ordering) != RuntimeAdmission::Closed
     }
 
     fn state(&self, ordering: Ordering) -> RuntimeAdmission {
+        let review = self.review_state(ordering);
+        if review != RuntimeAdmission::Closed && self.runtime_submission().is_some() {
+            review
+        } else {
+            RuntimeAdmission::Closed
+        }
+    }
+
+    pub(super) fn review_state(&self, ordering: Ordering) -> RuntimeAdmission {
         if !self.enabled.load(ordering) || self.disable_ingress.live().is_none() {
             return RuntimeAdmission::Closed;
         }
@@ -1169,6 +1187,19 @@ impl ListenerAdmission {
         } else {
             RuntimeAdmission::ReviewHold
         }
+    }
+
+    pub(crate) fn runtime_submission(&self) -> Option<RuntimeSubmission<'_>> {
+        let ingress = self.disable_ingress.live()?;
+        if !self.enabled.load(Ordering::Acquire)
+            || self
+                .review
+                .as_ref()
+                .is_some_and(|(gate, retirements)| gate.retirements() != *retirements)
+        {
+            return None;
+        }
+        Some(RuntimeSubmission { _ingress: ingress })
     }
 }
 
@@ -2783,6 +2814,99 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn w4_owner_disable_ingress_terminal_failure() {
         exercise_disable_ingress_loss(DisableIngressLoss::AcceptFailure).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn w4_runtime_admission_observes_disable_ingress_loss_during_review() {
+        use crate::{
+            AgentLock, WIFI_DISABLE_SOCKET,
+            model::{Request, Response},
+            request,
+            w4_review_gate::tests::{activate_with_verification, fixture_gate},
+            wifi_owner_request,
+            wifi_pairing::tests::CatalogFixture,
+        };
+        use std::{fs, os::unix::fs::PermissionsExt, sync::mpsc as fixture_channel};
+        use tokio::{task::LocalSet, time::timeout};
+
+        timeout(
+            Duration::from_secs(8),
+            LocalSet::new().run_until(async {
+                let run = tempfile::tempdir_in("/tmp").unwrap();
+                let directory = run.path().canonicalize().unwrap();
+                fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+                let guard = Arc::new(AgentLock::acquire(&directory).unwrap());
+                let (fail, failed) = oneshot::channel();
+                *guard.wifi_disable_accept_failure.lock().unwrap() = Some(failed);
+                let catalog = CatalogFixture::new().await;
+                let fixture = OwnerIpcFixture::start(&directory, guard, &catalog).await;
+                let initial = wifi_owner_request(&directory, WifiOwnerRequest::Status {}, None)
+                    .await
+                    .unwrap();
+                let enable = fixture.enable(initial.owner_generation);
+                assert!(
+                    wifi_owner_request(&directory, enable.wifi_owner, enable.owner_generation)
+                        .await
+                        .unwrap()
+                        .endpoint
+                        .is_some()
+                );
+
+                let gate = fixture_gate();
+                let (verifying, verification_started) = oneshot::channel();
+                let before_verify = Arc::new(Mutex::new(
+                    None::<(oneshot::Sender<()>, fixture_channel::Receiver<()>)>,
+                ));
+                let (resume, resumed) = fixture_channel::channel();
+                activate_with_verification(&gate, Uuid::new_v4(), Instant::now(), {
+                    let before_verify = before_verify.clone();
+                    move || {
+                        if let Some((verifying, resumed)) = before_verify.lock().unwrap().take() {
+                            verifying.send(()).unwrap();
+                            resumed.recv_timeout(Duration::from_secs(5)).unwrap();
+                        }
+                    }
+                });
+                let control = ListenerControl::for_enable(
+                    Some(gate),
+                    0,
+                    0,
+                    fixture.handle.disable_ingress.clone(),
+                );
+                assert!(control.runtime_live());
+                *before_verify.lock().unwrap() = Some((verifying, resumed));
+                let admission = tokio::task::spawn_blocking(move || control.admission());
+                verification_started.await.unwrap();
+
+                let revision = fixture.handle.disable_revision();
+                fail.send(()).unwrap();
+                while directory.join(WIFI_DISABLE_SOCKET).exists() {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(fixture.handle.disable_revision(), revision + 1);
+                assert!(matches!(
+                    request(&directory, &Request::Health {}).await.unwrap(),
+                    Response::Health {
+                        remote_execution_enabled: false,
+                        ..
+                    }
+                ));
+
+                resume.send(()).unwrap();
+                assert!(admission.await.unwrap() == RuntimeAdmission::Closed);
+                let status = wifi_owner_request(&directory, WifiOwnerRequest::Status {}, None)
+                    .await
+                    .unwrap();
+                assert_eq!(status.endpoint, None);
+                assert_eq!(status.issue, Some(WifiListenerIssue::ListenerFailed));
+                assert_eq!(fixture.observations.borrow().closes, ["listener"]);
+                fixture.server.abort();
+                assert!(fixture.server.await.unwrap_err().is_cancelled());
+            }),
+        )
+        .await
+        .expect("Disable ingress retirement blocked during review verification");
     }
 
     #[cfg(target_os = "macos")]
