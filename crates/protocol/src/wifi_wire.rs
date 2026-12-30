@@ -54,6 +54,23 @@ impl From<io::Error> for WireError {
     }
 }
 
+#[derive(Debug)]
+pub struct CancelFrameBeforeWrite;
+
+impl std::fmt::Display for CancelFrameBeforeWrite {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("frame cancelled before transmission")
+    }
+}
+
+impl std::error::Error for CancelFrameBeforeWrite {}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameWriteOutcome {
+    Sent,
+    Cancelled,
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Role {
     Phone,
@@ -843,18 +860,41 @@ async fn read_frame(
     read_rest(stream, first, min, max).await
 }
 
-async fn write_frame(
+async fn write_frame<B: AsRef<[u8]>>(
     stream: &mut (impl AsyncWrite + Unpin),
-    frame: &[u8],
+    length: usize,
     min: usize,
     max: usize,
     deadline: Instant,
-) -> Result<(), WireError> {
-    check_length(frame.len(), min, max)?;
+    frame: impl FnOnce() -> Result<B, WireError>,
+) -> Result<FrameWriteOutcome, WireError> {
+    check_length(length, min, max)?;
     let deadline = deadline.min(Instant::now() + FRAME_TIMEOUT);
-    let header = (frame.len() as u16).to_be_bytes();
+    let header = (length as u16).to_be_bytes();
     finish_before(deadline, async {
-        for mut remaining in [header.as_slice(), frame] {
+        let written = poll_io_before(deadline, |cx| {
+            Pin::new(&mut *stream)
+                .poll_write(cx, &header)
+                .map(|result| match result {
+                    Err(error)
+                        if error
+                            .get_ref()
+                            .is_some_and(|source| source.is::<CancelFrameBeforeWrite>()) =>
+                    {
+                        Ok(None)
+                    }
+                    result => result.map(Some),
+                })
+        })
+        .await?;
+        let Some(written) = written else {
+            return Ok(FrameWriteOutcome::Cancelled);
+        };
+        if written == 0 {
+            return Err(WireError::Io);
+        }
+        let frame = frame()?;
+        for mut remaining in [&header[written..], frame.as_ref()] {
             while !remaining.is_empty() {
                 let written = poll_io_before(deadline, |cx| {
                     Pin::new(&mut *stream).poll_write(cx, remaining)
@@ -866,7 +906,8 @@ async fn write_frame(
                 remaining = &remaining[written..];
             }
         }
-        poll_io_before(deadline, |cx| Pin::new(&mut *stream).poll_flush(cx)).await
+        poll_io_before(deadline, |cx| Pin::new(&mut *stream).poll_flush(cx)).await?;
+        Ok(FrameWriteOutcome::Sent)
     })
     .await
 }
@@ -919,7 +960,19 @@ async fn write_handshake(
     let length = state
         .write_message(&[], &mut frame)
         .map_err(|_| WireError::Noise)?;
-    write_frame(stream, &frame[..length], 1, MAX_HANDSHAKE, deadline).await
+    require_frame_sent(
+        write_frame(stream, length, 1, MAX_HANDSHAKE, deadline, || {
+            Ok(&frame[..length])
+        })
+        .await?,
+    )
+}
+
+fn require_frame_sent(outcome: FrameWriteOutcome) -> Result<(), WireError> {
+    match outcome {
+        FrameWriteOutcome::Sent => Ok(()),
+        FrameWriteOutcome::Cancelled => Err(WireError::Io),
+    }
 }
 
 pub struct Channel<S> {
@@ -1033,7 +1086,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
         let stream = self.stream.as_mut().ok_or(WireError::Closed)?;
         let result = finish_before(deadline, async {
             let frame = seal(&mut self.codec)?;
-            write_frame(stream, &frame, TAG_BYTES, MAX_CIPHERTEXT, deadline).await
+            require_frame_sent(
+                write_frame(
+                    stream,
+                    frame.len(),
+                    TAG_BYTES,
+                    MAX_CIPHERTEXT,
+                    deadline,
+                    || Ok(frame),
+                )
+                .await?,
+            )
         })
         .await;
         if result == Err(WireError::Timeout) {
@@ -1094,10 +1157,42 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
         message: ObserverMessage,
         deadline: Instant,
     ) -> Result<(), WireError> {
+        let outcome = self.send_observer_frame(message, deadline).await?;
+        if outcome == FrameWriteOutcome::Cancelled {
+            self.stream = None;
+        }
+        require_frame_sent(outcome)
+    }
+
+    pub async fn send_observer_cancellable(
+        &mut self,
+        message: ObserverMessage,
+    ) -> Result<FrameWriteOutcome, WireError> {
+        self.send_observer_frame(message, self.observer_deadline())
+            .await
+    }
+
+    async fn send_observer_frame(
+        &mut self,
+        message: ObserverMessage,
+        deadline: Instant,
+    ) -> Result<FrameWriteOutcome, WireError> {
         let plain = message.encode(self.codec.role)?;
         let deadline = deadline.min(self.observer_deadline());
-        self.send_encrypted(deadline, |codec| codec.encrypt(&plain))
-            .await
+        let stream = self.stream.as_mut().ok_or(WireError::Closed)?;
+        let result = write_frame(
+            stream,
+            plain.len() + TAG_BYTES,
+            TAG_BYTES,
+            MAX_CIPHERTEXT,
+            deadline,
+            || self.codec.encrypt(&plain),
+        )
+        .await;
+        if result.is_err() {
+            self.stream = None;
+        }
+        result
     }
 
     async fn send_active(&mut self, plain: &[u8]) -> Result<(), WireError> {
