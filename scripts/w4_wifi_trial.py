@@ -1156,6 +1156,14 @@ def retained_release_authority():
     return authority
 
 
+def release_staging_directory(path):
+    require(path.is_absolute() and path.resolve(strict=True) == path,
+            "Use a canonical absolute release staging directory")
+    for ancestor in reversed(path.parents):
+        retained_entry(ancestor, directory=True)
+    return private_directory(path)
+
+
 def authorize_live_review(authority, settings):
     kit = authority.parent
     result = subprocess.run([authority], input=json.dumps(settings).encode(), cwd=kit,
@@ -1177,7 +1185,7 @@ def stage_release(args):
     expected_ledger_digest = hexadecimal(args.expected_build_number_ledger_sha256, 32,
                                          "release-authorized build number ledger SHA-256").hex()
     positive(args.reviewer_id, "authorized independent reviewer user ID")
-    staging = private_directory(args.staging_dir)
+    staging = release_staging_directory(args.staging_dir)
     ledger = home_directory() / BUILD_NUMBER_LEDGER
     worktree = args.release_worktree.resolve(strict=True)
     require(staging != worktree and worktree not in staging.parents,
@@ -6292,6 +6300,93 @@ class TrialTests(unittest.TestCase):
                 allocator.assert_called_once()
                 self.assertFalse(output_paths)
 
+    @unittest.skipUnless(sys.platform == "darwin" and os.geteuid() != 0,
+                         "staging custody fixture requires an unprivileged Mac process")
+    def test_release_staging_path_custody(self):
+        with tempfile.TemporaryDirectory(prefix="w4-staging-custody-") as temporary:
+            root = Path(temporary).resolve()
+            parent = root / "administrator"
+            parent.mkdir(mode=0o755)
+            staging = parent / "release"
+            staging.mkdir(mode=0o700)
+            alias = root / "alias"
+            alias.symlink_to(parent, target_is_directory=True)
+            linked_stage = parent / "linked-release"
+            linked_stage.symlink_to(staging, target_is_directory=True)
+            args = argparse.Namespace(
+                staging_dir=staging, team="TEAMID0001", reviewer_id=123,
+                expected_verifier_install_sha256="0" * 64, expected_build_number_ledger_sha256="0" * 64,
+            )
+            native_lstat = Path.lstat
+            native_entry = retained_entry
+            checked = []
+
+            def provisioned_lstat(path, *args, **kwargs):
+                metadata = native_lstat(path, *args, **kwargs)
+                if path not in staging.parents:
+                    return metadata
+                values = list(metadata)
+                values[stat.ST_UID] = os.geteuid() if case == "user-owned ancestor" and path == parent else 0
+                values[stat.ST_MODE] = stat.S_IFDIR | 0o755
+                if path == parent:
+                    if case == "group-writable ancestor":
+                        values[stat.ST_MODE] |= 0o020
+                    elif case == "other-writable ancestor":
+                        values[stat.ST_MODE] |= 0o002
+                    elif case == "non-directory ancestor":
+                        values[stat.ST_MODE] = stat.S_IFREG | 0o644
+                return os.stat_result(values)
+
+            def check_entry(path, **kwargs):
+                checked.append(path)
+                self.assertEqual(kwargs, {"directory": True})
+                if path == parent and case in ("ancestor ACL", "unreadable ancestor ACL"):
+                    lib = Mock()
+                    lib.acl_get_link_np.return_value = 1 if case == "ancestor ACL" else None
+                    with (patch(f"{__name__}.ctypes.CDLL", return_value=lib),
+                          patch(f"{__name__}.ctypes.get_errno", return_value=errno.EACCES)):
+                        return native_entry(path, **kwargs)
+                return native_entry(path, **kwargs)
+
+            cases = (
+                ("healthy", staging, None),
+                ("relative", Path("release"), "canonical absolute"),
+                ("noncanonical", parent / ".." / parent.name / staging.name, "canonical absolute"),
+                ("symlink ancestor", alias / staging.name, "canonical absolute"),
+                ("symlink staging", linked_stage, "canonical absolute"),
+                ("user-owned ancestor", staging, "administrator-owned"),
+                ("group-writable ancestor", staging, "administrator-owned"),
+                ("other-writable ancestor", staging, "administrator-owned"),
+                ("non-directory ancestor", staging, "administrator-owned"),
+                ("ancestor ACL", staging, "Extended ACL"),
+                ("unreadable ancestor ACL", staging, "Could not inspect"),
+                ("nonprivate staging", staging, "private 0700"),
+            )
+            for case, path, error in cases:
+                checked.clear()
+                staging.chmod(0o755 if case == "nonprivate staging" else 0o700)
+                effects = {name: Mock(name=name) for name in (
+                    "retained_release_tools", "live_source", "reserve_build_number", "build_swift",
+                    "candidate_signer", "sign_mac_release", "run", "output",
+                )}
+                with (self.subTest(case=case), patch.object(Path, "lstat", provisioned_lstat),
+                      patch(f"{__name__}.retained_entry", side_effect=check_entry),
+                      patch(f"{__name__}.retained_release_authority", return_value=RELEASE_KIT / "w4-release-authority"),
+                      patch.multiple(sys.modules[__name__], **effects)):
+                    if error is None:
+                        self.assertEqual(release_staging_directory(path), staging)
+                        self.assertEqual(checked, list(reversed(staging.parents)))
+                    else:
+                        args.staging_dir = path
+                        with self.assertRaisesRegex(Hold, error):
+                            stage_release(args)
+                        if error == "canonical absolute":
+                            self.assertFalse(checked)
+                        else:
+                            self.assertIn(parent, checked)
+                    for effect in effects.values():
+                        effect.assert_not_called()
+
     @unittest.skipUnless(hasattr(os, "chflags"), "release input protection uses macOS file flags")
     def test_release_source_snapshot_custody(self):
         archive = source_archive_fixture(helper_source=(ROOT / "scripts/w4_review_helper.swift").read_bytes())
@@ -6626,6 +6721,7 @@ class TrialTests(unittest.TestCase):
                       patch.object(subprocess, "run", side_effect=release_process),
                       patch.multiple(sys.modules[__name__], home_directory=lambda: root,
                                      retained_release_authority=lambda: kit / "w4-release-authority",
+                                     retained_entry=lambda *_args, **_kwargs: None,
                                      retained_release_tools=lambda *_: tool_digests,
                                      live_source=lambda *_: (source, root / "graph", archive, "5" * 40),
                                      validated_w3=lambda *_: w3, git=lambda *_: w3["tree"].encode(),

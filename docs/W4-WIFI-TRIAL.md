@@ -105,22 +105,33 @@ When an installation environment needs a new IPA, stage on the original allocato
 
 ### Stage the signed candidate
 
+Have an administrator provision a dedicated staging parent at `/Library/RemoteSessionsW4Staging` and a release-account-owned private `0700` staging directory directly beneath it. Every ancestor from `/` through that parent must be a real administrator-owned directory (owner UID `0`), with no group or other write bits and no extended ACL. The parent must remain under administrator custody throughout compilation and signing. A private directory under the release account's home or a temporary directory does not satisfy this ancestry contract. Run these provisioning commands from the release account using `sudo` so the final directory gets that account's ownership.
+
+~~~sh
+W4_STAGE_PARENT=/Library/RemoteSessionsW4Staging
+sudo /usr/bin/install -d -o root -g wheel -m 0755 "$W4_STAGE_PARENT"
+sudo /bin/chmod -N "$W4_STAGE_PARENT"
+sudo /usr/bin/install -d -o "$(id -u)" -g "$(id -g)" -m 0700 "$W4_STAGE_PARENT/release"
+W4_STAGE="$W4_STAGE_PARENT/release"
+~~~
+
+Use the canonical absolute path for `W4_STAGE`, without symlinks or `..` components. The stager checks every ancestor with the same administrator ownership, mode, real-directory and ACL rules as the release kit, then checks the release account's ownership and `0700` mode on the staging directory. It rejects untrusted ancestry before reserving an iPhone build number or invoking any compiler or signer. Keep this dedicated directory for one active staging run at a time.
+
 ~~~sh
 umask 077
 W4_EVIDENCE=$(mktemp -d "${TMPDIR%/}/w4-evidence.XXXXXXXX")
 /bin/ls -ldeOn / /Library "$W4_RELEASE_KIT" "$W4_RELEASE_KIT/scripts" \
   "$W4_RELEASE_KIT/scripts/w4_wifi_trial.py" "$W4_RELEASE_KIT/scripts/build_installed_mac.py" \
-  "$W4_RELEASE_KIT/w4-release-authority" /usr /usr/local /usr/local/bin \
+  "$W4_RELEASE_KIT/w4-release-authority" "$W4_STAGE_PARENT" "$W4_STAGE" /usr /usr/local /usr/local/bin \
   /usr/local/bin/node /usr/local/bin/gh > "$W4_EVIDENCE/staging-tool-custody.txt" 2>&1
 /bin/ls -lReOn "$W4_RELEASE_KIT/W4Verifier" >> "$W4_EVIDENCE/staging-tool-custody.txt" 2>&1
 ~~~
 
-Before launching the stager, inspect the saved listing. Each directory and tool entry must have owner UID `0`, no group or other write bit, and no extended ACL. The path components must be real directories. The scripts and executables must be regular files with one hard link. A symlink or an unreadable entry is HOLD. Keep the checkout and its Git metadata under the release account's control. The stager checks the kit's verifier tree against the pinned file digests and verifies the signatures and arm64 system-only library dependencies of the installed `node` and `gh` copies. It checks that Node is version 24.
+Before launching the stager, inspect the saved listing. Each ancestor directory and tool entry must have owner UID `0`, no group or other write bit, and no extended ACL. The staging directory itself must be owned by the release account with mode `0700`. The path components must be real directories. The scripts and executables must be regular files with one hard link. A symlink or an unreadable entry is HOLD. Keep the checkout and its Git metadata under the release account's control. The stager checks the kit's verifier tree against the pinned file digests and verifies the signatures and arm64 system-only library dependencies of the installed `node` and `gh` copies. It checks that Node is version 24.
 
 Set `W4_RELEASE_WORKTREE` to the absolute path of the clean candidate checkout. Use absolute paths for the retained W3 report and build record. Run the stager from outside the candidate checkout as the unprivileged release account.
 
 ~~~sh
-W4_STAGE=$(mktemp -d "${TMPDIR%/}/w4-stage.XXXXXXXX")
 (
   cd "$W4_STAGE" || exit
   "$W4_RELEASE_PYTHON" -I -S "$W4_RELEASE_KIT/scripts/w4_wifi_trial.py" --stage \
@@ -135,7 +146,7 @@ W4_STAGE=$(mktemp -d "${TMPDIR%/}/w4-stage.XXXXXXXX")
 
 Before extracting the archive or compiling and running candidate preflight, the stager invokes the administrator-installed verifier. The verifier checks the custody and identity of its own installation and tool tree, then authenticates the live open PR, base and head refs and commits, tree, archive digest, sealed review path and digest, and exact independent GitHub approval. It passes the resulting authorization directly to the release stager over the subprocess output pipe. Candidate preflight gets a private copy of the verifier tools and must agree with the sealed review in the authorization. Every external recheck runs the tools in the administrator-owned kit.
 
-The stager verifies the authorized archive SHA-256 before extracting into private scratch. Candidate preflight, the Swift signer and helper, and both platform builds consume that extraction. The Swift settings and Mac host review stamp carry the same reviewed archive digest. Use a staging volume that supports macOS immutable file flags. The stager protects the retained archive, source and verified preflight tools with those flags and checks their filesystem identities before and after the commands that consume them. It repeats source and live authorization checks before signing and publication. Keep the staging path, the approved toolchain and the signing setup under release account custody throughout staging.
+The stager verifies the authorized archive digest before extracting into private scratch. Candidate preflight, the Swift signer and helper, and both platform builds consume that extraction. The Swift settings and Mac host review stamp carry the same reviewed archive digest. Use a staging volume that supports macOS immutable file flags. The stager protects the retained scratch directory, archive, source and verified preflight tools with those flags and checks their filesystem identities before and after the commands that consume them. Together with the administrator-owned ancestry, the protected scratch directory preserves source pathname custody while the compiler runs. It repeats source and live authorization checks before signing and publication. Keep the staging directory under release account custody, its ancestors under administrator custody, and the approved toolchain and signing setup under release account custody throughout staging.
 
 The stager seals both npm workspace dependency directories immediately after the locked installation, then builds and seals the shared frontend assets. It verifies those inputs through Mac bundling and iPhone generation, compilation, signing and publication. The Mac build also seals its generated resource map and staged resources. For iPhone staging, the stager derives the Tauri configuration with the reserved build number and authorized development team, then generates and seals the Xcode project. It compiles the arm64 Rust library with the Cargo lockfile and prepares a separate signing project with that library and the reviewed iPhone plist settings. A macOS sandbox denies Xcode writes to the input tree during archiving and export and denies the export command writes to the verified Xcode archive and export options. Cargo outputs, Xcode derived data, the archive and the exported IPA use sibling scratch paths. The original archive is retained byte for byte. Generated inputs and build outputs stay out of version control.
 
