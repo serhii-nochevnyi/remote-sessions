@@ -1046,7 +1046,7 @@ def phone_signing_project(generated, project, info_override, version, inputs):
     matches = list(re.finditer(phase, config))
     require(len(matches) == 1 and "ios xcode-script" in matches[0][2], "Unexpected generated iOS Rust build phase")
     require("libapp.a" in config, "Unexpected generated iOS static library reference")
-    command = '/usr/bin/test -s "$SRCROOT/Externals/arm64/release/libapp.a"'
+    command = '/bin/test -s "$SRCROOT/Externals/arm64/release/libapp.a"'
     project_file.write_text(re.sub(phase, lambda match: match[1] + json.dumps(command) + ";", config), encoding="utf-8")
 
     info_path = project / scheme / "Info.plist"
@@ -6604,7 +6604,9 @@ class TrialTests(unittest.TestCase):
                         self.assertIn(f'(deny file-write* (subpath "{extracted}"))', argv[2])
                         info = cwd / "phone_iOS/Info.plist"
                         project_file = cwd / "phone.xcodeproj/project.pbxproj"
-                        self.assertIn("/usr/bin/test", project_file.read_text(encoding="utf-8"))
+                        phase_command = '/bin/test -s "$SRCROOT/Externals/arm64/release/libapp.a"'
+                        self.assertIn(f"shellScript = {json.dumps(phase_command)};",
+                                      project_file.read_text(encoding="utf-8"))
                         self.assertEqual(plistlib.loads(info.read_bytes())["CFBundleVersion"], version)
                         staged_library = cwd / "Externals/arm64/release/libapp.a"
                         cargo_library = (Path(env["CARGO_TARGET_DIR"])
