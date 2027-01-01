@@ -6604,7 +6604,9 @@ class TrialTests(unittest.TestCase):
                         self.assertIn(f'(deny file-write* (subpath "{extracted}"))', argv[2])
                         info = cwd / "phone_iOS/Info.plist"
                         project_file = cwd / "phone.xcodeproj/project.pbxproj"
-                        self.assertIn("/bin/test", project_file.read_text(encoding="utf-8"))
+                        phase_command = '/bin/test -s "$SRCROOT/Externals/arm64/release/libapp.a"'
+                        self.assertIn(f"shellScript = {json.dumps(phase_command)};",
+                                      project_file.read_text(encoding="utf-8"))
                         self.assertEqual(plistlib.loads(info.read_bytes())["CFBundleVersion"], version)
                         staged_library = cwd / "Externals/arm64/release/libapp.a"
                         cargo_library = (Path(env["CARGO_TARGET_DIR"])
