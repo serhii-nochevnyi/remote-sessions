@@ -6325,7 +6325,6 @@ class TrialTests(unittest.TestCase):
                 metadata = native_lstat(path, *args, **kwargs)
                 if path not in staging.parents:
                     return metadata
-                # Model administrator provisioning without changing ownership on the host.
                 values = list(metadata)
                 values[stat.ST_UID] = os.geteuid() if case == "user-owned ancestor" and path == parent else 0
                 values[stat.ST_MODE] = stat.S_IFDIR | 0o755
