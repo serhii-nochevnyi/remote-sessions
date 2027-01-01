@@ -2672,7 +2672,7 @@ async fn w1_resize_reconciliation_waits_for_a_fresh_identity_bracketed_sample() 
     let f = Fixture::new();
     let before = f.engine.scoped_geometry(&f.terminal).await.unwrap();
     fs::write(f.temp.path().join("grid"), "115 35\n").unwrap();
-    assert!(f.engine.sample_provider(&before).await.is_err());
+    assert!(f.engine.sample_provider(&before).await.1.is_err());
 
     let set_grid = |size: TerminalSize| {
         let winsize = libc::winsize {

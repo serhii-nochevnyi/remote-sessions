@@ -32,3 +32,6 @@ mod tests {
         assert_eq!(serde_json::to_value(scaffold_status()).unwrap(), fixture);
     }
 }
+
+pub mod wifi_keystore;
+pub mod wifi_wire;

@@ -16,6 +16,10 @@ import { localClient, runtimeTitle, TerminalDelivery, validSessionTitle, workspa
 import type { CreateStatus, DesktopSessionHistoryRow, Inventory, LocalCreate, ProviderReadiness, RuntimeInfo, SessionHistoryRow, StopIdentity } from "./local-client";
 import { historyStopPresentation, localDiagnostics, matchesStopHistory, recoveryActions } from "./local-product.ts";
 import type { LocalServiceStatus, StopClaim } from "./local-product.ts";
+import { WifiOwner } from "./WifiOwner";
+import { WifiPhone } from "./WifiPhone";
+import { wifiPhoneClient } from "./wifi-client.ts";
+import type { WifiPhoneStatus } from "./wifi-client.ts";
 import "./App.css";
 
 const serviceIssues = {
@@ -236,6 +240,29 @@ function PanelTerminal(props: Omit<ComponentProps<typeof TerminalView>, "deliver
 }
 
 export default function App() {
+  return isTauri() && navigator.userAgent.includes("iPhone") ? <PhoneProduct /> : <LocalApp />;
+}
+
+function PhoneProduct() {
+  const [status, setStatus] = useState<WifiPhoneStatus | null | undefined>(undefined);
+
+  useEffect(() => {
+    let active = true;
+    void wifiPhoneClient.probe().then(result => {
+      if (active) setStatus(result);
+    });
+    return () => { active = false; };
+  }, []);
+
+  if (status) return <WifiPhone initialStatus={status} />;
+  return <main className="app">
+    <header className="titlebar"><strong>Remote Sessions</strong></header>
+    <p role="status" className="notice">{status === undefined ? "Перевіряємо підключення Wi-Fi…"
+      : "Пряме підключення Wi-Fi недоступне в цьому застосунку."}</p>
+  </main>;
+}
+
+function LocalApp() {
   const [createOpen, setCreateOpen] = useState(false);
   const createButton = useRef<HTMLButtonElement>(null);
   const sidebar = useRef<HTMLElement>(null);
@@ -254,6 +281,7 @@ export default function App() {
   const statusReads = useRef(new Set<string>());
   const localDesktop = isTauri() && navigator.userAgent.includes("Macintosh");
   const [services, setServices] = useState<LocalServiceStatus | null>(null);
+  const [labMode, setLabMode] = useState(false);
   const [providers, setProviders] = useState<ProviderReadiness | null>(null);
   const currentServices = useRef<LocalServiceStatus | null>(null);
   const providerRequest = useRef<object | null>(null);
@@ -327,6 +355,7 @@ export default function App() {
           (previous && (previous.setup === "lab") !== (status.setup === "lab"))) advanceHistoryRevision();
       currentServices.current = status;
       setServices(status);
+      setLabMode(status.setup === "lab");
       setServiceFault(false);
       if (action !== "check" && serviceReady(status)) {
         setServiceResult(action === "setup" ? "Локальні служби налаштовано." : "Агент відновлено.");
@@ -374,7 +403,7 @@ export default function App() {
   const inventoryRef = useRef<Inventory | null>(null);
   const inventorySequence = useRef(0);
   const appliedInventory = useRef(0);
-  const installed = localDesktop && services?.setup !== "lab";
+  const installed = localDesktop && !labMode;
   const [history, setHistory] = useState<{
     rows: readonly DesktopSessionHistoryRow[] | null;
     fault: string | null;
@@ -1524,6 +1553,7 @@ export default function App() {
             <small>Claude Code · {diagnostics.providers.claude_code}</small>
             <small>Codex · {diagnostics.providers.codex}</small>
             {services?.agent_ready && <small>Сховище сесій · {services.catalog_ready ? "Готове" : "Недоступне"}</small>}
+            <WifiOwner />
             {!showServicePanel && <>
               {serviceMessage && <small role="status">{serviceMessage}</small>}
               {serviceControls(false)}

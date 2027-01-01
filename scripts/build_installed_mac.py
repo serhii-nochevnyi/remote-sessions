@@ -214,6 +214,161 @@ def validate_bundle(app: Path, overlay: Path) -> None:
         raise ValueError("Packaged host-agent is not executable")
 
 
+def reviewed_entries(path):
+    metadata = path.lstat()
+    mode = metadata.st_mode
+    if not (stat.S_ISDIR(mode) or (stat.S_ISREG(mode) and metadata.st_nlink == 1)):
+        raise ValueError(f"Unsafe reviewed bundle entry: {path}")
+    yield path, mode
+    if stat.S_ISDIR(mode):
+        for child in path.iterdir():
+            yield from reviewed_entries(child)
+
+
+def package_reviewed_assets(app, helper_source, verifier_source):
+    """Copy reviewed assets and set installed modes before sealing the outer app."""
+    entries = dict(reviewed_entries(app))
+    helper_metadata = helper_source.lstat()
+    if not stat.S_ISREG(helper_metadata.st_mode) or helper_metadata.st_nlink != 1:
+        raise ValueError(f"Unsafe reviewed helper: {helper_source}")
+    # Validate the private snapshot before copying so links and special files are never followed.
+    list(reviewed_entries(verifier_source))
+
+    binary, _ = bundle_executable(app)
+    contents = app / "Contents"
+    resources = contents / "Resources"
+    helper = contents / "Helpers/w4-review-helper"
+    verifier = resources / "W4Verifier"
+    helper.parent.mkdir()
+    shutil.copy2(helper_source, helper)
+    shutil.copytree(verifier_source, verifier, symlinks=True)
+    entries.update(reviewed_entries(helper.parent))
+    entries.update(reviewed_entries(verifier))
+
+    programs = {binary, helper, resources / "host-agent", verifier / "bin/node", verifier / "bin/gh"}
+    data = {contents / "Info.plist", resources / "tmux.conf", resources / MARKER,
+            verifier / "scripts/gate-trailer.cjs", verifier / "scripts/phase-code-review.cjs"}
+    for path in programs | data:
+        if not stat.S_ISREG(entries.get(path, 0)):
+            raise ValueError(f"Missing regular reviewed bundle file: {path}")
+    for path, mode in entries.items():
+        executable = path in programs or (path not in data and mode & 0o111)
+        path.chmod(0o755 if stat.S_ISDIR(mode) or executable else 0o644)
+
+
+def test_reviewed_assets(app, directory):
+    contents = app / "Contents"
+    resources = contents / "Resources"
+    binary, _ = bundle_executable(app)
+    for path in (app, contents, binary.parent, resources):
+        path.chmod(0o700)
+    (contents / "Info.plist").chmod(0o600)
+
+    private = directory / "reviewed"
+    helper = private / "w4-review-helper"
+    verifier = private / "W4Verifier"
+    programs = ("bin/node", "bin/gh", "scripts/nested/retained.cjs")
+    data = ("scripts/gate-trailer.cjs", "scripts/phase-code-review.cjs",
+            "scripts/nested/dependency.js", "references/nested/input.json")
+    previous_umask = os.umask(0o077)
+    try:
+        private.mkdir()
+        helper.write_bytes(b"signed helper fixture")
+        helper.chmod(0o700)
+        for name in (*programs, *data):
+            path = verifier / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode())
+            if name in programs:
+                path.chmod(0o700)
+        before = tree_digest(private)
+        unsafe = verifier / "scripts/nested/unsafe"
+        nested_data = verifier / "scripts/nested/dependency.js"
+        for create in (lambda: unsafe.symlink_to(helper), lambda: os.link(nested_data, unsafe),
+                       lambda: os.mkfifo(unsafe)):
+            create()
+            try:
+                package_reviewed_assets(app, helper, verifier)
+            except ValueError:
+                assert not (contents / "Helpers").exists()
+            else:
+                raise AssertionError(f"Accepted unsafe verifier entry: {unsafe}")
+            finally:
+                unsafe.unlink()
+        package_reviewed_assets(app, helper, verifier)
+    finally:
+        os.umask(previous_umask)
+
+    installed = resources / "W4Verifier"
+    for path in (app, contents, binary.parent, resources, contents / "Helpers",
+                 installed, *(p for p in installed.rglob("*") if p.is_dir())):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o755, path
+    for path in (binary, contents / "Helpers/w4-review-helper", resources / "host-agent",
+                 *(installed / name for name in programs)):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o755, path
+    for path in (contents / "Info.plist", resources / "tmux.conf", resources / MARKER,
+                 *(installed / name for name in data)):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o644, path
+    assert all(not path.stat().st_mode & 0o022 for path in app.rglob("*"))
+    assert (contents / "Helpers/w4-review-helper").read_bytes() == helper.read_bytes()
+    assert all((installed / name).read_bytes() == (verifier / name).read_bytes()
+               for name in (*programs, *data))
+    assert stat.S_IMODE(private.stat().st_mode) == 0o700
+    assert stat.S_IMODE(nested_data.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(nested_data.stat().st_mode) == 0o600
+    assert tree_digest(private) == before
+
+
+def test_ordinary_build(app, directory):
+    target = directory / "target"
+    installed = target / "release/bundle/macos" / APP
+    resources = app / "Contents/Resources"
+    shutil.copytree(app, installed)
+    shutil.copy2(resources / "host-agent", target / "release/host-agent")
+    (directory / "config").mkdir()
+    shutil.copy2(resources / "tmux.conf", directory / "config/tmux.conf")
+
+    stage_resources = stage
+    staged_overlays = []
+
+    def record_overlay(scratch, helper, config):
+        overlay = stage_resources(scratch, helper, config)
+        staged_overlays.append(overlay)
+        return overlay
+
+    review_env = {"RS_W4_REVIEW_STAMP": "inherited stamp", "RS_W4_HELPER_REQUIREMENT": "inherited requirement"}
+    with (patch(__name__ + ".ROOT", directory), patch.object(sys, "platform", "darwin"),
+          patch.dict(os.environ, review_env), patch.object(subprocess, "run") as run,
+          patch(__name__ + ".stage", side_effect=record_overlay) as staging,
+          patch("builtins.print") as output):
+        try:
+            build(reviewed={})
+        except TypeError as error:
+            assert "unexpected keyword argument 'reviewed'" in str(error)
+        else:
+            raise AssertionError("The ordinary builder accepted reviewed signing input")
+        run.assert_not_called()
+
+        result = build()
+        assert result == installed
+        output.assert_called_once_with(installed)
+        cargo, bundler = run.call_args_list
+        assert cargo.args[0] == [
+            "cargo", "build", "--locked", "--release", "-p", "remote-sessions-host", "--bin", "host-agent",
+        ]
+        overlay, = staged_overlays
+        staging.assert_called_once_with(overlay.parent, target / "release/host-agent", directory / "config/tmux.conf")
+        assert overlay.parent.parent == directory / ".cache/installed-mac"
+        assert bundler.args[0] == [
+            "npm", "run", "tauri", "--", "build", "--bundles", "app", "--config", str(overlay), "--", "--locked",
+        ]
+        for invocation in (cargo, bundler):
+            assert invocation.kwargs["cwd"] == directory
+            env = invocation.kwargs["env"]
+            assert env["CARGO_TARGET_DIR"] == str(target)
+            assert review_env.keys().isdisjoint(env)
+
+
 def self_test() -> None:
     with tempfile.TemporaryDirectory(prefix="rs-installed-self-test-") as scratch:
         directory = Path(scratch).resolve(strict=True)
@@ -277,10 +432,12 @@ def self_test() -> None:
                                 "symbols_sha256": sha256(dwarf)}
             assert observed == observer_identity(binary, private_path(retained, existing=True),
                                                  binary_digest=after["binary_sha256"])
+        test_ordinary_build(app, directory / "ordinary")
+        test_reviewed_assets(app, directory)
     print("W3 installed builder self-test: PASS")
 
 
-def build(record_path=None, w1_debug_app=None) -> None:
+def build(record_path=None, w1_debug_app=None) -> Path:
     if sys.platform != "darwin":
         raise ValueError("The installed macOS build requires a Mac")
     if record_path is not None:
@@ -294,6 +451,8 @@ def build(record_path=None, w1_debug_app=None) -> None:
     run_id = str(uuid.uuid4()) if record_path is not None else None
     target = build_root / run_id if run_id else ROOT / "target"
     env = {**os.environ, "CARGO_TARGET_DIR": str(target)}
+    for key in ("RS_W4_REVIEW_STAMP", "RS_W4_HELPER_REQUIREMENT"):
+        env.pop(key, None)
     with tempfile.TemporaryDirectory(prefix="build-", dir=build_root) as scratch:
         subprocess.run(
             ["cargo", "build", "--locked", "--release", "-p", "remote-sessions-host", "--bin", "host-agent"],
@@ -346,6 +505,7 @@ def build(record_path=None, w1_debug_app=None) -> None:
             })
             print(f"W3_BUILD_RECORD_SHA256={digest}")
     print(app)
+    return app
 
 
 if __name__ == "__main__":
