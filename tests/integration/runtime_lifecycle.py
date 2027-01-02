@@ -169,7 +169,12 @@ def verify():
             lab.call('stop', other['runtime_id'], '--expected-pane-id', other['pane_id'])
             check('stop precondition rejects stale target; explicit stop leaves unrelated runtime alive')
 
-            ended = lab.call('create', '--cwd', lab.state, '--', '/bin/sh', '-c', 'exit 7')['runtime']
+            # Keep the pane alive until Create has finished recording its identity.
+            exit_gate = lab.state / 'natural-exit.gate'
+            ended = lab.call('create', '--cwd', lab.state, '--', '/bin/sh', '-c',
+                             'while [ ! -f "$1" ]; do sleep 0.05; done; exit 7',
+                             'natural-exit', exit_gate)['runtime']
+            exit_gate.touch(mode=0o600, exist_ok=False)
             wait_for(lambda: next(r for r in lab.call('list')['runtimes'] if r['runtime_id'] == ended['runtime_id'])['exited'])
             assert lab.call('attach', ended['runtime_id'], check=False).returncode != 0
             lab.call('stop', ended['runtime_id'], '--expected-pane-id', ended['pane_id'])

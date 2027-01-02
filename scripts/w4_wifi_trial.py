@@ -471,11 +471,21 @@ def require_landed_w3(landed, base, head, git_effect):
             raise
 
 
+def require_wifi_epic(graph):
+    epics = field(graph, "epics")
+    require(isinstance(epics, dict), "Invalid canonical epic map")
+    phase = "04-direct-wi-fi-session-trial"
+    rows = [epics[key] for key in ("04", phase) if key in epics]
+    require(len(rows) == 1, "Expected exactly one canonical Phase 4 epic row")
+    exact(rows[0], "phaseDir", phase)
+    exact(rows[0], "branch", EPIC)
+
+
 def live_source(worktree, tools):
     env = env_for(tools)
     graph = Path(git(worktree, env, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip())
     graph = graph.parent / ".planning/graph"
-    exact(load(graph / "tickets.json")["epics"]["04-direct-wi-fi-session-trial"], "branch", EPIC)
+    require_wifi_epic(load(graph / "tickets.json"))
     repo = api(tools, f"repos/{REPO}")
     exact(repo, "full_name", REPO)
     base_ref = string(field(repo, "default_branch"), "integration branch", r"[A-Za-z0-9][A-Za-z0-9._/-]*")
@@ -3614,6 +3624,21 @@ def source_archive_fixture(*, helper_source=b"fixture helper source"):
 
 
 def self_test():
+    phase = "04-direct-wi-fi-session-trial"
+    epic = {"phaseDir": phase, "branch": EPIC}
+    for key in ("04", phase):
+        require_wifi_epic({"epics": {key: epic}})
+        for field_name in ("phaseDir", "branch"):
+            assert_holds(lambda: require_wifi_epic({"epics": {
+                key: {**epic, field_name: "incorrect"}}}))
+            assert_holds(lambda: require_wifi_epic({"epics": {
+                key: {name: value for name, value in epic.items() if name != field_name}}}))
+        assert_holds(lambda: require_wifi_epic({"epics": {key: None}}))
+    for rows in ({}, {"unrelated": epic}, {"04": epic, phase: epic},
+                 {"04": epic, phase: {**epic, "branch": "conflicting"}}):
+        assert_holds(lambda: require_wifi_epic({"epics": rows}))
+    assert_holds(lambda: require_wifi_epic({}))
+    assert_holds(lambda: require_wifi_epic({"epics": []}))
     source, review = staging_fixture()
     landed = "1" * 40
     ancestry = {source["base"], source["head"]}
