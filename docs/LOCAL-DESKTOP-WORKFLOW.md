@@ -174,6 +174,7 @@ Use the byte-for-byte private copy of the original lab record for both enrollmen
 
 Install the reported bundle at `/Applications/Remote Sessions.app` in the disposable environment. Preserve the built bundle bytes and modes. Finish installation before launch. The intake checks that the installed app executable and staged helper have not changed since their observed processes started. The intake checks the running executable's bundle ID `dev.remotesessions.app`, bundled `Contents/Resources/host-agent`, the installed service copy and running helper, launchd labels `dev.remotesessions.app.host-agent` and `dev.remotesessions.app.tmux`, and the account's `~/Library/Application Support/dev.remotesessions.app/run` with mode 0700 and a resolved path length of at most 80 bytes. A new build needs a new build record and run.
 
+Set `W3_BUILD_RECORD_SHA256` to the independently retained producer digest.
 Check the installed bundle against the retained build record before starting
 the lifecycle. The preflight reads the bundle and the private record. It leaves
 the installation and launchd services untouched. Exit 0 confirms the artifact
@@ -187,7 +188,7 @@ python3 tests/integration/w3_installed_mac.py --check-installation \
 
 ### Capture and grade one lifecycle
 
-Set `W3_BUILD_RECORD_SHA256` to the independently retained producer digest and start one collector in an interactive terminal. Keep it running through the entire lifecycle. The observations path can be created as the run proceeds. Use a fresh report path.
+Start one collector in an interactive terminal. Keep it running through the entire lifecycle. The observations path can be created as the run proceeds. Use a fresh report path.
 
 ```sh
 python3 tests/integration/w3_installed_mac.py --collect-run \
