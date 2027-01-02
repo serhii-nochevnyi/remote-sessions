@@ -50,7 +50,7 @@ EVENTS = (
 REPAIR_EVENTS = ("repair_unavailable", "repair")
 CATALOG_CUSTODY_EVENTS = ("codex_open", *REPAIR_EVENTS)
 REPAIR_WINDOW_SECONDS = 30
-REPAIR_POLL_SECONDS = 0.05
+REPAIR_POLL_SECONDS = 0.005
 EXPECTED_WRITABLE = {"w1_open": False, "relaunch": False, "fresh_control": True}
 REGISTRY_METHOD = "lldb-native-read-v1"
 AGENT_IDENTIFY = {"installed": {"op": "identify"}}
@@ -960,14 +960,13 @@ def installed_run():
     return home / "Library/Application Support" / IDENTIFIER / "run"
 
 
-def agent_unavailable(run):
+def repair_health_peer(run):
     try:
-        health(run)
+        return health(run)
     except (FileNotFoundError, ConnectionRefusedError):
-        return True
+        return None
     except (OSError, ValueError) as error:
         raise Hold("Agent Health could not establish the catalog outage") from error
-    return False
 
 
 def repair_identity(agent):
@@ -980,32 +979,40 @@ def repair_identity(agent):
 def repair_outage(run, record, arm_repair):
     deadline = None
     armed = None
+    armed_process = None
     if arm_repair is not None:
-        if agent_unavailable(run):
+        if repair_health_peer(run) is None:
             raise Hold("Agent was already unavailable before Repair observation")
-        armed = repair_identity(agent_sample(run, record)[0])
+        armed_process, _ = agent_sample(run, record)
+        armed = repair_identity(armed_process)
         deadline = time.monotonic() + REPAIR_WINDOW_SECONDS
         arm_repair()
 
-    def check_reachable_agent():
+    def check_reachable_agent(pid):
         if armed is not None:
-            current = repair_identity(agent_sample(run, record)[0])
             if time.monotonic() >= deadline:
                 raise Hold("Missed the verified agent outage bracket")
-            require(current == armed, "Armed agent changed before the catalog outage was verified")
+            failure = "Armed agent changed before the catalog outage was verified"
+            require(pid == armed["pid"], failure)
+            try:
+                _, current = process(pid)
+            except Hold:
+                return
+            require(all(current[key] == armed_process[key] for key in ("pid", "birth", "ppid", "path_digest")),
+                    failure)
 
-    while not agent_unavailable(run):
+    while (peer := repair_health_peer(run)) is not None:
         remaining = 0 if deadline is None else deadline - time.monotonic()
         if remaining <= 0:
             raise Hold("Missed the verified agent outage bracket")
-        check_reachable_agent()
+        check_reachable_agent(peer)
         time.sleep(min(REPAIR_POLL_SECONDS, max(0, deadline - time.monotonic())))
     if deadline is not None and time.monotonic() >= deadline:
         raise Hold("Missed the verified agent outage bracket")
 
     rows, custody = w3_operation_sample(run.parent / "catalog")
-    if not agent_unavailable(run):
-        check_reachable_agent()
+    if (peer := repair_health_peer(run)) is not None:
+        check_reachable_agent(peer)
         raise Hold("Agent recovered during catalog custody sampling")
     if deadline is not None and time.monotonic() >= deadline:
         raise Hold("Missed the verified agent outage bracket")
@@ -2939,6 +2946,20 @@ def _test_installed_agent_identity(directory, producer_path, record, digest, fir
             requests.clear()
             armed = capture("repair_unavailable", record, digest, manifest, arm_repair=arm)
             assert armed["installed"]["armed_agent"] == repair_identity(repaired)
+
+            def short_outage(interval):
+                nonlocal active
+                assert interval <= REPAIR_POLL_SECONDS
+                active = None
+
+            active = original
+            requests.clear()
+            with patch.object(time, "sleep", side_effect=short_outage) as pause:
+                armed = capture("repair_unavailable", record, digest, manifest, arm_repair=lambda: None)
+            pause.assert_called_once()
+            assert armed["installed"]["catalog_custody_digest"] == custody
+            assert requests == [(op, None) for op in
+                                ("health", "health", "identify", "registration", "health", "health", "health")]
 
             def turn_over():
                 nonlocal active
