@@ -685,6 +685,7 @@ def provider_wrapper(executable, header, path, pane, environment):
 
 
 def observe_provider(policy, environment, pane_path, pane):
+    pane_process = {key: pane[key] for key in ("pid", "ppid", "birth", "path_digest")}
     prepared_path = Path(field(policy, "executable", kind=str))
     service_path = field(policy, "path", kind=str)
     recorded = field(policy, "executable_identity", kind=list)
@@ -716,7 +717,7 @@ def observe_provider(policy, environment, pane_path, pane):
     # Bracket the version probes and content reads with the same live process and file witnesses.
     require(prepared_path.resolve(strict=True) == executable
             and executable_witness(executable, pane) == prepared
-            and process(pane["pid"]) == (pane_path, pane)
+            and process(pane["pid"]) == (pane_path, pane_process)
             and executable_witness(path, pane) == live
             and executable_witness(effective, process_identity) == payload,
             "Provider process or executable changed during capture")
@@ -3535,7 +3536,9 @@ def _test_provider_collection(directory):
     processes = {51: (claude, pane), 52: (codex, child)}
 
     def observe(prepared):
-        return observe_provider(policy(prepared), {}, *processes[51])
+        path, identity = processes[51]
+        pane_witness = {**identity, "session": "$1", "window": "@2", "pane": "%3"}
+        return observe_provider(policy(prepared), {}, path, pane_witness)
 
     with patch(__name__ + ".process", side_effect=processes.__getitem__), \
             patch(__name__ + ".subprocess.check_output", side_effect=version), \
