@@ -1154,9 +1154,8 @@ def lldb_snapshot(debugger, request):
             if not live.Continue().Success():
                 raise Hold("LLDB could not resume the app during observation")
             while time.monotonic() < deadline:
-                if not listener.WaitForEvent(1, event) or not lldb.SBProcess.EventIsProcessEvent(event):
-                    continue
-                state = lldb.SBProcess.GetStateFromEvent(event)
+                listener.WaitForEvent(1, event)
+                state = live.GetState()
                 if state == lldb.eStateStopped:
                     break
                 if state in (lldb.eStateCrashed, lldb.eStateExited, lldb.eStateDetached):
