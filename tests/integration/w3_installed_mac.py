@@ -270,13 +270,21 @@ def app_sample(record):
     return {"location": str(APP_PATH), "process": matches[0], "bundle": actual}
 
 
-def ipc(endpoint, request, *, observe_process=False):
+def ipc(endpoint, request, *, observe_process=False, expected_peer_uid=None):
     metadata = endpoint.lstat()
     require(stat.S_ISSOCK(metadata.st_mode) and metadata.st_uid == os.getuid(),
             "Unexpected local socket identity")
     with socket.socket(socket.AF_UNIX) as stream:
         stream.settimeout(4)
         stream.connect(str(endpoint))
+        if expected_peer_uid is not None:
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.getpeereid.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_uint),
+                                       ctypes.POINTER(ctypes.c_uint)]
+            uid, gid = ctypes.c_uint(), ctypes.c_uint()
+            if (libc.getpeereid(stream.fileno(), ctypes.byref(uid), ctypes.byref(gid)) != 0
+                    or uid.value != expected_peer_uid):
+                raise Hold("Registration socket was not opened by launchd")
         pid = stream.getsockopt(0, 2)
         if observe_process:
             if pid <= 0:
@@ -337,12 +345,12 @@ def registration_reply(run, agent):
     endpoint = run / ("p" + registration[:20])
     try:
         before = registration_job(run, agent, name, endpoint)
-        peer, reply = ipc(endpoint, AGENT_IDENTIFY)
+        peer, reply = ipc(endpoint, AGENT_IDENTIFY, expected_peer_uid=0)
         after = registration_job(run, agent, name, endpoint)
     except (OSError, Fail, subprocess.SubprocessError, plistlib.InvalidFileException) as error:
         raise Hold("Pinned installed agent binding became unavailable") from error
-    if peer != 1:
-        raise Hold("Registration socket peer is not launchd")
+    if peer not in (1, agent["pid"]):
+        raise Hold("Registration socket peer is neither launchd nor the pinned agent")
     if before != after:
         raise Hold("Installed agent process or registration changed during capture")
     installed = field(reply, "installed")
@@ -433,6 +441,12 @@ def installed_ipc(run, agent, request):
 
 def tmux_command(tmux, run, *args):
     return command(tmux, "-N", "-S", run / "tmux.sock", *args)
+
+
+def tmux_clients(tmux, run):
+    if not tmux_command(tmux, run, "list-sessions", "-F", "#{session_id}"):
+        return []
+    return tmux_command(tmux, run, "list-clients", "-F", "#{session_id}|#{client_pid}").splitlines()
 
 
 def tmux_sample(tmux, run, *, resolve_launch=False):
@@ -854,8 +868,7 @@ def operations(catalog, run, tmux, server, environment=None, *, agent=None, cata
     reconcile_managed_inventory({"operations": observed, "managed_inventory": claims, "tmux": server})
 
     clients = {}
-    for line in tmux_command(tmux, run, "list-clients", "-F",
-                             "#{session_id}|#{client_pid}").splitlines():
+    for line in tmux_clients(tmux, run):
         target, pid = line.split("|")
         _, client = process(int(pid))
         clients.setdefault(target, []).append(client)
@@ -1057,8 +1070,7 @@ def w1_sample(manifest, event):
         try:
             health(lab.state)
         except (ConnectionError, TimeoutError):
-            clients = tmux_command(tmux, lab.state, "list-clients", "-F", "#{client_pid}")
-            result["client_count"] = len(clients.splitlines())
+            result["client_count"] = len(tmux_clients(tmux, lab.state))
             return result
         raise Fail("W1 peer remained reachable during refusal")
     require(health(lab.state) == pid, "W1 health peer changed")
@@ -2705,7 +2717,7 @@ def _test_installed_agent_identity(directory, producer_path, record, digest, fir
                 return f"pid = {pid}"
             return "fixture"
 
-        def respond(path, request, *, observe_process=False):
+        def respond(path, request, *, observe_process=False, expected_peer_uid=None):
             nonlocal active
             if request == AGENT_IDENTIFY:
                 op = "registration" if path == endpoint else "identify"
@@ -2723,6 +2735,10 @@ def _test_installed_agent_identity(directory, producer_path, record, digest, fir
                     }))
             if active is None:
                 raise ConnectionRefusedError
+            if path == endpoint:
+                assert expected_peer_uid == 0
+                if active.get("registration_uid", 0) != expected_peer_uid:
+                    raise Hold("Registration socket was not opened by launchd")
             pid = active["pid"]
             peer = (pid, process_agent(pid)) if observe_process else pid
             if op in ("identify", "registration"):
@@ -2784,7 +2800,7 @@ def _test_installed_agent_identity(directory, producer_path, record, digest, fir
             peer_changed = "Installed agent peer changed during capture"
             proof_changed = "Installed agent process or registration changed during capture"
             binding_unavailable = "Pinned installed agent binding became unavailable"
-            wrong_peer = {**original, "registration_peer": original["pid"]}
+            wrong_peer = {**original, "registration_peer": original["pid"] + 100}
             wrong_job = {**original, "job_pid": repaired["pid"]}
             wrong_path = {**original, "socket_path": str(run / "other")}
             for name, before_job, replacement, reason in (
@@ -2817,11 +2833,11 @@ def _test_installed_agent_identity(directory, producer_path, record, digest, fir
             grade("incomplete-identity-contradiction", 2, "Missing observation field instance")
             assert requests == [("health", None), ("identify", None)]
 
-            active = original
-            requests.clear()
-            grade("stable-initial-binding", 2, f"Collection interrupted before {EVENTS[2]}",
-                  setup_accepted=True)
-            assert [cursor for op, cursor in requests if op == "history"] == [None, "next"]
+            for name, peer in (("launchd-peer", 1), ("pinned-agent-peer", original["pid"])):
+                active = {**original, "registration_peer": peer}
+                requests.clear()
+                grade(name, 2, f"Collection interrupted before {EVENTS[2]}", setup_accepted=True)
+                assert [cursor for op, cursor in requests if op == "history"] == [None, "next"]
 
             for name, op, cursor, count, replacement, reason in (
                 ("before-first-page", "history", None, 1, repaired, peer_changed),
@@ -2836,9 +2852,12 @@ def _test_installed_agent_identity(directory, producer_path, record, digest, fir
                 ("event-recheck", "identify", None, 2, repaired, peer_changed),
                 ("registration", "registration", None, 6, {**original, "registration": str(uuid.uuid4())}, proof_changed),
                 ("initial-registration-peer", "registration", None, 1, wrong_peer,
-                 "Registration socket peer is not launchd"),
+                 "Registration socket peer is neither launchd nor the pinned agent"),
                 ("final-registration-peer", "registration", None, 6, wrong_peer,
-                 "Registration socket peer is not launchd"),
+                 "Registration socket peer is neither launchd nor the pinned agent"),
+                ("registration-owner", "registration", None, 1,
+                 {**original, "registration_uid": os.getuid() or 501},
+                 "Registration socket was not opened by launchd"),
                 ("job-before-registration", "identify", None, 1, wrong_job, binding_unavailable),
                 ("job-after-registration", "registration", None, 6, wrong_job, binding_unavailable),
                 ("mapping-before-registration", "identify", None, 1, {**wrong_path, "reported_birth": birth + 1},
@@ -4098,7 +4117,8 @@ def self_test():
         ownership_reply = {"result": "terminal_ownership", "terminal": terminal,
                            "epoch": status.get("epoch"), "held": True}
 
-        def reply(endpoint, request):
+        def reply(endpoint, request, *, expected_peer_uid=None):
+            assert expected_peer_uid == (None if endpoint == run / "agent.sock" else 0)
             if request == ownership_request:
                 return agent["pid"], ownership_reply
             if request == AGENT_IDENTIFY:
@@ -4206,8 +4226,8 @@ def self_test():
                         rejects(kind, reason)
 
                 for replaced_request in ({"op": "terminal_status", "terminal": terminal}, AGENT_IDENTIFY):
-                    def replace_peer(endpoint, request):
-                        peer, result = reply(endpoint, request)
+                    def replace_peer(endpoint, request, *, expected_peer_uid=None):
+                        peer, result = reply(endpoint, request, expected_peer_uid=expected_peer_uid)
                         if endpoint == run / "agent.sock" and request == replaced_request:
                             peer += 1
                         return peer, result
@@ -4241,8 +4261,8 @@ def self_test():
                 with patch.dict(ownership_reply, changes):
                     rejects(kind, reason)
 
-            def substitute_ownership_peer(endpoint, request):
-                peer, response = reply(endpoint, request)
+            def substitute_ownership_peer(endpoint, request, *, expected_peer_uid=None):
+                peer, response = reply(endpoint, request, expected_peer_uid=expected_peer_uid)
                 return (peer + 1 if request == ownership_request else peer), response
 
             host_status.side_effect = substitute_ownership_peer
