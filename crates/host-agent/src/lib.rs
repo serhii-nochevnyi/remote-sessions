@@ -5633,7 +5633,8 @@ pub async fn serve_with_catalog(directory: PathBuf, tmux: PathBuf, catalog: Path
     let service_path = std::env::var_os("PATH");
     #[cfg(target_os = "macos")]
     if let Some(registration) = std::env::var_os(installed::REGISTRATION_ENV) {
-        let check_in = installed::CheckIn::activate(&directory, &catalog, &tmux, &registration)?;
+        let check_in =
+            installed::CheckIn::activate(&directory, &catalog, &tmux, &registration).await?;
         let guard = Arc::new(AgentLock::acquire(&directory)?);
         let lane = start_catalog_worker(
             &guard,
@@ -7726,6 +7727,49 @@ pub mod installed {
         lose_restart_reply: bool,
     }
 
+    async fn prove_registration_socket(
+        listener: &UnixListener,
+        endpoint: &Path,
+        listener_uid: u32,
+    ) -> Result<()> {
+        tokio::time::timeout(Duration::from_millis(250), async {
+            let probe = UnixStream::connect(endpoint).await?;
+            ensure!(
+                probe.peer_cred()?.uid() == listener_uid,
+                "Registration socket was not opened by launchd"
+            );
+            loop {
+                let (accepted, _) = listener.accept().await?;
+                let own_probe = accepted.peer_cred().is_ok_and(|peer| {
+                    peer.uid() == geteuid().as_raw()
+                        && peer.pid() == Some(std::process::id() as libc::pid_t)
+                });
+                if own_probe {
+                    return Ok(());
+                }
+            }
+        })
+        .await
+        .context("Launchd returned an unexpected socket endpoint")?
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn registration_socket_must_reach_the_inherited_listener() -> Result<()> {
+        let directory = tempfile::tempdir_in("/tmp")?;
+        let endpoint = directory.path().join("endpoint");
+        let listener = UnixListener::bind(&endpoint)?;
+        let unrelated = UnixListener::bind(directory.path().join("unrelated"))?;
+        let uid = geteuid().as_raw();
+        prove_registration_socket(&listener, &endpoint, uid).await?;
+        assert!(
+            prove_registration_socket(&unrelated, &endpoint, uid)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
     impl CheckIn {
         pub(super) fn new(listener: UnixListener, identity: InstalledAgentIdentity) -> Self {
             Self {
@@ -7736,7 +7780,7 @@ pub mod installed {
             }
         }
 
-        pub(super) fn activate(
+        pub(super) async fn activate(
             run: &Path,
             catalog: &Path,
             tmux: &Path,
@@ -7806,11 +7850,7 @@ pub mod installed {
                 "Could not restrict the launchd listener to the agent"
             );
             let endpoint = startup_socket(run, registration);
-            ensure!(
-                listener.local_addr()?.as_pathname() == Some(endpoint.as_path()),
-                "Launchd returned an unexpected socket endpoint"
-            );
-            let metadata = fs::symlink_metadata(endpoint)?;
+            let metadata = fs::symlink_metadata(&endpoint)?;
             ensure!(
                 metadata.file_type().is_socket()
                     && metadata.uid() == uid
@@ -7818,8 +7858,14 @@ pub mod installed {
                 "Launchd registration socket is not private"
             );
             listener.set_nonblocking(true)?;
+            let listener = UnixListener::from_std(listener)?;
+            prove_registration_socket(&listener, &endpoint, 0).await?;
+            ensure!(
+                file_identity(&fs::symlink_metadata(&endpoint)?) == file_identity(&metadata),
+                "Launchd registration socket changed during check-in"
+            );
             Ok(Self::new(
-                UnixListener::from_std(listener)?,
+                listener,
                 InstalledAgentIdentity {
                     registration,
                     instance: Uuid::new_v4(),

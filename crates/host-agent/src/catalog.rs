@@ -580,7 +580,7 @@ fn provision_version(dir: &Path, version: i32) -> CatalogResult<()> {
     if !absent(&dir.join(DB))? || !absent(&dir.join(RECORD))? {
         return Err(ProductIssue::CatalogUnsafe);
     }
-    let _lock = CatalogLock::acquire(dir, true)?;
+    let lock = CatalogLock::acquire(dir, true)?;
 
     let db = file_options()
         .write(true)
@@ -633,7 +633,9 @@ fn provision_version(dir: &Path, version: i32) -> CatalogResult<()> {
     record.sync_all().map_err(storage_error)?;
     File::open(dir)
         .and_then(|file| file.sync_all())
-        .map_err(storage_error)
+        .map_err(storage_error)?;
+    drop(connection);
+    lock.file.unlock().map_err(storage_error)
 }
 
 fn connect(dir: &Path) -> CatalogResult<Connection> {
