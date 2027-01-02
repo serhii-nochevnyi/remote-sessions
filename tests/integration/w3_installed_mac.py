@@ -996,8 +996,14 @@ def repair_outage(run, record, arm_repair):
             require(pid == armed["pid"], failure)
             try:
                 _, current = process(pid)
-            except Hold:
-                return
+            except Hold as unavailable:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return
+                except OSError as liveness_error:
+                    raise unavailable from liveness_error
+                raise
             require(all(current[key] == armed_process[key] for key in ("pid", "birth", "ppid", "path_digest")),
                     failure)
 
@@ -2960,6 +2966,31 @@ def _test_installed_agent_identity(directory, producer_path, record, digest, fir
             assert armed["installed"]["catalog_custody_digest"] == custody
             assert requests == [(op, None) for op in
                                 ("health", "health", "identify", "registration", "health", "health", "health")]
+
+            active = original
+            for unavailable_identity in ("OS did not provide the process birth",
+                                         "OS did not provide the live executable path"):
+                with patch(__name__ + ".agent_sample", return_value=(original, None)), \
+                        patch(__name__ + ".process", side_effect=Hold(unavailable_identity)), \
+                        patch.object(os, "kill", return_value=None) as liveness, \
+                        patch(__name__ + ".w3_operation_sample") as acquire:
+                    try:
+                        repair_outage(run, record, lambda: None)
+                    except Hold as error:
+                        assert str(error) == unavailable_identity
+                    else:
+                        raise AssertionError("Unresolved identity received Repair outage credit")
+                    liveness.assert_called_once_with(original["pid"], 0)
+                    acquire.assert_not_called()
+
+            peer = original["pid"]
+            with patch(__name__ + ".agent_sample", return_value=(original, None)), \
+                    patch(__name__ + ".repair_health_peer", side_effect=[peer, peer, None, None]), \
+                    patch(__name__ + ".process", side_effect=Hold("OS did not provide the process birth")), \
+                    patch.object(os, "kill", side_effect=ProcessLookupError) as liveness:
+                completed = repair_outage(run, record, lambda: None)
+            liveness.assert_called_once_with(peer, 0)
+            assert completed["catalog_outage_verified"] and completed["catalog_custody_digest"] == custody
 
             def turn_over():
                 nonlocal active
