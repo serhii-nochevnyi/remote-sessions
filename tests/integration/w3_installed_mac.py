@@ -50,7 +50,7 @@ EVENTS = (
 REPAIR_EVENTS = ("repair_unavailable", "repair")
 CATALOG_CUSTODY_EVENTS = ("codex_open", *REPAIR_EVENTS)
 REPAIR_WINDOW_SECONDS = 30
-REPAIR_POLL_SECONDS = 0.05
+REPAIR_POLL_SECONDS = 0.005
 EXPECTED_WRITABLE = {"w1_open": False, "relaunch": False, "fresh_control": True}
 REGISTRY_METHOD = "lldb-native-read-v1"
 AGENT_IDENTIFY = {"installed": {"op": "identify"}}
@@ -236,6 +236,12 @@ def executable_witness(path, identity):
     return metadata.st_dev, metadata.st_ino, metadata.st_ctime_ns
 
 
+def installed_bundle(record):
+    actual = bundle_identity(APP_PATH)
+    require(actual == record["bundle"], "Observed bundle differs from producer")
+    return actual
+
+
 def app_sample(record):
     binary = APP_PATH / "Contents/MacOS" / field(record["bundle"], "executable")
     require(binary.parent == APP_PATH / "Contents/MacOS", "Invalid bundle executable")
@@ -257,21 +263,28 @@ def app_sample(record):
     if len(matches) != 1:
         raise Hold("Expected one live process from the installed bundle")
     executable = executable_witness(binary, matches[0])
-    actual = bundle_identity(APP_PATH)
-    require(actual == record["bundle"], "Observed bundle differs from producer")
+    actual = installed_bundle(record)
     require(process(matches[0]["pid"]) == (binary, matches[0])
             and executable_witness(binary, matches[0]) == executable,
             "Installed app process or executable changed during capture")
     return {"location": str(APP_PATH), "process": matches[0], "bundle": actual}
 
 
-def ipc(endpoint, request, *, observe_process=False):
+def ipc(endpoint, request, *, observe_process=False, expected_peer_uid=None):
     metadata = endpoint.lstat()
     require(stat.S_ISSOCK(metadata.st_mode) and metadata.st_uid == os.getuid(),
             "Unexpected local socket identity")
     with socket.socket(socket.AF_UNIX) as stream:
         stream.settimeout(4)
         stream.connect(str(endpoint))
+        if expected_peer_uid is not None:
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.getpeereid.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_uint),
+                                       ctypes.POINTER(ctypes.c_uint)]
+            uid, gid = ctypes.c_uint(), ctypes.c_uint()
+            if (libc.getpeereid(stream.fileno(), ctypes.byref(uid), ctypes.byref(gid)) != 0
+                    or uid.value != expected_peer_uid):
+                raise Hold("Registration socket was not opened by launchd")
         pid = stream.getsockopt(0, 2)
         if observe_process:
             if pid <= 0:
@@ -332,12 +345,12 @@ def registration_reply(run, agent):
     endpoint = run / ("p" + registration[:20])
     try:
         before = registration_job(run, agent, name, endpoint)
-        peer, reply = ipc(endpoint, AGENT_IDENTIFY)
+        peer, reply = ipc(endpoint, AGENT_IDENTIFY, expected_peer_uid=0)
         after = registration_job(run, agent, name, endpoint)
     except (OSError, Fail, subprocess.SubprocessError, plistlib.InvalidFileException) as error:
         raise Hold("Pinned installed agent binding became unavailable") from error
-    if peer != 1:
-        raise Hold("Registration socket peer is not launchd")
+    if peer not in (1, agent["pid"]):
+        raise Hold("Registration socket peer is neither launchd nor the pinned agent")
     if before != after:
         raise Hold("Installed agent process or registration changed during capture")
     installed = field(reply, "installed")
@@ -430,6 +443,12 @@ def tmux_command(tmux, run, *args):
     return command(tmux, "-N", "-S", run / "tmux.sock", *args)
 
 
+def tmux_clients(tmux, run):
+    if not tmux_command(tmux, run, "list-sessions", "-F", "#{session_id}"):
+        return []
+    return tmux_command(tmux, run, "list-clients", "-F", "#{session_id}|#{client_pid}").splitlines()
+
+
 def tmux_sample(tmux, run, *, resolve_launch=False):
     binary = tmux.resolve(strict=True) if resolve_launch else tmux
     endpoint = run / "tmux.sock"
@@ -487,12 +506,14 @@ def lifecycle_panes(tmux, run, server):
         if not listing:
             raise Hold("Dedicated tmux pane enumeration unavailable")
         for line in listing.splitlines():
-            match = re.fullmatch(r"(\$\d+)\|(@\d+)\|(%\d+)\|([1-9]\d*)\|([01])", line)
+            match = re.fullmatch(r"(\$\d+)\|(@\d+)\|(%\d+)\|([1-9]\d*)?\|([01])", line)
             if not match:
                 raise Hold("Incomplete dedicated tmux pane metadata")
             session, window, pane, pid, dead = match.groups()
+            if not pid and dead != "1":
+                raise Hold("Missing PID for a live dedicated tmux pane")
             panes.append({"session": session, "window": window, "pane": pane,
-                          "pid": int(pid), "dead": dead == "1"})
+                          "pid": int(pid) if pid else None, "dead": dead == "1"})
     require(tmux_sample(tmux, run) == server, "Dedicated tmux changed during pane enumeration")
     return sorted(panes, key=lambda pane: (pane["pane"], pane["session"]))
 
@@ -666,6 +687,7 @@ def provider_wrapper(executable, header, path, pane, environment):
 
 
 def observe_provider(policy, environment, pane_path, pane):
+    pane_process = {key: pane[key] for key in ("pid", "ppid", "birth", "path_digest")}
     prepared_path = Path(field(policy, "executable", kind=str))
     service_path = field(policy, "path", kind=str)
     recorded = field(policy, "executable_identity", kind=list)
@@ -697,7 +719,7 @@ def observe_provider(policy, environment, pane_path, pane):
     # Bracket the version probes and content reads with the same live process and file witnesses.
     require(prepared_path.resolve(strict=True) == executable
             and executable_witness(executable, pane) == prepared
-            and process(pane["pid"]) == (pane_path, pane)
+            and process(pane["pid"]) == (pane_path, pane_process)
             and executable_witness(path, pane) == live
             and executable_witness(effective, process_identity) == payload,
             "Provider process or executable changed during capture")
@@ -849,8 +871,7 @@ def operations(catalog, run, tmux, server, environment=None, *, agent=None, cata
     reconcile_managed_inventory({"operations": observed, "managed_inventory": claims, "tmux": server})
 
     clients = {}
-    for line in tmux_command(tmux, run, "list-clients", "-F",
-                             "#{session_id}|#{client_pid}").splitlines():
+    for line in tmux_clients(tmux, run):
         target, pid = line.split("|")
         _, client = process(int(pid))
         clients.setdefault(target, []).append(client)
@@ -939,14 +960,13 @@ def installed_run():
     return home / "Library/Application Support" / IDENTIFIER / "run"
 
 
-def agent_unavailable(run):
+def repair_health_peer(run):
     try:
-        health(run)
+        return health(run)
     except (FileNotFoundError, ConnectionRefusedError):
-        return True
+        return None
     except (OSError, ValueError) as error:
         raise Hold("Agent Health could not establish the catalog outage") from error
-    return False
 
 
 def repair_identity(agent):
@@ -959,32 +979,46 @@ def repair_identity(agent):
 def repair_outage(run, record, arm_repair):
     deadline = None
     armed = None
+    armed_process = None
     if arm_repair is not None:
-        if agent_unavailable(run):
+        if repair_health_peer(run) is None:
             raise Hold("Agent was already unavailable before Repair observation")
-        armed = repair_identity(agent_sample(run, record)[0])
+        armed_process, _ = agent_sample(run, record)
+        armed = repair_identity(armed_process)
         deadline = time.monotonic() + REPAIR_WINDOW_SECONDS
         arm_repair()
 
-    def check_reachable_agent():
+    def check_reachable_agent(pid):
         if armed is not None:
-            current = repair_identity(agent_sample(run, record)[0])
             if time.monotonic() >= deadline:
                 raise Hold("Missed the verified agent outage bracket")
-            require(current == armed, "Armed agent changed before the catalog outage was verified")
+            failure = "Armed agent changed before the catalog outage was verified"
+            require(pid == armed["pid"], failure)
+            try:
+                _, current = process(pid)
+            except Hold as unavailable:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return
+                except OSError as liveness_error:
+                    raise unavailable from liveness_error
+                raise
+            require(all(current[key] == armed_process[key] for key in ("pid", "birth", "ppid", "path_digest")),
+                    failure)
 
-    while not agent_unavailable(run):
+    while (peer := repair_health_peer(run)) is not None:
         remaining = 0 if deadline is None else deadline - time.monotonic()
         if remaining <= 0:
             raise Hold("Missed the verified agent outage bracket")
-        check_reachable_agent()
+        check_reachable_agent(peer)
         time.sleep(min(REPAIR_POLL_SECONDS, max(0, deadline - time.monotonic())))
     if deadline is not None and time.monotonic() >= deadline:
         raise Hold("Missed the verified agent outage bracket")
 
     rows, custody = w3_operation_sample(run.parent / "catalog")
-    if not agent_unavailable(run):
-        check_reachable_agent()
+    if (peer := repair_health_peer(run)) is not None:
+        check_reachable_agent(peer)
         raise Hold("Agent recovered during catalog custody sampling")
     if deadline is not None and time.monotonic() >= deadline:
         raise Hold("Missed the verified agent outage bracket")
@@ -1052,8 +1086,7 @@ def w1_sample(manifest, event):
         try:
             health(lab.state)
         except (ConnectionError, TimeoutError):
-            clients = tmux_command(tmux, lab.state, "list-clients", "-F", "#{client_pid}")
-            result["client_count"] = len(clients.splitlines())
+            result["client_count"] = len(tmux_clients(tmux, lab.state))
             return result
         raise Fail("W1 peer remained reachable during refusal")
     require(health(lab.state) == pid, "W1 health peer changed")
@@ -1149,9 +1182,8 @@ def lldb_snapshot(debugger, request):
             if not live.Continue().Success():
                 raise Hold("LLDB could not resume the app during observation")
             while time.monotonic() < deadline:
-                if not listener.WaitForEvent(1, event) or not lldb.SBProcess.EventIsProcessEvent(event):
-                    continue
-                state = lldb.SBProcess.GetStateFromEvent(event)
+                listener.WaitForEvent(1, event)
+                state = live.GetState()
                 if state == lldb.eStateStopped:
                     break
                 if state in (lldb.eStateCrashed, lldb.eStateExited, lldb.eStateDetached):
@@ -1868,10 +1900,12 @@ def check_original_pane(sample, original, *, running):
     matches = [pane for pane in field(sample, "lifecycle_panes", kind=list)
                if text_field(pane, "pane") == identity["pane"]]
     for pane in matches:
-        observed = {**{key: text_field(pane, key) for key in ("session", "window", "pane")},
-                    "pid": positive_int(pane, "pid")}
-        field(pane, "dead", kind=bool)
-        require(observed == identity, "Original tmux pane identity changed")
+        for key in ("session", "window", "pane"):
+            require(text_field(pane, key) == identity[key], "Original tmux pane identity changed")
+        dead = field(pane, "dead", kind=bool)
+        pid = field(pane, "pid", nullable=True)
+        if not dead or pid is not None:
+            require(positive_int(pane, "pid") == identity["pid"], "Original tmux pane identity changed")
     if not running:
         require(all(pane["dead"] for pane in matches), "Exited Runtime still has a live managed pane")
     require(runtime_identity(original) == runtime_identity(current), "Managed lifecycle identity changed")
@@ -2701,7 +2735,7 @@ def _test_installed_agent_identity(directory, producer_path, record, digest, fir
                 return f"pid = {pid}"
             return "fixture"
 
-        def respond(path, request, *, observe_process=False):
+        def respond(path, request, *, observe_process=False, expected_peer_uid=None):
             nonlocal active
             if request == AGENT_IDENTIFY:
                 op = "registration" if path == endpoint else "identify"
@@ -2719,6 +2753,10 @@ def _test_installed_agent_identity(directory, producer_path, record, digest, fir
                     }))
             if active is None:
                 raise ConnectionRefusedError
+            if path == endpoint:
+                assert expected_peer_uid == 0
+                if active.get("registration_uid", 0) != expected_peer_uid:
+                    raise Hold("Registration socket was not opened by launchd")
             pid = active["pid"]
             peer = (pid, process_agent(pid)) if observe_process else pid
             if op in ("identify", "registration"):
@@ -2780,7 +2818,7 @@ def _test_installed_agent_identity(directory, producer_path, record, digest, fir
             peer_changed = "Installed agent peer changed during capture"
             proof_changed = "Installed agent process or registration changed during capture"
             binding_unavailable = "Pinned installed agent binding became unavailable"
-            wrong_peer = {**original, "registration_peer": original["pid"]}
+            wrong_peer = {**original, "registration_peer": original["pid"] + 100}
             wrong_job = {**original, "job_pid": repaired["pid"]}
             wrong_path = {**original, "socket_path": str(run / "other")}
             for name, before_job, replacement, reason in (
@@ -2813,11 +2851,11 @@ def _test_installed_agent_identity(directory, producer_path, record, digest, fir
             grade("incomplete-identity-contradiction", 2, "Missing observation field instance")
             assert requests == [("health", None), ("identify", None)]
 
-            active = original
-            requests.clear()
-            grade("stable-initial-binding", 2, f"Collection interrupted before {EVENTS[2]}",
-                  setup_accepted=True)
-            assert [cursor for op, cursor in requests if op == "history"] == [None, "next"]
+            for name, peer in (("launchd-peer", 1), ("pinned-agent-peer", original["pid"])):
+                active = {**original, "registration_peer": peer}
+                requests.clear()
+                grade(name, 2, f"Collection interrupted before {EVENTS[2]}", setup_accepted=True)
+                assert [cursor for op, cursor in requests if op == "history"] == [None, "next"]
 
             for name, op, cursor, count, replacement, reason in (
                 ("before-first-page", "history", None, 1, repaired, peer_changed),
@@ -2832,9 +2870,12 @@ def _test_installed_agent_identity(directory, producer_path, record, digest, fir
                 ("event-recheck", "identify", None, 2, repaired, peer_changed),
                 ("registration", "registration", None, 6, {**original, "registration": str(uuid.uuid4())}, proof_changed),
                 ("initial-registration-peer", "registration", None, 1, wrong_peer,
-                 "Registration socket peer is not launchd"),
+                 "Registration socket peer is neither launchd nor the pinned agent"),
                 ("final-registration-peer", "registration", None, 6, wrong_peer,
-                 "Registration socket peer is not launchd"),
+                 "Registration socket peer is neither launchd nor the pinned agent"),
+                ("registration-owner", "registration", None, 1,
+                 {**original, "registration_uid": os.getuid() or 501},
+                 "Registration socket was not opened by launchd"),
                 ("job-before-registration", "identify", None, 1, wrong_job, binding_unavailable),
                 ("job-after-registration", "registration", None, 6, wrong_job, binding_unavailable),
                 ("mapping-before-registration", "identify", None, 1, {**wrong_path, "reported_birth": birth + 1},
@@ -2911,6 +2952,45 @@ def _test_installed_agent_identity(directory, producer_path, record, digest, fir
             requests.clear()
             armed = capture("repair_unavailable", record, digest, manifest, arm_repair=arm)
             assert armed["installed"]["armed_agent"] == repair_identity(repaired)
+
+            def short_outage(interval):
+                nonlocal active
+                assert interval <= REPAIR_POLL_SECONDS
+                active = None
+
+            active = original
+            requests.clear()
+            with patch.object(time, "sleep", side_effect=short_outage) as pause:
+                armed = capture("repair_unavailable", record, digest, manifest, arm_repair=lambda: None)
+            pause.assert_called_once()
+            assert armed["installed"]["catalog_custody_digest"] == custody
+            assert requests == [(op, None) for op in
+                                ("health", "health", "identify", "registration", "health", "health", "health")]
+
+            active = original
+            for unavailable_identity in ("OS did not provide the process birth",
+                                         "OS did not provide the live executable path"):
+                with patch(__name__ + ".agent_sample", return_value=(original, None)), \
+                        patch(__name__ + ".process", side_effect=Hold(unavailable_identity)), \
+                        patch.object(os, "kill", return_value=None) as liveness, \
+                        patch(__name__ + ".w3_operation_sample") as acquire:
+                    try:
+                        repair_outage(run, record, lambda: None)
+                    except Hold as error:
+                        assert str(error) == unavailable_identity
+                    else:
+                        raise AssertionError("Unresolved identity received Repair outage credit")
+                    liveness.assert_called_once_with(original["pid"], 0)
+                    acquire.assert_not_called()
+
+            peer = original["pid"]
+            with patch(__name__ + ".agent_sample", return_value=(original, None)), \
+                    patch(__name__ + ".repair_health_peer", side_effect=[peer, peer, None, None]), \
+                    patch(__name__ + ".process", side_effect=Hold("OS did not provide the process birth")), \
+                    patch.object(os, "kill", side_effect=ProcessLookupError) as liveness:
+                completed = repair_outage(run, record, lambda: None)
+            liveness.assert_called_once_with(peer, 0)
+            assert completed["catalog_outage_verified"] and completed["catalog_custody_digest"] == custody
 
             def turn_over():
                 nonlocal active
@@ -3233,6 +3313,8 @@ def _test_history_grading(record, digest, captures, observations):
         rejects(changed, Fail, "Exited Runtime still has a live managed pane")
         sample["lifecycle_panes"][-1] = {**still_live, "dead": True}
         validate_events(record, digest, changed, observations)
+        sample["lifecycle_panes"][-1]["pid"] = None
+        validate_events(record, digest, changed, observations)
         sample.pop("lifecycle_panes")
         rejects(changed, Hold, "Missing observation field lifecycle_panes")
         sample["tmux"].pop("generation")
@@ -3512,7 +3594,9 @@ def _test_provider_collection(directory):
     processes = {51: (claude, pane), 52: (codex, child)}
 
     def observe(prepared):
-        return observe_provider(policy(prepared), {}, *processes[51])
+        path, identity = processes[51]
+        pane_witness = {**identity, "session": "$1", "window": "@2", "pane": "%3"}
+        return observe_provider(policy(prepared), {}, path, pane_witness)
 
     with patch(__name__ + ".process", side_effect=processes.__getitem__), \
             patch(__name__ + ".subprocess.check_output", side_effect=version), \
@@ -3917,6 +4001,17 @@ def self_test():
             pass
         else:
             raise AssertionError("Accepted an unbound producer record")
+        with patch(__name__ + ".bundle_identity", return_value=record["bundle"]) as observe:
+            assert installed_bundle(record) == record["bundle"]
+            observe.assert_called_once_with(APP_PATH)
+        changed_bundle = {**record["bundle"], "binary_sha256": "0" * 64}
+        with patch(__name__ + ".bundle_identity", return_value=changed_bundle):
+            try:
+                installed_bundle(record)
+            except Fail:
+                pass
+            else:
+                raise AssertionError("Accepted a different installed bundle during preflight")
         tmux = directory / "tmux"
         tmux.write_bytes(b"fixture executable")
         birth = tmux.stat().st_ctime_ns // 1000
@@ -4083,7 +4178,8 @@ def self_test():
         ownership_reply = {"result": "terminal_ownership", "terminal": terminal,
                            "epoch": status.get("epoch"), "held": True}
 
-        def reply(endpoint, request):
+        def reply(endpoint, request, *, expected_peer_uid=None):
+            assert expected_peer_uid == (None if endpoint == run / "agent.sock" else 0)
             if request == ownership_request:
                 return agent["pid"], ownership_reply
             if request == AGENT_IDENTIFY:
@@ -4191,8 +4287,8 @@ def self_test():
                         rejects(kind, reason)
 
                 for replaced_request in ({"op": "terminal_status", "terminal": terminal}, AGENT_IDENTIFY):
-                    def replace_peer(endpoint, request):
-                        peer, result = reply(endpoint, request)
+                    def replace_peer(endpoint, request, *, expected_peer_uid=None):
+                        peer, result = reply(endpoint, request, expected_peer_uid=expected_peer_uid)
                         if endpoint == run / "agent.sock" and request == replaced_request:
                             peer += 1
                         return peer, result
@@ -4226,8 +4322,8 @@ def self_test():
                 with patch.dict(ownership_reply, changes):
                     rejects(kind, reason)
 
-            def substitute_ownership_peer(endpoint, request):
-                peer, response = reply(endpoint, request)
+            def substitute_ownership_peer(endpoint, request, *, expected_peer_uid=None):
+                peer, response = reply(endpoint, request, expected_peer_uid=expected_peer_uid)
                 return (peer + 1 if request == ownership_request else peer), response
 
             host_status.side_effect = substitute_ownership_peer
@@ -4579,6 +4675,8 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--self-test", action="store_true")
     modes.add_argument("--describe-native", action="store_true")
+    modes.add_argument("--check-installation", action="store_true",
+                       help="Read installed bundle identity without launching the app or grading W3")
     modes.add_argument("--capture-native", choices=EVENTS, help="Record a standalone diagnostic sample")
     modes.add_argument("--collect-run", action="store_true", help="Capture and grade one live lifecycle")
     parser.add_argument("--build-record", type=Path)
@@ -4592,6 +4690,20 @@ def main():
         if any((args.build_record, args.build_record_sha256, args.observations, args.report, args.w1_source, args.terminal_status)):
             parser.error("Use --self-test or --describe-native on its own")
         (self_test if args.self_test else describe_native)()
+        return 0
+    if args.check_installation:
+        if (not args.build_record or not args.build_record_sha256
+                or any((args.observations, args.report, args.w1_source, args.terminal_status))):
+            parser.error("--check-installation requires only the build record and its independently retained digest")
+        try:
+            installed_bundle(producer(args.build_record, args.build_record_sha256))
+        except (Hold, Fail) as error:
+            print(f"W3 installation preflight: HOLD ({error})")
+            return 2
+        except (OSError, KeyError, ValueError, TypeError):
+            print("W3 installation preflight: HOLD (bundle or producer input unavailable)")
+            return 2
+        print("W3 installation preflight: exact bundle matches the producer record")
         return 0
     if (not args.report or (args.capture_native and args.observations)
             or ((args.w1_source or args.terminal_status) and not args.capture_native)):
