@@ -2693,9 +2693,13 @@ impl Engine {
         }
         let scoped_format = with_scope.then(|| format!("{LIST_FORMAT}\t{INVENTORY_SCOPE_FORMAT}"));
         let format = scoped_format.as_deref().unwrap_or(LIST_FORMAT);
-        let output = self
-            .bounded_command(&["list-panes", "-a", "-F", format], remaining())
-            .await?;
+        let output = Self::collect_tmux_output(
+            self.tmux_command(&["list-panes", "-a", "-F", format])
+                .env("LC_ALL", "C.UTF-8")
+                .output(),
+            remaining(),
+        )
+        .await?;
         let mut runtimes: Vec<(Runtime, Option<String>)> = Vec::new();
         for line in output.lines() {
             let fields: Vec<_> = line.split('\t').collect();
