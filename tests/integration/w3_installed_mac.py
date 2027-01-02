@@ -236,6 +236,12 @@ def executable_witness(path, identity):
     return metadata.st_dev, metadata.st_ino, metadata.st_ctime_ns
 
 
+def installed_bundle(record):
+    actual = bundle_identity(APP_PATH)
+    require(actual == record["bundle"], "Observed bundle differs from producer")
+    return actual
+
+
 def app_sample(record):
     binary = APP_PATH / "Contents/MacOS" / field(record["bundle"], "executable")
     require(binary.parent == APP_PATH / "Contents/MacOS", "Invalid bundle executable")
@@ -257,8 +263,7 @@ def app_sample(record):
     if len(matches) != 1:
         raise Hold("Expected one live process from the installed bundle")
     executable = executable_witness(binary, matches[0])
-    actual = bundle_identity(APP_PATH)
-    require(actual == record["bundle"], "Observed bundle differs from producer")
+    actual = installed_bundle(record)
     require(process(matches[0]["pid"]) == (binary, matches[0])
             and executable_witness(binary, matches[0]) == executable,
             "Installed app process or executable changed during capture")
@@ -3917,6 +3922,17 @@ def self_test():
             pass
         else:
             raise AssertionError("Accepted an unbound producer record")
+        with patch(__name__ + ".bundle_identity", return_value=record["bundle"]) as observe:
+            assert installed_bundle(record) == record["bundle"]
+            observe.assert_called_once_with(APP_PATH)
+        changed_bundle = {**record["bundle"], "binary_sha256": "0" * 64}
+        with patch(__name__ + ".bundle_identity", return_value=changed_bundle):
+            try:
+                installed_bundle(record)
+            except Fail:
+                pass
+            else:
+                raise AssertionError("Accepted a different installed bundle during preflight")
         tmux = directory / "tmux"
         tmux.write_bytes(b"fixture executable")
         birth = tmux.stat().st_ctime_ns // 1000
@@ -4579,6 +4595,8 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--self-test", action="store_true")
     modes.add_argument("--describe-native", action="store_true")
+    modes.add_argument("--check-installation", action="store_true",
+                       help="Read installed bundle identity without launching the app or grading W3")
     modes.add_argument("--capture-native", choices=EVENTS, help="Record a standalone diagnostic sample")
     modes.add_argument("--collect-run", action="store_true", help="Capture and grade one live lifecycle")
     parser.add_argument("--build-record", type=Path)
@@ -4592,6 +4610,20 @@ def main():
         if any((args.build_record, args.build_record_sha256, args.observations, args.report, args.w1_source, args.terminal_status)):
             parser.error("Use --self-test or --describe-native on its own")
         (self_test if args.self_test else describe_native)()
+        return 0
+    if args.check_installation:
+        if (not args.build_record or not args.build_record_sha256
+                or any((args.observations, args.report, args.w1_source, args.terminal_status))):
+            parser.error("--check-installation requires only the build record and its independently retained digest")
+        try:
+            installed_bundle(producer(args.build_record, args.build_record_sha256))
+        except (Hold, Fail) as error:
+            print(f"W3 installation preflight: HOLD ({error})")
+            return 2
+        except (OSError, KeyError, ValueError, TypeError):
+            print("W3 installation preflight: HOLD (bundle or producer input unavailable)")
+            return 2
+        print("W3 installation preflight: exact bundle matches the producer record")
         return 0
     if (not args.report or (args.capture_native and args.observations)
             or ((args.w1_source or args.terminal_status) and not args.capture_native)):
