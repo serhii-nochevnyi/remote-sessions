@@ -506,12 +506,14 @@ def lifecycle_panes(tmux, run, server):
         if not listing:
             raise Hold("Dedicated tmux pane enumeration unavailable")
         for line in listing.splitlines():
-            match = re.fullmatch(r"(\$\d+)\|(@\d+)\|(%\d+)\|([1-9]\d*)\|([01])", line)
+            match = re.fullmatch(r"(\$\d+)\|(@\d+)\|(%\d+)\|([1-9]\d*)?\|([01])", line)
             if not match:
                 raise Hold("Incomplete dedicated tmux pane metadata")
             session, window, pane, pid, dead = match.groups()
+            if not pid and dead != "1":
+                raise Hold("Missing PID for a live dedicated tmux pane")
             panes.append({"session": session, "window": window, "pane": pane,
-                          "pid": int(pid), "dead": dead == "1"})
+                          "pid": int(pid) if pid else None, "dead": dead == "1"})
     require(tmux_sample(tmux, run) == server, "Dedicated tmux changed during pane enumeration")
     return sorted(panes, key=lambda pane: (pane["pane"], pane["session"]))
 
@@ -1885,10 +1887,12 @@ def check_original_pane(sample, original, *, running):
     matches = [pane for pane in field(sample, "lifecycle_panes", kind=list)
                if text_field(pane, "pane") == identity["pane"]]
     for pane in matches:
-        observed = {**{key: text_field(pane, key) for key in ("session", "window", "pane")},
-                    "pid": positive_int(pane, "pid")}
-        field(pane, "dead", kind=bool)
-        require(observed == identity, "Original tmux pane identity changed")
+        for key in ("session", "window", "pane"):
+            require(text_field(pane, key) == identity[key], "Original tmux pane identity changed")
+        dead = field(pane, "dead", kind=bool)
+        pid = field(pane, "pid", nullable=True)
+        if not dead or pid is not None:
+            require(positive_int(pane, "pid") == identity["pid"], "Original tmux pane identity changed")
     if not running:
         require(all(pane["dead"] for pane in matches), "Exited Runtime still has a live managed pane")
     require(runtime_identity(original) == runtime_identity(current), "Managed lifecycle identity changed")
@@ -3256,6 +3260,8 @@ def _test_history_grading(record, digest, captures, observations):
         sample["lifecycle_panes"].append(still_live)
         rejects(changed, Fail, "Exited Runtime still has a live managed pane")
         sample["lifecycle_panes"][-1] = {**still_live, "dead": True}
+        validate_events(record, digest, changed, observations)
+        sample["lifecycle_panes"][-1]["pid"] = None
         validate_events(record, digest, changed, observations)
         sample.pop("lifecycle_panes")
         rejects(changed, Hold, "Missing observation field lifecycle_panes")
