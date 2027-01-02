@@ -2624,7 +2624,7 @@ impl Engine {
         // Never start tmux here: its lifetime belongs to a separate launchd job.
         let mut command = Command::new(&self.tmux);
         command
-            .args(["-N", "-S"])
+            .args(["-u", "-N", "-S"])
             .arg(&self.socket)
             .args(args)
             .env_remove("TMUX")
